@@ -29,12 +29,13 @@ if (
     "local-reuse",
     "dispatch",
     "peer-retry",
+    "replication-gate",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate]",
   );
 }
 
@@ -8598,6 +8599,170 @@ async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
   }
 }
 
+/// The consume-delete of a wake entry is gated on the consuming commit being
+/// replicated: deleting the entry while the commit that consumed the alarm is
+/// still only local means a crash loses both the alarm and the durable hint
+/// that would have revived it. Production runs that gate through litestream's
+/// control socket. Until the fake replicator grew a socket, every test took
+/// the `SyncWait::Unsupported` fallback instead, so the gate itself had no
+/// coverage at all and a regression disabling it would have been invisible.
+///
+/// `sync` selects the modelled replicator: "ok" reports the commit durable,
+/// "reject" answers 500 so celld sees `SyncWait::Failed`.
+async function replicationGateHoldsConsumeDelete(
+  sync: "ok" | "reject",
+): Promise<void> {
+  const source = `
+    export class Agent {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        if (new URL(request.url).pathname === "/arm") {
+          const due = Date.now() + 8000;
+          await this.state.storage.setAlarm(due);
+          return new Response(String(due));
+        }
+        const fires = (await this.state.storage.get("fires")) ?? 0;
+        return new Response(JSON.stringify({
+          fires,
+          pending: await this.state.storage.getAlarm(),
+        }));
+      }
+      async alarm() {
+        const fires = (await this.state.storage.get("fires")) ?? 0;
+        await this.state.storage.put("fires", fires + 1);
+      }
+    }
+    export default {
+      fetch(request, env) {
+        return env.AGENT.getByName("replication-gate").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["Agent"],
+    sqliteClasses: ["Agent"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "AGENT",
+        class_name: "Agent",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: `celld-replication-gate-${sync}-`,
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_FAKE_LITESTREAM_SYNC: sync,
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "60000",
+      CELLD_ALARM_RESIDENT_MS: "2000",
+      CELLD_IDLE_EVICT_S: "3",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "celld=warn",
+    },
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  // celld's tracing subscriber writes to stdout.
+  const logs = [
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ];
+
+  const isEntry = (pathname: string) =>
+    pathname.includes("/wake/") && !pathname.includes("waker.json");
+  const wakePuts = () =>
+    bucket.requests.filter((request) => request.method === "PUT" && isEntry(request.pathname));
+  const wakeDeletes = () =>
+    bucket.requests.filter((request) => request.method === "DELETE" && isEntry(request.pathname));
+
+  let logText = "";
+  let deletes = -1;
+  try {
+    const deadline = Date.now() + 20_000;
+    let armed = false;
+    while (Date.now() < deadline && !armed) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/arm`, {
+          signal: AbortSignal.timeout(500),
+        });
+        armed = /^\d+$/.test(await response.text());
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    assert.ok(armed, "the fixture must arm its alarm");
+
+    const putDeadline = Date.now() + 15_000;
+    while (wakePuts().length === 0 && Date.now() < putDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    assert.ok(
+      wakePuts().length > 0,
+      "the committed alarm must be mirrored into a wake entry",
+    );
+
+    // Let the alarm fire and give the maintenance loop several cycles to
+    // attempt the consume-delete.
+    const fireDeadline = Date.now() + 40_000;
+    while (Date.now() < fireDeadline) {
+      const state = await waitForJson(port).catch(() => null);
+      if (state && (state.fires as number) >= 1) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20_000));
+    deletes = wakeDeletes().length;
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    await child.status;
+    await bucket.server.shutdown();
+    logText = (await Promise.all(logs)).join("\n");
+    await Deno.remove(runtimeDirectory, { recursive: true });
+  }
+
+  if (sync === "reject") {
+    // The gate must have been consulted and refused. Without this the test
+    // would also pass against a build that never reached the consume path.
+    assert.ok(
+      /sync-wait rejected/.test(logText),
+      "the replication gate must have been consulted and refused",
+    );
+    assert.equal(
+      deletes,
+      0,
+      "an unreplicated consume must not delete the wake entry",
+    );
+  } else {
+    assert.ok(
+      !/sync-wait (rejected|failed|timed out)/.test(logText),
+      "a healthy replicator must not fail the gate",
+    );
+    assert.ok(
+      deletes > 0,
+      "a replicated consume must delete the wake entry",
+    );
+  }
+}
+
 async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
   const source = `
     export class Agent {
@@ -9379,6 +9544,9 @@ if (selectedSuite === "replication") {
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
 } else if (selectedSuite === "peer-retry") {
   await transientlyUnreachableOwnerIsRedispatched();
+} else if (selectedSuite === "replication-gate") {
+  await replicationGateHoldsConsumeDelete("ok");
+  await replicationGateHoldsConsumeDelete("reject");
 } else if (selectedSuite === "local-reuse") {
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();

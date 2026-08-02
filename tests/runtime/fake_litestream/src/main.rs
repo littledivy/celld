@@ -1,6 +1,8 @@
 use rusqlite::{backup::Backup, Connection, OpenFlags};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -58,6 +60,13 @@ fn replicate(config_path: &Path) -> Result<(), String> {
     if let Ok(marker) = std::env::var("CELLD_FAKE_LITESTREAM_LOG_MARKER") {
         eprintln!("{marker}");
     }
+    // Serve the litestream control socket. Without it celld's `sync_wait`
+    // reports `Unsupported` and silently falls back to an ungated
+    // consume-delete, so every test would exercise the fallback and never the
+    // replication gate that production actually runs.
+    if let Some(path) = config_value(&config, "path") {
+        serve_control_socket(PathBuf::from(path));
+    }
     let ignore_parent = std::env::var_os("CELLD_FAKE_LITESTREAM_IGNORE_PARENT").is_some();
     let pause_file = std::env::var_os("CELLD_FAKE_LITESTREAM_PAUSE_FILE").map(PathBuf::from);
     let exit_file = std::env::var_os("CELLD_FAKE_LITESTREAM_EXIT_FILE").map(PathBuf::from);
@@ -101,6 +110,59 @@ fn replicate(config_path: &Path) -> Result<(), String> {
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+/// Answer `POST /sync` the way litestream's control socket does. The reply is
+/// controlled by `CELLD_FAKE_LITESTREAM_SYNC`: `ok` (default) reports the
+/// commit durable, `reject` answers 500 so celld sees `SyncWait::Failed`, and
+/// `hang` never answers so celld's own timeout fires.
+fn serve_control_socket(path: PathBuf) {
+    let _ = fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            // Silence here would send every test down the `Unsupported`
+            // fallback while looking like a passing replication gate.
+            eprintln!(
+                "fake litestream: control socket bind failed at {} ({} bytes): {error}",
+                path.display(),
+                path.as_os_str().len(),
+            );
+            return;
+        }
+    };
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || answer_sync(stream));
+        }
+    });
+}
+
+fn answer_sync(mut stream: UnixStream) {
+    let mode = std::env::var("CELLD_FAKE_LITESTREAM_SYNC").unwrap_or_default();
+    if mode == "hang" {
+        thread::sleep(Duration::from_secs(3600));
+        return;
+    }
+    // Read the request head so the peer's write completes before we reply.
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(clone) => clone,
+        Err(_) => return,
+    });
+    let mut line = String::new();
+    while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        line.clear();
+    }
+    let response = if mode == "reject" {
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+    } else {
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    };
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }
 
 fn restore(output: &Path, source: &str) -> Result<(), String> {

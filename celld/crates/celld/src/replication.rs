@@ -278,10 +278,18 @@ impl NodeRepl {
         let url = storage_url(format!("s3://{bucket}/cells"), endpoint, region);
         // Short, unique control-socket path: macOS caps UDS paths at 104
         // bytes, and session watch directories can exceed that.
-        let socket = std::env::temp_dir().join(format!(
+        let mut socket = std::env::temp_dir().join(format!(
             "celld-ls-{}.sock",
             std::process::id()
         ));
+        // A long TMPDIR pushes the path past the cap, the daemon's bind
+        // fails, and `sync_wait` degrades to `Unsupported` — every
+        // consume-delete then proceeds ungated with one warning as the only
+        // evidence. Fall back to a short absolute path rather than lose the
+        // replication gate to an environment variable.
+        if socket.as_os_str().len() > 100 {
+            socket = PathBuf::from(format!("/tmp/celld-ls-{}.sock", std::process::id()));
+        }
         let _ = std::fs::remove_file(&socket);
         // A time-based checkpoint makes every low-write database periodically
         // take a writer barrier. At high density those barriers form cohorts
