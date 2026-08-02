@@ -10243,3 +10243,61 @@ badly turns a throughput cliff into an overload collapse; it wants a proper
 admission design (per-cell rather than per-node refusal, and clearing driven
 by the capacity change that resolves it rather than by a sampler) plus the
 FIFO admission work already queued behind task #24.
+
+## 2026-08-02 — correcting the 2,000-ring analysis, and a fix that did not fix it
+
+The admission-latch hypothesis from the previous entry was wrong, and the
+arithmetic underneath it was wrong. Both corrections matter more than the
+code that came out of it.
+
+**The arithmetic.** `ACTOR_BENCH_ACTORS` counts ring *groups*, and each group
+addresses `ring_size` distinct cells (`actor-bench.ts:184` builds a per-group
+prefix; the fixture walks `size` members within it). So the runs were:
+
+    1,000 actors x 10 = 10,000 cells
+    2,000 actors x 10 = 20,000 cells
+
+against a fleet ceiling of 10 nodes x 1,000 resident = 10,000. The green
+configuration sits exactly at capacity and the red one is 2x oversubscribed.
+The previous entry called it a "2,000-cell workload" and then treated 9,000
+fleet-wide residencies as impossible over-counting. It is not over-counting;
+it is the fleet correctly saturated at its ceiling, holding 9,000 of 20,000
+addressable cells. The claim that "ownership migrates instead of requests
+being forwarded" was inferred from that bad arithmetic and is withdrawn —
+every node activating ~2,000 distinct cells is unremarkable when there are
+20,000 of them and no node can hold more than 1,000.
+
+The original red-frontier note said exactly this and I should have believed
+it: *"Two thousand concurrent ten-cell rings create 20,000 addressable cells
+while the fleet can keep about 10,000 resident."*
+
+**The fix that did not fix it.** Installed on the fleet and re-run at the
+same 2,000-ring shape: 13.18 rps against a 12.86 rps baseline, 388 failures
+against 419. That is noise. `capacity_wait` p99 moved 5.18s -> 4.92s, which
+is also noise. The waiting was never spurious — the nodes are genuinely at
+their ceiling, so `may_admit` correctly refuses, and removing a latch that
+was not the binding constraint changes nothing. The p99 matching the sampler
+period was a coincidence I read as confirmation.
+
+The change is still correct and stays: a waiter that lost a race for the last
+slot has no business declaring the whole node pressured, and residency is
+known exactly at admission time so sampling it can only delay recovery. The
+admission DST is real — it rejected the first version of the fix by starving
+a cell on a node drained to 1 of 5 resident. But it is a correctness and
+recovery-latency improvement, not a throughput fix, and must not be described
+as addressing the cliff.
+
+**What the frontier actually is.** Not a bug and not a leak: the working set
+exceeds what the fleet can hold. The legitimate product question is the
+*shape* of that, and the shape is bad. Two-times oversubscription costs ~50x
+throughput (643 rps -> 12.9 rps) with 419 of 1,962 requests timing out. A
+system at capacity should plateau, not collapse: admit what fits, serve it at
+full speed, and make the excess queue or fail fast rather than letting every
+traversal pay multi-second capacity waits at each of ten hops. Ten hops is
+the multiplier that turns a survivable per-hop wait into a 30s timeout.
+
+So the next move is not another mechanism hunt in the admission path. It is
+to measure the degradation curve — 1.0x, 1.2x, 1.5x, 2x oversubscription —
+and find where the knee is, because a knee at 1.05x is a design defect and a
+knee at 1.8x is a documented capacity limit. That distinction is not yet
+established, and no amount of journal reading substitutes for the sweep.
