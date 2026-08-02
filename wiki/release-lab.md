@@ -146,22 +146,25 @@ Workers and 96 concurrent activations, retaining 32,919 of 40,000 connections.
 This experiment is deliberately beyond the 10,000-resident v0.0.1 proof, but it
 is the next important eviction/residency hill.
 
-**2026-08-02 — mechanism located.** The cliff is sharp rather than gradual and
-reproduces from a freshly restarted fleet: 1,000 rings gives 643 rps with zero
-failures, 2,000 rings gives 12.9 rps with 419 client timeouts. `capacity_wait`
-dominates at p99 5.18s while `restore_us` averages 3.6ms, so this is admission,
-not cold storage. One node showed 2,002 *distinct* cells activated exactly once
-each against only 121 `remote_owner` routes, and every node ended pinned at the
-900-cell low-water mark — ownership migrates instead of requests being
-forwarded.
+**2026-08-02 — measured, and it is oversubscription rather than a defect.**
+`ACTOR_BENCH_ACTORS` counts ring *groups* and each group addresses `ring_size`
+distinct cells, so the two configurations are 10,000 and 20,000 cells against a
+fleet ceiling of 10 x 1,000. The green run sits exactly at capacity; the red one
+is 2x oversubscribed. Fleet-wide residency of 9,000 is correct saturation, not
+over-counting.
 
-The suspect is a per-node global admission latch: `reserve_resident`
-(`lib.rs:1582`) refuses every cell while `admission_pressure` is set, that flag
-is set by any single failed reservation, re-armed by each waiter on every
-iteration, and cleared only by the 5s load sampler (`lib.rs:4714`). The
-measured p99 matching the sampler period is the agreement that makes this the
-leading explanation. Tracked as task #31; wants a per-cell refusal cleared by
-the capacity-change notify rather than by a timer.
+Reproduces from a freshly restarted fleet: 1,000 rings gives 643 rps with zero
+failures, 2,000 rings gives 12.9 rps with 419 client timeouts, `capacity_wait`
+p99 5.18s, `restore_us` 3.6ms. An admission-latch fix (`may_admit`, waiters no
+longer asserting node pressure) was written, shipped to the fleet, and moved
+nothing: 13.18 rps against 12.86. The waits are genuine, so the latch was not
+the binding constraint.
+
+What remains red is the *shape*: 2x oversubscription costing ~50x throughput,
+with ten hops multiplying each per-hop capacity wait into a 30s client timeout.
+A system at capacity should plateau. The open question is where the knee is —
+a knee at 1.05x is a design defect, a knee at 1.8x is a documented limit — and
+that wants a 1.0x/1.2x/1.5x/2.0x sweep, not more journal reading.
 
 ### Historical deployment classes
 
