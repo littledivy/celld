@@ -3898,10 +3898,12 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           "WebSocket Constructor: The url scheme must be ws or wss.",
           "SyntaxError");
       }
+      // A Durable Object socket is pushed events by the host so it can revive
+      // a hibernated cell. A Worker socket has no cell: the isolate polls it,
+      // and it lives and dies with the request, which is the lifetime
+      // Cloudflare gives one too.
       const scope = __actorEventStack[__actorEventStack.length - 1] || "";
-      if (!scope) throw new DOMException(
-        "Outbound WebSockets currently require a Durable Object event",
-        "InvalidStateError");
+      this._polled = !scope;
       const requested = typeof protocols === "string"
         ? [protocols]
         : Array.from(protocols, String);
@@ -3922,6 +3924,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       __sockets.set(this._id, this);
       const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
       __registerWaitUntil(connection);
+      if (this._polled) __registerWaitUntil(this._pump());
       connection.then((protocol) => {
         if (this.readyState === WebSocket.READY_STATE_CLOSING) {
           if (this._pendingClose) {
@@ -3940,6 +3943,33 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         this.dispatchEvent(new ErrorEvent("error", { message: String(error?.message || error), error }));
         this._dispatchClose(1006, "", false);
       });
+    }
+  }
+  // Drain the host queue for an isolate-polled socket. Each `__ws_next` is an
+  // ordinary async op, so the request's region owns it and aborts it if the
+  // request ends first — the socket is closed by the region on the way out.
+  async _pump() {
+    for (;;) {
+      const frame = await __ws_next(this._id);
+      const tag = frame[0];
+      const body = frame.subarray(1);
+      if (tag === 0) {
+        this._dispatchMessage(new TextDecoder().decode(body));
+      } else if (tag === 1) {
+        this._dispatchMessage(
+          body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+        );
+      } else if (tag === 2) {
+        if (this.readyState === WebSocket.READY_STATE_CONNECTING) {
+          this.protocol = new TextDecoder().decode(body);
+          this.readyState = WebSocket.READY_STATE_OPEN;
+          this.dispatchEvent(new Event("open"));
+        }
+      } else {
+        const info = JSON.parse(new TextDecoder().decode(body));
+        this._dispatchClose(info.code, info.reason, info.wasClean);
+        return;
+      }
     }
   }
   accept() { this._accepted = true; }
@@ -4033,6 +4063,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     this.dispatchEvent(event);
   }
   _dispatchClose(code, reason, wasClean) {
+    if (this.readyState === WebSocket.READY_STATE_CLOSED) return;
     this.readyState = WebSocket.READY_STATE_CLOSED;
     __sockets.delete(this._id);
     // An abnormal closure fires `error` before `close`. Code written against

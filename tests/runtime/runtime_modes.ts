@@ -2224,8 +2224,42 @@ async function outboundWebSocketClients(): Promise<void> {
       }
     }
     export default {
-      fetch(request, env) {
-        const name = new URL(request.url).searchParams.get("cell") ?? "one";
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/worker") {
+          // No Durable Object anywhere: this is the Cloudflare case celld
+          // could not express, where the socket belongs to the request.
+          const target = url.searchParams.get("url");
+          const result = await new Promise((resolve) => {
+            let socket;
+            try {
+              socket = new WebSocket(target, []);
+            } catch (error) {
+              resolve({ ok: false, stage: "construct", message: String(error) });
+              return;
+            }
+            const timer = setTimeout(
+              () => resolve({ ok: false, stage: "stuck" }),
+              20000,
+            );
+            socket.addEventListener("open", () => socket.send("worker-ping"));
+            socket.addEventListener("message", (event) => {
+              clearTimeout(timer);
+              resolve({ ok: true, data: event.data, protocol: socket.protocol });
+              socket.close(1000, "done");
+            });
+            socket.addEventListener("error", (event) => {
+              clearTimeout(timer);
+              resolve({
+                ok: false,
+                stage: "error",
+                message: String(event?.message ?? ""),
+              });
+            });
+          });
+          return Response.json(result);
+        }
+        const name = url.searchParams.get("cell") ?? "one";
         return env.CLIENT.get(env.CLIENT.idFromName(name)).fetch(request);
       },
     };`;
@@ -2442,6 +2476,19 @@ async function outboundWebSocketClients(): Promise<void> {
       /outbound WebSocket/i,
       "the refusal must name the outbound socket ceiling",
     );
+
+    // The Cloudflare case: a socket opened from a plain Worker, with no
+    // Durable Object involved. celld required a DO event until now.
+    const worker = await call(
+      "/worker",
+      `url=${encodeURIComponent(wsUrl())}`,
+    );
+    assert.equal(
+      worker.ok,
+      true,
+      `a Worker must be able to open an outbound socket: ${JSON.stringify(worker)}`,
+    );
+    assert.equal(worker.data, "worker-ping");
 
     // An abnormal close must fire `error` before `close`, per the spec and
     // workerd. celld fired only `close`, so onerror never ran.

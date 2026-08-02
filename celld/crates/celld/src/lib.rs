@@ -4057,14 +4057,74 @@ impl Drop for OutboundWsSlot {
     }
 }
 
+/// Where an outbound socket's inbound events go.
+///
+/// A Durable Object socket must survive between events and revive a hibernated
+/// cell, so its events are pushed in as `CellJob`s. A Worker socket has no cell
+/// to push into and no isolate to address; it lives inside one request's region
+/// and the isolate pulls its events, which is the same lifetime Cloudflare
+/// gives a Worker socket. One task, one protocol loop, two deliveries.
+enum WsSink {
+    Cell { cx: Arc<Ctx>, scope: String },
+    Isolate(js::WsPullSender),
+}
+
+impl WsSink {
+    async fn open(&self, ws_id: u64, protocol: String) -> anyhow::Result<()> {
+        match self {
+            WsSink::Cell { cx, scope } => run_ws_open(cx, scope, ws_id, protocol).await,
+            WsSink::Isolate(tx) => tx
+                .send(js::WsPull::Open(protocol))
+                .map_err(|_| anyhow::anyhow!("isolate stopped reading")),
+        }
+    }
+
+    async fn message(&self, ws_id: u64, data: js::WsIn) -> anyhow::Result<()> {
+        match self {
+            WsSink::Cell { cx, scope } => run_ws(cx, scope, ws_id, data).await,
+            WsSink::Isolate(tx) => tx
+                .send(match data {
+                    js::WsIn::Text(text) => js::WsPull::Text(text),
+                    js::WsIn::Binary(bytes) => js::WsPull::Binary(bytes),
+                })
+                .map_err(|_| anyhow::anyhow!("isolate stopped reading")),
+        }
+    }
+
+    async fn closed(
+        &self,
+        ws_id: u64,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+    ) -> anyhow::Result<()> {
+        match self {
+            WsSink::Cell { cx, scope } => {
+                run_ws_closed(cx, scope, ws_id, code, reason, was_clean).await
+            }
+            WsSink::Isolate(tx) => tx
+                .send(js::WsPull::Close(code, reason, was_clean))
+                .map_err(|_| anyhow::anyhow!("isolate stopped reading")),
+        }
+    }
+
+    fn scope(&self) -> &str {
+        match self {
+            WsSink::Cell { scope, .. } => scope,
+            WsSink::Isolate(_) => "",
+        }
+    }
+}
+
 async fn outbound_ws_task(
     cx: Arc<Ctx>,
-    scope: String,
+    sink: WsSink,
     ws_id: u64,
     url: String,
     protocols: Vec<String>,
     reply: tokio::sync::oneshot::Sender<anyhow::Result<Option<String>>>,
 ) -> anyhow::Result<()> {
+    let scope = sink.scope().to_string();
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
@@ -4110,13 +4170,18 @@ async fn outbound_ws_task(
         return Ok(());
     }
 
-    let _host_websocket = HostWebSocketGuard::new(cx.clone(), &scope);
+    // Only a cell-backed socket pins anything: a Worker socket has no cell to
+    // hold resident, and dies with its request.
+    let cell_backed = matches!(sink, WsSink::Cell { .. });
+    let _host_websocket = cell_backed
+        .then(|| HostWebSocketGuard::new(cx.clone(), &scope));
     // An outbound socket is not hibernatable, so it pins its cell resident for
     // as long as it is open. Without a cap, a loop of `new WebSocket(...)`
     // consumes a node's residency budget from inside one cell.
-    let _outbound = match OutboundWsSlot::claim(&cx, &scope) {
-        Some(slot) => slot,
-        None => {
+    let _outbound = match cell_backed
+        .then(|| OutboundWsSlot::claim(&cx, &scope))
+    {
+        Some(None) => {
             let _ = reply.send(Err(anyhow::anyhow!(
                 "outbound WebSocket refused: cell limit is {}, and a node may \
                  pin at most {}% of its residency ceiling",
@@ -4125,13 +4190,14 @@ async fn outbound_ws_task(
             )));
             return Ok(());
         }
+        claimed => claimed.flatten(),
     };
     let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<js::WsOut>();
-    js::ws_register_outbound(ws_id, &scope);
+    if cell_backed {
+        js::ws_register_outbound(ws_id, &scope);
+    }
     js::ws_register(ws_id, otx);
-    if let Err(error) = run_ws_open(
-        &cx,
-        &scope,
+    if let Err(error) = sink.open(
         ws_id,
         protocol.as_deref().unwrap_or_default().to_string(),
     ).await {
@@ -4152,9 +4218,7 @@ async fn outbound_ws_task(
         tokio::select! {
             incoming = socket.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {
-                    if let Err(error) = run_ws(
-                        &cx,
-                        &scope,
+                    if let Err(error) = sink.message(
                         ws_id,
                         js::WsIn::Text(text.to_string()),
                     ).await {
@@ -4163,9 +4227,7 @@ async fn outbound_ws_task(
                     }
                 }
                 Some(Ok(Message::Binary(bytes))) => {
-                    if let Err(error) = run_ws(
-                        &cx,
-                        &scope,
+                    if let Err(error) = sink.message(
                         ws_id,
                         js::WsIn::Binary(bytes.to_vec()),
                     ).await {
@@ -4215,9 +4277,7 @@ async fn outbound_ws_task(
             }
         }
     }
-    if let Err(error) = run_ws_closed(
-        &cx,
-        &scope,
+    if let Err(error) = sink.closed(
         ws_id,
         close_code,
         close_reason,
@@ -5034,9 +5094,13 @@ async fn async_main() -> anyhow::Result<()> {
         while let Some(req) = wrx.recv().await {
             let cx = wcx.clone();
             tokio::spawn(async move {
+                let sink = match req.pull {
+                    Some(pull) => WsSink::Isolate(pull),
+                    None => WsSink::Cell { cx: cx.clone(), scope: req.scope },
+                };
                 if let Err(error) = outbound_ws_task(
                     cx,
-                    req.scope,
+                    sink,
                     req.id,
                     req.url,
                     req.protocols,

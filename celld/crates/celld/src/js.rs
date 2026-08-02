@@ -250,6 +250,10 @@ pub struct OutboundWsReq {
     pub id: u64,
     pub url: String,
     pub protocols: Vec<String>,
+    /// Present for an isolate-polled (Worker) socket. Created and registered
+    /// on the JS thread before the request is sent, so `__ws_next` can never
+    /// run ahead of its own queue.
+    pub pull: Option<WsPullSender>,
     pub reply: tokio::sync::oneshot::Sender<Result<Option<String>>>,
 }
 static OUTBOUND_WS_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<OutboundWsReq>> =
@@ -423,6 +427,105 @@ pub enum CellJob {
 /// the socket in a task decoupled from the isolate (so the cell can hibernate
 /// while the socket lives); `ws.send` routes here by wsId.
 pub enum WsOut { Text(String), Binary(Vec<u8>), Close(u16, String) }
+
+/// One inbound event on a socket the ISOLATE polls, rather than one the host
+/// pushes into a cell.
+///
+/// A Durable Object socket must survive between events and wake a hibernated
+/// cell, so its frames arrive as `CellJob`s. A Worker socket cannot work that
+/// way: the stateless pool has no addressable isolate, and `asyncrt`'s region
+/// aborts every pending op when the request ends. That is not a limitation to
+/// route around — it is exactly the lifetime Cloudflare gives a Worker socket,
+/// which lives and dies with its `IoContext`. So the isolate pulls, the same
+/// way it already pulls a streamed response body.
+pub enum WsPull {
+    Open(String),
+    Text(String),
+    Binary(Vec<u8>),
+    Close(u16, String, bool),
+}
+
+/// Tags for the byte frame `__ws_next` resolves with. A tagged buffer keeps a
+/// binary message on its fast path instead of base64 through a JSON envelope.
+const WS_PULL_TAG_TEXT: u8 = 0;
+const WS_PULL_TAG_BINARY: u8 = 1;
+const WS_PULL_TAG_OPEN: u8 = 2;
+const WS_PULL_TAG_CLOSE: u8 = 3;
+
+impl WsPull {
+    fn encode(self) -> Vec<u8> {
+        let (tag, mut body) = match self {
+            WsPull::Text(text) => (WS_PULL_TAG_TEXT, text.into_bytes()),
+            WsPull::Binary(bytes) => (WS_PULL_TAG_BINARY, bytes),
+            WsPull::Open(protocol) => (WS_PULL_TAG_OPEN, protocol.into_bytes()),
+            WsPull::Close(code, reason, was_clean) => (
+                WS_PULL_TAG_CLOSE,
+                serde_json::json!({
+                    "code": code,
+                    "reason": reason,
+                    "wasClean": was_clean,
+                }).to_string().into_bytes(),
+            ),
+        };
+        let mut framed = Vec::with_capacity(body.len() + 1);
+        framed.push(tag);
+        framed.append(&mut body);
+        framed
+    }
+}
+
+pub type WsPullReceiver = tokio::sync::mpsc::UnboundedReceiver<WsPull>;
+pub type WsPullSender = tokio::sync::mpsc::UnboundedSender<WsPull>;
+
+/// Inbound queues for isolate-polled sockets, keyed by wsId. One isolate polls
+/// a given socket serially, so the mutex is uncontended.
+static WS_PULL: OnceLock<std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<WsPullReceiver>>>>> =
+    OnceLock::new();
+
+fn ws_pull() -> &'static std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<WsPullReceiver>>>> {
+    WS_PULL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn ws_pull_register(id: u64, rx: WsPullReceiver) {
+    ws_pull().lock().unwrap().insert(id, Arc::new(tokio::sync::Mutex::new(rx)));
+}
+
+pub fn ws_pull_unregister(id: u64) {
+    ws_pull().lock().unwrap().remove(&id);
+}
+
+thread_local! {
+    /// Sockets opened by the region currently running on this thread, one
+    /// frame per nested region. `asyncrt` aborts a region's pending ops on
+    /// exit; these are the host-side resources that abort cannot reach, so
+    /// the region closes them itself.
+    static WS_PULL_REGION: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn ws_region_enter() {
+    WS_PULL_REGION.with(|regions| regions.borrow_mut().push(Vec::new()));
+}
+
+/// Close every isolate-polled socket the closing region opened. A Worker
+/// socket lives and dies with its request, exactly as it does on Cloudflare.
+pub fn ws_region_exit() {
+    let opened = WS_PULL_REGION.with(|regions| {
+        regions.borrow_mut().pop().unwrap_or_default()
+    });
+    for id in opened {
+        ws_emit(id, WsOut::Close(1001, "request ended".into()));
+        ws_pull_unregister(id);
+        ws_unregister(id);
+    }
+}
+
+fn ws_region_track(id: u64) {
+    WS_PULL_REGION.with(|regions| {
+        if let Some(current) = regions.borrow_mut().last_mut() {
+            current.push(id);
+        }
+    });
+}
 pub enum WsIn { Text(String), Binary(Vec<u8>) }
 struct WsMeta {
     scope: String,
@@ -663,6 +766,16 @@ where
 {
     let mut region: JoinSet<(u64, Result<asyncrt::OpOut, String>)> =
         JoinSet::new();
+    ws_region_enter();
+    // Paired with `ws_region_exit` on the close path below, which every exit
+    // from this function reaches.
+    struct WsRegionGuard;
+    impl Drop for WsRegionGuard {
+        fn drop(&mut self) {
+            ws_region_exit();
+        }
+    }
+    let _ws_region = WsRegionGuard;
     let mut idmap: HashMap<tokio::task::Id, u64> = HashMap::new();
     let started = Instant::now();
     let budget = handler_budget();
@@ -2360,6 +2473,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__ws_list" => op_ws_list,
         "__ws_attachment_set" => op_ws_attachment_set,
         "__ws_connect" => op_ws_connect,
+        "__ws_next" => op_ws_next,
         "__storage_get" => op_storage_get,
         "__storage_get_many" => op_storage_get_many,
         "__sql_exec" => op_sql_exec,
@@ -4307,6 +4421,25 @@ fn op_ws_alloc(scope: &mut v8::PinScope, _args: v8::FunctionCallbackArguments,
                mut rv: v8::ReturnValue<v8::Value>) {
     rv.set(v8::Number::new(scope, ws_next_id() as f64).into());
 }
+/// Await the next inbound event on an isolate-polled socket. Resolves with a
+/// tagged buffer; a closed queue resolves as a 1006 close so the JS pump always
+/// terminates rather than hanging on a dropped sender.
+fn op_ws_next(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+              mut rv: v8::ReturnValue<v8::Value>) {
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let queue = ws_pull().lock().unwrap().get(&id).cloned();
+    let async_id = asyncrt::enqueue(async move {
+        let Some(queue) = queue else {
+            return Ok(WsPull::Close(1006, "socket is not registered".into(), false).encode());
+        };
+        let mut queue = queue.lock().await;
+        Ok(queue.recv().await.unwrap_or_else(
+            || WsPull::Close(1006, String::new(), false),
+        ).encode())
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
 fn op_ws_connect(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
                  mut rv: v8::ReturnValue<v8::Value>) {
     if actor_runtime_state(scope).egress == EgressPolicy::Deny {
@@ -4320,9 +4453,17 @@ fn op_ws_connect(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     let url = args.get(2).to_rust_string_lossy(scope);
     let protocols: Vec<String> =
         serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)).unwrap_or_default();
+    // No cell means a Worker socket: the isolate polls it, so register the
+    // queue here on the JS thread and track it against the running region.
+    let pull = cell.is_empty().then(|| {
+        let (pull_tx, pull_rx) = tokio::sync::mpsc::unbounded_channel();
+        ws_pull_register(id, pull_rx);
+        ws_region_track(id);
+        pull_tx
+    });
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = OUTBOUND_WS_TX.get().is_some_and(|sender| {
-        sender.send(OutboundWsReq { scope: cell, id, url, protocols, reply: tx }).is_ok()
+        sender.send(OutboundWsReq { scope: cell, id, url, protocols, pull, reply: tx }).is_ok()
     });
     let async_id = asyncrt::enqueue(async move {
         if !sent { return Err("no outbound WebSocket channel".into()); }
