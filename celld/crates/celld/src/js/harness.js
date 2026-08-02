@@ -374,6 +374,11 @@ globalThis.console = {
 // async-op shims: outbound fetch + timers, driven by the host event loop.
 globalThis.fetch = async (input, init) => {
   const req = new Request(input, init);
+  // `fetch(url, { headers: { Upgrade: "websocket" } })` is the other way
+  // Cloudflare opens an outbound socket, and the one most examples use.
+  if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
+    return await __fetchWebSocketUpgrade(req);
+  }
   const bytes = ["GET", "HEAD"].includes(req.method)
     ? null : await req._consume();
   const body = bytes === null
@@ -385,6 +390,44 @@ globalThis.fetch = async (input, init) => {
     new CelldHttpBodyStream(r.streamId),
     { status: r.status, headers: r.headers },
   );
+  response.url = req.url;
+  return response;
+};
+globalThis.__fetchWebSocketUpgrade = async (req) => {
+  const scope = __actorEventStack[__actorEventStack.length - 1] || "";
+  const id = __ws_alloc();
+  const socket = __makeSocket(id);
+  socket._outbound = true;
+  socket._polled = !scope;
+  socket.url = req.url;
+  socket.readyState = WebSocket.READY_STATE_CONNECTING;
+  __sockets.set(id, socket);
+  let raw;
+  try {
+    raw = JSON.parse(await __ws_upgrade(
+      id,
+      scope,
+      req.url,
+      JSON.stringify(Array.from(req.headers)),
+    ));
+  } catch (error) {
+    __sockets.delete(id);
+    throw error;
+  }
+  if (!raw.upgraded) {
+    // The server answered without upgrading. That is an ordinary response,
+    // not a connection error, and it is returned unchanged.
+    __sockets.delete(id);
+    const response = new Response(new Uint8Array(raw.body), {
+      status: raw.status,
+      headers: raw.headers,
+    });
+    response.url = req.url;
+    return response;
+  }
+  socket.protocol = raw.protocol ?? "";
+  const response = new Response(null, { status: 101 });
+  response.webSocket = socket;
   response.url = req.url;
   return response;
 };
@@ -3119,6 +3162,7 @@ globalThis.__wsOpen = async (scope, wsId, protocol) => {
   try {
     const inst = await _readyInstance(scope);
     const socket = inst.__celldState._socket(wsId);
+    if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
     socket.protocol = protocol;
     socket.readyState = WebSocket.READY_STATE_OPEN;
     socket.dispatchEvent(new Event("open"));
@@ -3924,7 +3968,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       __sockets.set(this._id, this);
       const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
       __registerWaitUntil(connection);
-      if (this._polled) __registerWaitUntil(this._pump());
+      if (this._polled) {
+        this._pumping = true;
+        __registerWaitUntil(this._pump());
+      }
       connection.then((protocol) => {
         if (this.readyState === WebSocket.READY_STATE_CLOSING) {
           if (this._pendingClose) {
@@ -3972,7 +4019,18 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       }
     }
   }
-  accept() { this._accepted = true; }
+  accept() {
+    this._accepted = true;
+    // A socket obtained from a `fetch()` upgrade is already connected and
+    // delivers nothing until it is accepted; this is where it starts.
+    if (this._outbound && this.readyState === WebSocket.READY_STATE_CONNECTING) {
+      this.readyState = WebSocket.READY_STATE_OPEN;
+      if (this._polled && !this._pumping) {
+        this._pumping = true;
+        __registerWaitUntil(this._pump());
+      }
+    }
+  }
   send(data) {
     if (this.readyState !== WebSocket.READY_STATE_OPEN)
       throw new DOMException("WebSocket is not open", "InvalidStateError");
@@ -3986,7 +4044,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       queueMicrotask(() => peer._dispatchMessage(message));
       return;
     }
-    if (this._accepted && !this._target) {
+    // The pending queue belongs to an inbound pair socket that has been
+    // accepted but not yet bound to a host transport. An outbound socket is
+    // already bound -- queueing here would silently swallow its frames.
+    if (!this._outbound && this._accepted && !this._target) {
       this._pending.push([binary ? "send-binary" : "send", binary ? data : text]);
       return;
     }

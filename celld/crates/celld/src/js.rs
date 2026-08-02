@@ -254,7 +254,26 @@ pub struct OutboundWsReq {
     /// on the JS thread before the request is sent, so `__ws_next` can never
     /// run ahead of its own queue.
     pub pull: Option<WsPullSender>,
-    pub reply: tokio::sync::oneshot::Sender<Result<Option<String>>>,
+    /// Extra request headers, for the `fetch()` upgrade form.
+    pub headers: Vec<(String, String)>,
+    /// A `fetch()` upgrade wants the whole handshake outcome, including the
+    /// ordinary response a server that declines to upgrade sent instead.
+    pub want_response: bool,
+    pub reply: tokio::sync::oneshot::Sender<Result<OutboundWsOpen>>,
+}
+
+/// The ordinary HTTP response a server sent instead of upgrading. `fetch()`
+/// returns it verbatim rather than turning it into a connection error.
+pub struct DeclinedUpgrade {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// What an outbound handshake produced.
+pub struct OutboundWsOpen {
+    pub protocol: Option<String>,
+    pub declined: Option<DeclinedUpgrade>,
 }
 static OUTBOUND_WS_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<OutboundWsReq>> =
     OnceLock::new();
@@ -477,12 +496,15 @@ impl WsPull {
 pub type WsPullReceiver = tokio::sync::mpsc::UnboundedReceiver<WsPull>;
 pub type WsPullSender = tokio::sync::mpsc::UnboundedSender<WsPull>;
 
-/// Inbound queues for isolate-polled sockets, keyed by wsId. One isolate polls
-/// a given socket serially, so the mutex is uncontended.
-static WS_PULL: OnceLock<std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<WsPullReceiver>>>>> =
-    OnceLock::new();
+/// One socket's inbound queue. Shared so an op can await it without holding
+/// the registry lock; one isolate polls a given socket serially.
+type WsPullQueue = Arc<tokio::sync::Mutex<WsPullReceiver>>;
+type WsPullRegistry = std::sync::Mutex<HashMap<u64, WsPullQueue>>;
 
-fn ws_pull() -> &'static std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<WsPullReceiver>>>> {
+/// Inbound queues for isolate-polled sockets, keyed by wsId.
+static WS_PULL: OnceLock<WsPullRegistry> = OnceLock::new();
+
+fn ws_pull() -> &'static WsPullRegistry {
     WS_PULL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -2474,6 +2496,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__ws_attachment_set" => op_ws_attachment_set,
         "__ws_connect" => op_ws_connect,
         "__ws_next" => op_ws_next,
+        "__ws_upgrade" => op_ws_upgrade,
         "__storage_get" => op_storage_get,
         "__storage_get_many" => op_storage_get_many,
         "__sql_exec" => op_sql_exec,
@@ -4421,6 +4444,63 @@ fn op_ws_alloc(scope: &mut v8::PinScope, _args: v8::FunctionCallbackArguments,
                mut rv: v8::ReturnValue<v8::Value>) {
     rv.set(v8::Number::new(scope, ws_next_id() as f64).into());
 }
+/// `fetch(url, { headers: { Upgrade: "websocket" } })`. Returns a JSON
+/// envelope: either an upgraded socket, or the ordinary response a server sent
+/// instead, which the caller returns unchanged.
+fn op_ws_upgrade(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
+                 mut rv: v8::ReturnValue<v8::Value>) {
+    if actor_runtime_state(scope).egress == EgressPolicy::Deny {
+        return loader_throw(
+            scope,
+            "This worker is not permitted to access the internet via global functions.",
+        );
+    }
+    let id = args.get(0).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let headers: Vec<(String, String)> =
+        serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)).unwrap_or_default();
+    let protocols: Vec<String> = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
+        .map(|(_, value)| value.split(',').map(|p| p.trim().to_string()).collect())
+        .unwrap_or_default();
+    let pull = cell.is_empty().then(|| {
+        let (pull_tx, pull_rx) = tokio::sync::mpsc::unbounded_channel();
+        ws_pull_register(id, pull_rx);
+        ws_region_track(id);
+        pull_tx
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = OUTBOUND_WS_TX.get().is_some_and(|sender| {
+        sender.send(OutboundWsReq {
+            scope: cell, id, url, protocols, pull,
+            headers, want_response: true, reply: tx,
+        }).is_ok()
+    });
+    let async_id = asyncrt::enqueue(async move {
+        if !sent { return Err("no outbound WebSocket channel".into()); }
+        let open = match rx.await {
+            Ok(Ok(open)) => open,
+            Ok(Err(error)) => return Err(format!("WebSocket upgrade failed: {error}")),
+            Err(error) => return Err(format!("WebSocket connector dropped: {error}")),
+        };
+        Ok(match open.declined {
+            Some(declined) => serde_json::json!({
+                "upgraded": false,
+                "status": declined.status,
+                "headers": declined.headers,
+                "body": declined.body,
+            }).to_string(),
+            None => serde_json::json!({
+                "upgraded": true,
+                "protocol": open.protocol.unwrap_or_default(),
+            }).to_string(),
+        })
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
 /// Await the next inbound event on an isolate-polled socket. Resolves with a
 /// tagged buffer; a closed queue resolves as a 1006 close so the JS pump always
 /// terminates rather than hanging on a dropped sender.
@@ -4463,12 +4543,15 @@ fn op_ws_connect(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments,
     });
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sent = OUTBOUND_WS_TX.get().is_some_and(|sender| {
-        sender.send(OutboundWsReq { scope: cell, id, url, protocols, pull, reply: tx }).is_ok()
+        sender.send(OutboundWsReq {
+            scope: cell, id, url, protocols, pull,
+            headers: Vec::new(), want_response: false, reply: tx,
+        }).is_ok()
     });
     let async_id = asyncrt::enqueue(async move {
         if !sent { return Err("no outbound WebSocket channel".into()); }
         match rx.await {
-            Ok(Ok(protocol)) => Ok(protocol.unwrap_or_default()),
+            Ok(Ok(open)) => Ok(open.protocol.unwrap_or_default()),
             Ok(Err(error)) => Err(format!("WebSocket connection failed: {error}")),
             Err(error) => Err(format!("WebSocket connector dropped: {error}")),
         }

@@ -2226,6 +2226,37 @@ async function outboundWebSocketClients(): Promise<void> {
     export default {
       async fetch(request, env) {
         const url = new URL(request.url);
+        if (url.pathname === "/upgrade") {
+          // The other Cloudflare idiom: fetch with an Upgrade header. The
+          // socket arrives on the response and delivers nothing until
+          // accept() is called.
+          const response = await fetch(url.searchParams.get("url"), {
+            headers: { Upgrade: "websocket" },
+          });
+          const socket = response.webSocket;
+          if (!socket) {
+            return Response.json({
+              ok: false,
+              stage: "declined",
+              status: response.status,
+              body: await response.text(),
+            });
+          }
+          socket.accept();
+          const result = await new Promise((resolve) => {
+            const timer = setTimeout(
+              () => resolve({ ok: false, stage: "stuck" }),
+              20000,
+            );
+            socket.addEventListener("message", (event) => {
+              clearTimeout(timer);
+              resolve({ ok: true, status: response.status, data: event.data });
+              socket.close(1000, "done");
+            });
+            socket.send("upgrade-ping");
+          });
+          return Response.json(result);
+        }
         if (url.pathname === "/worker") {
           // No Durable Object anywhere: this is the Cloudflare case celld
           // could not express, where the socket belongs to the request.
@@ -2277,6 +2308,9 @@ async function outboundWebSocketClients(): Promise<void> {
 
   // An echo server that negotiates a subprotocol when one is offered.
   const echo = Deno.serve({ hostname: "127.0.0.1", port: 0 }, (request) => {
+    if (new URL(request.url).pathname === "/decline") {
+      return new Response("no upgrade here", { status: 404 });
+    }
     const offered = request.headers.get("sec-websocket-protocol");
     const protocol = offered?.split(",")[0]?.trim();
     const { socket, response } = Deno.upgradeWebSocket(
@@ -2489,6 +2523,33 @@ async function outboundWebSocketClients(): Promise<void> {
       `a Worker must be able to open an outbound socket: ${JSON.stringify(worker)}`,
     );
     assert.equal(worker.data, "worker-ping");
+
+    // fetch() with an Upgrade header, from a Worker.
+    const upgraded = await call(
+      "/upgrade",
+      `url=${encodeURIComponent(wsUrl())}`,
+    );
+    assert.equal(
+      upgraded.ok,
+      true,
+      `fetch upgrade must yield a live socket: ${JSON.stringify(upgraded)}`,
+    );
+    assert.equal(upgraded.status, 101, "an upgraded response is 101");
+    assert.equal(upgraded.data, "upgrade-ping");
+
+    // A server that answers without upgrading returns an ordinary response,
+    // not a connection error, and carries no socket.
+    const declined = await call(
+      "/upgrade",
+      `url=${encodeURIComponent(`ws://127.0.0.1:${echoPort}/decline`)}`,
+    );
+    assert.equal(
+      declined.stage,
+      "declined",
+      `a refused upgrade is an ordinary response: ${JSON.stringify(declined)}`,
+    );
+    assert.equal(declined.status, 404);
+    assert.equal(declined.body, "no upgrade here");
 
     // An abnormal close must fire `error` before `close`, per the spec and
     // workerd. celld fired only `close`, so onerror never ran.

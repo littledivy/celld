@@ -4116,14 +4116,32 @@ impl WsSink {
     }
 }
 
-async fn outbound_ws_task(
-    cx: Arc<Ctx>,
+/// One outbound handshake's inputs, grouped so the task reads as one thing
+/// rather than an eight-argument call.
+struct OutboundWs {
     sink: WsSink,
     ws_id: u64,
     url: String,
     protocols: Vec<String>,
-    reply: tokio::sync::oneshot::Sender<anyhow::Result<Option<String>>>,
+    extra_headers: Vec<(String, String)>,
+    /// A `fetch()` upgrade wants the response a declining server sent.
+    want_response: bool,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<js::OutboundWsOpen>>,
+}
+
+async fn outbound_ws_task(
+    cx: Arc<Ctx>,
+    outbound: OutboundWs,
 ) -> anyhow::Result<()> {
+    let OutboundWs {
+        sink,
+        ws_id,
+        url,
+        protocols,
+        extra_headers,
+        want_response,
+        reply,
+    } = outbound;
     let scope = sink.scope().to_string();
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -4133,6 +4151,26 @@ async fn outbound_ws_task(
     use tokio_tungstenite::tungstenite::Message;
 
     let mut request = url.into_client_request().context("build outbound WebSocket request")?;
+    for (name, value) in &extra_headers {
+        // The handshake headers are the client's to own; an application header
+        // must not be able to rewrite them.
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "upgrade" | "connection" | "sec-websocket-key" | "sec-websocket-version"
+                | "sec-websocket-protocol" | "host"
+        ) {
+            continue;
+        }
+        let (Ok(name), Ok(value)) = (
+            tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(
+                name.as_bytes(),
+            ),
+            HeaderValue::from_str(value),
+        ) else {
+            continue;
+        };
+        request.headers_mut().insert(name, value);
+    }
     if !protocols.is_empty() {
         request.headers_mut().insert(
             SEC_WEBSOCKET_PROTOCOL,
@@ -4150,6 +4188,25 @@ async fn outbound_ws_task(
     ).await;
     let (mut socket, response) = match connected {
         Ok(Ok(value)) => value,
+        // A server that answers without upgrading is not a failure: `fetch`
+        // returns that response unchanged, exactly as workerd does.
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(http))) if want_response => {
+            let status = http.status().as_u16();
+            let headers = http
+                .headers()
+                .iter()
+                .map(|(name, value)| (
+                    name.as_str().to_string(),
+                    value.to_str().unwrap_or_default().to_string(),
+                ))
+                .collect();
+            let body = http.body().clone().unwrap_or_default();
+            let _ = reply.send(Ok(js::OutboundWsOpen {
+                protocol: None,
+                declined: Some(js::DeclinedUpgrade { status, headers, body }),
+            }));
+            return Ok(());
+        }
         Ok(Err(error)) => {
             let _ = reply.send(Err(anyhow::anyhow!(error)));
             return Ok(());
@@ -4205,7 +4262,7 @@ async fn outbound_ws_task(
         let _ = reply.send(Err(error));
         return Ok(());
     }
-    if reply.send(Ok(protocol)).is_err() {
+    if reply.send(Ok(js::OutboundWsOpen { protocol, declined: None })).is_err() {
         js::ws_unregister(ws_id);
         return Ok(());
     }
@@ -5098,14 +5155,15 @@ async fn async_main() -> anyhow::Result<()> {
                     Some(pull) => WsSink::Isolate(pull),
                     None => WsSink::Cell { cx: cx.clone(), scope: req.scope },
                 };
-                if let Err(error) = outbound_ws_task(
-                    cx,
+                if let Err(error) = outbound_ws_task(cx, OutboundWs {
                     sink,
-                    req.id,
-                    req.url,
-                    req.protocols,
-                    req.reply,
-                ).await {
+                    ws_id: req.id,
+                    url: req.url,
+                    protocols: req.protocols,
+                    extra_headers: req.headers,
+                    want_response: req.want_response,
+                    reply: req.reply,
+                }).await {
                     warn!(%error, "outbound WebSocket failed");
                 }
             });
