@@ -630,7 +630,14 @@ TUNING:
   CELLD_LEASE_LINGER_MS           Empty-node lease linger (default: lease TTL)
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
   CELLD_MAX_RESIDENT_CELLS        Enable resident-cell pressure shedding
-  CELLD_RESIDENT_LOW_WATER        Resident recovery target (default: 80%)
+  CELLD_RESIDENT_LOW_WATER        Resident recovery target (default: 80%).
+                                  This, not MAX_RESIDENT_CELLS, is the usable
+                                  ceiling: residency pressure sheds to it and
+                                  holds there, so the gap is capacity you do
+                                  not get. Lab: widening 900->980 of a 1000
+                                  ceiling doubled throughput on an
+                                  oversubscribed working set, at the cost of
+                                  more capacity-wait timeouts.
   CELLD_PRESSURE_OWNERSHIP         release to rebalance, sticky to cache locally
   CELLD_MAX_RSS_MB                Linux RSS pressure threshold
   CELLD_MAX_CPU_PERCENT           Linux CPU pressure threshold

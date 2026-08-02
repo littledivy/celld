@@ -10420,3 +10420,46 @@ way until the correlation is in hand.
 
 Running total at this frontier: six hypotheses, six dead. The curve itself and
 these refutations are the durable output; the knee's cause remains open.
+
+## 2026-08-02 — the shed floor is the real ceiling
+
+Seventh hypothesis first, since it died too. If admission were limited by how
+fast cleanup frees slots, eviction supply would be the ceiling. It is not:
+across the busiest 120s window at the knee, evictions run 17.3/node/s against
+14.3/node/s of activations, a supply/demand ratio of 1.20. Admission is not
+cleanup-starved.
+
+But that ratio is itself the finding. The fleet evicts twenty percent more
+than it admits, and `PressureConfig::release_target` says why: when the
+trigger is `resident_cells`, the shed target is `resident_low` — not
+`resident_high - 1`. A node that crosses 1,000 sheds all the way to 900 and
+holds there. Every node in every collapsed run sat at exactly 900, which I had
+been reading as saturation and which is really the hysteresis floor.
+
+So the usable steady-state capacity is `resident_low x nodes` = 9,000, not
+`resident_high x nodes` = 10,000, and every oversubscription ratio quoted at
+this frontier had the wrong denominator. Against the floor the curve is 1.11x
+green, 1.17x, 1.22x, 1.33x, 2.22x — the green point was already oversubscribed
+and fine, and the knee sits between 1.11x and 1.22x of the floor.
+
+**This one moved the number.** Widening the floor from 900 to 980 of the same
+1,000 ceiling, same 11,000-cell working set:
+
+    low=900   96.4 rps   310 failures   p50 167ms   p99 26.3s
+    low=980  190.2 rps   777 failures   p50  50ms   p99  9.3s
+
+Twice the throughput, a third of the median latency, a third of the tail — and
+two and a half times the failures, because the headroom that absorbed waiters
+is gone and more of them hit the capacity-wait timeout. It is a trade, not a
+free win, and the right default is a tuning question rather than a bug fix.
+The honest statement is that the 10% hysteresis gap silently discards 10% of
+configured residency, and under oversubscription that is expensive.
+
+Recorded in the `--help` text, because this is an operator-facing property:
+`CELLD_RESIDENT_LOW_WATER` is the capacity you actually get.
+
+Eight hypotheses at this frontier now, seven dead and one that finally moved
+the number without being a fix. The cause of the knee's sharpness is still not
+established — a 10% capacity difference should not be worth 2x throughput
+either, which says the underlying sensitivity is still there and the floor
+merely changes where you sit on it.
