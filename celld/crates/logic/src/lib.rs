@@ -25,6 +25,7 @@ pub mod lifecycle;
 pub mod pressure;
 pub mod routing;
 pub mod schedule;
+pub mod sqlite;
 pub mod wake;
 
 /// S3 entity tag. Opaque to the core; equality is the only operation it needs.

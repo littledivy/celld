@@ -1731,20 +1731,22 @@ fn sqlite_operation_failure(
     operation: &str,
 ) -> anyhow::Error {
     let error = sqlite_failure(database, operation);
-    let primary_code = result_code & 0xff;
-    let critical = matches!(
-        primary_code,
-        rusqlite::ffi::SQLITE_FULL
-            | rusqlite::ffi::SQLITE_IOERR
-            | rusqlite::ffi::SQLITE_NOMEM
-            | rusqlite::ffi::SQLITE_INTERRUPT
+    // The classification is sans-IO (`celld_logic::sqlite`); only the autocommit
+    // read is FFI. Pin the reified codes against rusqlite's at COMPILE time, so
+    // a drift is a build error, not a debug-only surprise.
+    const _: () = assert!(
+        celld_logic::sqlite::SQLITE_FULL == rusqlite::ffi::SQLITE_FULL
+            && celld_logic::sqlite::SQLITE_IOERR == rusqlite::ffi::SQLITE_IOERR
+            && celld_logic::sqlite::SQLITE_NOMEM == rusqlite::ffi::SQLITE_NOMEM
+            && celld_logic::sqlite::SQLITE_INTERRUPT == rusqlite::ffi::SQLITE_INTERRUPT,
     );
-    // These errors only poison the actor when SQLite itself has destroyed an
-    // active transaction. Statement errors that leave the transaction open
-    // remain recoverable.
-    let transaction_was_rolled_back = started_in_transaction
-        && unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
-    if critical && transaction_was_rolled_back {
+    let now_autocommit = unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
+    let poison = celld_logic::sqlite::classify_failure(
+        result_code,
+        started_in_transaction,
+        now_autocommit,
+    ) == celld_logic::sqlite::Disposition::Poison;
+    if poison {
         SQL_CRITICAL_ERRORS.with(|errors| {
             errors
                 .borrow_mut()
