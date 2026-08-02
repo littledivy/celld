@@ -273,28 +273,37 @@ function availablePort(): number {
 }
 
 async function waitForBody(port: number, path: string, expected: string): Promise<void> {
-  const deadline = Date.now() + 20_000;
+  // CI-generous: real Litestream restore under load is far slower than local,
+  // and a too-tight budget reads as a wrong-value failure once the last poll
+  // lands on a transient body. The per-request timeout is loose for the same
+  // reason. On failure, report BOTH status and body — a bare body is ambiguous.
+  const deadline = Date.now() + 45_000;
   let observed = "";
+  let status = 0;
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-        signal: AbortSignal.timeout(1_000),
+        signal: AbortSignal.timeout(4_000),
       });
+      status = response.status;
       observed = await response.text();
-      if (response.status === 200 && observed === expected) return;
+      if (status === 200 && observed === expected) return;
     } catch {
       // The process may still be starting.
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`runtime did not return ${JSON.stringify(expected)}; last body ${observed}`);
+  throw new Error(
+    `runtime did not return ${JSON.stringify(expected)} at ${path}; ` +
+      `last status ${status} body ${JSON.stringify(observed)}`,
+  );
 }
 
 async function waitForReplication(
   s3: S3Fixture,
   predicate: (key: string) => boolean = () => true,
 ): Promise<string> {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + 45_000;
   while (Date.now() < deadline) {
     const key = s3.replicationKeys().find(predicate);
     if (key) return key;
