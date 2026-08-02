@@ -10358,3 +10358,65 @@ suggests an experiment rather than a fix: measure how often an evicted cell is
 re-activated within one traversal's lifetime. If that number is large, the
 eviction policy needs to know about in-flight work, which nothing in the
 current design tells it.
+
+## 2026-08-02 — four refutations at the residency knee
+
+No fix this pass, by design: two hypotheses had already died after a
+plausible story plus a passing simulation plus a fleet deploy, so this one
+measured first and built nothing. Four candidate mechanisms went in and all
+four came out dead.
+
+**1. Evicting in-flight cells.** The surviving lead from last pass. Merged
+eviction and activation streams across all ten nodes and measured how soon an
+evicted cell is re-activated:
+
+                        1.00x green      1.10x knee
+    rps                       699.9            96.4
+    evictions/request         0.095            1.15   (12x)
+    per-hop miss rate           ~2%             ~18%  (9x)
+    re-activated <=5s          28.7%           25.2%
+    median return gap           2.0s            7.0s
+
+Refuted. If eviction were landing on cells a traversal was about to touch
+again, fast returns would rise at the knee. They fell slightly. What actually
+explodes is misses per unit work.
+
+**2. Admission waiting on the 5s maintenance sweep.** `capacity_wait` would
+then cluster at multiples of the sweep period. It does not — the nonzero
+distribution decays smoothly from 0-2s with a thin tail past 5s, and only
+8.7% of hops wait at all. Refuted.
+
+**3. Sticky ownership forcing a local restore.** A hibernated-owned cell must
+come back on its own node, so under pressure it waits instead of letting a
+peer with capacity take it. `CELLD_PRESSURE_OWNERSHIP=release` should then
+beat `sticky` at the knee. It is worse: 61.8 rps with 622 failures against
+96.4 rps with 310. Refuted, and sticky restored.
+
+**4. Tail amplification across sequential hops.** Only 8.7% of hops wait, but
+ten sequential hops give a traversal roughly a 59% chance of hitting at least
+one multi-second wait, which is a textbook way to turn mild per-hop
+degradation into a collapse. The prediction is that the same working set with
+fewer hops should recover. Same 11,000 cells, ring size and hops cut from ten
+to two: 76.1 rps. In useful work that is 152 hops/s against 964 hops/s for
+the ten-hop shape — worse, not better. Refuted. Per-hop latency got *worse*
+(p50 1,720ms for a two-hop traversal against 128ms for a ten-hop one in the
+green case), which says the cost is per-miss and not per-traversal-shape.
+
+**What is established.** Above 100% capacity the per-hop miss rate goes 2% ->
+18% and evictions per request go up 12x, and each miss pays roughly a second
+of `capacity_wait`. The collapse follows from what a miss costs, not from
+traversal shape, not from which cell is evicted, not from where it is
+restored. Three of the four refutations were cheap because they were
+predictions about data already being logged.
+
+**What is still standing.** Admission has to free a slot before it can take
+one, and `capacity_wait` is that gap. It is not quantized on the sweep period,
+but it is still the case that nothing evicts on demand — the wait ends when
+the maintenance loop happens to clean a cell and fire
+`resident_capacity_changed`. The next measurement is whether a waiter's wake
+correlates with a cleanup notify, which would make synchronous evict-on-
+admission the fix. That is a measurement, not a fix, and it should stay that
+way until the correlation is in hand.
+
+Running total at this frontier: six hypotheses, six dead. The curve itself and
+these refutations are the durable output; the knee's cause remains open.
