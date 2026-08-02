@@ -9517,3 +9517,23 @@ availability after a fault or restoration of a local SQLite replica.
   10,000 resident cap) is the shape that would expose it, and bounding the
   cache (LRU, or eviction on pressure) should be settled before that runs
   again.
+
+- 2026-08-02 (v8 152 blocked on ICU 78; staying on 150.3.0) Attempted the
+  upgrade to the latest rusty_v8. It does not build: v8 152 renamed the ICU
+  entry point to `v8::icu::set_common_data_78`, and the only published data
+  crate is `deno_core_icudata` 0.77 (ICU 77). celld's full-ICU load is not
+  optional — `js.rs` documents that the rusty_v8 prebuilt ships a REDUCED ICU
+  lacking regex property-of-strings tables such as `/\p{RGI_Emoji}/v` that
+  real Worker bundles use — so taking 152 while dropping the custom data
+  would silently regress Intl and regex conformance. There is no v8 151 to
+  step through, and deno_core's own main is still on v8 146.1.0 with the same
+  icudata 0.77, so celld is already several majors ahead of the runtime that
+  publishes the data.
+
+  Decision: wait for `deno_core_icudata` 0.78 rather than vendor a ~10 MB ICU
+  blob into the public repo or ship without full ICU. The pin stays at
+  150.3.0 exactly; a 150.4.0 patch bump within the ICU 77 line was explored
+  and reverted unmerged to keep the dependency change out of this session's
+  diff. When 0.78 publishes, the upgrade is a two-line change (the version
+  and the `set_common_data_77` call site) plus a workerd conformance run,
+  which is the gate that matters for any v8 move.
