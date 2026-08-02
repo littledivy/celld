@@ -471,3 +471,77 @@ mod tests {
         assert_eq!(alive.len(), 27, "converged to exactly the low watermark");
     }
 }
+
+/// Share of the residency ceiling that may be pinned by outbound sockets.
+/// Half: enough headroom that the sweep always has something it is allowed to
+/// evict, without making a legitimate socket workload useless.
+pub const MAX_OUTBOUND_PIN_PERCENT: usize = 50;
+
+/// May another cell be pinned resident by an outbound WebSocket?
+///
+/// An outbound socket is not hibernatable, so `plan_candidates` refuses to
+/// evict its cell for as long as it is open. That is correct — a live host
+/// transport cannot survive hibernation — but it means every pinned cell is
+/// permanently removed from the eviction pool. Pin the whole ceiling and the
+/// sweep has nothing left to nominate: residency can never fall, admission
+/// waits for capacity that cannot be freed, and the node serves
+/// `capacity_exhausted` until an application happens to close a socket.
+///
+/// A per-cell ceiling does not bound this. One socket each across a thousand
+/// cells pins a thousand cells. The budget has to be node-wide, counted in
+/// pinned *cells* rather than sockets, because one socket is enough to pin.
+pub fn may_pin_outbound(pinned_cells: usize, resident_high: Option<usize>) -> bool {
+    resident_high.is_none_or(|high| {
+        pinned_cells < high.saturating_mul(MAX_OUTBOUND_PIN_PERCENT) / 100
+    })
+}
+
+#[cfg(test)]
+mod outbound_pin_tests {
+    use super::MAX_OUTBOUND_PIN_PERCENT;
+    use super::may_pin_outbound;
+    use super::{CellState, PressureBudget, plan_candidates};
+
+    #[test]
+    fn pinning_stops_at_the_share_of_the_ceiling() {
+        assert!(may_pin_outbound(0, Some(100)));
+        assert!(may_pin_outbound(49, Some(100)));
+        assert!(!may_pin_outbound(50, Some(100)));
+        assert!(!may_pin_outbound(5_000, Some(100)));
+    }
+
+    /// No residency ceiling means no eviction pressure to protect.
+    #[test]
+    fn an_uncapped_node_never_refuses() {
+        assert!(may_pin_outbound(1_000_000, None));
+    }
+
+    /// The reason the budget exists: once every resident cell is pinned, a
+    /// pressure sweep that wants to evict finds nothing it may nominate, so
+    /// residency can never fall on its own.
+    #[test]
+    fn a_fully_pinned_node_can_evict_nothing() {
+        let cells: Vec<CellState> = (0..8)
+            .map(|index| CellState {
+                scope: format!("pinned-{index}"),
+                idle_s: 10_000,
+                has_regular_websocket: true,
+                websocket_count: 0,
+                epoch: 1,
+            })
+            .collect();
+        let mut budget = Some(PressureBudget::new(8, 4, 4));
+        let plan = plan_candidates(&cells, 60, false, false, &mut budget);
+        assert!(
+            plan.pressure_candidates.is_empty(),
+            "a pinned cell must never be nominated"
+        );
+        assert!(
+            budget.as_ref().is_some_and(|b| b.may_evict()),
+            "the budget still wants evictions it can never get"
+        );
+        // Which is exactly the state `may_pin_outbound` exists to keep the
+        // node out of: at the ceiling, further pinning is refused.
+        assert!(!may_pin_outbound(8, Some(8 * 100 / MAX_OUTBOUND_PIN_PERCENT)));
+    }
+}

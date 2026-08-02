@@ -2266,6 +2266,10 @@ async function outboundWebSocketClients(): Promise<void> {
       // Short enough to assert on, long enough not to race a local handshake.
       CELLD_OUTBOUND_WS_CONNECT_MS: "2000",
       CELLD_MAX_OUTBOUND_WEBSOCKETS: "2",
+      // A ceiling of 4 leaves room for 2 pinned cells at 50%, so the
+      // node-wide outbound budget is reachable inside a test.
+      CELLD_MAX_RESIDENT_CELLS: "4",
+      CELLD_RESIDENT_LOW_WATER: "3",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
@@ -2393,15 +2397,34 @@ async function outboundWebSocketClients(): Promise<void> {
     );
     assert.match(String(badScheme.message), /ws or wss/);
 
-    // The cap is per cell, not per node: a different cell still connects.
+    // The per-cell ceiling is per cell: a second cell may still pin one.
     const other = await call(
-      "/connect",
+      "/hold",
       `url=${encodeURIComponent(wsUrl())}&cell=elsewhere`,
     );
     assert.equal(
       other.ok,
       true,
-      `the ceiling must be per-cell: ${JSON.stringify(other)}`,
+      `the per-cell ceiling must not be node-wide: ${JSON.stringify(other)}`,
+    );
+
+    // But the node-wide budget is: an outbound socket pins its cell against
+    // eviction, so pinning the whole residency ceiling would leave the sweep
+    // nothing to evict and admission waiting on capacity that cannot be
+    // freed. With a ceiling of 4, two pinned cells is the limit.
+    const pinned = await call(
+      "/hold",
+      `url=${encodeURIComponent(wsUrl())}&cell=third-pin`,
+    );
+    assert.equal(
+      pinned.ok,
+      false,
+      `a third pinned cell must be refused: ${JSON.stringify(pinned)}`,
+    );
+    assert.match(
+      String(pinned.message),
+      /residency ceiling/,
+      "the refusal must name the node-wide pin budget",
     );
   } finally {
     try {

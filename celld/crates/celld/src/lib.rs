@@ -4026,6 +4026,17 @@ struct OutboundWsSlot {
 impl OutboundWsSlot {
     fn claim(cx: &Arc<Ctx>, scope: &str) -> Option<Self> {
         let mut counts = cx.outbound_websockets.lock().unwrap();
+        // Node-wide first, counted in pinned CELLS: one socket is enough to
+        // pin a cell, so a per-cell ceiling bounds nothing here. A cell that
+        // already holds one is not a new pin.
+        if !counts.contains_key(scope)
+            && !celld_logic::evict::may_pin_outbound(
+                counts.len(),
+                cx.pressure_config.resident_high,
+            )
+        {
+            return None;
+        }
         let count = counts.entry(scope.to_string()).or_default();
         if *count >= max_outbound_websockets() {
             return None;
@@ -4107,8 +4118,10 @@ async fn outbound_ws_task(
         Some(slot) => slot,
         None => {
             let _ = reply.send(Err(anyhow::anyhow!(
-                "cell already holds {} outbound WebSockets",
+                "outbound WebSocket refused: cell limit is {}, and a node may \
+                 pin at most {}% of its residency ceiling",
                 max_outbound_websockets(),
+                celld_logic::evict::MAX_OUTBOUND_PIN_PERCENT,
             )));
             return Ok(());
         }
