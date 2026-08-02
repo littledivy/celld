@@ -1240,10 +1240,6 @@ struct OwnerLookupResult {
 }
 
 const NODE_UNAVAILABLE_CACHE_MS: u64 = 250;
-/// Candidates drawn per eviction. Measured in `tests/dst/src/residency.rs`:
-/// three keeps skewed-workload misses within about two points of the floor
-/// while cutting cyclic-scan misses roughly fourfold against strict LRU.
-const EVICT_SAMPLE: usize = 3;
 
 struct CellRouteTiming {
     started: Instant,
@@ -5057,33 +5053,7 @@ async fn async_main() -> anyhow::Result<()> {
                 .keys()
                 .map(|scope| (scope.clone(), js::idle_secs(scope).unwrap_or(0)))
                 .collect();
-            // Order victims by sampled recency, not strict LRU. Under the
-            // cyclic access a ring workload produces, the most idle cell is
-            // the one about to be needed, so a strict sort evicts exactly
-            // wrong and the hit rate collapses instead of tracking the
-            // overshoot -- the 2026-08-02 lab knee. Sampling denies the scan
-            // that steering while keeping the recency preference skewed
-            // workloads need (`celld_logic::evict::choose_victim`).
-            scopes = {
-                let idle: Vec<u64> = scopes.iter().map(|entry| entry.1).collect();
-                let mut remaining: Vec<usize> = (0..scopes.len()).collect();
-                let mut rand = now_ms() as u64 | 1;
-                let mut ordered = Vec::with_capacity(scopes.len());
-                while !remaining.is_empty() {
-                    rand = rand.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    let Some(victim) = celld_logic::evict::choose_victim(
-                        &idle,
-                        &remaining,
-                        EVICT_SAMPLE,
-                        rand,
-                    ) else {
-                        break;
-                    };
-                    remaining.retain(|candidate| *candidate != victim);
-                    ordered.push(scopes[victim].clone());
-                }
-                ordered
-            };
+            scopes.sort_by_key(|entry| std::cmp::Reverse(entry.1));
             // The eviction budget is sans-IO (`celld_logic::evict::PressureBudget`);
             // this sweep is its executor. The reserve (hibernation concurrency)
             // lets a pinned, busy, or stale candidate be skipped without starving

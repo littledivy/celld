@@ -10301,3 +10301,60 @@ to measure the degradation curve — 1.0x, 1.2x, 1.5x, 2x oversubscription —
 and find where the knee is, because a knee at 1.05x is a design defect and a
 knee at 1.8x is a documented capacity limit. That distinction is not yet
 established, and no amount of journal reading substitutes for the sweep.
+
+## 2026-08-02 — the oversubscription curve, and a second wrong fix
+
+The sweep that was supposed to settle whether the residency frontier is a
+defect or a capacity limit. Ring traversals, 120s, c256, fleet restarted
+between every point so prior residency cannot confound, against a ceiling of
+10 nodes x 1,000 resident:
+
+    1.00x  10,000 cells  692.7 rps      1 failure   p50   134ms
+    1.05x  10,500 cells  565.5 rps    297 failures  p50    80ms
+    1.10x  11,000 cells  108.3 rps    336 failures  p50   150ms
+    1.20x  12,000 cells   12.8 rps    475 failures  p50 8,269ms
+    2.00x  20,000 cells   12.9 rps    419 failures  p50 7,801ms
+
+The knee is between 1.05x and 1.10x. By the criterion set before running it —
+a knee at 1.05x is a design defect, a knee at 1.8x is a documented limit —
+this is a defect. A five percent overshoot costs five times the throughput.
+And 1.2x is already indistinguishable from 2x, which says that past the knee
+the system is stuck in a fixed-cost stall rather than doing proportionally
+more work.
+
+**The hypothesis.** Strict LRU is pathological for cyclic access: the least
+recently used cell is exactly the one about to be needed, so under a scan
+every eviction is precisely wrong. celld evicted that way (`lib.rs:5056`
+sorted by idle descending), and a ring workload is a scan. A cache sim over
+the shipping decision agreed emphatically — strict LRU misses >95% of a 1.05x
+scan, while sampling three candidates and evicting the most idle of them
+misses 24.6% and holds skewed workloads within two points of the floor.
+
+**The fleet disagreed.** Sampled eviction shipped to all ten nodes and
+measured twice at the 1.10x point: 39.7 rps and 34.9 rps, against 108.3 rps
+for strict LRU. Failures did improve (150 and 134 against 336) but throughput
+fell by two thirds. Reverted.
+
+**Why the model did not transfer.** It modelled a cache that evicts one entry
+per miss and admits immediately. celld evicts in a periodic sweep against a
+budget, which is a different dynamical system. More importantly, a ring
+traversal re-touches its ten cells over several seconds, so recently-used
+cells are *in flight*. Strict LRU's bias away from them protects work already
+underway; sampling evicts them more often and each such eviction stalls a
+traversal that was nearly done. Hit rate was the wrong objective function —
+the right one is something closer to "do not evict a cell some in-flight
+traversal is going to touch again".
+
+That is two mechanism hypotheses in two iterations that survived a plausible
+story, a passing simulation, and a fleet deployment before dying — first the
+admission latch, now the eviction policy. Both were reverted or demoted, and
+the honest state is that the knee's cause is still unknown. The measurements
+are the durable output: the curve above, and the fact that the knee sits just
+past 1.05x rather than near 2x.
+
+Both dead hypotheses are recorded here so the next attempt does not restage
+them. The next lead worth pulling is the in-flight hypothesis above, and it
+suggests an experiment rather than a fix: measure how often an evicted cell is
+re-activated within one traversal's lifetime. If that number is large, the
+eviction policy needs to know about in-flight work, which nothing in the
+current design tells it.
