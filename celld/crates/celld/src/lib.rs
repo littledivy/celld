@@ -2534,8 +2534,19 @@ async fn proxy(
     let (body, stream) = if streamed {
         (Vec::new(), Some(js::reqwest_response_stream(r)))
     } else {
+        // A body that fails mid-read is a truncated response, not an empty
+        // one. Defaulting it to `Vec::new()` handed the caller a 200 with no
+        // content and no way to tell that apart from a cell that legitimately
+        // returned nothing -- silent corruption on the ordinary proxy path.
+        // The owner already ran the request, so this is an ambiguous failure:
+        // it must surface, and `classify_attempt` must not redispatch it.
         (
-            r.bytes().await.map(|body| body.to_vec()).unwrap_or_default(),
+            r.bytes()
+                .await
+                .map_err(|error| {
+                    owner_unreachable(request.scope, &owner.addr, error)
+                })?
+                .to_vec(),
             None,
         )
     };

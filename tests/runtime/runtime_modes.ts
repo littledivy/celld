@@ -30,12 +30,13 @@ if (
     "dispatch",
     "peer-retry",
     "replication-gate",
+    "truncated-body",
   ].includes(
     selectedSuite,
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body]",
   );
 }
 
@@ -1849,6 +1850,193 @@ async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
   assert.ok(
     logText.includes(UNROUTABLE_ADDR),
     `the peer must have attempted ${UNROUTABLE_ADDR}`,
+  );
+}
+
+/// A peer response whose body fails mid-read is a TRUNCATED response, not an
+/// empty one. celld defaulted that case to an empty body, so the caller got a
+/// 200 with no content and no way to distinguish it from a cell that
+/// legitimately returned nothing — silent corruption on the ordinary
+/// (non-streamed) proxy path.
+///
+/// The fake owner here declares more body than it sends and then closes, which
+/// is exactly what a peer dying mid-response looks like on the wire.
+async function truncatedPeerBodyIsNotReportedAsSuccess(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("real-body"); }
+    }
+    export default {
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        const id = env.OBJECT.idFromName("truncated");
+        if (url.pathname === "/scope") {
+          return new Response("TestObject:" + id.toString());
+        }
+        try {
+          const response = await env.OBJECT.get(id).fetch("http://object/");
+          return new Response(JSON.stringify({
+            ok: true,
+            body: await response.text(),
+          }), { headers: { "content-type": "application/json" } });
+        } catch (error) {
+          return new Response(JSON.stringify({ ok: false, message: String(error) }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+
+  // A peer that answers the celld protocol, promises 4096 bytes, sends a few,
+  // and hangs up.
+  let truncatedRequests = 0;
+  const ownerListener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const ownerPort = (ownerListener.addr as Deno.NetAddr).port;
+  const ownerLoop = (async () => {
+    for await (const connection of ownerListener) {
+      truncatedRequests++;
+      (async () => {
+        try {
+          const buffer = new Uint8Array(65536);
+          await connection.read(buffer);
+          await connection.write(
+            new TextEncoder().encode(
+              "HTTP/1.1 200 OK\r\n" +
+                `x-cells-peer-version: ${PEER_PROTOCOL_VERSION_TEXT}\r\n` +
+                "content-type: application/json\r\n" +
+                "content-length: 4096\r\n\r\n" +
+                '{"status":200,"bodyBase64":"',
+            ),
+          );
+        } catch {
+          // The peer closing first is the point of the fixture.
+        }
+        try {
+          connection.close();
+        } catch {
+          // Already closed.
+        }
+      })();
+    }
+  })();
+
+  const runtimeDirectory = await Deno.makeTempDir({ prefix: "celld-truncated-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "60000",
+      CELLD_NODE: "truncated-proxy",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "celld=warn",
+    },
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const logs = [
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ];
+
+  let logText = "";
+  let payload: Record<string, unknown> = {};
+  try {
+    const scope = await (async () => {
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline) {
+        try {
+          const response = await fetch(`http://127.0.0.1:${port}/scope`, {
+            signal: AbortSignal.timeout(500),
+          });
+          const text = await response.text();
+          if (text.startsWith("TestObject:")) return text;
+        } catch {
+          // Not serving yet.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error("runtime never served /scope");
+    })();
+
+    // Point the cell at the fake owner, with a live lease so the route is used.
+    const ownerNode = "truncating-owner";
+    bucket.writeText(
+      `nodes/${ownerNode}.json`,
+      JSON.stringify({
+        node: ownerNode,
+        expires_ms: Date.now() + 300_000,
+        addr: `127.0.0.1:${ownerPort}`,
+        peer_protocol: PEER_PROTOCOL_VERSION,
+      }),
+    );
+    bucket.writeText(
+      `cells/${scope}/own.json`,
+      JSON.stringify({ node: ownerNode, epoch: 1 }),
+    );
+
+    const response = await fetch(`http://127.0.0.1:${port}/`, {
+      signal: AbortSignal.timeout(30_000),
+    });
+    payload = await response.json();
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    await child.status;
+    try {
+      ownerListener.close();
+    } catch {
+      // Already closed.
+    }
+    await ownerLoop.catch(() => {});
+    await bucket.server.shutdown();
+    logText = (await Promise.all(logs)).join("\n");
+    await Deno.remove(runtimeDirectory, { recursive: true });
+  }
+
+  assert.ok(
+    truncatedRequests > 0,
+    "the proxy must have reached the truncating owner",
+  );
+  assert.equal(
+    payload.ok,
+    false,
+    `a truncated peer body must not be reported as success (got ${JSON.stringify(payload)})`,
+  );
+  // Recorded, and recorded as NOT a connect failure: the owner ran the
+  // request, so `classify_attempt` must call this ambiguous and never
+  // redispatch it. A truncated read that looked like a connect failure would
+  // be re-sent and could double-apply.
+  assert.ok(
+    /peer owner unreachable[^\n]*connect=false[^\n]*decode=true/.test(logText),
+    "a truncated body must be recorded as an ambiguous, non-connect failure",
   );
 }
 
@@ -9544,6 +9732,8 @@ if (selectedSuite === "replication") {
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
 } else if (selectedSuite === "peer-retry") {
   await transientlyUnreachableOwnerIsRedispatched();
+} else if (selectedSuite === "truncated-body") {
+  await truncatedPeerBodyIsNotReportedAsSuccess();
 } else if (selectedSuite === "replication-gate") {
   await replicationGateHoldsConsumeDelete("ok");
   await replicationGateHoldsConsumeDelete("reject");
