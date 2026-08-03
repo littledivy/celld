@@ -11650,3 +11650,26 @@ was 13,023 RPS, so the current result is within 4.4% on this shared one-vCPU
 smoke shape. It is not the absolute 50–90k acceptance measurement—the separate
 controlled-machine result remains 99.5k stateless RPS—but it rules out a new
 order-of-magnitude effect/event regression in the current integrated binary.
+
+## 2026-08-03 — the public idle setting reaches the deterministic core
+
+The unchanged managed explorer suite stopped before replica inspection because
+its cell never hibernated. The sampler and pure eviction transition were both
+working; the shell read only the prototype `CELLD2_IDLE_EVICT_S` name while the
+public help, lab, and compatibility corpus all set `CELLD_IDLE_EVICT_S`.
+Consequently the core received `idle_evict_ms: None` and correctly retained the
+cell forever.
+
+Commit `636dcfea` gives the prototype name precedence when explicitly set and
+otherwise parses the public setting with the same validation and seconds-to-
+milliseconds conversion. The unchanged explorer suite now passes active SQLite
+snapshot inspection, idle hibernation, bucket enumeration, replicated restore,
+schema listing, and bounded table preview end to end. Strict release Clippy,
+all 81 private deterministic tests, and `deno task check` also pass.
+
+The same adapter audit found that `pressure_config_from_environment` still
+reads only prototype names while help and the lab advertise
+`CELLD_MAX_RESIDENT_CELLS`, `CELLD_RESIDENT_LOW_WATER`, `CELLD_MAX_RSS_MB`, and
+`CELLD_MAX_CPU_PERCENT`. Those aliases were deliberately not changed here:
+watermark semantics and the shed floor are being handled in the separate
+pressure lane, and its owner needs this exact shell finding with that model.
