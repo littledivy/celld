@@ -2921,6 +2921,12 @@ async fn main() -> anyhow::Result<()> {
     if celld2::replication::is_litestream_supervisor_invocation() {
         return celld2::replication::run_litestream_supervisor();
     }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
     let mut settings = match action_from_process()? {
         Action::Deploy(arguments) => return fleet::run_deploy(arguments).await,
         Action::Connect(arguments) => {
