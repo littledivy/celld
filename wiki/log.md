@@ -11984,3 +11984,10 @@ archival. The exact Linux debug commands and the release `origins` path pass;
 the latter continues until the separately owned watchdog-liveness assertion.
 This turns copied control-plane and V8 adapter parity into a regression gate
 without adding lifecycle policy or test hooks to the celld2 shell.
+
+The same promotion includes the independent Litestream supervisor corpus. On
+both release and debug celld2, an invalid helper fails before ingress opens, a
+killed helper is observed, and an unexpected replication-process exit
+self-fences the node. This is process-health coverage for the copied adapter;
+it is deliberately separate from the replication-gate and wake-entry model
+being developed in the state/effect lane.
