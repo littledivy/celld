@@ -18,7 +18,7 @@ use celld2::peer_auth::{self, PeerAuth};
 use celld2::runtime::{CohostedWorker, Replication, RuntimeManager, RuntimeOptions};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
-    NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
+    NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause, Timer,
     WebSocketKind,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -38,6 +38,24 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio_util::time::{delay_queue, DelayQueue};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TimerSlot {
+    NodeLeaseRenew,
+    NodeLeaseFence,
+    CellAlarm(String),
+}
+
+impl TimerSlot {
+    fn of(timer: &Timer) -> Self {
+        match timer {
+            Timer::NodeLeaseRenew { .. } => Self::NodeLeaseRenew,
+            Timer::NodeLeaseFence { .. } => Self::NodeLeaseFence,
+            Timer::CellAlarm { cell, .. } => Self::CellAlarm(cell.clone()),
+        }
+    }
+}
 
 struct MemoryOwnership {
     node: String,
@@ -350,6 +368,8 @@ struct Actor {
     lease_spec: NodeLeaseSpec,
     started_at: Instant,
     fence: mpsc::UnboundedSender<i32>,
+    timers: DelayQueue<Timer>,
+    timer_keys: BTreeMap<TimerSlot, delay_queue::Key>,
 }
 
 impl Actor {
@@ -410,6 +430,8 @@ impl Actor {
             lease_spec,
             started_at: Instant::now(),
             fence,
+            timers: DelayQueue::new(),
+            timer_keys: BTreeMap::new(),
         })
     }
 
@@ -433,8 +455,29 @@ impl Actor {
                 Some(event) = in_flight.next(), if !in_flight.is_empty() => {
                     self.drive(event, &mut in_flight);
                 }
+                Some(expired) = self.timers.next(), if !self.timers.is_empty() => {
+                    let timer = expired.into_inner();
+                    self.timer_keys.remove(&TimerSlot::of(&timer));
+                    self.drive(Event::TimerFired {
+                        timer,
+                        now_ms: now_ms(),
+                        now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                    }, &mut in_flight);
+                }
             }
         }
+    }
+
+    fn schedule_timer(&mut self, timer: Timer, at_mono_ms: u64) {
+        let slot = TimerSlot::of(&timer);
+        if let Some(key) = self.timer_keys.remove(&slot) {
+            self.timers.remove(&key);
+        }
+        let delay = std::time::Duration::from_millis(
+            at_mono_ms.saturating_sub(self.started_at.elapsed().as_millis() as u64),
+        );
+        let key = self.timers.insert(timer, delay);
+        self.timer_keys.insert(slot, key);
     }
 
     fn handle_message(&mut self, message: Message, in_flight: &mut FuturesUnordered<EffectFuture>) {
@@ -608,19 +651,7 @@ impl Actor {
     ) {
         match effect {
             Effect::ScheduleTimer { timer, at_mono_ms } => {
-                let started_at = self.started_at;
-                in_flight.push(Box::pin(async move {
-                    let current = started_at.elapsed().as_millis() as u64;
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        at_mono_ms.saturating_sub(current),
-                    ))
-                    .await;
-                    Event::TimerFired {
-                        timer,
-                        now_ms: now_ms(),
-                        now_mono_ms: started_at.elapsed().as_millis() as u64,
-                    }
-                }));
+                self.schedule_timer(timer, at_mono_ms);
             }
             Effect::ReadSelfNodeLease { op } => {
                 let ownership = self.ownership.clone();
