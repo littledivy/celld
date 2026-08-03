@@ -722,6 +722,7 @@ impl Actor {
                     max_resident: limits.resident,
                     max_activations: limits.activations,
                     max_hibernations: limits.hibernations,
+                    alarm_resident_ms: celld::wake::resident_ms().max(0) as u64,
                     require_node_lease: true,
                     peer_protocol: celld::peer_auth::PROTOCOL_VERSION,
                     operation_deadline_ms: Some(

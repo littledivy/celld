@@ -9,6 +9,7 @@ fn main() {
             Config {
                 max_resident: n,
                 max_hibernations: 4,
+                alarm_resident_ms: 0,
                 max_activations: n,
                 require_node_lease: false,
                 peer_protocol: 2,

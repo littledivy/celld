@@ -2403,6 +2403,10 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
 
   const { child, origin } = await start({
     ...credentials,
+    // The near-alarm residency window would hold a cell whose alarm is this
+    // close, which is the point of the window and the opposite of what this
+    // test is about. Turn it off so hibernation is reachable.
+    CELLD_ALARM_RESIDENT_MS: "1",
     CELLD_NODE: "node-a",
     CELLD_TEST_DATA_DIR: dataDir,
   }, args);
@@ -2773,6 +2777,7 @@ Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
 
   const first = await start({
     ...credentials,
+    CELLD_ALARM_RESIDENT_MS: "1",
     CELLD_NODE: "node-a",
     CELLD_TEST_DATA_DIR: firstData,
   }, args);

@@ -122,6 +122,10 @@ pub struct Config {
     /// requests past ninety seconds. `None` restores the old behaviour, which
     /// only a test that wants to observe an indefinite wait should ask for.
     pub operation_deadline_ms: Option<u64>,
+    /// How close an armed alarm may be before the cell stops being worth
+    /// hibernating. Inside this window the wake would cost more than the
+    /// residency it saves, so the cell is held.
+    pub alarm_resident_ms: u64,
     /// How long a cell may sit unused before the node gives it back, with no
     /// pressure involved. `None` keeps every cell resident until something
     /// needs the room.
@@ -874,6 +878,10 @@ pub struct State {
     node_wake_waiters: BTreeSet<CellId>,
     lazy_lease_shadow: LeaseLifecycleShadowBatch,
     next_shadow_sequence: u64,
+    /// The most recent wall-clock instant any event carried. Alarms are wall
+    /// clock, so judging whether one is imminent needs this rather than the
+    /// monotonic reading next to it.
+    now_ms: u64,
     /// The most recent monotonic instant any event carried. Not a clock read:
     /// the core never asks what time it is, it remembers what it was told, so
     /// a handler that was not handed a timestamp can still arm a deadline
@@ -934,6 +942,7 @@ impl State {
             node_wake_waiters: BTreeSet::new(),
             lazy_lease_shadow: LeaseLifecycleShadowBatch::default(),
             next_shadow_sequence: 1,
+            now_ms: 0,
             now_mono_ms: 0,
             shed_floor: 0,
             shedding: false,
@@ -3125,6 +3134,26 @@ impl State {
     }
 
     fn begin_eviction(&mut self, id: &str, effects: &mut Vec<Effect>) -> bool {
+        // An alarm about to fire is not worth a hibernation: the wake costs
+        // more than the residency it would save, so the cell is held even
+        // though its entry is perfectly durable. Coverage says the alarm can
+        // survive the eviction; this says it is not worth surviving it.
+        let alarm_is_imminent = self.cells.get(id).is_some_and(|cell| match cell.alarm {
+            Some(AlarmState::Armed { at_ms, .. }) | Some(AlarmState::Firing { at_ms, .. }) => {
+                at_ms >= 0
+                    && (at_ms as u64).saturating_sub(self.now_ms) <= self.config.alarm_resident_ms
+            }
+            None => false,
+        });
+        // Only while there is room to spare. Holding a cell to save a wake is
+        // worth it on an idle node and indefensible on a full one: the window
+        // defaults to an hour, so on an alarm-driven workload this would hold
+        // most of the node and pin it at its ceiling -- trading a real
+        // admission failure for a saved activation. Under pressure the node
+        // takes the wake.
+        if alarm_is_imminent && !self.shedding {
+            return false;
+        }
         let alarm_is_safe = self.cells.get(id).is_some_and(|cell| {
             cell.alarm
                 .as_ref()
@@ -3471,6 +3500,20 @@ impl State {
 /// The sole state transition entry point.
 /// The monotonic instant an event carries, if it carries one. Events without
 /// a timestamp leave the remembered instant alone rather than resetting it.
+/// The wall-clock reading an event carried, if it carried one.
+fn event_now_ms(event: &Event) -> Option<u64> {
+    match event {
+        Event::StartNodeLease { now_ms, .. }
+        | Event::SelfNodeLeaseRead { now_ms, .. }
+        | Event::OwnerRead { now_ms, .. }
+        | Event::NodeLeaseRead { now_ms, .. }
+        | Event::TimerFired { now_ms, .. }
+        | Event::AlarmObserved { now_ms, .. }
+        | Event::AlarmFinished { now_ms, .. } => Some(*now_ms),
+        _ => None,
+    }
+}
+
 fn event_mono_ms(event: &Event) -> Option<u64> {
     match event {
         Event::SelfNodeLeaseRead { now_mono_ms, .. }
@@ -3490,6 +3533,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
     let mut effects = Vec::new();
     if let Some(now_mono_ms) = event_mono_ms(&event) {
         state.now_mono_ms = state.now_mono_ms.max(now_mono_ms);
+    }
+    if let Some(now_ms) = event_now_ms(&event) {
+        state.now_ms = state.now_ms.max(now_ms);
     }
     match event {
         Event::StartNodeLease { now_ms, spec } => {

@@ -705,4 +705,66 @@ mod tests {
              every time and the node can never come down"
         );
     }
+
+    /// A near alarm holds a cell -- but never at the cost of the node.
+    ///
+    /// Hibernating a cell whose alarm fires in a moment pays a full wake to
+    /// save a moment of residency, so an idle node keeps it. The window
+    /// defaults to an hour, though, and on an alarm-driven workload that would
+    /// hold most of the node: a saved activation is not worth an admission
+    /// failure, so under pressure the node takes the wake.
+    #[test]
+    fn a_near_alarm_holds_a_cell_until_the_node_needs_the_room() {
+        let mut state = State::new(
+            "n1",
+            Config {
+                alarm_resident_ms: 60_000,
+                ..ceiling_below_cap(100, 2, 1)
+            },
+        );
+        resident_and_idle(&mut state, 1, "a");
+        resident_and_idle(&mut state, 2, "b");
+        // Both alarms fire well inside the window, and both are covered, so
+        // only the window itself can hold them.
+        for cell in ["a", "b"] {
+            on_event(
+                &mut state,
+                Event::AlarmObserved {
+                    cell: cell.into(),
+                    at_ms: Some(31_000),
+                    covered: true,
+                    now_ms: 1_000,
+                    now_mono_ms: 1_000,
+                },
+            );
+        }
+
+        // Idle: the node keeps them rather than paying two wakes.
+        let quiet = on_event(&mut state, Event::Evict { cell: "a".into() });
+        assert!(
+            !quiet
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "an idle node should keep a cell whose alarm is about to fire: \
+             {quiet:?}"
+        );
+
+        // Under pressure it takes the wake, because the alternative is a node
+        // that cannot admit anything.
+        let sample = load(state.occupied());
+        let pressed = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: sample,
+                now_mono_ms: 2_000,
+            },
+        );
+        assert!(
+            pressed
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "a node at its ceiling must shed even a cell with a near alarm: \
+             {pressed:?}"
+        );
+    }
 }
