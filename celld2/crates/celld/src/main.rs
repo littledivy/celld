@@ -10,6 +10,7 @@ use base64::Engine as _;
 use celld2::fleet;
 use celld2::js::{Compat, DoCallReq, HttpResponse, WorkerConfigOptions};
 use celld2::ownership_store::{now_ms, S3Ownership};
+use celld2::peer_auth::{self, PeerAuth};
 use celld2::runtime::{Replication, RuntimeManager};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
@@ -175,6 +176,7 @@ struct AppHandle {
     tx: mpsc::UnboundedSender<Message>,
     runtime: Option<RuntimeManager>,
     peer_http: reqwest::Client,
+    peer_auth: Arc<PeerAuth>,
 }
 
 impl AppHandle {
@@ -260,7 +262,7 @@ impl Actor {
                 .ok()
                 .or_else(|| std::env::var("CELLD_ADVERTISE").ok())
                 .unwrap_or(advertise),
-            peer_protocol: 2,
+            peer_protocol: peer_auth::PROTOCOL_VERSION,
             generation: std::env::var("CELLD2_GENERATION")
                 .unwrap_or_else(|_| format!("{node}-generation")),
             ttl_ms,
@@ -271,6 +273,7 @@ impl Actor {
                 Config {
                     max_resident,
                     require_node_lease: true,
+                    peer_protocol: celld2::peer_auth::PROTOCOL_VERSION,
                 },
             ),
             ownership,
@@ -616,12 +619,23 @@ impl Actor {
 
 type HttpReply = Response<Full<Bytes>>;
 
+const STALE_ROUTE_HEADER: &str = "x-cells-route-error";
+const STALE_ROUTE_VALUE: &str = "stale-owner";
+
 fn response(status: StatusCode, body: impl Into<Bytes>) -> HttpReply {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
         .body(Full::new(body.into()))
         .expect("static HTTP response")
+}
+
+fn peer_response(mut response: HttpReply) -> HttpReply {
+    response.headers_mut().insert(
+        hyper::header::HeaderName::from_static(peer_auth::RESPONSE_VERSION_HEADER),
+        hyper::header::HeaderValue::from_static(peer_auth::PROTOCOL_VERSION_TEXT),
+    );
+    response
 }
 
 fn runtime_response(worker_response: celld2::js::HttpResponse) -> HttpReply {
@@ -664,7 +678,16 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     .fetch_cell(scope, name, url, method, body, headers)
                     .await
             }
-            Route::Remote { addr, .. } => {
+            Route::Remote {
+                node,
+                addr,
+                peer_protocol,
+                ..
+            } => {
+                anyhow::ensure!(
+                    peer_protocol == peer_auth::PROTOCOL_VERSION,
+                    "peer {node} speaks incompatible protocol {peer_protocol}"
+                );
                 let encoded = serde_json::json!({
                     "name": name,
                     "url": url,
@@ -673,12 +696,24 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     "headers": headers,
                     "requestId": request_id.map(celld2::js::request_id_string),
                 });
-                let response = app
-                    .peer_http
-                    .post(format!("http://{addr}/__do/{scope}"))
-                    .json(&encoded)
-                    .send()
-                    .await?;
+                let body = serde_json::to_vec(&encoded)?;
+                let path = format!("/__do/{scope}");
+                let request = app.peer_auth.sign(
+                    app.peer_http.post(format!("http://{addr}{path}")),
+                    "POST",
+                    &path,
+                    &body,
+                    &node,
+                )?;
+                let response = request.body(body).send().await?;
+                peer_auth::validate_response(response.headers())?;
+                if response
+                    .headers()
+                    .get(STALE_ROUTE_HEADER)
+                    .is_some_and(|value| value == STALE_ROUTE_VALUE)
+                {
+                    anyhow::bail!("peer {node} no longer owns {scope}");
+                }
                 let status = response.status().as_u16();
                 let headers = response
                     .headers()
@@ -740,13 +775,45 @@ async fn request_payload(
 }
 
 async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) -> HttpReply {
+    let method = request.method().clone();
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| request.uri().path().to_string(), ToString::to_string);
+    let request_headers = request.headers().clone();
     let body = match request.into_body().collect().await {
         Ok(body) => body.to_bytes(),
-        Err(error) => return response(StatusCode::BAD_REQUEST, format!("invalid body: {error}")),
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid body: {error}"),
+            ));
+        }
     };
+    if let Err(error) = app.peer_auth.verify(
+        &method,
+        &path_and_query,
+        &request_headers,
+        &body,
+        app.peer_auth.source(),
+    ) {
+        let mut denied = response(error.status(), error.message());
+        if matches!(error, peer_auth::VerifyError::WrongTarget) {
+            denied.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+        }
+        return peer_response(denied);
+    }
     let value: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
-        Err(error) => return response(StatusCode::BAD_REQUEST, format!("invalid JSON: {error}")),
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON: {error}"),
+            ));
+        }
     };
     let url = value
         .get("url")
@@ -774,7 +841,7 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
             .unwrap_or_else(|| serde_json::json!([])),
     )
     .unwrap_or_default();
-    match app.request(scope.clone()).await {
+    let result = match app.request(scope.clone()).await {
         Ok(Route::Local) => {
             let Some(runtime) = &app.runtime else {
                 return response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime");
@@ -790,12 +857,20 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                 ),
             }
         }
-        Ok(Route::Remote { .. }) => response(StatusCode::CONFLICT, "stale route"),
+        Ok(Route::Remote { .. }) => {
+            let mut stale = response(StatusCode::CONFLICT, "stale route");
+            stale.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+            stale
+        }
         Err(error) => response(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("route failed: {error:?}"),
         ),
-    }
+    };
+    peer_response(result)
 }
 
 async fn handle(
@@ -1082,72 +1157,94 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld2-{}", std::process::id())));
-    let (runtime, ownership) =
-        if let Some(bucket) = settings.bucket.clone().filter(|_| settings.load_deployment) {
-            let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
-            fleet::validate_bucket(&client, &bucket).await?;
-            let options = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
-            let replication = if options.do_classes.is_empty() {
-                None
-            } else {
-                Some(Replication::start(
-                    client.clone(),
-                    &data_dir,
-                    bucket.clone(),
-                    settings.endpoint.clone(),
-                    settings.region.clone(),
-                )?)
-            };
-            let runtime = RuntimeManager::start(options, workers, data_dir, replication)?;
-            let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
-            (Some(runtime), Some(ownership))
-        } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
-            let source = std::fs::read_to_string(&script_path)?;
-            let do_classes = std::env::var("CELLD2_DO_CLASSES")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .collect();
-            let bindings = std::env::var("CELLD2_DO_BINDINGS")
-                .unwrap_or_default()
-                .split(',')
-                .filter_map(|value| value.split_once('='))
-                .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
-                .filter(|(name, class)| !name.is_empty() && !class.is_empty())
-                .collect();
-            let options = WorkerConfigOptions {
-                src: source,
-                script_name: "celld2-local".to_string(),
-                do_classes,
-                bindings,
-                r2_bindings: Vec::new(),
-                ai_binding: None,
-                vars: Vec::new(),
-                node: node.clone(),
-                text: Vec::new(),
-                compat: Compat::default(),
-            };
-            let ownership = match settings.bucket {
-                Some(bucket) => Some(Ownership::S3(Arc::new(
-                    S3Ownership::from_environment(bucket, node.clone()).await?,
-                ))),
-                None => None,
-            };
-            (
-                Some(RuntimeManager::start(options, workers, data_dir, None)?),
-                ownership,
-            )
+    let (runtime, ownership, peer_key) = if let Some(bucket) =
+        settings.bucket.clone().filter(|_| settings.load_deployment)
+    {
+        let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
+        fleet::validate_bucket(&client, &bucket).await?;
+        let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+        let options = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
+        let replication = if options.do_classes.is_empty() {
+            None
         } else {
-            let ownership = match settings.bucket {
-                Some(bucket) => Some(Ownership::S3(Arc::new(
-                    S3Ownership::from_environment(bucket, node.clone()).await?,
-                ))),
-                None => None,
-            };
-            (None, ownership)
+            Some(Replication::start(
+                client.clone(),
+                &data_dir,
+                bucket.clone(),
+                settings.endpoint.clone(),
+                settings.region.clone(),
+            )?)
         };
+        let runtime = RuntimeManager::start(options, workers, data_dir, replication)?;
+        let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
+        (Some(runtime), Some(ownership), peer_key)
+    } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
+        let source = std::fs::read_to_string(&script_path)?;
+        let do_classes = std::env::var("CELLD2_DO_CLASSES")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        let bindings = std::env::var("CELLD2_DO_BINDINGS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|value| value.split_once('='))
+            .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
+            .filter(|(name, class)| !name.is_empty() && !class.is_empty())
+            .collect();
+        let options = WorkerConfigOptions {
+            src: source,
+            script_name: "celld2-local".to_string(),
+            do_classes,
+            bindings,
+            r2_bindings: Vec::new(),
+            ai_binding: None,
+            vars: Vec::new(),
+            node: node.clone(),
+            text: Vec::new(),
+            compat: Compat::default(),
+        };
+        let (ownership, peer_key) = match settings.bucket.clone() {
+            Some(bucket) => {
+                let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
+                let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+                (
+                    Some(Ownership::S3(Arc::new(S3Ownership::new(
+                        client,
+                        bucket,
+                        node.clone(),
+                    )))),
+                    peer_key,
+                )
+            }
+            None => (None, random_peer_key()),
+        };
+        (
+            Some(RuntimeManager::start(options, workers, data_dir, None)?),
+            ownership,
+            peer_key,
+        )
+    } else {
+        let (ownership, peer_key) = match settings.bucket.clone() {
+            Some(bucket) => {
+                let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
+                let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+                (
+                    Some(Ownership::S3(Arc::new(S3Ownership::new(
+                        client,
+                        bucket,
+                        node.clone(),
+                    )))),
+                    peer_key,
+                )
+            }
+            None => (None, random_peer_key()),
+        };
+        (None, ownership, peer_key)
+    };
+    let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     let actor = Actor::from_environment(
         max_resident,
         fail_publish_once,
@@ -1163,6 +1260,7 @@ async fn main() -> anyhow::Result<()> {
         tx,
         runtime,
         peer_http: reqwest::Client::new(),
+        peer_auth,
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld2::js::set_do_call_tx(do_call_tx);
@@ -1234,4 +1332,10 @@ fn random_node_session_id() -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     format!("node_{suffix}")
+}
+
+fn random_peer_key() -> [u8; 32] {
+    let mut key = [0_u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    key
 }

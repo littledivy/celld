@@ -487,6 +487,66 @@ Deno.test("celld2 routes a production Durable Object namespace binding through t
   }
 });
 
+Deno.test("celld2 rejects unsigned internal Durable Object calls", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-peer-auth-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Counter",
+    CELLD2_DO_BINDINGS: "COUNTER=Counter",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  try {
+    const denied = await fetch(`${origin}/__do/Counter:unsigned`, {
+      method: "POST",
+      body: JSON.stringify({ url: "http://cell/", method: "GET" }),
+    });
+    assertEquals(denied.status, 401);
+    assertEquals(denied.headers.get("x-cells-peer-version"), "2");
+    assertEquals((await json(origin, "/state")).body.occupied, 0);
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 authenticates a cross-node Durable Object dispatch", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+  );
+  const dataA = await Deno.makeTempDir({ prefix: "celld2-peer-a-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld2-peer-b-" });
+  const common = {
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Counter",
+    CELLD2_DO_BINDINGS: "COUNTER=Counter",
+  };
+  const a = await start({
+    ...s3Environment(s3, "node-a"),
+    ...common,
+    CELLD2_DATA_DIR: dataA,
+  });
+  let b: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    assertEquals(await (await fetch(`${a.origin}/counter?name=shared`)).text(), "1");
+    b = await start({
+      ...s3Environment(s3, "node-b"),
+      ...common,
+      CELLD2_DATA_DIR: dataB,
+    });
+    assertEquals(await (await fetch(`${b.origin}/counter?name=shared`)).text(), "2");
+  } finally {
+    if (b) await stop(b.child, b.origin);
+    await stop(a.child, a.origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataA, { recursive: true });
+    await Deno.remove(dataB, { recursive: true });
+  }
+});
+
 Deno.test("celld2 releases residency when cell storage cannot open", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,

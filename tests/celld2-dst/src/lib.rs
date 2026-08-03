@@ -5,7 +5,7 @@ use celld_logic::{
     RequestError, Route, State,
 };
 #[cfg(test)]
-use celld_logic::{LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, Phase, Timer};
+use celld_logic::{peer, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, Phase, Timer};
 use std::collections::{BTreeMap, VecDeque};
 
 fn one(effects: Vec<Effect>) -> Effect {
@@ -17,6 +17,7 @@ fn config(max_resident: usize) -> Config {
     Config {
         max_resident,
         require_node_lease: false,
+        peer_protocol: 2,
     }
 }
 
@@ -25,6 +26,7 @@ fn node_config(max_resident: usize) -> Config {
     Config {
         max_resident,
         require_node_lease: true,
+        peer_protocol: 2,
     }
 }
 
@@ -36,6 +38,30 @@ fn node_spec(ttl_ms: u64) -> NodeLeaseSpec {
         generation: "generation-1".into(),
         ttl_ms,
     }
+}
+
+#[test]
+fn peer_identities_cannot_smuggle_protocol_delimiters() {
+    assert!(peer::valid_identity("node_17.abc-DEF9"));
+    assert!(peer::valid_identity(&"a".repeat(128)));
+    assert!(!peer::valid_identity(""));
+    assert!(!peer::valid_identity(&"a".repeat(129)));
+    assert!(!peer::valid_identity("has/slash"));
+    assert!(!peer::valid_identity("has space"));
+    assert!(!peer::valid_identity("percent%"));
+}
+
+#[test]
+fn peer_clock_and_replay_windows_are_two_sided_and_nested() {
+    assert!(peer::within_clock_window(1_000, 1_100, 100));
+    assert!(peer::within_clock_window(1_000, 900, 100));
+    assert!(!peer::within_clock_window(1_000, 1_101, 100));
+    assert!(!peer::within_clock_window(1_000, 899, 100));
+    for age in 0..=100 {
+        assert!(peer::within_clock_window(1_000, 1_000 - age, 100));
+        assert!(!peer::replay_entry_expired(1_000, 1_000 - age, 100));
+    }
+    assert!(peer::replay_entry_expired(1_000, 899, 100));
 }
 
 #[cfg(test)]
@@ -277,6 +303,46 @@ fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
             ..
         }
     ));
+}
+
+#[test]
+fn a_live_incompatible_peer_is_not_mistaken_for_a_dead_owner() {
+    let mut state = State::new("n1", config(1));
+    let read = begin(&mut state, 1, "a");
+    let lease = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            result: Ok(Some(OwnerRecord {
+                node: Some("n2".into()),
+                epoch: 7,
+                etag: "foreign-etag".into(),
+            })),
+        },
+    ));
+    let result = one(on_event(
+        &mut state,
+        Event::NodeLeaseRead {
+            op: op(&lease),
+            now_ms: 1_000,
+            result: Ok(Some(NodeLeaseRecord {
+                node: "n2".into(),
+                addr: "10.0.0.2:8787".into(),
+                expires_ms: 2_000,
+                peer_protocol: 1,
+                generation: String::new(),
+                etag: String::new(),
+            })),
+        },
+    ));
+    assert_eq!(
+        result,
+        Effect::Complete {
+            request: 1,
+            result: Err(RequestError::PeerIncompatible),
+        }
+    );
+    assert_eq!(state.phase("a"), Some(&Phase::Dormant));
 }
 
 #[test]

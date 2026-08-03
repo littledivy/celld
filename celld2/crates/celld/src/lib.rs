@@ -9,6 +9,7 @@ pub mod deploy;
 pub mod fleet;
 pub mod js;
 pub mod ownership_store;
+pub mod peer_auth;
 pub mod protocol;
 pub mod replication;
 pub mod runtime;

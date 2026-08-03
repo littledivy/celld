@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod alarm;
 pub mod cache;
+pub mod peer;
 pub mod restore;
 pub mod schedule;
 pub mod sqlite;
@@ -51,6 +52,10 @@ pub struct Config {
     /// Deterministic unit slices which do not exercise node authority can
     /// disable this explicitly.
     pub require_node_lease: bool,
+    /// Exact cross-node request protocol this process can authenticate and
+    /// understand. A live owner speaking another version is unavailable, not
+    /// stale: incompatibility never authorizes takeover.
+    pub peer_protocol: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +214,7 @@ pub enum RequestError {
     RuntimeFailed,
     PublishFailed,
     NodeFenced,
+    PeerIncompatible,
 }
 
 /// Work performed outside the core. Every asynchronous effect is versioned;
@@ -1146,7 +1152,17 @@ impl State {
             Ok(Some(lease))
                 if lease.expires_ms > now_ms
                     && !lease.addr.is_empty()
-                    && record.node.as_deref() == Some(lease.node.as_str()) =>
+                    && record.node.as_deref() == Some(lease.node.as_str())
+                    && lease.peer_protocol != self.config.peer_protocol =>
+            {
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&mut cell, Err(RequestError::PeerIncompatible), effects);
+            }
+            Ok(Some(lease))
+                if lease.expires_ms > now_ms
+                    && !lease.addr.is_empty()
+                    && record.node.as_deref() == Some(lease.node.as_str())
+                    && lease.peer_protocol == self.config.peer_protocol =>
             {
                 let node = lease.node;
                 let addr = lease.addr;
