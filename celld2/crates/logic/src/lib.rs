@@ -46,6 +46,30 @@ pub type WebSocketId = u64;
 pub type OpId = u64;
 pub type Epoch = u64;
 
+/// One runtime that this node can currently serve locally.
+///
+/// Presence is a read-only projection of the decision core, not a second
+/// inventory maintained by an adapter. Keeping the epoch beside the cell ID
+/// lets management and inspection traffic identify the exact fenced runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresenceCell {
+    pub id: CellId,
+    pub epoch: Epoch,
+}
+
+/// Management-facing lifecycle state derived atomically from [`State`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresenceSnapshot {
+    pub serving: bool,
+    pub cells: Vec<PresenceCell>,
+}
+
+impl PresenceSnapshot {
+    pub fn owned_cells(&self) -> usize {
+        self.cells.len()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Resident cells plus activation reservations may never exceed this.
@@ -570,6 +594,29 @@ impl State {
             })
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Return the exact management projection for the current event boundary.
+    /// Activations are not visible until publication; a runtime being held for
+    /// durability remains visible because it is still published and routable.
+    pub fn presence_snapshot(&self) -> PresenceSnapshot {
+        let cells = self
+            .cells
+            .iter()
+            .filter_map(|(id, cell)| match cell.phase {
+                Phase::Resident { epoch } | Phase::EnsuringDurability { epoch, .. } => {
+                    Some(PresenceCell {
+                        id: id.clone(),
+                        epoch,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        PresenceSnapshot {
+            serving: self.node_authoritative(),
+            cells,
+        }
     }
 
     pub fn waiting(&self) -> Vec<CellId> {

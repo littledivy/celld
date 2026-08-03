@@ -216,6 +216,9 @@ enum Message {
     Health {
         reply: oneshot::Sender<bool>,
     },
+    Presence {
+        reply: oneshot::Sender<celld_logic::PresenceSnapshot>,
+    },
 }
 
 struct Routed {
@@ -349,6 +352,12 @@ impl AppHandle {
             return false;
         }
         receive.await.unwrap_or(false)
+    }
+
+    async fn presence(&self) -> Option<celld_logic::PresenceSnapshot> {
+        let (reply, receive) = oneshot::channel();
+        self.tx.send(Message::Presence { reply }).ok()?;
+        receive.await.ok()
     }
 }
 
@@ -594,6 +603,9 @@ impl Actor {
             }
             Message::Health { reply } => {
                 let _ = reply.send(self.state.node_authoritative());
+            }
+            Message::Presence { reply } => {
+                let _ = reply.send(self.state.presence_snapshot());
             }
         }
     }
@@ -2642,6 +2654,7 @@ async fn main() -> anyhow::Result<()> {
     })
     .await?;
     let advertise = bound.advertise.to_string();
+    let listen = bound.listen.to_string();
     let listener = bound.listener;
     let managed_storage = if settings.control_plane {
         let requested_byo =
@@ -2921,11 +2934,11 @@ async fn main() -> anyhow::Result<()> {
     let actor = Actor::from_environment(
         max_resident,
         fail_publish_once,
-        advertise,
+        advertise.clone(),
         fence_tx,
         runtime.clone(),
         ownership,
-        node,
+        node.clone(),
     )
     .await?;
     let ownership_name = actor.ownership.name();
@@ -2968,7 +2981,23 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some((client, bucket)) = deploy_agent {
-        celld2::control_plane::start_deploy_agent(client, bucket, Arc::new(AtomicBool::new(true)));
+        celld2::control_plane::start_deploy_agent(
+            client.clone(),
+            bucket.clone(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let presence_app = app.clone();
+        celld2::control_plane::start_presence_agent(celld2::control_plane::PresenceRuntime {
+            s3: client,
+            bucket,
+            node_session_id: node,
+            advertise,
+            listen,
+            snapshot: Arc::new(move || {
+                let app = presence_app.clone();
+                Box::pin(async move { app.presence().await })
+            }),
+        });
     }
 
     println!(

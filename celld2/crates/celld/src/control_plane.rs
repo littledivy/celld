@@ -2,11 +2,15 @@ use crate::protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
 use anyhow::{anyhow, Context};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
+use celld_logic::PresenceSnapshot;
+use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,6 +18,8 @@ use tracing::{info, warn};
 
 const DEFAULT_CONTROL_URL: &str = "https://celld.dev";
 const DEFAULT_ENVIRONMENT: &str = "prod";
+const MAX_PRESENCE_CELLS: usize = 50;
+const MAX_PRESENCE_CELL_ID_BYTES: usize = 200;
 
 fn restart_on_deployment_enabled() -> bool {
     !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
@@ -692,6 +698,232 @@ pub fn installation_storage() -> anyhow::Result<InstallationStorageConfig> {
             "managed installation record contains conflicting storage targets"
         )),
     }
+}
+
+pub type PresenceSnapshotFuture = Pin<Box<dyn Future<Output = Option<PresenceSnapshot>> + Send>>;
+pub type PresenceSnapshotSource = Arc<dyn Fn() -> PresenceSnapshotFuture + Send + Sync>;
+
+/// Production WebSocket transport around a read-only projection supplied by
+/// celld-logic. The control-plane adapter cannot mutate lifecycle state or
+/// maintain its own resident inventory.
+pub struct PresenceRuntime {
+    pub s3: S3Client,
+    pub bucket: String,
+    pub node_session_id: String,
+    pub advertise: String,
+    pub listen: String,
+    pub snapshot: PresenceSnapshotSource,
+}
+
+pub fn start_presence_agent(runtime: PresenceRuntime) -> bool {
+    let config = match connected_config() {
+        Ok(Some(config)) => config,
+        Ok(None) => return false,
+        Err(error) => {
+            warn!(event = "control_plane_presence_configuration_error", %error);
+            return false;
+        }
+    };
+    let hostname = machine_hostname();
+    tokio::spawn(async move {
+        let mut consecutive_failures = 0_u32;
+        loop {
+            let started = Instant::now();
+            let result = presence_session(&config, &runtime, &hostname).await;
+            if started.elapsed() >= Duration::from_secs(30) {
+                consecutive_failures = 0;
+            }
+            match result {
+                Ok(()) => {}
+                Err(error) if consecutive_failures == 0 => {
+                    report_managed_runtime_state(
+                        if error.is::<ManagedControlCredentialRevoked>() {
+                            ManagedRuntimeState::CredentialRevoked
+                        } else {
+                            ManagedRuntimeState::ControlPlaneUnavailable
+                        },
+                    );
+                    info!(
+                        event = "control_plane_presence_unavailable",
+                        %error,
+                        "Managed Control Plane presence unavailable; bucket-backed serving continues"
+                    );
+                }
+                Err(_) => {}
+            }
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            let exponent = consecutive_failures.saturating_sub(1).min(5);
+            let seconds = 2_u64.saturating_mul(1_u64 << exponent).min(60);
+            let jitter_ms = (rand::random::<u16>() as u64) % 1000;
+            tokio::time::sleep(Duration::from_millis(seconds * 1000 + jitter_ms)).await;
+        }
+    });
+    true
+}
+
+async fn presence_session(
+    config: &CloudConfig,
+    runtime: &PresenceRuntime,
+    hostname: &str,
+) -> anyhow::Result<()> {
+    let request = presence_request(
+        config,
+        &runtime.node_session_id,
+        &runtime.advertise,
+        &runtime.listen,
+        hostname,
+    )?;
+    let (mut socket, _) = match tokio_tungstenite::connect_async(request).await {
+        Ok(connected) => connected,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if matches!(response.status().as_u16(), 401 | 403) =>
+        {
+            return Err(ManagedControlCredentialRevoked.into());
+        }
+        Err(error) => {
+            return Err(error).context("connect Managed Control Plane presence");
+        }
+    };
+    report_managed_runtime_state(ManagedRuntimeState::Connected);
+    info!(
+        event = "control_plane_presence_connected",
+        node_session_id = %runtime.node_session_id,
+        advertise = %runtime.advertise,
+        "node session connected to the Managed Control Plane"
+    );
+    let heartbeat_period = std::env::var("CELLD_PRESENCE_HEARTBEAT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (50..=30_000).contains(value))
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(30));
+    let mut heartbeat = tokio::time::interval(heartbeat_period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                let snapshot = (runtime.snapshot)()
+                    .await
+                    .context("celld2 core stopped before presence snapshot")?;
+                let mut cells = snapshot
+                    .cells
+                    .iter()
+                    .filter(|cell| {
+                        !cell.id.is_empty()
+                            && cell.id.len() <= MAX_PRESENCE_CELL_ID_BYTES
+                            && !cell.id.chars().any(char::is_control)
+                    })
+                    .map(|cell| serde_json::json!({
+                        "id": cell.id,
+                        "epoch": cell.epoch,
+                    }))
+                    .collect::<Vec<_>>();
+                let cells_truncated = cells.len() < snapshot.cells.len()
+                    || cells.len() > MAX_PRESENCE_CELLS;
+                cells.truncate(MAX_PRESENCE_CELLS);
+                socket
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::json!({
+                            "serving": snapshot.serving,
+                            "owned_cells": snapshot.owned_cells(),
+                            "cells": cells,
+                            "cells_truncated": cells_truncated,
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await?;
+            }
+            message = socket.next() => {
+                match message {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
+                        socket.send(
+                            tokio_tungstenite::tungstenite::Message::Pong(payload)
+                        ).await?;
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                        let message_type = serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|value| value.get("type")?.as_str().map(str::to_string));
+                        match message_type.as_deref() {
+                            Some("deployment") => {
+                                let client = reqwest::Client::builder()
+                                    .timeout(Duration::from_secs(30))
+                                    .build()?;
+                                if poll_and_apply(
+                                    &client,
+                                    config,
+                                    &runtime.s3,
+                                    &runtime.bucket,
+                                ).await?.is_some() && restart_on_deployment_enabled() {
+                                    restart_for_deployment();
+                                }
+                            }
+                            Some("deployment_current") if restart_on_deployment_enabled() => {
+                                restart_for_deployment();
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
+                        return Err(anyhow!("Managed Control Plane closed presence"));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(error.into()),
+                }
+            }
+        }
+    }
+}
+
+fn presence_request(
+    config: &CloudConfig,
+    node_session_id: &str,
+    advertise: &str,
+    listen: &str,
+    hostname: &str,
+) -> anyhow::Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
+
+    let token = config
+        .installation_token
+        .as_deref()
+        .context("managed installation has no token")?;
+    let mut url = url::Url::parse(&config.control_url)?;
+    url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
+        .map_err(|_| anyhow!("invalid Managed Control Plane WebSocket scheme"))?;
+    url.set_path("/api/agent/presence");
+    url.query_pairs_mut()
+        .append_pair("node_session_id", node_session_id)
+        .append_pair("advertise", advertise)
+        .append_pair("listen", listen);
+    let mut request = url.as_str().into_client_request()?;
+    request.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}"))?,
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-version"),
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-capabilities"),
+        HeaderValue::from_static("assets-v1"),
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-hostname"),
+        HeaderValue::from_str(hostname)?,
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-os"),
+        HeaderValue::from_static(std::env::consts::OS),
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static("x-cells-arch"),
+        HeaderValue::from_static(std::env::consts::ARCH),
+    );
+    Ok(request)
 }
 
 pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<AtomicBool>) -> bool {

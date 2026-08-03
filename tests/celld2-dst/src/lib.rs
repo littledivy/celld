@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 #[cfg(test)]
+mod presence;
+#[cfg(test)]
 mod routing;
 #[cfg(test)]
 mod timed;

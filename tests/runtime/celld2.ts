@@ -334,6 +334,13 @@ class ControlPlaneFixture {
     body: unknown;
   }> = [];
   readonly server: Deno.HttpServer;
+  readonly presenceMessages: Array<Record<string, unknown>> = [];
+  readonly presenceRequests: Array<{
+    url: URL;
+    authorization: string | null;
+    capabilities: string | null;
+    hostname: string | null;
+  }> = [];
   #deploymentSent = false;
 
   constructor(
@@ -353,6 +360,29 @@ class ControlPlaneFixture {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (
+      url.pathname === "/api/agent/presence" &&
+      request.headers.get("upgrade")?.toLowerCase() === "websocket"
+    ) {
+      const authorization = request.headers.get("authorization");
+      this.requests.push({ path: url.pathname, authorization, body: null });
+      this.presenceRequests.push({
+        url,
+        authorization,
+        capabilities: request.headers.get("x-cells-capabilities"),
+        hostname: request.headers.get("x-cells-hostname"),
+      });
+      if (authorization !== "Bearer managed-installation-token") {
+        return new Response(null, { status: 401 });
+      }
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.onmessage = (event) => {
+        if (typeof event.data === "string") {
+          this.presenceMessages.push(JSON.parse(event.data));
+        }
+      };
+      return response;
+    }
     const text = await request.text();
     this.requests.push({
       path: url.pathname,
@@ -525,6 +555,7 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
     CELLD2_NODE: "node-managed",
     LITESTREAM_BIN: fakeLitestream,
     CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
+    CELLD_PRESENCE_HEARTBEAT_MS: "50",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
@@ -533,10 +564,51 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
     AWS_MAX_ATTEMPTS: "1",
   }, ["--control-plane"]);
   try {
+    const servingDeadline = Date.now() + 5_000;
+    while (
+      !control.presenceMessages.some((message) => message.serving === true) &&
+      Date.now() < servingDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(
+      control.presenceMessages.some((message) => message.serving === true),
+      "managed presence must report the core's established node authority",
+    );
     assertEquals(
       await (await fetch(`${managed.origin}/counter?name=managed`)).text(),
       "1",
     );
+    const residentDeadline = Date.now() + 5_000;
+    while (
+      !control.presenceMessages.some((message) =>
+        message.owned_cells === 1 &&
+        Array.isArray(message.cells) &&
+        (message.cells as Array<{ id?: string; epoch?: number }>).some((cell) =>
+          /^Counter:[0-9a-f]{64}$/.test(cell.id ?? "") && cell.epoch === 1
+        )
+      ) && Date.now() < residentDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(
+      control.presenceMessages.some((message) =>
+        message.owned_cells === 1 &&
+        Array.isArray(message.cells) &&
+        (message.cells as Array<{ id?: string; epoch?: number }>).some((cell) =>
+          /^Counter:[0-9a-f]{64}$/.test(cell.id ?? "") && cell.epoch === 1
+        )
+      ),
+      "managed presence must expose the exact published cell epoch",
+    );
+    const presence = control.presenceRequests[0];
+    assertEquals(presence.authorization, "Bearer managed-installation-token");
+    assertEquals(presence.url.searchParams.get("node_session_id"), "node-managed");
+    assertEquals(presence.url.searchParams.get("advertise"), managed.origin.slice(7));
+    assertEquals(presence.url.searchParams.get("listen"), managed.origin.slice(7));
+    assertEquals(presence.capabilities, "assets-v1");
+    assert(!presence.capabilities?.includes("sqlite-explorer"));
+    assert(presence.hostname);
     const deadline = Date.now() + 5_000;
     while (true) {
       try {
