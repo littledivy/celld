@@ -45,14 +45,26 @@ else
   driver_role=loaded-cohost
 fi
 driver_name="${LAB_PREFIX}-n$driver_index"
-driver_public_ip=$(
-  jq -er --arg node "$driver_name" \
-    '.[] | select(.vm_name == $node) | .ipv4' "$STATE/fleet-vms.json"
-)
 driver_overlay_ip=$(
   jq -er --arg node "$driver_name" \
     '.[] | select(.node == $node) | .ip' "$STATE/overlay.json"
 )
+if [[ "${LAB_SSH_VIA_OVERLAY:-0}" == 1 ]]; then
+  driver_address=$driver_overlay_ip
+  target="root@$driver_address"
+elif [[ "$LAB_PROVIDER" == exe ]]; then
+  driver_address=$(
+    jq -er --arg node "$driver_name" \
+      '.[] | select(.vm_name == $node) | .ssh_dest' "$STATE/fleet-vms.json"
+  )
+  target=$driver_address
+else
+  driver_address=$(
+    jq -er --arg node "$driver_name" \
+      '.[] | select(.vm_name == $node) | .ipv4' "$STATE/fleet-vms.json"
+  )
+  target="root@$driver_address"
+fi
 mapfile -t ingress_ips < <(
   jq -er --argjson count "$LAB_LOADED_NODE_COUNT" '.[0:$count][].ip' \
     "$STATE/overlay.json"
@@ -74,7 +86,6 @@ ssh_opts=(
   -o ServerAliveCountMax=4
   -o StrictHostKeyChecking=accept-new
 )
-target="root@$driver_public_ip"
 if [[ -e "$local_output" ]]; then
   echo "result path already exists: $local_output" >&2
   exit 2
@@ -149,7 +160,7 @@ jq -n \
   --arg harness_commit "$commit" \
   --arg driver "$driver_name" \
   --arg driver_role "$driver_role" \
-  --arg public_ip "$driver_public_ip" \
+  --arg address "$driver_address" \
   --arg overlay_ip "$driver_overlay_ip" \
   --arg image "$DENO_IMAGE" \
   --arg image_id "$image_id" \
@@ -160,7 +171,7 @@ jq -n \
     schema:1,
     captured_at:$captured_at,
     harness_commit:$harness_commit,
-    driver:{name:$driver,role:$driver_role,public_ip:$public_ip,overlay_ip:$overlay_ip},
+    driver:{name:$driver,role:$driver_role,address:$address,overlay_ip:$overlay_ip},
     image:{reference:$image,id:$image_id},
     cell:$cell,
     requests_per_phase:$requests,
