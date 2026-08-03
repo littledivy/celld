@@ -21,6 +21,8 @@ mod dead_node_reconciliation_units;
 #[cfg(test)]
 mod logic_predicates;
 #[cfg(test)]
+mod activation_budget;
+#[cfg(test)]
 mod presence;
 #[cfg(test)]
 mod routing;
@@ -61,6 +63,7 @@ fn one(effects: Vec<Effect>) -> Effect {
 fn config(max_resident: usize) -> Config {
     Config {
         max_resident,
+        max_activations: max_resident.max(1),
         require_node_lease: false,
         peer_protocol: 2,
         // Untimed slices drive completions by hand, so a deadline would only
@@ -88,6 +91,7 @@ fn deadline_config(max_resident: usize, operation_deadline_ms: u64) -> Config {
 fn node_config(max_resident: usize) -> Config {
     Config {
         max_resident,
+        max_activations: max_resident.max(1),
         require_node_lease: true,
         peer_protocol: 2,
         operation_deadline_ms: None,

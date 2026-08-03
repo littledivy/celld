@@ -89,6 +89,12 @@ impl PresenceSnapshot {
 pub struct Config {
     /// Resident cells plus activation reservations may never exceed this.
     pub max_resident: usize,
+    /// Complete nonresident routes which may be in flight at once.
+    ///
+    /// This is deliberately independent of the stateless Worker pool. A warm
+    /// request consumes no activation slot, while a cold request holds one
+    /// across ownership resolution, capacity waiting, restore, and publish.
+    pub max_activations: usize,
     /// Production executors require a live self-node lease before serving.
     /// Deterministic unit slices which do not exercise node authority can
     /// disable this explicitly.
@@ -182,13 +188,22 @@ pub enum LeaseCasOutcome {
 /// stale firing from a replaced lease generation is harmless.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Timer {
-    NodeLeaseRenew { generation: u64 },
-    NodeLeaseFence { generation: u64 },
-    CellAlarm { cell: CellId, generation: u64 },
+    NodeLeaseRenew {
+        generation: u64,
+    },
+    NodeLeaseFence {
+        generation: u64,
+    },
+    CellAlarm {
+        cell: CellId,
+        generation: u64,
+    },
     /// Fires if `op` is still outstanding. Identified by operation rather than
     /// by cell, so a completion that lands first simply leaves a stale timer
     /// that finds nothing to expire.
-    OperationDeadline { op: OpId },
+    OperationDeadline {
+        op: OpId,
+    },
 }
 
 /// Whether a failed operation definitely did not commit or may have committed
@@ -455,6 +470,12 @@ enum Activation {
     Restore(RestoreSpec),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ColdStart {
+    ReadOwner,
+    Restore(RestoreSpec),
+}
+
 /// Facts already decided by ownership resolution that select a safe restore
 /// source. The effect adapter must not rediscover or guess these.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -493,6 +514,8 @@ pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
     Dormant,
+    /// Cold demand queued behind `max_activations`, before any I/O begins.
+    WaitingActivation,
     ReadingOwner {
         op: OpId,
     },
@@ -553,6 +576,7 @@ struct Cell {
     requests: BTreeSet<RequestId>,
     websockets: BTreeMap<WebSocketId, WebSocketKind>,
     waiting_for: Option<Activation>,
+    waiting_activation: Option<ColdStart>,
     alarm: Option<AlarmState>,
     alarm_wake: bool,
     /// When this cell last did something, on the remembered monotonic clock.
@@ -613,6 +637,7 @@ impl Default for Cell {
             requests: BTreeSet::new(),
             websockets: BTreeMap::new(),
             waiting_for: None,
+            waiting_activation: None,
             alarm: None,
             alarm_wake: false,
             last_used_mono_ms: 0,
@@ -637,6 +662,11 @@ pub struct State {
     /// atomics or registry iteration order leaking into behavior.
     worker_cursor: Option<CellId>,
     activity: ActivitySnapshot,
+    activation_waiters: VecDeque<CellId>,
+    /// Cells holding a complete cold-route admission. Keeping this explicit,
+    /// instead of inferring it from executor tasks, makes the concurrency bound
+    /// part of the replayable state machine.
+    activation_permits: BTreeSet<CellId>,
     capacity_waiters: VecDeque<CellId>,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
@@ -658,6 +688,10 @@ pub struct State {
 
 impl State {
     pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
+        assert!(
+            config.max_activations > 0,
+            "max_activations must be positive"
+        );
         Self {
             node: node.into(),
             config,
@@ -669,6 +703,8 @@ impl State {
             active_requests: BTreeMap::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
+            activation_waiters: VecDeque::new(),
+            activation_permits: BTreeSet::new(),
             capacity_waiters: VecDeque::new(),
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
@@ -759,6 +795,14 @@ impl State {
         self.capacity_waiters.iter().cloned().collect()
     }
 
+    pub fn activation_waiting(&self) -> Vec<CellId> {
+        self.activation_waiters.iter().cloned().collect()
+    }
+
+    pub fn activating(&self) -> usize {
+        self.activation_permits.len()
+    }
+
     /// Cheap internal consistency gate run by both executors after every event.
     pub fn validate(&self) -> Result<(), String> {
         if self.occupied() > self.config.max_resident {
@@ -767,6 +811,40 @@ impl State {
                 self.occupied(),
                 self.config.max_resident
             ));
+        }
+        if self.activation_permits.len() > self.config.max_activations {
+            return Err(format!(
+                "activating {} exceeds ceiling {}",
+                self.activation_permits.len(),
+                self.config.max_activations
+            ));
+        }
+
+        let mut activation_queued = BTreeSet::new();
+        for id in &self.activation_waiters {
+            if !activation_queued.insert(id) {
+                return Err(format!("activation waiter {id:?} is queued twice"));
+            }
+            let Some(cell) = self.cells.get(id) else {
+                return Err(format!("activation waiter {id:?} has no cell state"));
+            };
+            if cell.phase != Phase::WaitingActivation || cell.waiting_activation.is_none() {
+                return Err(format!("activation waiter {id:?} is not waiting"));
+            }
+            if self.activation_permits.contains(id) {
+                return Err(format!("activation waiter {id:?} also holds a permit"));
+            }
+        }
+        for id in &self.activation_permits {
+            let Some(cell) = self.cells.get(id) else {
+                return Err(format!("activation permit {id:?} has no cell state"));
+            };
+            if !phase_holds_activation(&cell.phase) {
+                return Err(format!(
+                    "activation permit {id:?} is held in terminal phase {:?}",
+                    cell.phase
+                ));
+            }
         }
 
         let mut queued = BTreeSet::new();
@@ -782,6 +860,10 @@ impl State {
             }
         }
         for (id, cell) in &self.cells {
+            let is_activation_queued = activation_queued.contains(id);
+            if (cell.phase == Phase::WaitingActivation) != is_activation_queued {
+                return Err(format!("cell {id:?} activation queue and phase disagree"));
+            }
             let is_queued = queued.contains(id);
             if (cell.phase == Phase::WaitingCapacity) != is_queued {
                 return Err(format!("cell {id:?} queue and phase disagree"));
@@ -960,6 +1042,84 @@ impl State {
         for request in std::mem::take(&mut cell.requests) {
             self.request_cells.remove(&request);
             self.complete_request(id, request, result.clone(), effects);
+        }
+    }
+
+    fn begin_cold_route(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        start: ColdStart,
+        effects: &mut Vec<Effect>,
+    ) {
+        debug_assert!(self.activation_permits.contains(id));
+        cell.waiting_activation = None;
+        match start {
+            ColdStart::ReadOwner => {
+                let op = self.op();
+                cell.phase = Phase::ReadingOwner { op };
+                effects.push(Effect::ReadOwner {
+                    op,
+                    cell: id.to_string(),
+                });
+            }
+            ColdStart::Restore(spec) => {
+                self.activate_or_wait(id, cell, Activation::Restore(spec), effects)
+            }
+        }
+    }
+
+    fn admit_or_queue_activation(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        start: ColdStart,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.activation_permits.contains(id) {
+            self.begin_cold_route(id, cell, start, effects);
+        } else if self.activation_permits.len() < self.config.max_activations {
+            self.activation_permits.insert(id.to_string());
+            self.begin_cold_route(id, cell, start, effects);
+        } else {
+            cell.phase = Phase::WaitingActivation;
+            cell.waiting_activation = Some(start);
+            self.activation_waiters.push_back(id.to_string());
+        }
+    }
+
+    fn pump_activations(&mut self, effects: &mut Vec<Effect>) {
+        self.activation_permits.retain(|id| {
+            self.cells
+                .get(id)
+                .is_some_and(|cell| phase_holds_activation(&cell.phase))
+        });
+
+        while self.activation_permits.len() < self.config.max_activations {
+            let Some(id) = self.activation_waiters.pop_front() else {
+                break;
+            };
+            let Some(mut cell) = self.cells.remove(&id) else {
+                continue;
+            };
+            if cell.phase != Phase::WaitingActivation {
+                self.cells.insert(id, cell);
+                continue;
+            }
+            let Some(start) = cell.waiting_activation.take() else {
+                self.cells.insert(id, cell);
+                continue;
+            };
+            if cell.requests.is_empty() && !cell.alarm_wake {
+                cell.phase = match start {
+                    ColdStart::ReadOwner => Phase::Dormant,
+                    ColdStart::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
+                };
+            } else {
+                self.activation_permits.insert(id.clone());
+                self.begin_cold_route(&id, &mut cell, start, effects);
+            }
+            self.cells.insert(id, cell);
         }
     }
 
@@ -1350,9 +1510,7 @@ impl State {
             Some(Phase::Starting { .. }) => {
                 self.runtime_started(op, Err(Failure::Ambiguous), effects)
             }
-            Some(Phase::Publishing { .. }) => {
-                self.published(op, Err(Failure::Ambiguous), effects)
-            }
+            Some(Phase::Publishing { .. }) => self.published(op, Err(Failure::Ambiguous), effects),
             // An unprovable snapshot leaves the cell resident. Evicting on a
             // proof that never arrived is the one outcome that loses data.
             Some(Phase::EnsuringDurability { .. }) => {
@@ -1534,10 +1692,10 @@ impl State {
             }
             Phase::OwnedDormant { epoch } => {
                 cell.alarm_wake = true;
-                self.activate_or_wait(
+                self.admit_or_queue_activation(
                     id,
                     &mut cell,
-                    Activation::Restore(RestoreSpec {
+                    ColdStart::Restore(RestoreSpec {
                         epoch,
                         fresh: false,
                         took_over: false,
@@ -1556,12 +1714,7 @@ impl State {
             }
             Phase::Dormant => {
                 cell.alarm_wake = true;
-                let op = self.op();
-                cell.phase = Phase::ReadingOwner { op };
-                effects.push(Effect::ReadOwner {
-                    op,
-                    cell: id.to_string(),
-                });
+                self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
@@ -1713,19 +1866,19 @@ impl State {
                 self.request_cells.insert(request, id.clone());
                 match phase {
                     Phase::Dormant => {
-                        let op = self.op();
-                        cell.phase = Phase::ReadingOwner { op };
-                        effects.push(Effect::ReadOwner {
-                            op,
-                            cell: id.clone(),
-                        });
+                        self.admit_or_queue_activation(
+                            &id,
+                            &mut cell,
+                            ColdStart::ReadOwner,
+                            effects,
+                        );
                     }
                     Phase::OwnedDormant { epoch } => {
                         let epoch = *epoch;
-                        self.activate_or_wait(
+                        self.admit_or_queue_activation(
                             &id,
                             &mut cell,
-                            Activation::Restore(RestoreSpec {
+                            ColdStart::Restore(RestoreSpec {
                                 epoch,
                                 fresh: false,
                                 took_over: false,
@@ -1748,17 +1901,12 @@ impl State {
         cell.alarm_wake = true;
         match cell.phase {
             Phase::Dormant | Phase::Remote { .. } => {
-                let op = self.op();
-                cell.phase = Phase::ReadingOwner { op };
-                effects.push(Effect::ReadOwner {
-                    op,
-                    cell: id.clone(),
-                });
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
-            Phase::OwnedDormant { epoch } => self.activate_or_wait(
+            Phase::OwnedDormant { epoch } => self.admit_or_queue_activation(
                 &id,
                 &mut cell,
-                Activation::Restore(RestoreSpec {
+                ColdStart::Restore(RestoreSpec {
                     epoch,
                     fresh: false,
                     took_over: false,
@@ -1778,7 +1926,17 @@ impl State {
             return;
         };
         cell.requests.remove(&request);
-        if cell.requests.is_empty() && cell.phase == Phase::WaitingCapacity {
+        if cell.requests.is_empty() && !cell.alarm_wake && cell.phase == Phase::WaitingActivation {
+            let start = cell.waiting_activation.take();
+            cell.phase = match start {
+                Some(ColdStart::Restore(spec)) => Phase::OwnedDormant { epoch: spec.epoch },
+                _ => Phase::Dormant,
+            };
+            self.activation_waiters.retain(|queued| queued != &id);
+        } else if cell.requests.is_empty()
+            && !cell.alarm_wake
+            && cell.phase == Phase::WaitingCapacity
+        {
             let activation = cell.waiting_for.take();
             cell.phase = match activation {
                 Some(Activation::Restore(spec)) => Phase::OwnedDormant { epoch: spec.epoch },
@@ -1834,12 +1992,7 @@ impl State {
                         .is_some_and(|claim| claim.takeover),
                 };
                 self.record_acquisition(&spec);
-                self.activate_or_wait(
-                    &id,
-                    &mut cell,
-                    Activation::Restore(spec),
-                    effects,
-                );
+                self.activate_or_wait(&id, &mut cell, Activation::Restore(spec), effects);
             }
             Ok(Some(record)) if record.node.as_deref() == Some(self.node.as_str()) => {
                 let epoch = record.epoch.saturating_add(1);
@@ -2178,10 +2331,10 @@ impl State {
             StopCause::Evict if cell.requests.is_empty() => {
                 cell.phase = Phase::OwnedDormant { epoch };
             }
-            StopCause::Evict => self.activate_or_wait(
+            StopCause::Evict => self.admit_or_queue_activation(
                 &id,
                 &mut cell,
-                Activation::Restore(RestoreSpec {
+                ColdStart::Restore(RestoreSpec {
                     epoch,
                     fresh: false,
                     took_over: false,
@@ -2330,12 +2483,7 @@ impl State {
     /// ceiling is crossed again. `PressureConfig` holds the node in shedding
     /// until every configured low watermark clears, so the node walks down to
     /// its target instead of oscillating around its ceiling.
-    fn load_sampled(
-        &mut self,
-        load: pressure::Load,
-        now_mono_ms: u64,
-        effects: &mut Vec<Effect>,
-    ) {
+    fn load_sampled(&mut self, load: pressure::Load, now_mono_ms: u64, effects: &mut Vec<Effect>) {
         let state = self.config.pressure.state(load, self.shedding);
         self.shedding = state.shedding;
         self.shed_reason = self
@@ -2412,6 +2560,8 @@ impl State {
             return;
         }
         self.fenced = true;
+        self.activation_waiters.clear();
+        self.activation_permits.clear();
         self.capacity_waiters.clear();
         self.active_requests.clear();
         let ids: Vec<CellId> = self.cells.keys().cloned().collect();
@@ -2435,6 +2585,7 @@ impl State {
             self.finish_requests(&id, &mut cell, Err(RequestError::NodeFenced), effects);
             cell.phase = Phase::Fenced;
             cell.waiting_for = None;
+            cell.waiting_activation = None;
             cell.alarm = None;
             cell.alarm_wake = false;
             cell.websockets.clear();
@@ -2561,6 +2712,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::NodeFenced => state.fence_node(&mut effects),
     }
+    state.pump_activations(&mut effects);
     debug_assert!(state.validate().is_ok());
     state.arm_operation_deadlines(&mut effects);
     effects
@@ -2585,6 +2737,21 @@ fn phase_occupies_capacity(phase: &Phase) -> bool {
             | Phase::EnsuringDurability { .. }
             | Phase::Cleaning { .. }
             | Phase::Resident { .. }
+    )
+}
+
+fn phase_holds_activation(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::ReadingOwner { .. }
+            | Phase::ReadingNodeLease { .. }
+            | Phase::WaitingCapacity
+            | Phase::Acquiring { .. }
+            | Phase::ReconcilingAcquire { .. }
+            | Phase::Restoring { .. }
+            | Phase::Starting { .. }
+            | Phase::Publishing { .. }
+            | Phase::Cleaning { .. }
     )
 }
 
