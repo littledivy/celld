@@ -12466,3 +12466,22 @@ both runs accepted and served the supported actor, then failed at its later,
 unrelated explorer fault tooth because a supposedly hung inspection returned
 success. This entry therefore does not claim the complete runtime process file
 is green; that explorer/restore timing assertion remains a separate audit item.
+
+The next receiver audit found the same trust gap around code artifacts. The
+agent compared each downloaded body only to the transport checksum; it never
+proved that the transport names, checksums, or sizes were the modules in the
+manifest. A command could therefore report success and advance the fleet
+pointer to a missing module, or to stale bytes already present under an
+inconsistent immutable prefix.
+
+Commit `25361f3` validates the complete managed envelope before crossing the
+download boundary: exact script/version/prefix identity, 100% rollout, schema
+versus assets, safe and unique module paths, the CMCP 64-module/25-MiB limits,
+the exact manifest/transport name set, and the full transport digest against
+the manifest's 16-character digest. Downloaded length and full SHA-256 are
+then checked before a module write. The private process teeth keep the positive
+managed SQLite command green, reject a renamed transport module before any
+download, and reject a lying byte count after exactly one download while
+writing zero `deploy/` keys and preserving the previous current pointer. The
+four focused process tests, native incremental build, strict celld2 Clippy,
+and repository Deno check are green.
