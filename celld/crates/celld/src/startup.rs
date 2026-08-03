@@ -7,7 +7,7 @@
 
 use anyhow::{anyhow, Context};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::warn;
 
@@ -71,13 +71,24 @@ impl fmt::Display for Advertise {
 fn advertise_scope(address: IpAddr) -> &'static str {
     match address {
         IpAddr::V4(address) if address.is_loopback() => "same host only",
-        IpAddr::V4(address) if address.is_private() => "private network",
+        IpAddr::V4(address) if address.is_private() || is_shared_overlay(address) => {
+            "private network"
+        }
         IpAddr::V4(address) if address.is_link_local() => "local link only",
         IpAddr::V6(address) if address.is_loopback() => "same host only",
         IpAddr::V6(address) if address.is_unique_local() => "private network",
         IpAddr::V6(address) if address.is_unicast_link_local() => "local link only",
         _ => "operator-routed network",
     }
+}
+
+/// RFC 6598 shared address space is not globally routable. Overlay networks
+/// such as Tailscale allocate peer addresses from this exact `100.64.0.0/10`
+/// block, so treating it as public rejects the private overlay operators are
+/// otherwise instructed to use.
+fn is_shared_overlay(address: Ipv4Addr) -> bool {
+    let octets = address.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
 #[derive(Debug)]

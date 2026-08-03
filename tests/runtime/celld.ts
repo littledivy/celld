@@ -137,6 +137,21 @@ Deno.test("celld reserves and validates the production listener boundary", async
   assertEquals(unsafePublic.success, false);
   assert(unsafePublic.stderr.includes("--unsafe-public-advertise"));
 
+  const tailscaleOverlay = await start({}, [
+    "--advertise",
+    "100.127.255.255:8080",
+  ]);
+  await stop(tailscaleOverlay.child, tailscaleOverlay.origin);
+
+  const outsideSharedSpace = await runCli([
+    "--listen",
+    "127.0.0.1:0",
+    "--advertise",
+    "100.128.0.1:8080",
+  ]);
+  assertEquals(outsideSharedSpace.success, false);
+  assert(outsideSharedSpace.stderr.includes("--unsafe-public-advertise"));
+
   const occupied = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   try {
     const address = occupied.addr as Deno.NetAddr;

@@ -7510,6 +7510,28 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
       new TextDecoder().decode(explicitlyUnsafe.stderr),
     );
 
+    const tailscaleOverlay = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--advertise",
+        "100.64.0.1:80",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(
+      tailscaleOverlay.success,
+      true,
+      new TextDecoder().decode(tailscaleOverlay.stderr),
+    );
+
     bucket.writeText(
       "nodes/expired-diagnostic.json",
       JSON.stringify({

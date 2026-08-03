@@ -12584,3 +12584,11 @@ but ordinary R2 resolution timed out. The lab now leaves overlay DNS override
 disabled and advertises the recorded Tailscale IP directly. This retains a
 private peer plane without coupling celld or R2 availability to MagicDNS. The
 fleet harness test asserts both sides of the correction.
+
+The next startup boundary exposed a second overlay assumption: Rust's
+`Ipv4Addr::is_private` covers RFC 1918 but not the RFC 6598 shared address space
+that Tailscale uses. Celld consequently rejected a valid `100.64.0.0/10`
+advertise address as public and restart-looped rather than weakening its safety
+gate. The classifier now admits exactly that non-globally-routable block while
+still rejecting the adjacent `100.128.0.0/9` public space. The private process
+corpus exercises both boundary addresses.
