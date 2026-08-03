@@ -11781,3 +11781,25 @@ activating empty state. The final error is expected and asserted by the fault
 matrix. These passes materially reduce risk in the copied asset and
 Litestream integrations without claiming the separately owned replication
 gate or arm-time wake slices.
+
+## 2026-08-03 — public Durable Object ingress preserves lifecycle failures
+
+Routing public `/do/<cell>` ingress through the fleet dispatcher fixed remote
+serving, but flattened typed decision-core failures into a generic
+`cell Worker failed` body. The unchanged runtime corpus caught both sides of
+that regression: an injected publication failure no longer returned
+`{"error":"PublishFailed"}`, and a SQLite-open failure no longer returned
+`{"error":"RuntimeFailed"}`.
+
+The dispatcher now carries local `RequestError` values through its existing
+`anyhow` result without stringifying them. Public ingress translates that
+typed cause back into the established 503 JSON response; Worker-originated
+Durable Object calls continue to use the same dispatcher and receive the same
+error as a rejected call. This preserves the single ownership/forwarding path
+and adds no task or request-path hop.
+
+The exact Linux release build passes strict all-target/all-feature Clippy. In
+both focused production cases, the previously failing response assertions now
+pass and execution reaches unrelated stale `/state` snapshots introduced by
+the concurrent pressure lane. The 81-test deterministic suite and
+`deno task check` also pass.

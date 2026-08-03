@@ -1188,6 +1188,17 @@ impl std::fmt::Display for StalePeerRoute {
 
 impl std::error::Error for StalePeerRoute {}
 
+#[derive(Debug)]
+struct RoutedRequestError(RequestError);
+
+impl std::fmt::Display for RoutedRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "route failed: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for RoutedRequestError {}
+
 fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attempt {
     if error.downcast_ref::<StalePeerRoute>().is_some() {
         celld_logic::routing::Attempt::NotOwner
@@ -1224,7 +1235,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             let routed = app
                 .request(scope.clone())
                 .await
-                .map_err(|error| anyhow::anyhow!("route {scope}: {error:?}"))?;
+                .map_err(|error| anyhow::Error::new(RoutedRequestError(error)))?;
             let Routed { request, route } = routed;
             let (node, addr, epoch, peer_protocol) = match route {
                 Route::Local => {
@@ -2698,10 +2709,16 @@ async fn handle(
             let _hangup = HangUp(Some(cancel_tx));
             match receive.await {
                 Ok(Ok(worker_response)) => runtime_response(worker_response),
-                Ok(Err(error)) => response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("cell Worker failed: {error:#}"),
-                ),
+                Ok(Err(error)) => match error.downcast_ref::<RoutedRequestError>() {
+                    Some(error) => response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("{{\"error\":\"{:?}\"}}", error.0),
+                    ),
+                    None => response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("cell Worker failed: {error:#}"),
+                    ),
+                },
                 Err(_) => response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "{\"error\":\"dispatcher dropped the call\"}",
