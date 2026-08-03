@@ -1689,6 +1689,89 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
     peer_response(result)
 }
 
+async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String) -> HttpReply {
+    let (parts, body) = request.into_parts();
+    let body = match body.collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid abort body: {error}"),
+            ));
+        }
+    };
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path().to_string(), ToString::to_string);
+    if let Err(error) = app.peer_auth.verify(
+        &parts.method,
+        &path_and_query,
+        &parts.headers,
+        &body,
+        app.peer_auth.source(),
+    ) {
+        let mut denied = response(error.status(), error.message());
+        if matches!(error, peer_auth::VerifyError::WrongTarget) {
+            denied.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+        }
+        return peer_response(denied);
+    }
+    if parts.method != hyper::Method::POST {
+        return peer_response(response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+        ));
+    }
+    let Some((encoded_scope, encoded_request)) = path
+        .strip_prefix("/__abort/")
+        .and_then(|rest| rest.rsplit_once('/'))
+    else {
+        return peer_response(response(StatusCode::BAD_REQUEST, "invalid abort target"));
+    };
+    let scope = match percent_encoding::percent_decode_str(encoded_scope).decode_utf8() {
+        Ok(scope) => scope.into_owned(),
+        Err(_) => return peer_response(response(StatusCode::BAD_REQUEST, "invalid abort scope")),
+    };
+    let Some(request_id) = celld::js::parse_request_id(encoded_request) else {
+        return peer_response(response(StatusCode::BAD_REQUEST, "invalid request id"));
+    };
+    let result = match app.request(scope.clone()).await {
+        Ok(Routed {
+            request,
+            route: Route::Local,
+        }) => {
+            let _activity = app.activity(request, scope.clone());
+            match &app.runtime {
+                Some(runtime) => {
+                    runtime.abort_fetch(&scope, request_id);
+                    response(StatusCode::NO_CONTENT, Bytes::new())
+                }
+                None => response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"),
+            }
+        }
+        Ok(Routed {
+            route: Route::Remote { .. },
+            ..
+        }) => {
+            let mut stale = response(StatusCode::CONFLICT, "stale route");
+            stale.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+            stale
+        }
+        Err(error) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("abort route failed: {error:?}"),
+        ),
+    };
+    peer_response(result)
+}
+
 async fn internal_rpc(request: Request<Incoming>, app: AppHandle, scope: String) -> HttpReply {
     let method = request.method().clone();
     let path_and_query = request
@@ -2688,6 +2771,9 @@ async fn handle(
         "/shutdown" => {
             let _ = shutdown.send(());
             response(StatusCode::OK, "{\"ok\":true}")
+        }
+        _ if path.starts_with("/__abort/") && app.runtime.is_some() => {
+            internal_abort(request, app, path).await
         }
         _ if path.starts_with("/__do/") && app.runtime.is_some() => {
             internal_do(request, app, path[6..].to_string()).await

@@ -19,6 +19,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
+const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
+
+fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
+    aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
+}
+
 #[derive(Clone)]
 struct StatelessRuntime {
     pool: Arc<crate::WorkerPool>,
@@ -46,6 +52,9 @@ pub struct RuntimeManager {
     services: Arc<HashMap<String, StatelessRuntime>>,
     cell_configs: Arc<HashMap<String, Arc<WorkerConfig>>>,
     cells: Arc<Mutex<CellRegistry>>,
+    /// A peer abort can arrive before the forwarded fetch. The tombstone and
+    /// cell enqueue share this lock so neither ordering can lose cancellation.
+    remote_aborts: Arc<Mutex<HashMap<js::RequestId, Instant>>>,
     data_dir: Arc<PathBuf>,
     default_do_class: Option<Arc<str>>,
     replication: Option<Replication>,
@@ -278,6 +287,7 @@ impl RuntimeManager {
             services: Arc::new(service_pools),
             cell_configs: Arc::new(cell_configs),
             cells: Arc::new(Mutex::new(CellRegistry::default())),
+            remote_aborts: Arc::new(Mutex::new(HashMap::new())),
             data_dir: Arc::new(data_dir),
             default_do_class,
             replication,
@@ -628,17 +638,29 @@ impl RuntimeManager {
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
         let (reply, mut receive) = tokio::sync::oneshot::channel();
         let scope = cell.clone();
-        tx.send(CellJob::Fetch {
-            request_id,
-            scope: cell,
-            name,
-            url,
-            method,
-            body,
-            headers,
-            reply,
-        })
-        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        let send = || {
+            tx.send(CellJob::Fetch {
+                request_id,
+                scope: cell,
+                name,
+                url,
+                method,
+                body,
+                headers,
+                reply,
+            })
+            .map_err(|_| anyhow!("cell isolate stopped"))
+        };
+        if let Some(request_id) = request_id {
+            let mut aborts = self.remote_aborts.lock().expect("abort registry poisoned");
+            prune_remote_aborts(&mut aborts);
+            if aborts.remove(&request_id).is_some() {
+                return Err(anyhow!("the client disconnected before dispatch"));
+            }
+            send()?;
+        } else {
+            send()?;
+        }
         let result = match (request_id, cancel) {
             (Some(request_id), Some(mut cancel)) => tokio::select! {
                 result = &mut receive => result,
@@ -652,6 +674,12 @@ impl RuntimeManager {
             _ => receive.await,
         }
         .context("cell isolate dropped response")?;
+        if let Some(request_id) = request_id {
+            self.remote_aborts
+                .lock()
+                .expect("abort registry poisoned")
+                .remove(&request_id);
+        }
         js::drain_arm_gates(&scope)
             .await
             .map_err(|error| anyhow!(error))?;
@@ -665,6 +693,9 @@ impl RuntimeManager {
     /// carrying the `select!` dies in the same instant as the signal. A caller
     /// that learns about the hang-up in a destructor has to say so directly.
     pub fn abort_fetch(&self, cell: &str, request_id: js::RequestId) {
+        let mut aborts = self.remote_aborts.lock().expect("abort registry poisoned");
+        prune_remote_aborts(&mut aborts);
+        aborts.insert(request_id, Instant::now());
         let tx = self
             .cells
             .lock()
