@@ -418,6 +418,24 @@ Deno.test("celld2 serves a response from the production V8 adapter", async () =>
   }
 });
 
+Deno.test("celld2 sheds an idle resident when capacity is exhausted", async () => {
+  const { child, origin } = await start();
+  try {
+    assertEquals((await json(origin, "/cell/a")).response.status, 200);
+    assertEquals((await json(origin, "/cell/b")).response.status, 200);
+    assertEquals((await json(origin, "/state")).body, {
+      ownership: "memory",
+      occupied: 1,
+      residents: ["b"],
+      published: ["b"],
+      publishes: 2,
+      stops: 1,
+    });
+  } finally {
+    await stop(child, origin);
+  }
+});
+
 Deno.test("celld2 runs the existing actor lab self and cycle paths", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/actor-bench/index.js", import.meta.url).pathname,
@@ -428,7 +446,7 @@ Deno.test("celld2 runs the existing actor lab self and cycle paths", async () =>
     CELLD2_DO_CLASSES: "BenchActor",
     CELLD2_DO_BINDINGS: "ACTOR=BenchActor",
     CELLD2_DATA_DIR: dataDir,
-    CELLD2_MAX_RESIDENT: "16",
+    CELLD2_MAX_RESIDENT: "8",
   });
   try {
     for (

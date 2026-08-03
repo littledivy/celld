@@ -388,7 +388,10 @@ fn remote_route_invalidation_is_scoped_to_the_observed_owner_generation() {
         },
     )
     .is_empty());
-    assert!(matches!(state.phase("a"), Some(Phase::Remote { epoch: 7, .. })));
+    assert!(matches!(
+        state.phase("a"),
+        Some(Phase::Remote { epoch: 7, .. })
+    ));
     assert!(on_event(
         &mut state,
         Event::InvalidateRemote {
@@ -399,7 +402,10 @@ fn remote_route_invalidation_is_scoped_to_the_observed_owner_generation() {
     )
     .is_empty());
     assert_eq!(state.phase("a"), Some(&Phase::Dormant));
-    assert!(matches!(begin(&mut state, 2, "a"), Effect::ReadOwner { .. }));
+    assert!(matches!(
+        begin(&mut state, 2, "a"),
+        Effect::ReadOwner { .. }
+    ));
 }
 
 #[test]
@@ -473,8 +479,9 @@ fn capacity_is_reserved_fifo_and_released_after_cleanup() {
     .is_empty());
     assert_eq!(state.waiting(), vec!["b"]);
     assert_eq!(state.occupied(), 1);
+    assert!(on_event(&mut state, Event::Evict { cell: "a".into() }).is_empty());
 
-    let durable_a = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+    let durable_a = one(on_event(&mut state, Event::ActivityFinished { request: 1 }));
     assert!(matches!(
         durable_a,
         Effect::EnsureDurable {
@@ -500,6 +507,59 @@ fn capacity_is_reserved_fifo_and_released_after_cleanup() {
 }
 
 #[test]
+fn every_local_activity_pins_the_resident_until_it_finishes() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    assert_eq!(
+        one(on_event(
+            &mut state,
+            Event::Request {
+                request: 2,
+                cell: "a".into(),
+            },
+        )),
+        Effect::Complete {
+            request: 2,
+            result: Ok(Route::Local),
+        }
+    );
+
+    let resolve_b = begin(&mut state, 3, "b");
+    assert!(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolve_b),
+            result: Ok(None),
+        },
+    )
+    .is_empty());
+    assert!(on_event(
+        &mut state,
+        Event::ActivityFinished { request: 1 },
+    )
+    .is_empty());
+    assert!(on_event(
+        &mut state,
+        Event::Evict { cell: "a".into() },
+    )
+    .is_empty());
+    assert!(matches!(
+        one(on_event(
+            &mut state,
+            Event::ActivityFinished { request: 2 },
+        )),
+        Effect::EnsureDurable { cell, .. } if cell == "a"
+    ));
+}
+
+#[test]
 fn failed_durability_proof_cancels_eviction_and_keeps_routing() {
     let mut state = State::new("n1", config(1));
     let publish = drive_to_publish(&mut state, 1, "a");
@@ -510,6 +570,7 @@ fn failed_durability_proof_cancels_eviction_and_keeps_routing() {
             result: Ok(()),
         },
     );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
 
     let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
     assert!(matches!(
@@ -552,6 +613,7 @@ fn a_request_retires_an_inflight_durability_proof() {
             result: Ok(()),
         },
     );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
     let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
 
     assert_eq!(
@@ -590,6 +652,7 @@ fn a_request_arriving_during_eviction_reactivates_after_shutdown() {
             result: Ok(()),
         },
     );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
     let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
     let stop = one(on_event(
         &mut state,
@@ -632,6 +695,7 @@ fn fencing_bypasses_an_inflight_durability_proof() {
             result: Ok(()),
         },
     );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
     let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
 
     let fenced = on_event(&mut state, Event::NodeFenced);
@@ -1138,6 +1202,7 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                 if completed.insert(request, result).is_some() {
                     return Err(format!("INV-ONCE: request {request} completed twice"));
                 }
+                scheduled.push_back((now + delay, Event::ActivityFinished { request }));
                 return Ok(());
             }
         };

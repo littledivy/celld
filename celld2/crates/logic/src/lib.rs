@@ -155,6 +155,9 @@ pub enum Event {
     Cancel {
         request: RequestId,
     },
+    ActivityFinished {
+        request: RequestId,
+    },
     OwnerRead {
         op: OpId,
         result: Result<Option<OwnerRecord>, Failure>,
@@ -437,6 +440,9 @@ pub struct State {
     next_timer_generation: u64,
     cells: BTreeMap<CellId, Cell>,
     request_cells: BTreeMap<RequestId, CellId>,
+    /// Local routes handed to the executor but not yet reported complete.
+    /// These are eviction pins: the adapter may still be running user code.
+    active_requests: BTreeMap<RequestId, CellId>,
     capacity_waiters: VecDeque<CellId>,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
@@ -454,6 +460,7 @@ impl State {
             next_timer_generation: 1,
             cells: BTreeMap::new(),
             request_cells: BTreeMap::new(),
+            active_requests: BTreeMap::new(),
             capacity_waiters: VecDeque::new(),
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
@@ -553,6 +560,21 @@ impl State {
                 return Err(format!("request index {request} has no matching waiter"));
             }
         }
+        for (request, id) in &self.active_requests {
+            if self.request_cells.contains_key(request) {
+                return Err(format!("request {request} is both pending and active"));
+            }
+            if !self.cells.get(id).is_some_and(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                )
+            }) {
+                return Err(format!(
+                    "active request {request} has no resident cell {id:?}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -566,18 +588,33 @@ impl State {
         self.occupied() < self.config.max_resident
     }
 
+    pub fn is_active(&self, id: &str) -> bool {
+        self.active_requests.values().any(|cell| cell == id)
+    }
+
+    fn complete_request(
+        &mut self,
+        id: &str,
+        request: RequestId,
+        result: Result<Route, RequestError>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if result == Ok(Route::Local) {
+            self.active_requests.insert(request, id.to_string());
+        }
+        effects.push(Effect::Complete { request, result });
+    }
+
     fn finish_requests(
         &mut self,
+        id: &str,
         cell: &mut Cell,
         result: Result<Route, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
         for request in std::mem::take(&mut cell.requests) {
             self.request_cells.remove(&request);
-            effects.push(Effect::Complete {
-                request,
-                result: result.clone(),
-            });
+            self.complete_request(id, request, result.clone(), effects);
         }
     }
 
@@ -637,6 +674,7 @@ impl State {
             cell.phase = Phase::WaitingCapacity;
             cell.waiting_for = Some(activation);
             self.capacity_waiters.push_back(id.to_string());
+            self.shed_one(effects);
         }
     }
 
@@ -666,6 +704,7 @@ impl State {
             }
             self.cells.insert(id, cell);
         }
+        self.shed_one(effects);
     }
 
     fn start_node_lease(&mut self, now_ms: u64, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
@@ -950,20 +989,16 @@ impl State {
 
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         match &cell.phase {
-            Phase::Resident { .. } => effects.push(Effect::Complete {
-                request,
-                result: Ok(Route::Local),
-            }),
+            Phase::Resident { .. } => {
+                self.complete_request(&id, request, Ok(Route::Local), effects)
+            }
             Phase::EnsuringDurability { epoch, .. } => {
                 // The runtime is still published, so a new request wins the
                 // race with voluntary eviction. Retiring the operation makes
                 // its eventual durability completion harmless.
                 let epoch = *epoch;
                 cell.phase = Phase::Resident { epoch };
-                effects.push(Effect::Complete {
-                    request,
-                    result: Ok(Route::Local),
-                });
+                self.complete_request(&id, request, Ok(Route::Local), effects);
             }
             Phase::Remote {
                 node,
@@ -1131,7 +1166,7 @@ impl State {
             }
             Err(_) => {
                 cell.phase = Phase::Dormant;
-                self.finish_requests(&mut cell, Err(RequestError::ResolveFailed), effects);
+                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
             }
         }
         self.cells.insert(id, cell);
@@ -1165,7 +1200,7 @@ impl State {
                     && lease.peer_protocol != self.config.peer_protocol =>
             {
                 cell.phase = Phase::Dormant;
-                self.finish_requests(&mut cell, Err(RequestError::PeerIncompatible), effects);
+                self.finish_requests(&id, &mut cell, Err(RequestError::PeerIncompatible), effects);
             }
             Ok(Some(lease))
                 if lease.expires_ms > now_ms
@@ -1183,6 +1218,7 @@ impl State {
                     peer_protocol: lease.peer_protocol,
                 };
                 self.finish_requests(
+                    &id,
                     &mut cell,
                     Ok(Route::Remote {
                         node,
@@ -1208,7 +1244,7 @@ impl State {
             }
             Err(_) => {
                 cell.phase = Phase::Dormant;
-                self.finish_requests(&mut cell, Err(RequestError::ResolveFailed), effects);
+                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
             }
         }
         self.cells.insert(id, cell);
@@ -1266,7 +1302,7 @@ impl State {
             }
             Err(Failure::Definite) => {
                 cell.phase = Phase::Dormant;
-                self.finish_requests(&mut cell, Err(RequestError::AcquireFailed), effects);
+                self.finish_requests(&id, &mut cell, Err(RequestError::AcquireFailed), effects);
             }
         }
         self.cells.insert(id, cell);
@@ -1301,7 +1337,7 @@ impl State {
             }
             Err(_) => {
                 cell.phase = Phase::OwnedDormant { epoch };
-                self.finish_requests(&mut cell, Err(RequestError::RestoreFailed), effects);
+                self.finish_requests(&id, &mut cell, Err(RequestError::RestoreFailed), effects);
             }
         }
         self.cells.insert(id, cell);
@@ -1336,7 +1372,7 @@ impl State {
             }
             Err(_) => {
                 cell.phase = Phase::OwnedDormant { epoch };
-                self.finish_requests(&mut cell, Err(RequestError::RuntimeFailed), effects);
+                self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
             }
         }
         self.cells.insert(id, cell);
@@ -1357,7 +1393,7 @@ impl State {
         match result {
             Ok(()) => {
                 cell.phase = Phase::Resident { epoch };
-                self.finish_requests(&mut cell, Ok(Route::Local), effects);
+                self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
             Err(_) => {
                 let next = self.op();
@@ -1390,7 +1426,7 @@ impl State {
         match cause {
             StopCause::Cleanup => {
                 cell.phase = Phase::OwnedDormant { epoch };
-                self.finish_requests(&mut cell, Err(RequestError::PublishFailed), effects);
+                self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
             }
             StopCause::Evict if cell.requests.is_empty() => {
                 cell.phase = Phase::OwnedDormant { epoch };
@@ -1447,20 +1483,57 @@ impl State {
     }
 
     fn evict(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        self.begin_eviction(id, effects);
+    }
+
+    fn begin_eviction(&mut self, id: &str, effects: &mut Vec<Effect>) -> bool {
+        if self.is_active(id) {
+            return false;
+        }
+        let Some(Phase::Resident { epoch }) = self.cells.get(id).map(|cell| &cell.phase) else {
+            return false;
+        };
+        let epoch = *epoch;
+        let op = self.op();
         let Some(cell) = self.cells.get_mut(id) else {
-            return;
+            return false;
         };
-        let Phase::Resident { epoch } = cell.phase else {
-            return;
-        };
-        let op = self.next_op;
-        self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
         cell.phase = Phase::EnsuringDurability { op, epoch };
         effects.push(Effect::EnsureDurable {
             op,
             cell: id.to_string(),
             epoch,
         });
+        true
+    }
+
+    fn shed_one(&mut self, effects: &mut Vec<Effect>) {
+        if self.capacity_waiters.is_empty()
+            || self.cells.values().any(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::EnsuringDurability { .. }
+                        | Phase::Cleaning {
+                            cause: StopCause::Evict,
+                            ..
+                        }
+                )
+            })
+        {
+            return;
+        }
+        let victim = self.cells.iter().find_map(|(id, cell)| {
+            (matches!(cell.phase, Phase::Resident { .. }) && !self.is_active(id))
+                .then(|| id.clone())
+        });
+        if let Some(victim) = victim {
+            self.begin_eviction(&victim, effects);
+        }
+    }
+
+    fn activity_finished(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
+        self.active_requests.remove(&request);
+        self.shed_one(effects);
     }
 
     fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
@@ -1485,6 +1558,7 @@ impl State {
         }
         self.fenced = true;
         self.capacity_waiters.clear();
+        self.active_requests.clear();
         let ids: Vec<CellId> = self.cells.keys().cloned().collect();
         for id in ids {
             let mut cell = self.cells.remove(&id).expect("id came from map");
@@ -1503,7 +1577,7 @@ impl State {
                     cause: StopCause::Fence,
                 });
             }
-            self.finish_requests(&mut cell, Err(RequestError::NodeFenced), effects);
+            self.finish_requests(&id, &mut cell, Err(RequestError::NodeFenced), effects);
             cell.phase = Phase::Fenced;
             cell.waiting_for = None;
             self.cells.insert(id, cell);
@@ -1565,6 +1639,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         } => state.timer_fired(timer, now_ms, now_mono_ms, &mut effects),
         Event::Request { request, cell } => state.request(request, cell, &mut effects),
         Event::Cancel { request } => state.cancel(request),
+        Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
         Event::OwnerRead { op, result } => state.owner_read(op, result, &mut effects),
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)

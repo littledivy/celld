@@ -153,7 +153,10 @@ impl Ownership {
 enum Message {
     Request {
         cell: String,
-        reply: oneshot::Sender<Result<Route, RequestError>>,
+        reply: oneshot::Sender<Result<Routed, RequestError>>,
+    },
+    ActivityFinished {
+        request: u64,
     },
     Evict {
         cell: String,
@@ -173,6 +176,24 @@ enum Message {
     },
 }
 
+struct Routed {
+    request: u64,
+    route: Route,
+}
+
+struct ActivityGuard {
+    tx: mpsc::UnboundedSender<Message>,
+    request: u64,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Message::ActivityFinished {
+            request: self.request,
+        });
+    }
+}
+
 type EffectFuture = Pin<Box<dyn Future<Output = Event> + Send>>;
 type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type DoCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -186,12 +207,19 @@ struct AppHandle {
 }
 
 impl AppHandle {
-    async fn request(&self, cell: String) -> Result<Route, RequestError> {
+    async fn request(&self, cell: String) -> Result<Routed, RequestError> {
         let (reply, receive) = oneshot::channel();
         if self.tx.send(Message::Request { cell, reply }).is_err() {
             return Err(RequestError::NodeFenced);
         }
         receive.await.unwrap_or(Err(RequestError::NodeFenced))
+    }
+
+    fn activity(&self, request: u64) -> ActivityGuard {
+        ActivityGuard {
+            tx: self.tx.clone(),
+            request,
+        }
     }
 
     async fn evict(&self, cell: String) {
@@ -240,7 +268,7 @@ struct Actor {
     state: State,
     ownership: Ownership,
     runtime: Option<RuntimeManager>,
-    pending: BTreeMap<u64, oneshot::Sender<Result<Route, RequestError>>>,
+    pending: BTreeMap<u64, oneshot::Sender<Result<Routed, RequestError>>>,
     eviction_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
     durability_waiters: BTreeMap<u64, (String, Vec<oneshot::Sender<()>>)>,
     eviction_stops: BTreeMap<u64, Vec<oneshot::Sender<()>>>,
@@ -357,6 +385,12 @@ impl Actor {
                         }
                     }
                 }
+            }
+            Message::ActivityFinished { request } => {
+                self.drive(Event::ActivityFinished { request }, in_flight);
+            }
+            Message::Evict { cell, reply } if self.state.is_active(&cell) => {
+                let _ = reply.send(());
             }
             Message::Evict { cell, reply } => match self.state.phase(&cell) {
                 Some(Phase::Resident { .. }) => {
@@ -613,7 +647,14 @@ impl Actor {
             }
             Effect::Complete { request, result } => {
                 if let Some(reply) = self.pending.remove(&request) {
-                    let _ = reply.send(result);
+                    let local = result == Ok(Route::Local);
+                    if reply
+                        .send(result.map(|route| Routed { request, route }))
+                        .is_err()
+                        && local
+                    {
+                        immediate.push_back(Event::ActivityFinished { request });
+                    }
                 }
             }
             Effect::Halt { code } => {
@@ -726,21 +767,25 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
     let operation = async {
         let mut dispatcher = celld_logic::routing::Dispatcher::default();
         loop {
-            let route = app
+            let routed = app
                 .request(scope.clone())
                 .await
                 .map_err(|error| anyhow::anyhow!("route {scope}: {error:?}"))?;
-            let Route::Remote {
-                node,
-                addr,
-                epoch,
-                peer_protocol,
-            } = route
-            else {
-                let runtime = app.runtime.as_ref().context("no cell runtime")?;
-                break runtime
-                    .fetch_cell(scope, name, url, method, body, headers)
-                    .await;
+            let Routed { request, route } = routed;
+            let (node, addr, epoch, peer_protocol) = match route {
+                Route::Local => {
+                    let _activity = app.activity(request);
+                    let runtime = app.runtime.as_ref().context("no cell runtime")?;
+                    break runtime
+                        .fetch_cell(scope, name, url, method, body, headers)
+                        .await;
+                }
+                Route::Remote {
+                    node,
+                    addr,
+                    epoch,
+                    peer_protocol,
+                } => (node, addr, epoch, peer_protocol),
             };
             let remote = async {
                 anyhow::ensure!(
@@ -918,7 +963,11 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
     )
     .unwrap_or_default();
     let result = match app.request(scope.clone()).await {
-        Ok(Route::Local) => {
+        Ok(Routed {
+            request,
+            route: Route::Local,
+        }) => {
+            let _activity = app.activity(request);
             let Some(runtime) = &app.runtime else {
                 return response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime");
             };
@@ -933,7 +982,10 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                 ),
             }
         }
-        Ok(Route::Remote { .. }) => {
+        Ok(Routed {
+            route: Route::Remote { .. },
+            ..
+        }) => {
             let mut stale = response(StatusCode::CONFLICT, "stale route");
             stale.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
@@ -993,21 +1045,31 @@ async fn handle(
                 Err(response) => return Ok(response),
             };
             match app.request(cell.clone()).await {
-                Ok(Route::Local) => match runtime
-                    .fetch_cell(cell, None, url, method, body, headers)
-                    .await
-                {
-                    Ok(worker_response) => runtime_response(worker_response),
-                    Err(error) => response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("cell Worker failed: {error:#}"),
-                    ),
-                },
-                Ok(Route::Remote {
-                    node,
-                    addr,
-                    epoch,
-                    peer_protocol,
+                Ok(Routed {
+                    request,
+                    route: Route::Local,
+                }) => {
+                    let _activity = app.activity(request);
+                    match runtime
+                        .fetch_cell(cell, None, url, method, body, headers)
+                        .await
+                    {
+                        Ok(worker_response) => runtime_response(worker_response),
+                        Err(error) => response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("cell Worker failed: {error:#}"),
+                        ),
+                    }
+                }
+                Ok(Routed {
+                    route:
+                        Route::Remote {
+                            node,
+                            addr,
+                            epoch,
+                            peer_protocol,
+                        },
+                    ..
                 }) => response(
                     StatusCode::TEMPORARY_REDIRECT,
                     format!(
@@ -1023,15 +1085,25 @@ async fn handle(
         _ if path.starts_with("/cell/") => {
             let cell = path[6..].to_string();
             match app.request(cell.clone()).await {
-                Ok(Route::Local) => response(
-                    StatusCode::OK,
-                    format!("{{\"route\":\"local\",\"cell\":{cell:?}}}"),
-                ),
-                Ok(Route::Remote {
-                    node,
-                    addr,
-                    epoch,
-                    peer_protocol,
+                Ok(Routed {
+                    request,
+                    route: Route::Local,
+                }) => {
+                    let _activity = app.activity(request);
+                    response(
+                        StatusCode::OK,
+                        format!("{{\"route\":\"local\",\"cell\":{cell:?}}}"),
+                    )
+                }
+                Ok(Routed {
+                    route:
+                        Route::Remote {
+                            node,
+                            addr,
+                            epoch,
+                            peer_protocol,
+                        },
+                    ..
                 }) => response(
                     StatusCode::TEMPORARY_REDIRECT,
                     format!(
