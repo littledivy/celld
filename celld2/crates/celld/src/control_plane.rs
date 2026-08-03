@@ -27,6 +27,8 @@ const MAX_EXPLORER_COLUMNS: usize = 32;
 const MAX_EXPLORER_ROWS: usize = 25;
 const MAX_EXPLORER_VALUE_BYTES: usize = 2 * 1024;
 const MAX_EXPLORER_RESPONSE_BYTES: usize = 96 * 1024;
+const MAX_MANAGED_MODULES: usize = 64;
+const MAX_MANAGED_MODULE_BYTES: usize = 25 * 1024 * 1024;
 
 fn restart_on_deployment_enabled() -> bool {
     !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
@@ -1677,6 +1679,7 @@ async fn apply_deployment(
     {
         return Err(anyhow!("control-plane deployment metadata is inconsistent"));
     }
+    validate_managed_module_envelope(deployment)?;
     validate_managed_class_migrations(&deployment.manifest)?;
     for feature in &deployment.manifest.required_features {
         if feature != "assets-v1" {
@@ -1814,6 +1817,16 @@ async fn apply_deployment(
             ));
         }
         let bytes = response.bytes().await?;
+        let expected_bytes = deployment
+            .manifest
+            .modules
+            .iter()
+            .find(|reference| reference.name == module.name)
+            .expect("managed module envelope validated above")
+            .bytes;
+        if bytes.len() != expected_bytes {
+            return Err(anyhow!("module {} size mismatch", module.name));
+        }
         let hash = format!("{:x}", Sha256::digest(&bytes));
         if hash != module.sha256 {
             return Err(anyhow!("module {} checksum mismatch", module.name));
@@ -1862,6 +1875,122 @@ async fn apply_deployment(
         "deployment artifacts written to fleet bucket"
     );
     Ok(())
+}
+
+fn validate_managed_module_envelope(deployment: &AgentDeployment) -> anyhow::Result<()> {
+    let expected_prefix = format!("deploy/{}/{}", deployment.script_name, deployment.version);
+    if deployment.pointer.script_name.as_deref() != Some(deployment.script_name.as_str())
+        || deployment.pointer.prefix != expected_prefix
+        || deployment.pointer.rollout.percent != 100
+    {
+        return Err(anyhow!(
+            "control-plane deployment pointer is inconsistent with its identity"
+        ));
+    }
+    let expected_schema = if deployment.manifest.assets.is_some() {
+        2
+    } else {
+        1
+    };
+    if deployment.manifest.schema_version != expected_schema {
+        return Err(anyhow!(
+            "control-plane manifest schema does not match its features"
+        ));
+    }
+    if deployment.manifest.modules.len() > MAX_MANAGED_MODULES
+        || deployment.modules.len() > MAX_MANAGED_MODULES
+    {
+        return Err(anyhow!("control-plane deployment has too many modules"));
+    }
+
+    let mut manifest_modules = std::collections::BTreeMap::new();
+    let mut total_bytes = 0_usize;
+    for module in &deployment.manifest.modules {
+        if !valid_managed_module_name(&module.name) || !valid_lower_hex(&module.sha256, 16) {
+            return Err(anyhow!(
+                "control-plane manifest has an invalid module reference: {:?}",
+                module.name
+            ));
+        }
+        total_bytes = total_bytes
+            .checked_add(module.bytes)
+            .filter(|bytes| *bytes <= MAX_MANAGED_MODULE_BYTES)
+            .ok_or_else(|| anyhow!("control-plane deployment modules are too large"))?;
+        if manifest_modules
+            .insert(module.name.as_str(), module)
+            .is_some()
+        {
+            return Err(anyhow!(
+                "control-plane manifest repeats module {:?}",
+                module.name
+            ));
+        }
+    }
+    match deployment.manifest.main_module.as_deref() {
+        Some(main) if !manifest_modules.contains_key(main) => {
+            return Err(anyhow!(
+                "control-plane manifest main module is not in its module list"
+            ));
+        }
+        None if deployment.manifest.assets.is_none() => {
+            return Err(anyhow!(
+                "control-plane manifest has neither a main module nor assets"
+            ));
+        }
+        _ => {}
+    }
+
+    let mut transport_modules = std::collections::BTreeMap::new();
+    for module in &deployment.modules {
+        if !valid_managed_module_name(&module.name) || !valid_lower_hex(&module.sha256, 64) {
+            return Err(anyhow!(
+                "control-plane transport has an invalid module reference: {:?}",
+                module.name
+            ));
+        }
+        if transport_modules
+            .insert(module.name.as_str(), module)
+            .is_some()
+        {
+            return Err(anyhow!(
+                "control-plane transport repeats module {:?}",
+                module.name
+            ));
+        }
+    }
+    if manifest_modules.keys().ne(transport_modules.keys()) {
+        return Err(anyhow!(
+            "control-plane transport modules do not match the manifest"
+        ));
+    }
+    for (name, manifest) in manifest_modules {
+        let transport = transport_modules
+            .get(name)
+            .expect("module name sets compared above");
+        if !transport.sha256.starts_with(&manifest.sha256) {
+            return Err(anyhow!(
+                "control-plane transport checksum does not match manifest module {name:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_managed_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 240
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && name
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn valid_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn validate_managed_class_migrations(manifest: &Manifest) -> anyhow::Result<()> {

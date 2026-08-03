@@ -513,7 +513,7 @@ class ControlPlaneFixture {
         main_module: "index.js",
         do_classes: ["Counter"],
         sqlite_classes: ["Counter"],
-        modules: [{ name: "index.js", bytes: module.length, sha256 }],
+        modules: [{ name: "index.js", bytes: module.length, sha256: sha256.slice(0, 16) }],
         raw_metadata: {
           bindings: [{
             type: "durable_object_namespace",
@@ -981,7 +981,12 @@ Deno.test("celld2 accepts a supported managed SQLite migration", async () => {
   }
 });
 
-Deno.test("celld2 refuses unsupported managed class migrations before publication", async () => {
+async function assertManagedDeploymentRefused(
+  suffix: string,
+  expectedError: string,
+  mutateDeployment: (deployment: Record<string, unknown>) => void,
+  expectedModuleDownloads = 0,
+): Promise<void> {
   if (Deno.build.os === "windows") return;
   const s3 = new S3Fixture();
   s3.requiredSignedAccessKey = "managed-access";
@@ -993,28 +998,17 @@ Deno.test("celld2 refuses unsupported managed class migrations before publicatio
   );
   const control = new ControlPlaneFixture(
     s3,
-    `export class Counter { fetch() { return new Response("bad-migration"); } }
+    `export class Counter { fetch() { return new Response("refused-deployment"); } }
      export default { fetch(request, env) { return env.COUNTER.get(env.COUNTER.idFromName("x")).fetch(request); } };`,
-    (deployment) => {
-      const manifest = deployment.manifest as Record<string, unknown>;
-      const rawMetadata = manifest.raw_metadata as Record<string, unknown>;
-      rawMetadata.migrations = {
-        old_tag: "v1",
-        new_tag: "v2",
-        steps: [
-          { new_sqlite_classes: ["Counter"] },
-          { renamed_classes: [{ from: "Counter", to: "RenamedCounter" }] },
-        ],
-      };
-    },
+    mutateDeployment,
   );
-  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-refusal-config-" });
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-refusal-data-" });
+  const configDir = await Deno.makeTempDir({ prefix: `celld2-managed-${suffix}-config-` });
+  const dataDir = await Deno.makeTempDir({ prefix: `celld2-managed-${suffix}-data-` });
   const managed = await start({
     CELLD_CONTROL_URL: control.origin(),
     CELLD_CONFIG_DIR: configDir,
     CELLD2_DATA_DIR: dataDir,
-    CELLD2_NODE: "node-managed-refusal",
+    CELLD2_NODE: `node-managed-${suffix}`,
     LITESTREAM_BIN: fakeLitestream,
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
@@ -1028,13 +1022,13 @@ Deno.test("celld2 refuses unsupported managed class migrations before publicatio
     const completion = await waitForManagedCommandCompletion(control);
     assertEquals(completion.success, false);
     assert(
-      String(completion.error).includes("renamed_classes"),
-      `unexpected managed migration error: ${JSON.stringify(completion)}`,
+      String(completion.error).includes(expectedError),
+      `unexpected managed deployment error: ${JSON.stringify(completion)}`,
     );
     assertEquals(
       control.requests.filter((request) => request.path === "/modules/index.js").length,
-      0,
-      "manifest validation must precede artifact download",
+      expectedModuleDownloads,
+      "the receiver crossed the wrong artifact-download boundary",
     );
     assertEquals(
       s3.requests.filter((request) => request.method === "PUT" && request.key.startsWith("deploy/"))
@@ -1050,6 +1044,41 @@ Deno.test("celld2 refuses unsupported managed class migrations before publicatio
     await Deno.remove(configDir, { recursive: true });
     await Deno.remove(dataDir, { recursive: true });
   }
+}
+
+Deno.test("celld2 refuses unsupported managed class migrations before publication", async () => {
+  await assertManagedDeploymentRefused("migration-refusal", "renamed_classes", (deployment) => {
+    const manifest = deployment.manifest as Record<string, unknown>;
+    const rawMetadata = manifest.raw_metadata as Record<string, unknown>;
+    rawMetadata.migrations = {
+      old_tag: "v1",
+      new_tag: "v2",
+      steps: [
+        { new_sqlite_classes: ["Counter"] },
+        { renamed_classes: [{ from: "Counter", to: "RenamedCounter" }] },
+      ],
+    };
+  });
+});
+
+Deno.test("celld2 refuses a managed module transport mismatch before publication", async () => {
+  await assertManagedDeploymentRefused("module-refusal", "transport modules", (deployment) => {
+    const modules = deployment.modules as Array<Record<string, unknown>>;
+    modules[0].name = "different.js";
+  });
+});
+
+Deno.test("celld2 refuses a downloaded managed module with the wrong size", async () => {
+  await assertManagedDeploymentRefused(
+    "module-size-refusal",
+    "size mismatch",
+    (deployment) => {
+      const manifest = deployment.manifest as Record<string, unknown>;
+      const modules = manifest.modules as Array<Record<string, unknown>>;
+      modules[0].bytes = Number(modules[0].bytes) + 1;
+    },
+    1,
+  );
 });
 
 Deno.test("celld2 reloads a live managed deployment notification", async () => {
