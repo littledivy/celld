@@ -3107,7 +3107,6 @@ async fn main() -> anyhow::Result<()> {
                 .map(|(_, script, _)| script.clone())
                 .collect::<VecDeque<_>>();
             let mut cohosted = Vec::new();
-            let mut has_durable_objects = !deployment.options.do_classes.is_empty();
             while let Some(target) = queue.pop_front() {
                 if target == primary_script || !visited.insert(target.clone()) {
                     continue;
@@ -3127,7 +3126,6 @@ async fn main() -> anyhow::Result<()> {
                     );
                 }
                 queue.extend(loaded.services.iter().map(|(_, script, _)| script.clone()));
-                has_durable_objects |= !loaded.options.do_classes.is_empty();
                 if let Some(resolver) = loaded.assets.take() {
                     asset_resolvers.insert(target, resolver);
                 }
@@ -3144,18 +3142,19 @@ async fn main() -> anyhow::Result<()> {
                 bucket: bucket.clone(),
                 flusher: wake.clone(),
             });
-            let replication = if !has_durable_objects {
-                None
-            } else {
-                Some(Replication::start(
-                    client.clone(),
-                    &data_dir,
-                    bucket.clone(),
-                    settings.endpoint.clone(),
-                    settings.region.clone(),
-                    storage_credentials.clone(),
-                )?)
-            };
+            // celld treats Litestream as a node dependency, not as a property
+            // of today's manifest. Start and health-check it even for a
+            // stateless deployment so a later deployment can introduce cells
+            // without changing the process-fencing contract underneath the
+            // node.
+            let replication = Some(Replication::start(
+                client.clone(),
+                &data_dir,
+                bucket.clone(),
+                settings.endpoint.clone(),
+                settings.region.clone(),
+                storage_credentials.clone(),
+            )?);
             let asset_script = Some(Arc::<str>::from(primary_script));
             let assets = Arc::new(asset_resolvers);
             let runtime = RuntimeManager::start(RuntimeOptions {
