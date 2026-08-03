@@ -11472,3 +11472,44 @@ At 5,000 resident cells the gate alone is worth 3.9x on celld2's DO path
 (5,695 -> 22,387 rps, 8.4ms -> 2.8ms). There is no evidence so far that the
 sans-IO core costs throughput: the decision layer is nanoseconds and the only
 measured penalty was an assertion that did not belong in production.
+
+## 2026-08-03 — top-level Worker routing becomes deterministic lifecycle policy
+
+The unchanged Workerd runtime-mode corpus found a production-shaped starvation
+case before a throughput benchmark could hide it. With one stateless V8 worker,
+a Worker handler that deliberately hung occupied the pool isolate and the next
+request never started. celld avoids that serialization by landing ordinary
+top-level Worker requests on idle resident cell isolates when one is available.
+celld2 now makes the same choice in `celld-logic`: sorted round-robin selection
+skips active cells and isolates firing alarms, reserves the exact cell epoch as
+an eviction pin, and deterministically falls back to the stateless pool when no
+resident is idle. A resident still checking durability remains routable; the
+selection retires that proof explicitly and a late completion cannot advance
+the cell's phase.
+
+The shell carries the core reservation into the exact published isolate and
+holds it until the Worker event, including post-response work, has left the V8
+loop. Request identity now crosses both top-level and Durable Object dispatch,
+so dropping an ingress future reaches the existing V8 abort registry. A local
+DO cancellation queues `Fetch` and then `AbortFetch` even across cold
+activation, matching celld's observable semantics: the handler starts with an
+already-aborted signal instead of disappearing. This path adds no per-request
+`tokio::spawn`; completion is a drop token that feeds `ActivityFinished` back
+through the serial core actor.
+
+The same corpus also exposed that celld2's prototype-only default resident cap
+of eight caused eviction churn and made nested cancellation miss a one-second
+bound. An explicit 64-cell control cleared the request suite. The default is now
+celld-compatible and unlimited unless `CELLD2_MAX_RESIDENT` or
+`CELLD_MAX_RESIDENT_CELLS` is configured; lab and pressure tests retain their
+explicit ceilings.
+
+Exact Linux commit `d4d9115a` passed the celld2 workspace tests, strict
+all-target/all-feature Clippy, all 76 private deterministic tests, and the
+repository format/lint/type-check gate. With the deployment toolchain present,
+31 of 36 production-process tests pass. The five failures are pre-existing
+snapshot drift from the concurrently merged pressure work: `/state` now emits
+the `shedding` field but those five expected objects do not include it. The
+unchanged Workerd corpus advances through this request-routing slice and stops
+at the next independent parity frontier: a regular inbound Durable Object
+WebSocket reports close code 1005 instead of echoing clean close code 1000.
