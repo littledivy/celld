@@ -190,6 +190,16 @@ export function parseOptions(args: string[]): WorkingSetOptions {
   if (options.finalSample > options.cells) {
     throw new Error("--final-sample must not exceed --cells");
   }
+  // The shifted phase's cohort starts at --resident-target. Without this
+  // bound the driver silently addresses rooms beyond the seeded corpus,
+  // minting brand-new cells mid-experiment (observed: a 10,000-cell run
+  // created ~2,500 unintended cells and jammed the fleet's ceiling).
+  if (options.residentTarget + options.hotCells > options.cells) {
+    throw new Error(
+      "--resident-target plus --hot-cells must fit within --cells: " +
+        "the shifted cohort would address unseeded rooms",
+    );
+  }
   return options;
 }
 
