@@ -18,8 +18,8 @@ use celld2::peer_auth::{self, PeerAuth};
 use celld2::runtime::{CohostedWorker, Replication, RuntimeManager, RuntimeOptions};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
-    NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause, Timer,
-    WebSocketKind,
+    NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
+    Timer, WebSocketKind,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -2942,6 +2942,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     let ownership_name = actor.ownership.name();
+    let explorer_replication = runtime.as_ref().and_then(RuntimeManager::replication);
     let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
     let app = AppHandle {
         tx,
@@ -2990,6 +2991,7 @@ async fn main() -> anyhow::Result<()> {
         celld2::control_plane::start_presence_agent(celld2::control_plane::PresenceRuntime {
             s3: client,
             bucket,
+            replication: explorer_replication,
             node_session_id: node,
             advertise,
             listen,

@@ -163,6 +163,32 @@ impl Replication {
         self.node.process_status()
     }
 
+    /// Copy the exact published epoch into a private read-only snapshot.
+    pub fn snapshot_active(
+        &self,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<Option<crate::replication::RestoredSnapshot>> {
+        self.node.snapshot_active(cell, epoch)
+    }
+
+    /// Restore the newest completed replica without claiming or activating it.
+    pub async fn restore_snapshot(
+        &self,
+        cell: &str,
+    ) -> anyhow::Result<Option<crate::replication::RestoredSnapshot>> {
+        crate::replication::restore_snapshot(
+            &self.client,
+            &self.litestream,
+            &self.bucket,
+            cell,
+            self.endpoint.as_deref(),
+            &self.region,
+            self.credentials.as_ref(),
+        )
+        .await
+    }
+
     async fn ensure_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         match self
             .node
@@ -341,6 +367,10 @@ impl RuntimeManager {
             Some(replication) => replication.process_status(),
             None => Ok(None),
         }
+    }
+
+    pub fn replication(&self) -> Option<Replication> {
+        self.replication.clone()
     }
 
     pub async fn ensure_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {

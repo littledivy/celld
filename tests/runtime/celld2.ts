@@ -342,6 +342,8 @@ class ControlPlaneFixture {
     hostname: string | null;
   }> = [];
   #deploymentSent = false;
+  #presenceSocket: WebSocket | null = null;
+  #nextExplorerRequest = 1;
 
   constructor(
     private readonly s3: S3Fixture,
@@ -376,6 +378,7 @@ class ControlPlaneFixture {
         return new Response(null, { status: 401 });
       }
       const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.onopen = () => this.#presenceSocket = socket;
       socket.onmessage = (event) => {
         if (typeof event.data === "string") {
           this.presenceMessages.push(JSON.parse(event.data));
@@ -481,6 +484,28 @@ class ControlPlaneFixture {
     }
     return new Response(null, { status: 404 });
   }
+
+  async explorer(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const socket = this.#presenceSocket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error("managed presence socket is not connected");
+    }
+    const requestId = `explorer-${this.#nextExplorerRequest++}`;
+    socket.send(JSON.stringify({
+      type: "explorer_request",
+      request_id: requestId,
+      ...request,
+    }));
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      const response = this.presenceMessages.find((message) =>
+        message.type === "explorer_response" && message.request_id === requestId
+      );
+      if (response) return response;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`managed explorer request ${requestId} timed out`);
+  }
 }
 
 function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
@@ -541,9 +566,29 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
   const s3 = new S3Fixture();
   s3.requiredSignedAccessKey = "managed-access";
   s3.requiredSignedSessionToken = "managed-session";
-  const source = await Deno.readTextFile(
-    decodeURIComponent(new URL("../fixtures/celld2/counter.js", import.meta.url).pathname),
-  );
+  const source = `
+    export class Counter {
+      constructor(state) { this.storage = state.storage; }
+      async fetch() {
+        const count = (await this.storage.get("count")) ?? 0;
+        await this.storage.put("count", count + 1);
+        this.storage.sql.exec(
+          "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)"
+        );
+        this.storage.sql.exec(
+          "INSERT OR REPLACE INTO notes (id, body) VALUES (?, ?)",
+          1,
+          "managed-" + (count + 1),
+        );
+        return new Response(String(count + 1));
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const id = env.COUNTER.idFromName("managed");
+        return env.COUNTER.get(id).fetch(request);
+      }
+    };`;
   const control = new ControlPlaneFixture(s3, source);
   const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-config-" });
   const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-data-" });
@@ -601,14 +646,88 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
       ),
       "managed presence must expose the exact published cell epoch",
     );
+    const resident = (control.presenceMessages.findLast((message) =>
+      message.owned_cells === 1 && Array.isArray(message.cells)
+    )?.cells as Array<{ id: string; epoch: number }>)[0];
     const presence = control.presenceRequests[0];
     assertEquals(presence.authorization, "Bearer managed-installation-token");
     assertEquals(presence.url.searchParams.get("node_session_id"), "node-managed");
     assertEquals(presence.url.searchParams.get("advertise"), managed.origin.slice(7));
     assertEquals(presence.url.searchParams.get("listen"), managed.origin.slice(7));
-    assertEquals(presence.capabilities, "assets-v1");
-    assert(!presence.capabilities?.includes("sqlite-explorer"));
+    assertEquals(
+      presence.capabilities,
+      "assets-v1,sqlite-explorer-v1,sqlite-explorer-v2",
+    );
     assert(presence.hostname);
+
+    const activeInspection = await control.explorer({
+      operation: "inspect_cell",
+      cell_id: resident.id,
+      table: "notes",
+      target_node_session_id: "node-managed",
+    });
+    assertEquals(activeInspection.ok, true);
+    const activeResult = activeInspection.result as {
+      cell_id: string;
+      epoch: number;
+      source: string;
+      preview: {
+        table: string;
+        columns: string[];
+        rows: Array<Array<{ type: string; value: string }>>;
+      };
+    };
+    assertEquals(activeResult.cell_id, resident.id);
+    assertEquals(activeResult.epoch, resident.epoch);
+    assertEquals(activeResult.source, "active");
+    assertEquals(activeResult.preview.table, "notes");
+    assertEquals(activeResult.preview.columns, ["id", "body"]);
+    assertEquals(activeResult.preview.rows[0], [
+      { type: "integer", value: "1" },
+      { type: "text", value: "managed-1", bytes: 9, truncated: false },
+    ]);
+
+    await waitForReplica(s3);
+    const presenceBeforeEviction = control.presenceMessages.length;
+    assert((await fetch(`${managed.origin}/evict/${resident.id}`)).ok);
+    const hibernationDeadline = Date.now() + 5_000;
+    while (
+      !control.presenceMessages.slice(presenceBeforeEviction).some((message) =>
+        message.owned_cells === 0
+      ) && Date.now() < hibernationDeadline
+    ) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, 20)
+      );
+    }
+    assert(
+      control.presenceMessages.slice(presenceBeforeEviction).some((message) =>
+        message.owned_cells === 0
+      ),
+      "managed presence must withdraw the cell before replicated inspection",
+    );
+    const list = await control.explorer({ operation: "list_cells", cursor: null });
+    assertEquals(list.ok, true);
+    assert((list.result as { cells: string[] }).cells.includes(resident.id));
+    const replicatedInspection = await control.explorer({
+      operation: "inspect_cell",
+      cell_id: resident.id,
+      table: "notes",
+    });
+    assertEquals(replicatedInspection.ok, true);
+    assertEquals(
+      (replicatedInspection.result as { source: string }).source,
+      "replicated",
+    );
+    assertEquals(
+      (replicatedInspection.result as { preview: { rows: unknown[] } }).preview.rows[0],
+      activeResult.preview.rows[0],
+    );
+    assertEquals(
+      await (await fetch(`${managed.origin}/counter?name=managed`)).text(),
+      "2",
+      "read-only exploration must not mutate or claim the cell",
+    );
     const deadline = Date.now() + 5_000;
     while (true) {
       try {
