@@ -11673,3 +11673,29 @@ reads only prototype names while help and the lab advertise
 `CELLD_MAX_CPU_PERCENT`. Those aliases were deliberately not changed here:
 watermark semantics and the shed floor are being handled in the separate
 pressure lane, and its owner needs this exact shell finding with that model.
+
+## 2026-08-03 — celld2 bounds the same-node hibernation cache
+
+The unchanged `local-reuse` runtime corpus found that celld2 retained all four
+preserved SQLite snapshots under a 4 KiB budget. This was an integration gap,
+not a policy-model failure: `celld_logic::cache::plan_eviction` and the real
+filesystem pruning implementation had already moved over from celld, but the
+celld2 process never read `CELLD_LOCAL_CACHE_MAX_BYTES` and never invoked the
+pruner. The test was therefore exercising production code and correctly found
+that the modeled policy was dead code in the new shell.
+
+Commit `70d914a` gives the public setting its celld meaning: 2 GiB by default,
+zero to disable, with a prototype-prefixed override accepted during the
+transition. A single per-process 60-second cadence submits at most one
+blocking directory walk at a time. The serving loop continues polling HTTP,
+V8 jobs, effect completions, and fencing while that walk runs; this adds no
+per-request task or actor hop. File selection remains the deterministic pure
+LRU byte-budget decision, while discovering and deleting files remains an I/O
+adapter concern.
+
+The exact combined Linux release tree, including the concurrent fleet-routing
+and cancellation commits, passes strict release all-target/all-feature Clippy,
+the release workspace build and tests, all 81 private celld2 deterministic
+tests, and `deno task check`. The unchanged `local-reuse` selector passes both
+load-bearing halves: an unpruned same-node wake fetches no replica objects, and
+after pruning an evicted cell restores its value from the bucket.
