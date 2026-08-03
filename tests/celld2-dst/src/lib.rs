@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod routing;
+#[cfg(test)]
+mod timed;
 
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
