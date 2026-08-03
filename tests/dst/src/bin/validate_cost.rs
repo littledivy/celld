@@ -27,7 +27,11 @@ fn main() {
             );
             while let Some(effect) = effects.pop() {
                 let next = match effect {
-                    Effect::ReadOwner { op, .. } => Event::OwnerRead { op, result: Ok(None) },
+                    Effect::ReadOwner { op, .. } => Event::OwnerRead {
+                        op,
+                        now_ms: 0,
+                        result: Ok(None),
+                    },
                     Effect::CasOwner { op, .. } => Event::OwnerCasCompleted {
                         op,
                         result: Ok(CasOutcome::Applied),

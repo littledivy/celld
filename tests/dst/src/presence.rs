@@ -133,6 +133,7 @@ fn lifecycle_activity_is_a_replayable_projection_of_core_decisions() {
         &mut state,
         Event::OwnerRead {
             op: op(&read),
+            now_ms: 0,
             result: Ok(Some(OwnerRecord {
                 node: Some("peer".into()),
                 epoch: 4,
@@ -180,6 +181,7 @@ fn lifecycle_activity_is_a_replayable_projection_of_core_decisions() {
         &mut state,
         Event::OwnerRead {
             op: op(&read),
+            now_ms: 0,
             result: Ok(Some(OwnerRecord {
                 node: Some("dead-peer".into()),
                 epoch: 1,

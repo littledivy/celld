@@ -286,6 +286,10 @@ pub enum Event {
     },
     OwnerRead {
         op: OpId,
+        /// Wall-clock observation made when the ownership read completed. It
+        /// bounds reuse of a shared owner-node lease without letting the core
+        /// read a clock itself.
+        now_ms: u64,
         result: Result<Option<OwnerRecord>, Failure>,
     },
     NodeLeaseRead {
@@ -668,6 +672,10 @@ pub struct State {
     /// part of the replayable state machine.
     activation_permits: BTreeSet<CellId>,
     capacity_waiters: VecDeque<CellId>,
+    /// Live routing authority is shared by every cell owned by the same node.
+    /// Keeping that cache here makes expiry and invalidation deterministic,
+    /// rather than an invisible executor optimization.
+    node_lease_cache: BTreeMap<NodeId, NodeLeaseRecord>,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
     retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
@@ -706,6 +714,7 @@ impl State {
             activation_waiters: VecDeque::new(),
             activation_permits: BTreeSet::new(),
             capacity_waiters: VecDeque::new(),
+            node_lease_cache: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
             now_mono_ms: 0,
@@ -1496,7 +1505,7 @@ impl State {
         let phase = self.cells.get(&id).map(|cell| cell.phase.clone());
         match phase {
             Some(Phase::ReadingOwner { .. }) => {
-                self.owner_read(op, Err(Failure::Definite), effects)
+                self.owner_read(op, 0, Err(Failure::Definite), effects)
             }
             Some(Phase::ReadingNodeLease { .. }) => {
                 self.node_lease_read(op, now_ms, Err(Failure::Definite), effects)
@@ -1949,6 +1958,7 @@ impl State {
     fn owner_read(
         &mut self,
         op: OpId,
+        now_ms: u64,
         result: Result<Option<OwnerRecord>, Failure>,
         effects: &mut Vec<Effect>,
     ) {
@@ -2024,16 +2034,33 @@ impl State {
             }
             Ok(Some(record)) => {
                 let owner = record.node.clone().expect("foreign owner checked above");
-                let next = self.op();
-                cell.phase = Phase::ReadingNodeLease {
-                    op: next,
-                    owner: record,
-                };
-                effects.push(Effect::ReadNodeLease {
-                    op: next,
-                    cell: id.clone(),
-                    owner,
-                });
+                let cached = self
+                    .node_lease_cache
+                    .get(&owner)
+                    .filter(|lease| lease.expires_ms > now_ms && !lease.addr.is_empty())
+                    .cloned();
+                if let Some(lease) = cached {
+                    self.apply_node_lease_result(
+                        &id,
+                        &mut cell,
+                        record,
+                        now_ms,
+                        Ok(Some(lease)),
+                        effects,
+                    );
+                } else {
+                    self.node_lease_cache.remove(&owner);
+                    let next = self.op();
+                    cell.phase = Phase::ReadingNodeLease {
+                        op: next,
+                        owner: record,
+                    };
+                    effects.push(Effect::ReadNodeLease {
+                        op: next,
+                        cell: id.clone(),
+                        owner,
+                    });
+                }
             }
             Ok(None) => {
                 self.activate_or_wait(
@@ -2076,6 +2103,28 @@ impl State {
             unreachable!()
         };
         let record = record.clone();
+        if let Ok(Some(lease)) = &result {
+            if record.node.as_deref() == Some(lease.node.as_str())
+                && lease.expires_ms > now_ms
+                && !lease.addr.is_empty()
+            {
+                self.node_lease_cache
+                    .insert(lease.node.clone(), lease.clone());
+            }
+        }
+        self.apply_node_lease_result(&id, &mut cell, record, now_ms, result, effects);
+        self.cells.insert(id, cell);
+    }
+
+    fn apply_node_lease_result(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        record: OwnerRecord,
+        now_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
         match result {
             Ok(Some(lease))
                 if lease.expires_ms > now_ms
@@ -2084,7 +2133,7 @@ impl State {
                     && lease.peer_protocol != self.config.peer_protocol =>
             {
                 cell.phase = Phase::Dormant;
-                self.finish_requests(&id, &mut cell, Err(RequestError::PeerIncompatible), effects);
+                self.finish_requests(id, cell, Err(RequestError::PeerIncompatible), effects);
             }
             Ok(Some(lease))
                 if lease.expires_ms > now_ms
@@ -2102,8 +2151,8 @@ impl State {
                     peer_protocol: lease.peer_protocol,
                 };
                 self.finish_requests(
-                    &id,
-                    &mut cell,
+                    id,
+                    cell,
                     Ok(Route::Remote {
                         node,
                         addr,
@@ -2116,8 +2165,8 @@ impl State {
             Ok(_) => {
                 let epoch = record.epoch.saturating_add(1);
                 self.activate_or_wait(
-                    &id,
-                    &mut cell,
+                    id,
+                    cell,
                     Activation::Claim(Claim {
                         guard: CasGuard::Match(record.etag),
                         epoch,
@@ -2129,10 +2178,9 @@ impl State {
             }
             Err(_) => {
                 cell.phase = Phase::Dormant;
-                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
+                self.finish_requests(id, cell, Err(RequestError::ResolveFailed), effects);
             }
         }
-        self.cells.insert(id, cell);
     }
 
     fn owner_cas_completed(
@@ -2540,6 +2588,7 @@ impl State {
     }
 
     fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
+        self.node_lease_cache.remove(node);
         let Some(cell) = self.cells.get_mut(id) else {
             return;
         };
@@ -2689,7 +2738,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             result,
         } => state.alarm_finished(op, now_ms, now_mono_ms, result, &mut effects),
         Event::WakeHint { cell } => state.wake_hint(cell, &mut effects),
-        Event::OwnerRead { op, result } => state.owner_read(op, result, &mut effects),
+        Event::OwnerRead { op, now_ms, result } => {
+            state.owner_read(op, now_ms, result, &mut effects)
+        }
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)
         }

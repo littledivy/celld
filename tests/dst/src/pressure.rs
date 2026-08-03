@@ -136,6 +136,7 @@ mod tests {
             &mut state,
             Event::OwnerRead {
                 op: op(&resolve),
+                now_ms: 0,
                 result: Ok(None),
             },
         );
@@ -168,6 +169,7 @@ mod tests {
                 &mut state,
                 Event::OwnerRead {
                     op: op(&resolve),
+                    now_ms: 0,
                     result: Ok(None),
                 },
             )

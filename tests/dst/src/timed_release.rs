@@ -106,6 +106,7 @@ impl Sim {
                 // answers and answers successfully.
                 Effect::ReadOwner { op, .. } => self.answer(Event::OwnerRead {
                     op,
+                    now_ms: self.now_ms,
                     result: Ok(None),
                 }),
                 Effect::CasOwner { op, .. } => self.answer(Event::OwnerCasCompleted {

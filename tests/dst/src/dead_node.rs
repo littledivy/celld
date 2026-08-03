@@ -64,6 +64,7 @@ mod tests {
             &mut state,
             Event::OwnerRead {
                 op: op(&read),
+                now_ms: 0,
                 result: Ok(Some(owned_by_n2())),
             },
         ));
@@ -111,6 +112,7 @@ mod tests {
             &mut state,
             Event::OwnerRead {
                 op: op(&read),
+                now_ms: 0,
                 result: Ok(Some(owned_by_n2())),
             },
         ));

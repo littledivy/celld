@@ -169,6 +169,7 @@ impl Sim {
                 &mut self.state,
                 Event::OwnerRead {
                     op,
+                    now_ms: self.now_ms,
                     result: Ok(None),
                 },
             ),

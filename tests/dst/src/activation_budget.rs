@@ -45,6 +45,7 @@ fn cold_routes_are_admitted_fifo_before_the_first_io() {
         &mut state,
         Event::OwnerRead {
             op: op(&first),
+            now_ms: 0,
             result: Err(Failure::Definite),
         },
     );
@@ -80,6 +81,7 @@ fn a_slot_covers_the_complete_cold_route_not_only_ownership() {
         &mut state,
         Event::OwnerRead {
             op: op(&owner),
+            now_ms: 0,
             result: Ok(None),
         },
     ));
@@ -168,6 +170,7 @@ fn coalescing_and_cancellation_do_not_leak_activation_admission() {
         &mut state,
         Event::OwnerRead {
             op: op(&first),
+            now_ms: 0,
             result: Err(Failure::Definite),
         },
     );

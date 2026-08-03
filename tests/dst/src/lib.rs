@@ -23,6 +23,8 @@ mod logic_predicates;
 #[cfg(test)]
 mod activation_budget;
 #[cfg(test)]
+mod node_route_cache;
+#[cfg(test)]
 mod presence;
 #[cfg(test)]
 mod routing;
@@ -202,6 +204,7 @@ fn drive_to_publish(state: &mut State, request: u64, cell: &str) -> Effect {
         state,
         Event::OwnerRead {
             op: op(&resolve),
+            now_ms: 0,
             result: Ok(None),
         },
     ));
@@ -261,6 +264,7 @@ fn a_stale_completion_cannot_skip_an_activation_stage() {
         &mut state,
         Event::OwnerRead {
             op: stale,
+            now_ms: 0,
             result: Ok(None),
         },
     ));
@@ -291,6 +295,7 @@ fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
         &mut live,
         Event::OwnerRead {
             op: op(&read),
+            now_ms: 0,
             result: Ok(Some(record.clone())),
         },
     ));
@@ -332,6 +337,7 @@ fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
         &mut dead,
         Event::OwnerRead {
             op: op(&read),
+            now_ms: 0,
             result: Ok(Some(record)),
         },
     ));
@@ -387,6 +393,7 @@ fn a_live_incompatible_peer_is_not_mistaken_for_a_dead_owner() {
         &mut state,
         Event::OwnerRead {
             op: op(&read),
+            now_ms: 0,
             result: Ok(Some(OwnerRecord {
                 node: Some("n2".into()),
                 epoch: 7,
@@ -427,6 +434,7 @@ fn remote_route_invalidation_is_scoped_to_the_observed_owner_generation() {
         &mut state,
         Event::OwnerRead {
             op: op(&read),
+            now_ms: 0,
             result: Ok(Some(OwnerRecord {
                 node: Some("n2".into()),
                 epoch: 7,
@@ -487,6 +495,7 @@ fn ambiguous_cas_is_reconciled_without_advancing_the_epoch_twice() {
         &mut state,
         Event::OwnerRead {
             op: op(&read),
+            now_ms: 0,
             result: Ok(None),
         },
     ));
@@ -503,6 +512,7 @@ fn ambiguous_cas_is_reconciled_without_advancing_the_epoch_twice() {
         &mut state,
         Event::OwnerRead {
             op: op(&reconcile),
+            now_ms: 0,
             result: Ok(Some(OwnerRecord {
                 node: Some("n1".into()),
                 epoch: 1,
@@ -544,6 +554,7 @@ fn capacity_is_reserved_fifo_and_released_after_cleanup() {
         &mut state,
         Event::OwnerRead {
             op: op(&resolve_b),
+            now_ms: 0,
             result: Ok(None),
         }
     )
@@ -607,6 +618,7 @@ fn every_local_activity_pins_the_resident_until_it_finishes() {
         &mut state,
         Event::OwnerRead {
             op: op(&resolve_b),
+            now_ms: 0,
             result: Ok(None),
         },
     )
@@ -649,6 +661,7 @@ fn regular_websockets_pin_residency_until_the_exact_socket_closes() {
         &mut state,
         Event::OwnerRead {
             op: op(&resolve_b),
+            now_ms: 0,
             result: Ok(None),
         },
     )
@@ -935,6 +948,7 @@ fn a_boot_wake_hint_creates_activation_demand_without_a_request() {
         &mut state,
         Event::OwnerRead {
             op: op(&read),
+            now_ms: 0,
             result: Ok(Some(OwnerRecord {
                 node: Some("n1".into()),
                 epoch: 7,
@@ -1169,6 +1183,7 @@ fn fencing_invalidates_operations_and_stops_residents() {
         &mut state,
         Event::OwnerRead {
             op: op(&resolving),
+            now_ms: 0,
             result: Ok(None)
         }
     )
@@ -1185,6 +1200,7 @@ fn a_runtime_started_after_fencing_is_compensated() {
         &mut state,
         Event::OwnerRead {
             op: op(&resolve),
+            now_ms: 0,
             result: Ok(None),
         },
     ));
@@ -1488,6 +1504,7 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             }
             Effect::ReadOwner { op, cell } => Event::OwnerRead {
                 op,
+                now_ms: 0,
                 result: if fail {
                     Err(Failure::Definite)
                 } else {

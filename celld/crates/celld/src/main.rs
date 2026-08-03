@@ -875,7 +875,11 @@ impl Actor {
                 let ownership = self.ownership.clone();
                 in_flight.push(Box::pin(async move {
                     let result = ownership.read_owner(&cell).await;
-                    Event::OwnerRead { op, result }
+                    Event::OwnerRead {
+                        op,
+                        now_ms: now_ms(),
+                        result,
+                    }
                 }));
             }
             Effect::ReadNodeLease { op, owner, .. } => {
