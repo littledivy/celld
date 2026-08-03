@@ -302,6 +302,9 @@ type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type DoCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type AssetCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type WebSocketFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type CachePruneFuture = Pin<
+    Box<dyn Future<Output = (u64, Result<(usize, usize, u64), tokio::task::JoinError>)> + Send>,
+>;
 
 #[derive(Clone)]
 struct AppHandle {
@@ -2971,6 +2974,7 @@ ENVIRONMENT:
 TUNING:
   CELLD_TTL_MS                    Node lease lifetime (default: 10000)
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
+  CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
   CELLD_MAX_RESIDENT_CELLS        Enable resident-cell pressure shedding
   CELLD_RESIDENT_LOW_WATER        Resident recovery target
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
@@ -2993,6 +2997,11 @@ Documentation: https://celld.dev/docs"#
 /// request that is waiting on it. celld had no such bound and parked requests
 /// past ninety seconds.
 const DEFAULT_OPERATION_DEADLINE_MS: u64 = 15_000;
+/// Preserved SQLite snapshots make a same-node wake a rename instead of a
+/// remote restore, but must not grow with the lifetime population of a node.
+const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// The walk is O(cached cells), so keep it off the hot maintenance cadence.
+const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
@@ -3088,6 +3097,7 @@ async fn main() -> anyhow::Result<()> {
         // introduced eviction churn in otherwise unconstrained workloads and
         // made cancellation semantics depend on cold-reactivation latency.
         .unwrap_or(usize::MAX);
+    let local_cache_max_bytes = local_cache_max_bytes_from_environment()?;
     let fail_publish_once = std::env::var_os("CELLD2_FAIL_PUBLISH_ONCE").is_some();
     let bound = celld2::startup::bind_listener(&celld2::startup::RuntimeSettings {
         listen: settings.listen.clone(),
@@ -3393,6 +3403,7 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     let ownership_name = actor.ownership.name();
     let explorer_replication = runtime.as_ref().and_then(RuntimeManager::replication);
+    let local_cache_replication = explorer_replication.clone();
     let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
     let app = AppHandle {
         tx,
@@ -3522,7 +3533,13 @@ async fn main() -> anyhow::Result<()> {
     let mut service_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut asset_calls: FuturesUnordered<AssetCallFuture> = FuturesUnordered::new();
     let mut websockets: FuturesUnordered<WebSocketFuture> = FuturesUnordered::new();
+    let mut cache_prunes: FuturesUnordered<CachePruneFuture> = FuturesUnordered::new();
     let mut replication_health = tokio::time::interval(std::time::Duration::from_millis(250));
+    let mut local_cache_prune = tokio::time::interval_at(
+        tokio::time::Instant::now() + LOCAL_CACHE_PRUNE_PERIOD,
+        LOCAL_CACHE_PRUNE_PERIOD,
+    );
+    local_cache_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             connection = listener.accept() => {
@@ -3583,6 +3600,35 @@ async fn main() -> anyhow::Result<()> {
                 websockets.push(socket);
             }
             Some(()) = websockets.next(), if !websockets.is_empty() => {}
+            _ = local_cache_prune.tick(), if local_cache_replication.is_some()
+                && local_cache_max_bytes.is_some() && cache_prunes.is_empty() => {
+                let replication = local_cache_replication.clone().unwrap();
+                let max_bytes = local_cache_max_bytes.unwrap();
+                cache_prunes.push(Box::pin(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        replication.prune_local_cache(max_bytes)
+                    }).await;
+                    (max_bytes, result)
+                }));
+            }
+            Some((max_bytes, result)) = cache_prunes.next(), if !cache_prunes.is_empty() => {
+                match result {
+                    Ok((kept, evicted, bytes)) if evicted > 0 => {
+                        tracing::info!(
+                            event = "local_cache_pruned",
+                            kept,
+                            evicted,
+                            bytes,
+                            max_bytes,
+                            "pruned least-recently-used hibernation caches"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "local cache pruning task failed");
+                    }
+                }
+            }
             outbound = outbound_ws_rx.recv() => {
                 let Some(outbound) = outbound else {
                     anyhow::bail!("outbound WebSocket channel closed");
@@ -3757,6 +3803,25 @@ where
         anyhow::bail!("{name} must be greater than zero, not {parsed}");
     }
     Ok(Some(parsed))
+}
+
+fn local_cache_max_bytes_from_environment() -> anyhow::Result<Option<u64>> {
+    let value = std::env::var("CELLD2_LOCAL_CACHE_MAX_BYTES")
+        .ok()
+        .map(|value| ("CELLD2_LOCAL_CACHE_MAX_BYTES", value))
+        .or_else(|| {
+            std::env::var("CELLD_LOCAL_CACHE_MAX_BYTES")
+                .ok()
+                .map(|value| ("CELLD_LOCAL_CACHE_MAX_BYTES", value))
+        });
+    let Some((name, value)) = value else {
+        return Ok(Some(DEFAULT_LOCAL_CACHE_MAX_BYTES));
+    };
+    let bytes = value
+        .trim()
+        .parse::<u64>()
+        .map_err(|error| anyhow::anyhow!("{name} must be a byte count: {error}"))?;
+    Ok((bytes > 0).then_some(bytes))
 }
 
 fn positive_environment_alias<T>(preferred: &str, compatibility: &str) -> anyhow::Result<Option<T>>

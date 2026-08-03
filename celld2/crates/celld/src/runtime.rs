@@ -155,6 +155,14 @@ impl Replication {
         self.node.process_status()
     }
 
+    /// Enforce the byte ceiling on preserved hibernation snapshots.
+    ///
+    /// The directory walk is synchronous, so callers must run this on a
+    /// blocking executor rather than the runtime's serving thread.
+    pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
+        self.node.prune_local_cache(max_bytes)
+    }
+
     /// Copy the exact published epoch into a private read-only snapshot.
     pub fn snapshot_active(
         &self,
