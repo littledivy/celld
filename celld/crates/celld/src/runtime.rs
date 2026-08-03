@@ -223,6 +223,14 @@ impl Replication {
 }
 
 impl RuntimeManager {
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
     pub fn start(options: RuntimeOptions) -> anyhow::Result<Self> {
         let RuntimeOptions {
             worker,
@@ -244,6 +252,8 @@ impl RuntimeManager {
         static V8_INIT: Once = Once::new();
         V8_INIT.call_once(js::Engine::init);
 
+        let node: Arc<str> = Arc::from(node);
+        let region: Arc<str> = Arc::from(region);
         let primary_script = worker.script_name.clone();
         let primary_classes = worker.do_classes.clone();
         let default_do_class =
@@ -254,7 +264,8 @@ impl RuntimeManager {
                 .with_asset_binding(asset_binding)
                 .with_loader(loader_binding),
         );
-        let stateless = StatelessRuntime::start(config.clone(), workers)?;
+        let stateless =
+            StatelessRuntime::start(config.clone(), workers, node.clone(), region.clone())?;
         let mut service_pools = HashMap::from([(primary_script, stateless.clone())]);
         let mut cell_configs = HashMap::new();
         for class in primary_classes {
@@ -270,7 +281,12 @@ impl RuntimeManager {
                     .with_services(target.services)
                     .with_asset_binding(target.asset_binding),
             );
-            let pool = StatelessRuntime::start(config.clone(), target.workers)?;
+            let pool = StatelessRuntime::start(
+                config.clone(),
+                target.workers,
+                node.clone(),
+                region.clone(),
+            )?;
             if service_pools.insert(script.clone(), pool).is_some() {
                 return Err(anyhow!("duplicate co-hosted Worker script {script}"));
             }
@@ -293,8 +309,8 @@ impl RuntimeManager {
             replication,
             wake,
             alarm_observer,
-            node: Arc::from(node),
-            region: Arc::from(region),
+            node,
+            region,
         })
     }
 
@@ -462,7 +478,7 @@ impl RuntimeManager {
     }
 
     /// Materialize an isolate and retain it as non-routable until publication.
-    pub async fn start_cell(&self, cell: String, epoch: u64) -> anyhow::Result<()> {
+    pub async fn start_cell(&self, cell: String, epoch: u64, fresh: bool) -> anyhow::Result<()> {
         let db_path = self.db_path(&cell, epoch);
         let (tx, rx) = mpsc::channel::<CellJob>();
         let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
@@ -486,6 +502,7 @@ impl RuntimeManager {
             node: self.node.clone(),
             region: self.region.clone(),
             epoch,
+            fresh,
         };
         std::thread::Builder::new()
             .name(format!("celld-cell-{cell}"))
@@ -878,7 +895,12 @@ impl RuntimeManager {
 }
 
 impl StatelessRuntime {
-    fn start(config: Arc<WorkerConfig>, workers: usize) -> anyhow::Result<Self> {
+    fn start(
+        config: Arc<WorkerConfig>,
+        workers: usize,
+        node: Arc<str>,
+        region: Arc<str>,
+    ) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::channel::<crate::WorkerJob>();
         let pool = Arc::new(crate::WorkerPool::new(tx));
         let rx = Arc::new(Mutex::new(rx));
@@ -888,6 +910,8 @@ impl StatelessRuntime {
             let config = config.clone();
             let jobs = rx.clone();
             let ready = ready_tx.clone();
+            let node = node.clone();
+            let region = region.clone();
             std::thread::Builder::new()
                 .name(format!("celld-worker-{worker_index}"))
                 .spawn(move || {
@@ -912,7 +936,7 @@ impl StatelessRuntime {
                         };
                         match job {
                             crate::WorkerJob::Fetch {
-                                queued_at: _,
+                                queued_at,
                                 url,
                                 method,
                                 body,
@@ -920,14 +944,37 @@ impl StatelessRuntime {
                                 request_id,
                                 reply,
                             } => {
-                                if let Err(error) = worker.fetch_and_reply_id(
+                                let queue_wait_us = queued_at.elapsed().as_micros() as u64;
+                                let execution_started = Instant::now();
+                                let result = worker.fetch_and_reply_id(
                                     &url,
                                     &method,
                                     &body,
                                     &headers,
                                     request_id,
                                     reply,
-                                ) {
+                                );
+                                let execution_us = execution_started.elapsed().as_micros() as u64;
+                                if let Some(request_id) = request_id {
+                                    tracing::info!(
+                                        event = "worker_fetch_timing",
+                                        outcome = if result.is_ok() {
+                                            "completed"
+                                        } else {
+                                            "reload_error"
+                                        },
+                                        request_id = %js::request_id_string(request_id),
+                                        node = %node,
+                                        region = %region,
+                                        runtime_version = env!("CARGO_PKG_VERSION"),
+                                        total_us = queued_at.elapsed().as_micros() as u64,
+                                        queue_wait_us,
+                                        execution_us,
+                                        worker_index,
+                                        "stateless Worker fetch completed"
+                                    );
+                                }
+                                if let Err(error) = result {
                                     tracing::warn!(%error, worker_index, "stateless Worker reload failed");
                                 }
                             }
@@ -1009,6 +1056,7 @@ struct CellIsolateStartupTiming {
     node: Arc<str>,
     region: Arc<str>,
     epoch: u64,
+    fresh: bool,
 }
 
 impl CellIsolateStartupTiming {
@@ -1023,6 +1071,7 @@ impl CellIsolateStartupTiming {
             region = %self.region,
             runtime_version = env!("CARGO_PKG_VERSION"),
             epoch = self.epoch,
+            fresh = self.fresh,
             total_us,
             "cell isolate startup completed"
         );

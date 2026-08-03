@@ -307,7 +307,114 @@ impl Drop for ActivityGuard {
     }
 }
 
-type EffectFuture = Pin<Box<dyn Future<Output = Event> + Send>>;
+#[derive(Clone, Copy)]
+enum RouteStage {
+    OwnershipRead,
+    NodeLeaseLookup,
+    OwnershipAcquire,
+    Restore,
+    IsolateStartup,
+    RegistryInsert,
+}
+
+struct EffectTiming {
+    cell: String,
+    stage: RouteStage,
+    elapsed_us: u64,
+}
+
+struct CompletedEffect {
+    event: Event,
+    timing: Option<EffectTiming>,
+}
+
+impl CompletedEffect {
+    fn plain(event: Event) -> Self {
+        Self {
+            event,
+            timing: None,
+        }
+    }
+
+    fn timed(event: Event, cell: String, stage: RouteStage, started: Instant) -> Self {
+        Self {
+            event,
+            timing: Some(EffectTiming {
+                cell,
+                stage,
+                elapsed_us: started.elapsed().as_micros() as u64,
+            }),
+        }
+    }
+}
+
+struct CellRouteTiming {
+    started: Instant,
+    activation_started: bool,
+    capacity_wait_started: Option<Instant>,
+    latch_wait_us: u64,
+    ownership_read_us: u64,
+    node_lease_lookup_us: u64,
+    capacity_lookup_us: u64,
+    capacity_wait_us: u64,
+    activation_slot_wait_us: u64,
+    lease_permit_us: u64,
+    ownership_acquire_us: u64,
+    replica_discovery_us: u64,
+    restore_us: u64,
+    isolate_startup_us: u64,
+    registry_insert_us: u64,
+    fresh: Option<bool>,
+}
+
+impl CellRouteTiming {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            activation_started: false,
+            capacity_wait_started: None,
+            latch_wait_us: 0,
+            ownership_read_us: 0,
+            node_lease_lookup_us: 0,
+            capacity_lookup_us: 0,
+            capacity_wait_us: 0,
+            activation_slot_wait_us: 0,
+            lease_permit_us: 0,
+            ownership_acquire_us: 0,
+            replica_discovery_us: 0,
+            restore_us: 0,
+            isolate_startup_us: 0,
+            registry_insert_us: 0,
+            fresh: None,
+        }
+    }
+
+    fn effect_started(&mut self) {
+        if !self.activation_started {
+            self.activation_started = true;
+            self.activation_slot_wait_us = self.started.elapsed().as_micros() as u64;
+        }
+        if let Some(started) = self.capacity_wait_started.take() {
+            self.capacity_wait_us = self
+                .capacity_wait_us
+                .saturating_add(started.elapsed().as_micros() as u64);
+        }
+    }
+
+    fn record(&mut self, stage: RouteStage, elapsed_us: u64) {
+        let field = match stage {
+            RouteStage::OwnershipRead => &mut self.ownership_read_us,
+            RouteStage::NodeLeaseLookup => &mut self.node_lease_lookup_us,
+            RouteStage::OwnershipAcquire => &mut self.ownership_acquire_us,
+            RouteStage::Restore => &mut self.restore_us,
+            RouteStage::IsolateStartup => &mut self.isolate_startup_us,
+            RouteStage::RegistryInsert => &mut self.registry_insert_us,
+        };
+        *field = field.saturating_add(elapsed_us);
+    }
+}
+
+type EffectFuture = Pin<Box<dyn Future<Output = CompletedEffect> + Send>>;
 type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type DoCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type AssetCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -477,7 +584,10 @@ struct Actor {
     state: State,
     ownership: Ownership,
     runtime: Option<RuntimeManager>,
+    region: String,
     pending: BTreeMap<u64, oneshot::Sender<Result<Routed, RequestError>>>,
+    request_cells: BTreeMap<u64, String>,
+    route_timings: BTreeMap<String, CellRouteTiming>,
     pending_workers: BTreeMap<u64, oneshot::Sender<WorkerRouted>>,
     eviction_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
     durability_waiters: BTreeMap<u64, (String, Vec<oneshot::Sender<()>>)>,
@@ -511,16 +621,26 @@ struct AdmissionLimits {
     activations: usize,
 }
 
+struct ActorIdentity {
+    node: String,
+    advertise: String,
+    region: String,
+}
+
 impl Actor {
     async fn from_environment(
         limits: AdmissionLimits,
         fail_publish_once: bool,
-        advertise: String,
         fence: mpsc::UnboundedSender<i32>,
         runtime: Option<RuntimeManager>,
         ownership: Option<Ownership>,
-        node: String,
+        identity: ActorIdentity,
     ) -> anyhow::Result<Self> {
+        let ActorIdentity {
+            node,
+            advertise,
+            region,
+        } = identity;
         let ownership = if let Some(ownership) = ownership {
             ownership
         } else {
@@ -569,7 +689,10 @@ impl Actor {
             ),
             ownership,
             runtime,
+            region,
             pending: BTreeMap::new(),
+            request_cells: BTreeMap::new(),
+            route_timings: BTreeMap::new(),
             pending_workers: BTreeMap::new(),
             eviction_waiters: BTreeMap::new(),
             durability_waiters: BTreeMap::new(),
@@ -607,8 +730,11 @@ impl Actor {
                     };
                     self.handle_message(message, &mut in_flight);
                 }
-                Some(event) = in_flight.next(), if !in_flight.is_empty() => {
-                    self.drive(event, &mut in_flight);
+                Some(completed) = in_flight.next(), if !in_flight.is_empty() => {
+                    if let Some(timing) = completed.timing {
+                        self.record_effect_timing(timing);
+                    }
+                    self.drive(completed.event, &mut in_flight);
                 }
                 Some(expired) = self.timers.next(), if !self.timers.is_empty() => {
                     let timer = expired.into_inner();
@@ -654,6 +780,8 @@ impl Actor {
                 let request = self.next_request;
                 self.next_request += 1;
                 self.pending.insert(request, reply);
+                self.begin_route_if_cold(&cell);
+                self.request_cells.insert(request, cell.clone());
                 self.drive(Event::Request { request, cell }, in_flight);
                 if let Some(op) = retired_durability {
                     if let Some((_, waiters)) = self.durability_waiters.remove(&op) {
@@ -822,6 +950,13 @@ impl Actor {
             for effect in effects {
                 self.execute(effect, &mut events, in_flight);
             }
+            for (cell, timing) in &mut self.route_timings {
+                if matches!(self.state.phase(cell), Some(Phase::WaitingCapacity)) {
+                    timing
+                        .capacity_wait_started
+                        .get_or_insert_with(Instant::now);
+                }
+            }
             if let Some(op) = stopped {
                 if let Some(waiters) = self.eviction_stops.remove(&op) {
                     for waiter in waiters {
@@ -851,12 +986,12 @@ impl Actor {
                 let started_at = self.started_at;
                 in_flight.push(Box::pin(async move {
                     let result = ownership.read_self_node_lease(&node).await;
-                    Event::SelfNodeLeaseRead {
+                    CompletedEffect::plain(Event::SelfNodeLeaseRead {
                         op,
                         now_ms: now_ms(),
                         now_mono_ms: started_at.elapsed().as_millis() as u64,
                         result,
-                    }
+                    })
                 }));
             }
             Effect::CasNodeLease { op, guard, record } => {
@@ -864,33 +999,49 @@ impl Actor {
                 let started_at = self.started_at;
                 in_flight.push(Box::pin(async move {
                     let result = ownership.cas_node_lease(guard, record).await;
-                    Event::NodeLeaseCasCompleted {
+                    CompletedEffect::plain(Event::NodeLeaseCasCompleted {
                         op,
                         now_mono_ms: started_at.elapsed().as_millis() as u64,
                         result,
-                    }
+                    })
                 }));
             }
             Effect::ReadOwner { op, cell } => {
+                self.route_effect_started(&cell);
                 let ownership = self.ownership.clone();
+                let timing_cell = cell.clone();
                 in_flight.push(Box::pin(async move {
+                    let started = Instant::now();
                     let result = ownership.read_owner(&cell).await;
-                    Event::OwnerRead {
-                        op,
-                        now_ms: now_ms(),
-                        result,
-                    }
+                    CompletedEffect::timed(
+                        Event::OwnerRead {
+                            op,
+                            now_ms: now_ms(),
+                            result,
+                        },
+                        timing_cell,
+                        RouteStage::OwnershipRead,
+                        started,
+                    )
                 }));
             }
-            Effect::ReadNodeLease { op, owner, .. } => {
+            Effect::ReadNodeLease { op, cell, owner } => {
+                self.route_effect_started(&cell);
                 let ownership = self.ownership.clone();
+                let timing_cell = cell;
                 in_flight.push(Box::pin(async move {
+                    let started = Instant::now();
                     let result = ownership.read_node_lease(&owner).await;
-                    Event::NodeLeaseRead {
-                        op,
-                        now_ms: now_ms(),
-                        result,
-                    }
+                    CompletedEffect::timed(
+                        Event::NodeLeaseRead {
+                            op,
+                            now_ms: now_ms(),
+                            result,
+                        },
+                        timing_cell,
+                        RouteStage::NodeLeaseLookup,
+                        started,
+                    )
                 }));
             }
             Effect::CasOwner {
@@ -898,24 +1049,50 @@ impl Actor {
                 cell,
                 guard,
                 epoch,
-                ..
+                takeover,
             } => {
+                self.route_effect_started(&cell);
+                if let Some(timing) = self.route_timings.get_mut(&cell) {
+                    timing
+                        .fresh
+                        .get_or_insert(!takeover && matches!(guard, CasGuard::Absent));
+                }
                 let ownership = self.ownership.clone();
+                let timing_cell = cell.clone();
                 in_flight.push(Box::pin(async move {
+                    let started = Instant::now();
                     let result = ownership.cas_owner(&cell, guard, epoch).await;
-                    Event::OwnerCasCompleted { op, result }
+                    CompletedEffect::timed(
+                        Event::OwnerCasCompleted { op, result },
+                        timing_cell,
+                        RouteStage::OwnershipAcquire,
+                        started,
+                    )
                 }));
             }
             Effect::Restore { op, cell, spec } => {
+                self.route_effect_started(&cell);
                 if let Some(runtime) = self.runtime.clone() {
+                    let timing_cell = cell.clone();
                     in_flight.push(Box::pin(async move {
+                        let started = Instant::now();
                         let result = runtime.restore_cell(&cell, &spec).await.map_err(|error| {
                             eprintln!("celld restore failed for {cell}: {error:#}");
                             Failure::Definite
                         });
-                        Event::RestoreCompleted { op, result }
+                        CompletedEffect::timed(
+                            Event::RestoreCompleted { op, result },
+                            timing_cell,
+                            RouteStage::Restore,
+                            started,
+                        )
                     }));
                 } else {
+                    self.record_effect_timing(EffectTiming {
+                        cell,
+                        stage: RouteStage::Restore,
+                        elapsed_us: 0,
+                    });
                     immediate.push_back(Event::RestoreCompleted {
                         op,
                         result: Ok(celld_logic::RestoreOutcome { restored: false }),
@@ -923,23 +1100,42 @@ impl Actor {
                 }
             }
             Effect::StartRuntime { op, cell, epoch } => {
+                self.route_effect_started(&cell);
                 if let Some(runtime) = self.runtime.clone() {
+                    let fresh = self
+                        .route_timings
+                        .get(&cell)
+                        .and_then(|timing| timing.fresh)
+                        .unwrap_or(false);
+                    let timing_cell = cell.clone();
                     in_flight.push(Box::pin(async move {
-                        let result =
-                            runtime
-                                .start_cell(cell.clone(), epoch)
-                                .await
-                                .map_err(|error| {
-                                    eprintln!("celld runtime start failed for {cell}: {error:#}");
-                                    Failure::Definite
-                                });
-                        Event::RuntimeStarted { op, result }
+                        let started = Instant::now();
+                        let result = runtime
+                            .start_cell(cell.clone(), epoch, fresh)
+                            .await
+                            .map_err(|error| {
+                                eprintln!("celld runtime start failed for {cell}: {error:#}");
+                                Failure::Definite
+                            });
+                        CompletedEffect::timed(
+                            Event::RuntimeStarted { op, result },
+                            timing_cell,
+                            RouteStage::IsolateStartup,
+                            started,
+                        )
                     }));
                 } else {
+                    self.record_effect_timing(EffectTiming {
+                        cell,
+                        stage: RouteStage::IsolateStartup,
+                        elapsed_us: 0,
+                    });
                     immediate.push_back(Event::RuntimeStarted { op, result: Ok(()) });
                 }
             }
             Effect::Publish { op, cell, epoch } => {
+                self.route_effect_started(&cell);
+                let publish_started = Instant::now();
                 self.publishes += 1;
                 let result = if self.fail_publish_once {
                     self.fail_publish_once = false;
@@ -954,7 +1150,16 @@ impl Actor {
                         })
                 };
                 if result.is_ok() {
-                    self.published.insert(cell);
+                    self.published.insert(cell.clone());
+                }
+                self.record_effect_timing(EffectTiming {
+                    cell: cell.clone(),
+                    stage: RouteStage::RegistryInsert,
+                    elapsed_us: publish_started.elapsed().as_micros() as u64,
+                });
+                if result.is_ok() {
+                    let node = self.state.node().to_string();
+                    self.finish_route(&cell, "activated", "", Some((&node, epoch)));
                 }
                 immediate.push_back(Event::Published { op, result });
             }
@@ -969,7 +1174,7 @@ impl Actor {
                             );
                             Failure::Ambiguous
                         });
-                        Event::DurabilityChecked { op, result }
+                        CompletedEffect::plain(Event::DurabilityChecked { op, result })
                     }));
                 } else {
                     immediate.push_back(Event::DurabilityChecked { op, result: Ok(()) });
@@ -988,7 +1193,7 @@ impl Actor {
                         runtime
                             .stop_cell(&cell, epoch, cause == StopCause::Evict)
                             .await;
-                        Event::RuntimeStopped { op }
+                        CompletedEffect::plain(Event::RuntimeStopped { op })
                     }));
                 } else {
                     immediate.push_back(Event::RuntimeStopped { op });
@@ -1011,12 +1216,12 @@ impl Actor {
                                     eprintln!("celld alarm dispatch failed: {error:#}");
                                     Failure::Definite
                                 });
-                        Event::AlarmFinished {
+                        CompletedEffect::plain(Event::AlarmFinished {
                             op,
                             now_ms: now_ms(),
                             now_mono_ms: started_at.elapsed().as_millis() as u64,
                             result,
-                        }
+                        })
                     }));
                 } else {
                     immediate.push_back(Event::AlarmFinished {
@@ -1028,6 +1233,24 @@ impl Actor {
                 }
             }
             Effect::Complete { request, result } => {
+                if let Some(cell) = self.request_cells.remove(&request) {
+                    match &result {
+                        Ok(Route::Remote { node, epoch, .. }) => {
+                            self.finish_route(&cell, "remote_owner", "", Some((node, *epoch)));
+                        }
+                        Ok(Route::Local) => {
+                            self.finish_route(&cell, "resident_after_wait", "", None);
+                        }
+                        Err(error) => {
+                            self.finish_route(
+                                &cell,
+                                "route_error",
+                                request_error_phase(*error),
+                                None,
+                            );
+                        }
+                    }
+                }
                 if let Some(reply) = self.pending.remove(&request) {
                     let local = result == Ok(Route::Local);
                     if reply
@@ -1086,6 +1309,84 @@ impl Actor {
             self.publishes,
             self.stops
         )
+    }
+
+    fn begin_route_if_cold(&mut self, cell: &str) {
+        if !matches!(
+            self.state.phase(cell),
+            Some(Phase::Resident { .. } | Phase::EnsuringDurability { .. } | Phase::Remote { .. })
+        ) {
+            self.route_timings
+                .entry(cell.to_string())
+                .or_insert_with(CellRouteTiming::new);
+        }
+    }
+
+    fn route_effect_started(&mut self, cell: &str) {
+        if let Some(timing) = self.route_timings.get_mut(cell) {
+            timing.effect_started();
+        }
+    }
+
+    fn record_effect_timing(&mut self, completed: EffectTiming) {
+        if let Some(timing) = self.route_timings.get_mut(&completed.cell) {
+            timing.record(completed.stage, completed.elapsed_us);
+        }
+    }
+
+    fn finish_route(
+        &mut self,
+        cell: &str,
+        outcome: &str,
+        failure_phase: &str,
+        owner: Option<(&str, u64)>,
+    ) {
+        let Some(mut timing) = self.route_timings.remove(cell) else {
+            return;
+        };
+        if let Some(started) = timing.capacity_wait_started.take() {
+            timing.capacity_wait_us = timing
+                .capacity_wait_us
+                .saturating_add(started.elapsed().as_micros() as u64);
+        }
+        let (owner_node, epoch) = owner.unwrap_or(("", 0));
+        tracing::info!(
+            event = "cell_route_timing",
+            outcome,
+            failure_phase,
+            scope = %cell,
+            node = %self.state.node(),
+            region = %self.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            owner_node,
+            epoch,
+            fresh = timing.fresh.unwrap_or(false),
+            total_us = timing.started.elapsed().as_micros() as u64,
+            latch_wait_us = timing.latch_wait_us,
+            ownership_read_us = timing.ownership_read_us,
+            node_lease_lookup_us = timing.node_lease_lookup_us,
+            capacity_lookup_us = timing.capacity_lookup_us,
+            capacity_wait_us = timing.capacity_wait_us,
+            activation_slot_wait_us = timing.activation_slot_wait_us,
+            lease_permit_us = timing.lease_permit_us,
+            ownership_acquire_us = timing.ownership_acquire_us,
+            replica_discovery_us = timing.replica_discovery_us,
+            restore_us = timing.restore_us,
+            isolate_startup_us = timing.isolate_startup_us,
+            registry_insert_us = timing.registry_insert_us,
+            "cell route resolved"
+        );
+    }
+}
+
+fn request_error_phase(error: RequestError) -> &'static str {
+    match error {
+        RequestError::NodeUnavailable | RequestError::NodeFenced => "node_authority",
+        RequestError::ResolveFailed | RequestError::PeerIncompatible => "ownership_lookup",
+        RequestError::AcquireFailed => "ownership_acquire",
+        RequestError::RestoreFailed => "restore",
+        RequestError::RuntimeFailed => "isolate_startup",
+        RequestError::PublishFailed => "registry_insert",
     }
 }
 
@@ -1240,6 +1541,49 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
     }
 }
 
+struct WebSocketRouteTiming {
+    started: Instant,
+    route_resolution_us: u64,
+    dispatch_us: u64,
+    attempts: u8,
+}
+
+impl WebSocketRouteTiming {
+    fn emit(
+        &self,
+        app: &AppHandle,
+        scope: &str,
+        request_id: Option<celld::js::RequestId>,
+        outcome: &str,
+        route: &str,
+        peer_node: &str,
+    ) {
+        let request_id = request_id
+            .map(celld::js::request_id_string)
+            .unwrap_or_default();
+        let (node, region) = app
+            .runtime
+            .as_ref()
+            .map_or(("", ""), |runtime| (runtime.node(), runtime.region()));
+        tracing::info!(
+            event = "websocket_route_timing",
+            outcome,
+            route,
+            peer_node,
+            scope,
+            request_id,
+            node,
+            region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            attempts = self.attempts,
+            total_us = self.started.elapsed().as_micros() as u64,
+            route_resolution_us = self.route_resolution_us,
+            dispatch_us = self.dispatch_us,
+            "WebSocket cell request resolved"
+        );
+    }
+}
+
 async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
     let DoCallReq {
         request_id,
@@ -1253,46 +1597,92 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
         reply,
     } = call;
     let mut cancel = cancel;
+    let mut websocket_timing = headers
+        .iter()
+        .any(|(name, value)| {
+            name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
+        })
+        .then(|| WebSocketRouteTiming {
+            started: Instant::now(),
+            route_resolution_us: 0,
+            dispatch_us: 0,
+            attempts: 0,
+        });
     let operation = async {
         let mut dispatcher = celld_logic::routing::Dispatcher::default();
         loop {
+            if let Some(timing) = websocket_timing.as_mut() {
+                timing.attempts = timing.attempts.saturating_add(1);
+            }
             // Resolve ownership even if a cancellable caller has already
             // disconnected. Once a local route is definite, queue Fetch then
             // AbortFetch in order so a cold actor observes an incoming Request
             // whose signal is already aborted instead of never running at all.
-            let routed = app
-                .request(scope.clone())
-                .await
-                .map_err(|error| anyhow::Error::new(RoutedRequestError(error)))?;
+            let route_started = Instant::now();
+            let routed = match app.request(scope.clone()).await {
+                Ok(routed) => routed,
+                Err(error) => {
+                    if let Some(timing) = websocket_timing.as_mut() {
+                        timing.route_resolution_us = timing
+                            .route_resolution_us
+                            .saturating_add(route_started.elapsed().as_micros() as u64);
+                        timing.emit(&app, &scope, request_id, "route_error", "", "");
+                    }
+                    break Err(anyhow::Error::new(RoutedRequestError(error)));
+                }
+            };
+            if let Some(timing) = websocket_timing.as_mut() {
+                timing.route_resolution_us = timing
+                    .route_resolution_us
+                    .saturating_add(route_started.elapsed().as_micros() as u64);
+            }
             let Routed { request, route } = routed;
             let (node, addr, epoch, peer_protocol) = match route {
                 Route::Local => {
+                    let dispatch_started = Instant::now();
                     let _activity = app.activity(request, scope.clone());
-                    let runtime = app.runtime.as_ref().context("no cell runtime")?;
-                    let response = runtime
-                        .fetch_cell(
-                            scope,
-                            name,
-                            RuntimeFetch {
-                                url,
-                                method,
-                                body,
-                                headers,
-                                request_id,
-                            },
-                            cancel.take(),
-                        )
-                        .await?;
-                    if let Some(target) = &response.ws {
-                        let kind = if celld::js::ws_hibernatable(target.id).unwrap_or(false) {
-                            WebSocketKind::Hibernatable
-                        } else {
-                            WebSocketKind::Regular
-                        };
-                        app.websocket_opened(target.scope.clone(), target.id, kind)
+                    let result = async {
+                        let runtime = app.runtime.as_ref().context("no cell runtime")?;
+                        let response = runtime
+                            .fetch_cell(
+                                scope.clone(),
+                                name,
+                                RuntimeFetch {
+                                    url,
+                                    method,
+                                    body,
+                                    headers,
+                                    request_id,
+                                },
+                                cancel.take(),
+                            )
                             .await?;
+                        if let Some(target) = &response.ws {
+                            let kind = if celld::js::ws_hibernatable(target.id).unwrap_or(false) {
+                                WebSocketKind::Hibernatable
+                            } else {
+                                WebSocketKind::Regular
+                            };
+                            app.websocket_opened(target.scope.clone(), target.id, kind)
+                                .await?;
+                        }
+                        Ok(response)
                     }
-                    break Ok(response);
+                    .await;
+                    if let Some(timing) = websocket_timing.as_mut() {
+                        timing.dispatch_us = timing
+                            .dispatch_us
+                            .saturating_add(dispatch_started.elapsed().as_micros() as u64);
+                        timing.emit(
+                            &app,
+                            &scope,
+                            request_id,
+                            if result.is_ok() { "ok" } else { "error" },
+                            "local",
+                            app.runtime.as_ref().map_or("", RuntimeManager::node),
+                        );
+                    }
+                    break result;
                 }
                 Route::Remote {
                     node,
@@ -1301,6 +1691,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     peer_protocol,
                 } => (node, addr, epoch, peer_protocol),
             };
+            let dispatch_started = Instant::now();
             let remote_call = async {
                 anyhow::ensure!(
                     peer_protocol == peer_auth::PROTOCOL_VERSION,
@@ -1388,8 +1779,18 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 },
                 None => remote_call.await,
             };
+            if let Some(timing) = websocket_timing.as_mut() {
+                timing.dispatch_us = timing
+                    .dispatch_us
+                    .saturating_add(dispatch_started.elapsed().as_micros() as u64);
+            }
             match remote {
-                Ok(response) => break Ok(response),
+                Ok(response) => {
+                    if let Some(timing) = websocket_timing.as_ref() {
+                        timing.emit(&app, &scope, request_id, "ok", "remote", &node);
+                    }
+                    break Ok(response);
+                }
                 Err(error) => {
                     let attempt = classify_remote_attempt(&error);
                     if matches!(
@@ -1398,6 +1799,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     ) {
                         app.invalidate_remote(scope.clone(), node, epoch).await;
                         continue;
+                    }
+                    if let Some(timing) = websocket_timing.as_ref() {
+                        timing.emit(&app, &scope, request_id, "error", "remote", &node);
                     }
                     break Err(error);
                 }
@@ -2595,30 +2999,95 @@ async fn handle_peer_websocket(
 }
 
 async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> HttpReply {
+    let started = Instant::now();
+    let request_id = celld::js::next_request_id();
     let (upgrade_response, upgrade) = match fastwebsockets::upgrade::upgrade(&mut request) {
         Ok(upgrade) => upgrade,
         Err(error) => return response(StatusCode::BAD_REQUEST, format!("ws upgrade: {error}")),
     };
     let runtime = app.runtime.as_ref().expect("WebSocket runtime checked");
+    let body_started = Instant::now();
     let (url, method, body, headers) = match request_payload(request).await {
         Ok(payload) => payload,
         Err(response) => return response,
     };
-    let worker_response = match runtime.fetch_worker(url, method, body, headers).await {
+    let body_read_us = body_started.elapsed().as_micros() as u64;
+    let worker_started = Instant::now();
+    let worker_response = match runtime
+        .fetch_worker_pool(url, method, body, headers, request_id)
+        .await
+    {
         Ok(response) => response,
         Err(error) => {
+            emit_websocket_connection_timing(
+                runtime,
+                request_id,
+                started,
+                body_read_us,
+                worker_started.elapsed().as_micros() as u64,
+                WebSocketConnectionOutcome {
+                    outcome: "worker_error",
+                    route: "",
+                    scope: "",
+                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                },
+            );
             return response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Worker failed: {error:#}"),
             );
         }
     };
+    let worker_dispatch_us = worker_started.elapsed().as_micros() as u64;
     let Some(target) = worker_response.ws else {
+        emit_websocket_connection_timing(
+            runtime,
+            request_id,
+            started,
+            body_read_us,
+            worker_dispatch_us,
+            WebSocketConnectionOutcome {
+                outcome: "rejected",
+                route: "",
+                scope: "",
+                status: worker_response.status,
+            },
+        );
         return runtime_response(worker_response);
     };
     if worker_response.status != 101 {
+        emit_websocket_connection_timing(
+            runtime,
+            request_id,
+            started,
+            body_read_us,
+            worker_dispatch_us,
+            WebSocketConnectionOutcome {
+                outcome: "rejected",
+                route: "",
+                scope: &target.scope,
+                status: worker_response.status,
+            },
+        );
         return response(StatusCode::BAD_GATEWAY, "unsupported WebSocket route");
     }
+    emit_websocket_connection_timing(
+        runtime,
+        request_id,
+        started,
+        body_read_us,
+        worker_dispatch_us,
+        WebSocketConnectionOutcome {
+            outcome: "accepted",
+            route: if target.peer_node.is_some() {
+                "remote"
+            } else {
+                "local"
+            },
+            scope: &target.scope,
+            status: 101,
+        },
+    );
     let task_app = app.clone();
     let task = Box::pin(async move {
         match upgrade.await {
@@ -2643,6 +3112,44 @@ async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> Htt
         );
     }
     upgrade_response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
+}
+
+struct WebSocketConnectionOutcome<'a> {
+    outcome: &'a str,
+    route: &'a str,
+    scope: &'a str,
+    status: u16,
+}
+
+fn emit_websocket_connection_timing(
+    runtime: &RuntimeManager,
+    request_id: celld::js::RequestId,
+    started: Instant,
+    body_read_us: u64,
+    worker_dispatch_us: u64,
+    event_outcome: WebSocketConnectionOutcome<'_>,
+) {
+    let WebSocketConnectionOutcome {
+        outcome,
+        route,
+        scope,
+        status,
+    } = event_outcome;
+    tracing::info!(
+        event = "websocket_connection_timing",
+        outcome,
+        route,
+        scope,
+        request_id = %celld::js::request_id_string(request_id),
+        node = runtime.node(),
+        region = runtime.region(),
+        runtime_version = env!("CARGO_PKG_VERSION"),
+        status,
+        total_us = started.elapsed().as_micros() as u64,
+        body_read_us,
+        worker_dispatch_us,
+        "WebSocket connection resolved"
+    );
 }
 
 async fn handle_ingress(request: Request<Incoming>, app: AppHandle) -> HttpReply {
@@ -3650,11 +4157,14 @@ async fn async_main() -> anyhow::Result<()> {
             activations: max_activations,
         },
         fail_publish_once,
-        advertise.clone(),
         fence_tx,
         runtime.clone(),
         ownership,
-        node.clone(),
+        ActorIdentity {
+            node: node.clone(),
+            advertise: advertise.clone(),
+            region: settings.region.clone(),
+        },
     )
     .await?;
     let ownership_name = actor.ownership.name();
