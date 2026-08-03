@@ -12592,3 +12592,35 @@ advertise address as public and restart-looped rather than weakening its safety
 gate. The classifier now admits exactly that non-globally-routable block while
 still rejecting the adjacent `100.128.0.0/9` public space. The private process
 corpus exercises both boundary addresses.
+
+The first 10-node working-set run on `57151f5` seeded 20,000 durable chat rooms
+without a seed failure and proved a real 10,000-resident fleet: every live
+snapshot contained 10,765–11,352 unique residents, no identity appeared on two
+nodes, and 2,102 residents departed between snapshots. The traffic gate was
+red, however: 520 phase requests and 497 of the 1,000-cell final sample crossed
+the client's 30-second deadline. There were no self-fences, activation
+failures, idle evictions, or snapshot-integrity failures.
+
+Live inspection found the integration failure behind the red. All ten nodes
+had an on-disk SQLite database for every published resident, but Litestream's
+directory watcher covered only 8,223 of 10,775 published cells. Coverage was
+short on every node (for example, 812 registered databases for 1,062 published
+cells on n1). Eviction selected one of the missing databases, `POST /sync`
+returned `404 database not found`, the durability proof correctly refused to
+stop the cell, and the same bounded eviction cohort retried forever. Nine nodes
+remained latched in pressure shedding above their low water, so cold requests
+waited behind capacity until the client aborted. The lab now has a
+`replication-coverage` gate that compares exact published cell identities with
+Litestream's live control-socket inventory; it makes this failure explicit
+before a cycling experiment begins.
+
+The same run also establishes the current resident-runtime footprint. At
+roughly 1,000 residents per node, the ten nodes held 1,077–1,195 OS threads
+and 3.62–3.83 GiB RSS each. This is not task growth in the deterministic
+effect executor: `RuntimeManager::start_cell` deliberately starts one native
+thread per resident cell, and each thread owns a current-thread Tokio runtime
+and V8 worker. The retired engine also used native threads for JavaScript
+execution, so this is carried-forward runtime-adapter debt rather than an
+effect/event regression. Ten thousand residents fit across the ten 8 GiB
+nodes, but denser single-node targets will require a bounded or sharded V8
+materialization design.

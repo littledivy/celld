@@ -160,6 +160,27 @@ Deno.test("release lab proves every loaded database reached remote replication",
   assert.match(fleet, /sync-loaded\) sync_loaded ;;/);
 });
 
+Deno.test("release lab rejects published cells missing from Litestream", async () => {
+  const fleet = await Deno.readTextFile(
+    new URL("./fleet.sh", import.meta.url),
+  );
+  const start = fleet.indexOf("\nreplication_coverage() {");
+  const end = fleet.indexOf("\nwait_ready() {", start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+  const coverage = fleet.slice(start, end);
+  assert.match(
+    fleet,
+    /replication-coverage\s+prove every published cell is watched by Litestream/,
+  );
+  assert.match(coverage, /\.published\[\]/);
+  assert.match(coverage, /litestream list -json -socket "\$socket"/);
+  assert.match(coverage, /status == "replicating"/);
+  assert.match(coverage, /comm -23/);
+  assert.match(coverage, /missing_count > 0/);
+  assert.match(fleet, /replication-coverage\) replication_coverage ;;/);
+});
+
 Deno.test("release lab restores the OS resolver before enabling it", async () => {
   const fleet = await Deno.readTextFile(
     new URL("./fleet.sh", import.meta.url),

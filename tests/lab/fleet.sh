@@ -57,6 +57,7 @@ Commands:
   restart-loaded               restart loaded nodes serially and wait ready
   kill-loaded                  SIGKILL loaded nodes serially and wait ready
   sync-loaded                  force remote sync of every loaded database
+  replication-coverage        prove every published cell is watched by Litestream
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
   wait-ready [SECONDS] [PEERS] wait for fresh load metrics from the active fleet
@@ -2425,6 +2426,58 @@ REMOTE
   done
 }
 
+replication_coverage() {
+  local node output failed=0
+  for node in "${LOADED_NODES[@]}"; do
+    echo "=== $node ==="
+    if ! output=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' <<'REMOTE'
+set -euo pipefail
+main=$(systemctl show -p MainPID --value celld)
+if [[ ! "$main" =~ ^[1-9][0-9]*$ ]]; then
+  echo "celld has no main process" >&2
+  exit 1
+fi
+child=$(pgrep -P "$main" -x litestream | head -1)
+if [[ ! "$child" =~ ^[1-9][0-9]*$ ]]; then
+  echo "celld has no Litestream child" >&2
+  exit 1
+fi
+config=$(tr '\0' '\n' <"/proc/$child/cmdline" |
+  awk 'previous == "-config" { print; exit } { previous = $0 }')
+socket=$(awk '$1 == "path:" { print $2; exit }' "$config")
+if [[ -z "$socket" ]]; then
+  echo "Litestream config has no control socket" >&2
+  exit 1
+fi
+state=$(curl --fail --silent --show-error http://127.0.0.1:8080/state)
+listing=$(sudo -u celld /usr/local/bin/litestream list -json -socket "$socket")
+mapfile -t published < <(jq -r '.published[]' <<<"$state" | sort -u)
+mapfile -t registered < <(
+  jq -r '.databases[] | select(.status == "replicating") | .path' <<<"$listing" |
+    sed -n 's#^.*/\([^/]*\)/ltx/e[0-9][0-9]*/db\.sqlite$#\1#p' |
+    sort -u
+)
+missing=$(comm -23 \
+  <(printf '%s\n' "${published[@]}") \
+  <(printf '%s\n' "${registered[@]}"))
+missing_count=$(grep -c . <<<"$missing" || true)
+printf 'published=%s registered=%s missing=%s\n' \
+  "${#published[@]}" "${#registered[@]}" "$missing_count"
+if ((missing_count > 0)); then
+  sed -n '1,10s/^/missing /p' <<<"$missing"
+  exit 1
+fi
+REMOTE
+    ); then
+      printf '%s\n' "$output" >&2
+      failed=1
+    else
+      printf '%s\n' "$output"
+    fi
+  done
+  return "$failed"
+}
+
 wait_ready() {
   local timeout=${1:-120}
   local expected=${2:-${#LOADED_NODES[@]}}
@@ -3004,7 +3057,7 @@ case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
-        deploy-worker-bench | deploy-stateful-cutover | deploy-example | start-loaded | restart-loaded | kill-loaded | sync-loaded | start-spare | start-all | \
+        deploy-worker-bench | deploy-stateful-cutover | deploy-example | start-loaded | restart-loaded | kill-loaded | sync-loaded | replication-coverage | start-spare | start-all | \
         wait-ready | listener-backlog | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
@@ -3068,6 +3121,7 @@ case "$command" in
       restart-loaded) restart_loaded ;;
       kill-loaded) kill_loaded ;;
       sync-loaded) sync_loaded ;;
+      replication-coverage) replication_coverage ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
           echo "no spare nodes are provisioned" >&2
