@@ -11762,3 +11762,22 @@ ordering, and actual startup from the published deployment. The running
 release binary serves the static asset, immutable caching headers, redirect,
 assets binding, and a SQLite Durable Object request (`count:1`). This is a
 stronger deploy/lab boundary than merely accepting `celld2 deploy` arguments.
+
+## 2026-08-03 — asset and real-replication corpora pass on celld2
+
+Two more unchanged production corpora pass against the exact combined release
+binary. The standalone asset-runtime suite exercises the real
+Wrangler-to-CMCP path rather than handcrafted manifests: Worker-plus-assets
+and asset-only deployments both publish, restart, and serve through celld2,
+including immutable validators, path handling, redirects, SPA fallback,
+assets bindings, and cache-backed blob fetches.
+
+The real Litestream suite ran with pinned v0.5.15, SHA-256
+`44f2b3714d864611838fa29d36da35dd0c98358775bd7c9243e8749e1cce0bba`,
+not the fake process adapter. A fresh node restored committed SQLite state; a
+delayed upload from an obsolete epoch could not override the next owner; and a
+fixture-truncated LTX object failed closed with a decode error rather than
+activating empty state. The final error is expected and asserted by the fault
+matrix. These passes materially reduce risk in the copied asset and
+Litestream integrations without claiming the separately owned replication
+gate or arm-time wake slices.
