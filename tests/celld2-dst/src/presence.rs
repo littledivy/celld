@@ -1,5 +1,8 @@
 use super::{config, drive_to_publish, one, op};
-use celld_logic::{on_event, Event, Phase, PresenceCell, PresenceSnapshot, State};
+use celld_logic::{
+    on_event, ActivitySnapshot, CasOutcome, Effect, Event, NodeLeaseRecord, OwnerRecord, Phase,
+    PresenceCell, PresenceSnapshot, RestoreOutcome, Route, State,
+};
 
 #[test]
 fn presence_is_an_exact_projection_of_published_runtimes() {
@@ -9,6 +12,7 @@ fn presence_is_an_exact_projection_of_published_runtimes() {
         PresenceSnapshot {
             serving: true,
             cells: Vec::new(),
+            activity: ActivitySnapshot::default(),
         }
     );
 
@@ -46,6 +50,10 @@ fn presence_is_an_exact_projection_of_published_runtimes() {
                     epoch: 1,
                 },
             ],
+            activity: ActivitySnapshot {
+                acquired: 2,
+                ..ActivitySnapshot::default()
+            },
         }
     );
 }
@@ -102,6 +110,115 @@ fn fencing_atomically_withdraws_serving_and_the_resident_inventory() {
         PresenceSnapshot {
             serving: false,
             cells: Vec::new(),
+            activity: ActivitySnapshot {
+                acquired: 1,
+                ..ActivitySnapshot::default()
+            },
         }
     );
+}
+
+#[test]
+fn lifecycle_activity_is_a_replayable_projection_of_core_decisions() {
+    let mut state = State::new("node", config(2));
+
+    let read = one(on_event(
+        &mut state,
+        Event::Request {
+            request: 1,
+            cell: "remote".into(),
+        },
+    ));
+    let lease = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            result: Ok(Some(OwnerRecord {
+                node: Some("peer".into()),
+                epoch: 4,
+                etag: "owner-4".into(),
+            })),
+        },
+    ));
+    assert!(matches!(lease, Effect::ReadNodeLease { .. }));
+    assert_eq!(
+        one(on_event(
+            &mut state,
+            Event::NodeLeaseRead {
+                op: op(&lease),
+                now_ms: 100,
+                result: Ok(Some(NodeLeaseRecord {
+                    node: "peer".into(),
+                    addr: "peer:8080".into(),
+                    expires_ms: 200,
+                    peer_protocol: 2,
+                    generation: "peer-generation".into(),
+                    etag: "lease-1".into(),
+                })),
+            },
+        )),
+        Effect::Complete {
+            request: 1,
+            result: Ok(Route::Remote {
+                node: "peer".into(),
+                addr: "peer:8080".into(),
+                epoch: 4,
+                peer_protocol: 2,
+            }),
+        }
+    );
+    assert_eq!(state.presence_snapshot().activity.proxied, 1);
+
+    let read = one(on_event(
+        &mut state,
+        Event::Request {
+            request: 2,
+            cell: "takeover".into(),
+        },
+    ));
+    let lease = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            result: Ok(Some(OwnerRecord {
+                node: Some("dead-peer".into()),
+                epoch: 1,
+                etag: "owner-1".into(),
+            })),
+        },
+    ));
+    let acquire = one(on_event(
+        &mut state,
+        Event::NodeLeaseRead {
+            op: op(&lease),
+            now_ms: 100,
+            result: Ok(None),
+        },
+    ));
+    let restore = one(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&acquire),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    assert_eq!(
+        state.presence_snapshot().activity,
+        ActivitySnapshot {
+            acquired: 1,
+            proxied: 1,
+            expired_owner_leases: 1,
+            restored: 0,
+            advanced_epochs: 1,
+        }
+    );
+    one(on_event(
+        &mut state,
+        Event::RestoreCompleted {
+            op: op(&restore),
+            result: Ok(RestoreOutcome { restored: true }),
+        },
+    ));
+    assert_eq!(state.presence_snapshot().activity.restored, 1);
+    state.validate().unwrap();
 }

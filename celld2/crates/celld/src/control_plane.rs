@@ -807,12 +807,18 @@ async fn presence_session(
         .unwrap_or(Duration::from_secs(30));
     let mut heartbeat = tokio::time::interval(heartbeat_period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let shadow_presence = std::env::var("CELLD_PRESENCE_SHADOW").as_deref() == Ok("on");
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
                 let snapshot = (runtime.snapshot)()
                     .await
                     .context("celld2 core stopped before presence snapshot")?;
+                let lease_shadow = if shadow_presence {
+                    Some(lease_shadow_observation(runtime).await)
+                } else {
+                    None
+                };
                 let mut cells = snapshot
                     .cells
                     .iter()
@@ -829,16 +835,25 @@ async fn presence_session(
                 let cells_truncated = cells.len() < snapshot.cells.len()
                     || cells.len() > MAX_PRESENCE_CELLS;
                 cells.truncate(MAX_PRESENCE_CELLS);
+                let mut message = serde_json::json!({
+                    "serving": snapshot.serving,
+                    "owned_cells": snapshot.owned_cells(),
+                    "cells": cells,
+                    "cells_truncated": cells_truncated,
+                    "activity": {
+                        "acquired": snapshot.activity.acquired,
+                        "proxied": snapshot.activity.proxied,
+                        "expired_owner_leases": snapshot.activity.expired_owner_leases,
+                        "restored": snapshot.activity.restored,
+                        "advanced_epochs": snapshot.activity.advanced_epochs,
+                    },
+                });
+                if let Some(observation) = lease_shadow {
+                    message["lease_shadow"] = observation;
+                }
                 socket
                     .send(tokio_tungstenite::tungstenite::Message::Text(
-                        serde_json::json!({
-                            "serving": snapshot.serving,
-                            "owned_cells": snapshot.owned_cells(),
-                            "cells": cells,
-                            "cells_truncated": cells_truncated,
-                        })
-                        .to_string()
-                        .into(),
+                        message.to_string().into(),
                     ))
                     .await?;
             }
@@ -894,6 +909,41 @@ async fn presence_session(
                 }
             }
         }
+    }
+}
+
+/// Independently observe bucket truth for rollout comparison. This is an
+/// off-by-default management diagnostic: it never feeds the lease record back
+/// into the core or changes whether the node serves.
+async fn lease_shadow_observation(runtime: &PresenceRuntime) -> serde_json::Value {
+    let checked_at_ms = crate::ownership_store::now_ms();
+    let ownership = crate::ownership_store::S3Ownership::new(
+        runtime.s3.clone(),
+        runtime.bucket.clone(),
+        runtime.node_session_id.clone(),
+    );
+    match ownership.read_node_lease(&runtime.node_session_id).await {
+        Ok(Some(record)) => serde_json::json!({
+            "bucket_status": if record.expires_ms > checked_at_ms { "live" } else { "expired" },
+            "node": record.node,
+            "advertise": record.addr,
+            "expires_ms": record.expires_ms,
+            "checked_at_ms": checked_at_ms,
+        }),
+        Ok(None) => serde_json::json!({
+            "bucket_status": "missing",
+            "node": null,
+            "advertise": null,
+            "expires_ms": null,
+            "checked_at_ms": checked_at_ms,
+        }),
+        Err(_) => serde_json::json!({
+            "bucket_status": "unavailable",
+            "node": null,
+            "advertise": null,
+            "expires_ms": null,
+            "checked_at_ms": checked_at_ms,
+        }),
     }
 }
 

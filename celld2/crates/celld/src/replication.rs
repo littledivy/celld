@@ -104,6 +104,7 @@ pub struct ActivationOptions<'a> {
 
 pub struct ActivationResult {
     pub path: PathBuf,
+    pub restored: bool,
     pub replica_discovery_us: u64,
     pub restore_us: u64,
 }
@@ -579,7 +580,8 @@ dbs:
         let region = region.to_owned();
         let credentials = credentials.cloned();
         let restore_started = Instant::now();
-        let path = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+        let (path, restored) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(PathBuf, bool)> {
             std::fs::create_dir_all(dst.parent().unwrap())?;
             if let Some(hibernated) = local_hibernated {
                 std::fs::rename(&hibernated, &dst)?;
@@ -589,7 +591,7 @@ dbs:
                     source = %hibernated.display(),
                     "restored local hibernation snapshot + activated"
                 );
-                return Ok(dst);
+                return Ok((dst, true));
             }
             if let Some(local) = local
                 .as_ref()
@@ -606,7 +608,7 @@ dbs:
                             source = %local.path.display(),
                             "restored local crash epoch + activated"
                         );
-                        return Ok(dst);
+                        return Ok((dst, true));
                     }
                     Err(error) if remote.is_some() => {
                         let _ = std::fs::remove_file(&tmp);
@@ -639,6 +641,7 @@ dbs:
                 if out.status.success() {
                     std::fs::rename(&tmp, &dst)?;
                     info!(cell, from = src, to = epoch, "restored + activated");
+                    Ok((dst, true))
                 } else {
                     let _ = std::fs::remove_file(&tmp);
                     anyhow::bail!(
@@ -649,13 +652,14 @@ dbs:
             } else {
                 Connection::open(&dst)?; // no prior LTX: fresh db in place
                 info!(cell, epoch, "fresh cell activated");
+                Ok((dst, false))
             }
-            Ok(dst)
         })
         .await
         .map_err(|error| anyhow::anyhow!("activation restore task failed: {error}"))??;
         Ok(ActivationResult {
             path,
+            restored,
             replica_discovery_us,
             restore_us: restore_started.elapsed().as_micros() as u64,
         })

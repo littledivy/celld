@@ -891,7 +891,10 @@ impl Actor {
                         Event::RestoreCompleted { op, result }
                     }));
                 } else {
-                    immediate.push_back(Event::RestoreCompleted { op, result: Ok(()) });
+                    immediate.push_back(Event::RestoreCompleted {
+                        op,
+                        result: Ok(celld_logic::RestoreOutcome { restored: false }),
+                    });
                 }
             }
             Effect::StartRuntime { op, cell, epoch } => {

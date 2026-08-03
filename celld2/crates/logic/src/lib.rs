@@ -58,11 +58,24 @@ pub struct PresenceCell {
     pub epoch: Epoch,
 }
 
+/// Cumulative lifecycle decisions exposed to management from the same state
+/// machine that made them. These are advisory counters, but they are not a
+/// second shell-owned model and replay to the same values for the same events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActivitySnapshot {
+    pub acquired: u64,
+    pub proxied: u64,
+    pub expired_owner_leases: u64,
+    pub restored: u64,
+    pub advanced_epochs: u64,
+}
+
 /// Management-facing lifecycle state derived atomically from [`State`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresenceSnapshot {
     pub serving: bool,
     pub cells: Vec<PresenceCell>,
+    pub activity: ActivitySnapshot,
 }
 
 impl PresenceSnapshot {
@@ -148,6 +161,14 @@ pub enum CasGuard {
 pub enum CasOutcome {
     Applied,
     Rejected,
+}
+
+/// Observable result of a successful restore effect. A non-fresh activation
+/// may still discover that no local or replicated database exists; the
+/// adapter reports what happened instead of making the core infer I/O truth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    pub restored: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,7 +283,7 @@ pub enum Event {
     },
     RestoreCompleted {
         op: OpId,
-        result: Result<(), Failure>,
+        result: Result<RestoreOutcome, Failure>,
     },
     RuntimeStarted {
         op: OpId,
@@ -614,6 +635,7 @@ pub struct State {
     /// ordered, so this is enough to replay a fair round-robin without shell
     /// atomics or registry iteration order leaking into behavior.
     worker_cursor: Option<CellId>,
+    activity: ActivitySnapshot,
     capacity_waiters: VecDeque<CellId>,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
@@ -645,6 +667,7 @@ impl State {
             request_cells: BTreeMap::new(),
             active_requests: BTreeMap::new(),
             worker_cursor: None,
+            activity: ActivitySnapshot::default(),
             capacity_waiters: VecDeque::new(),
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
@@ -727,6 +750,7 @@ impl State {
         PresenceSnapshot {
             serving: self.node_authoritative(),
             cells,
+            activity: self.activity,
         }
     }
 
@@ -852,14 +876,31 @@ impl State {
         result: Result<Route, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
-        if result == Ok(Route::Local) {
-            self.active_requests.insert(request, id.to_string());
-            let now = self.now_mono_ms;
-            if let Some(cell) = self.cells.get_mut(id) {
-                cell.last_used_mono_ms = now;
+        match &result {
+            Ok(Route::Local) => {
+                self.active_requests.insert(request, id.to_string());
+                let now = self.now_mono_ms;
+                if let Some(cell) = self.cells.get_mut(id) {
+                    cell.last_used_mono_ms = now;
+                }
             }
+            Ok(Route::Remote { .. }) => {
+                self.activity.proxied = self.activity.proxied.saturating_add(1);
+            }
+            Err(_) => {}
         }
         effects.push(Effect::Complete { request, result });
+    }
+
+    fn record_acquisition(&mut self, spec: &RestoreSpec) {
+        self.activity.acquired = self.activity.acquired.saturating_add(1);
+        if spec.took_over {
+            self.activity.expired_owner_leases =
+                self.activity.expired_owner_leases.saturating_add(1);
+        }
+        if spec.epoch > 1 {
+            self.activity.advanced_epochs = self.activity.advanced_epochs.saturating_add(1);
+        }
     }
 
     fn worker_request(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
@@ -1781,19 +1822,21 @@ impl State {
                         && record.epoch == claim.epoch
                 }) =>
             {
+                let spec = RestoreSpec {
+                    epoch: record.epoch,
+                    fresh: matches!(
+                        reconciling_claim.as_ref().map(|claim| &claim.guard),
+                        Some(CasGuard::Absent)
+                    ),
+                    took_over: reconciling_claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.takeover),
+                };
+                self.record_acquisition(&spec);
                 self.activate_or_wait(
                     &id,
                     &mut cell,
-                    Activation::Restore(RestoreSpec {
-                        epoch: record.epoch,
-                        fresh: matches!(
-                            reconciling_claim.as_ref().map(|claim| &claim.guard),
-                            Some(CasGuard::Absent)
-                        ),
-                        took_over: reconciling_claim
-                            .as_ref()
-                            .is_some_and(|claim| claim.takeover),
-                    }),
+                    Activation::Restore(spec),
                     effects,
                 );
             }
@@ -1962,6 +2005,7 @@ impl State {
                     fresh: matches!(claim.guard, CasGuard::Absent),
                     took_over: claim.takeover,
                 };
+                self.record_acquisition(&spec);
                 cell.phase = Phase::Restoring {
                     op: next,
                     spec: spec.clone(),
@@ -2011,7 +2055,7 @@ impl State {
     fn restore_completed(
         &mut self,
         op: OpId,
-        result: Result<(), Failure>,
+        result: Result<RestoreOutcome, Failure>,
         effects: &mut Vec<Effect>,
     ) {
         let Some(id) = self.find_cell(
@@ -2025,7 +2069,10 @@ impl State {
         };
         let epoch = spec.epoch;
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
+                if outcome.restored {
+                    self.activity.restored = self.activity.restored.saturating_add(1);
+                }
                 let next = self.op();
                 cell.phase = Phase::Starting { op: next, epoch };
                 effects.push(Effect::StartRuntime {

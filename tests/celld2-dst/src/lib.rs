@@ -23,7 +23,7 @@ mod worker_routing;
 
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
-    RequestError, Route, State,
+    RequestError, RestoreOutcome, Route, State,
 };
 #[cfg(test)]
 use celld_logic::{
@@ -190,7 +190,7 @@ fn drive_to_publish(state: &mut State, request: u64, cell: &str) -> Effect {
         state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(()),
+            result: Ok(RestoreOutcome { restored: false }),
         },
     ));
     one(on_event(
@@ -861,7 +861,7 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
         &mut state,
         Event::RestoreCompleted {
             op: op(restore),
-            result: Ok(()),
+            result: Ok(RestoreOutcome { restored: false }),
         },
     ));
     let republish = one(on_event(
@@ -1173,7 +1173,7 @@ fn a_runtime_started_after_fencing_is_compensated() {
         &mut state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(()),
+            result: Ok(RestoreOutcome { restored: false }),
         },
     ));
 
@@ -1524,7 +1524,11 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                 }
                 Event::RestoreCompleted {
                     op,
-                    result: if fail { Err(Failure::Definite) } else { Ok(()) },
+                    result: if fail {
+                        Err(Failure::Definite)
+                    } else {
+                        Ok(RestoreOutcome { restored: false })
+                    },
                 }
             }
             Effect::StartRuntime { op, .. } => Event::RuntimeStarted {

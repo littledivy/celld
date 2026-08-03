@@ -132,8 +132,8 @@ impl Replication {
         &self,
         cell: &str,
         spec: &celld_logic::RestoreSpec,
-    ) -> anyhow::Result<PathBuf> {
-        Ok(self
+    ) -> anyhow::Result<(PathBuf, bool)> {
+        let activated = self
             .node
             .activate(ActivationOptions {
                 client: &self.client,
@@ -147,8 +147,8 @@ impl Replication {
                 region: &self.region,
                 credentials: self.credentials.as_ref(),
             })
-            .await?
-            .path)
+            .await?;
+        Ok((activated.path, activated.restored))
     }
 
     pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -393,23 +393,24 @@ impl RuntimeManager {
         &self,
         cell: &str,
         spec: &celld_logic::RestoreSpec,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<celld_logic::RestoreOutcome> {
         let path = self.db_path(cell, spec.epoch);
         if let Some(replication) = &self.replication {
-            let restored = replication.restore(cell, spec).await?;
-            if restored != path {
+            let (restored_path, restored) = replication.restore(cell, spec).await?;
+            if restored_path != path {
                 return Err(anyhow!(
                     "replication restored {} instead of {}",
-                    restored.display(),
+                    restored_path.display(),
                     path.display()
                 ));
             }
-            return Ok(());
+            return Ok(celld_logic::RestoreOutcome { restored });
         }
         let parent = path.parent().context("cell database has no parent")?;
         tokio::fs::create_dir_all(parent)
             .await
-            .with_context(|| format!("create cell data directory {}", parent.display()))
+            .with_context(|| format!("create cell data directory {}", parent.display()))?;
+        Ok(celld_logic::RestoreOutcome { restored: false })
     }
 
     pub fn replication_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {

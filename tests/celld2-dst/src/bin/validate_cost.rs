@@ -1,5 +1,5 @@
 //! Throwaway: how long does one validate() take at N resident cells?
-use celld_logic::{on_event, CasOutcome, Config, Effect, Event, State};
+use celld_logic::{on_event, CasOutcome, Config, Effect, Event, RestoreOutcome, State};
 use std::time::Instant;
 
 fn main() {
@@ -31,7 +31,10 @@ fn main() {
                         op,
                         result: Ok(CasOutcome::Applied),
                     },
-                    Effect::Restore { op, .. } => Event::RestoreCompleted { op, result: Ok(()) },
+                    Effect::Restore { op, .. } => Event::RestoreCompleted {
+                        op,
+                        result: Ok(RestoreOutcome { restored: false }),
+                    },
                     Effect::StartRuntime { op, .. } => Event::RuntimeStarted { op, result: Ok(()) },
                     Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
                     _ => continue,

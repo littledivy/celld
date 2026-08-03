@@ -24,7 +24,7 @@
 //! a runtime gone while it may still be running. The gap is stated as a test
 //! at the end rather than papered over.
 
-use celld_logic::{CasOutcome, Effect, Event, Phase, State};
+use celld_logic::{CasOutcome, Effect, Event, Phase, RestoreOutcome, State};
 use std::collections::BTreeMap;
 
 use crate::deadline_config;
@@ -113,7 +113,10 @@ impl Sim {
                     result: Ok(CasOutcome::Applied),
                 }),
                 Effect::Restore { op, .. } => {
-                    self.answer(Event::RestoreCompleted { op, result: Ok(()) })
+                    self.answer(Event::RestoreCompleted {
+                        op,
+                        result: Ok(RestoreOutcome { restored: false }),
+                    })
                 }
                 Effect::StartRuntime { op, .. } => {
                     self.answer(Event::RuntimeStarted { op, result: Ok(()) })

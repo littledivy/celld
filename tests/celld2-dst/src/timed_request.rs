@@ -26,7 +26,7 @@
 //! and the test below states exactly which stages are affected so that adding
 //! deadlines later has a place to prove itself.
 
-use celld_logic::{CasOutcome, Effect, Event, RequestError, Route, State};
+use celld_logic::{CasOutcome, Effect, Event, RequestError, RestoreOutcome, Route, State};
 use std::collections::BTreeMap;
 
 use crate::deadline_config;
@@ -181,7 +181,10 @@ impl Sim {
             ),
             Stall::Restore => celld_logic::on_event(
                 &mut self.state,
-                Event::RestoreCompleted { op, result: Ok(()) },
+                Event::RestoreCompleted {
+                    op,
+                    result: Ok(RestoreOutcome { restored: false }),
+                },
             ),
             Stall::StartRuntime => celld_logic::on_event(
                 &mut self.state,
