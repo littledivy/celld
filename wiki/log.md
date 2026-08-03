@@ -11176,3 +11176,37 @@ with zero anomalies. These co-hosted one-vCPU Deno-driver numbers are a
 protocol/integrity stress, not an HTTP capacity claim; the important result is
 that immutable body selection and restart cutover survived sustained real-R2
 traffic without mixed versions.
+
+## 2026-08-02 — celld2 co-hosts a deployed service graph
+
+The copied JavaScript adapter already exposed service-binding objects, but
+celld2 had installed neither service-call host channel and loaded only the
+fleet-wide primary manifest. A declared binding therefore looked present to
+application code and failed only when called. celld2 now resolves named
+deployment pointers breadth-first at startup, rejects a missing/oversized
+graph, gives each immutable target its own stateless isolate pool, and polls
+service fetch/RPC futures in the main executor without spawning per call.
+String vars and standard `cloudflare:workers` imports now survive `celld
+deploy` as well.
+
+Durable Object classes made this more than a stateless routing port. A target
+script can export a class absent from the primary bundle, so the runtime now
+maps every unique class to the Worker config that actually exported it. A
+duplicate class across co-hosted scripts fails startup. The private process
+tooth deploys two real projects through fake S3 and proves service fetch,
+structured-clone entrypoint RPC, a target var, and two SQLite-backed calls to
+a target-owned class. The full gate passed with 45 DST and 34 process tests.
+
+Native Linux commit `65b6d6f` then deployed the same two-script fixture to the
+one-node real-R2 lab. Fetch, RPC, and the first two target cell calls returned
+the expected responses. The reusable driver completed 1,000 fetches, 1,000
+RPCs, and 200 SQLite cell calls at concurrency 16 in 799 ms; every cell count
+from 3 through 202 appeared exactly once. After a process restart the
+stateless bindings were immediately healthy and the target cell restored at
+203.
+
+One negative result remains visible: the first cell request immediately after
+restart returned HTTP 500 while the stopped process's ownership lease still
+looked live; retrying after the handoff window restored and succeeded without
+advancing the count. That is not a service-graph loading failure, but it is a
+real restart/request-progress edge for the routing/deadline work to explain.
