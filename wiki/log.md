@@ -11591,3 +11591,33 @@ suite and strict release all-target/all-feature Clippy on the Linux builder,
 and `deno task check` passes locally. The unchanged origins corpus accepts both
 the activity counters and the independent live-lease shadow, then advances to
 the next parity frontier: celld2 does not yet accept `diagnose --peer`.
+
+## 2026-08-03 — fleet diagnostics prove which node answered
+
+Accepting `--peer` in the parser would not have closed the diagnostic parity
+gap. celld2's existing implementation enumerated leases and sent an unsigned
+health GET; a proxy, stale process, or different node at the advertised address
+could satisfy it. The operator-visible claim would be stronger than the
+evidence behind it.
+
+Each celld2 process now generates an ephemeral Ed25519 probe key and publishes
+the public key in its authoritative node lease. `diagnose` loads the existing
+fleet request-authentication secret, sends an authenticated fresh challenge
+directly to the requested node, and verifies a signature bound to the lease's
+node ID, advertised address, and challenge. Redirects are disabled and response
+bodies are bounded. A lease-writing adapter without a probe key fails closed
+rather than silently advertising an unsigned node.
+
+The command accepts repeatable `--peer` filters or paginates the whole node
+lease namespace. Expired and malformed records remain individual diagnostic
+results, public IP advertisements require the existing unsafe override, and
+one bad peer does not hide the healthy peers in the report. This is intentionally
+adapter code rather than `celld-logic`: it reads external truth and changes no
+serving, ownership, or lifecycle decision.
+
+Exact commit `03e2ec2a` passes the release workspace suite, strict release
+all-target/all-feature Clippy, all 81 private deterministic tests, both focused
+production-process diagnostic tests, and `deno task check`. The unchanged
+origins corpus now accepts the exact `signed direct probe` result in managed
+mode and completes the six Workerd compatibility runs. It next stops at the
+independent watchdog-log assertion in the timed-liveness lane.
