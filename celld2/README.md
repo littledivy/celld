@@ -101,6 +101,12 @@ deterministic cold-activation budget behind `CELLD_ACTIVATIONS`, and a systemati
 silent-degradation audit. Those are state/effect or explicit shell-outcome slices, not reasons to
 move lifecycle decisions back out of `celld-logic`.
 
+The existing production lazy-authority corpus is exposed as
+`deno task test:celld2:lazy-process`. It is intentionally outside the green aggregate gate until
+celld2 models idle non-acquisition, lease reacquisition, alarm and WebSocket pins, and active-node
+self-fencing; the published celld binary passes the focused suite while celld2 currently fails its
+first shadow-release tooth.
+
 Serving JavaScript hello world remains a performance gate after every high-risk adapter import.
 Benchmark both direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at
 several concurrency levels, with cold activation measured separately. Compare throughput, p50/p99

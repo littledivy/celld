@@ -12274,3 +12274,22 @@ gaps. That isolates the result: ordinary core/V8 service composition is healthy
 below the residency boundary; the ring failure is admission/turnover policy,
 not a general effect/event hop cost. The bound node snapshot is
 `.state/results/20260803T113926Z-celld2-e4-service-bindings-green`.
+
+## 2026-08-03 — lazy node authority gets a focused parity gate
+
+The private runtime corpus already contained the complete production lazy-node
+lifecycle, but it was reachable only inside the broad `all` matrix. A named
+`lazy` selector now runs shadow release observation, true idle non-acquisition
+and reacquisition, in-flight request/alarm/hibernatable-WebSocket pins, blocked
+activation before cell ownership, and active-node self-fencing across
+standalone, managed-R2, and BYO modes. `deno task test:celld2:lazy-process`
+exposes that exact corpus without adding a parallel model or weakening it into
+celld2-specific expectations.
+
+The currently published celld v0.0.1 Linux binary passes the focused matrix.
+The exact `e4a1e0f` celld2 release binary fails its first non-vacuous tooth:
+shadow mode emits zero release decisions where the corpus requires two (`0 !==
+2`). The selector remains outside the green aggregate celld2 task until the
+node-lease acquire/renew/release decision is moved into the core. This makes the
+next slice fail fast at the authority boundary rather than discovering the
+missing lifecycle piecemeal in the lab.

@@ -31,6 +31,7 @@ if (
     "wake-entries",
     "stall-fence",
     "local-reuse",
+    "lazy",
     "dispatch",
     "peer-retry",
     "replication-gate",
@@ -42,7 +43,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|origins|explorer|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|origins|explorer|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 
@@ -10656,6 +10657,11 @@ if (selectedSuite === "replication") {
 } else if (selectedSuite === "local-reuse") {
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
+} else if (selectedSuite === "lazy") {
+  await lazyShadowOnlyObservesRelease();
+  await lazyIdleNodeStopsAuthoritativeLeaseWrites();
+  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
+  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");
 } else if (selectedSuite === "stall-fence") {
   await stalledLeaseRenewalStillSelfFences();
   await watchdogAloneFencesWithinTheModelledBound();
@@ -10692,7 +10698,8 @@ if (
   selectedSuite !== "pressure-sticky" &&
   selectedSuite !== "replication" &&
   selectedSuite !== "waker-gc" &&
-  selectedSuite !== "local-reuse"
+  selectedSuite !== "local-reuse" &&
+  selectedSuite !== "lazy"
 ) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
   await workerdCompatibilityRunsAcrossRuntimeModes("byo");
