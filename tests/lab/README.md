@@ -1078,6 +1078,17 @@ EXAMPLE_PROBE_REUSE_DEPLOYMENT=1 \
 This is deliberately opt-in and recorded in `driver.json`; never use it to claim that a newly
 changed example was deployed.
 
+The counter's restart contract has a dedicated wrapper. It runs one gap-free interval, serially
+restarts the loaded fleet, runs a second interval against the unchanged deployment, and rejects a
+reset, skipped value, or non-adjacent generation boundary:
+
+```sh
+./run-counter-restart-remote.sh "counter-restart-$stamp" 200 32
+```
+
+The two ordinary example-probe result directories preserve their independent semantic evidence; the
+wrapper's result contains the restart log and the cross-generation proof.
+
 Population phases print progress every 100 completed requests. Once any request fails, the driver
 stops scheduling new work, drains only the at-most-concurrency requests already in flight, and
 returns the first red result. A large corpus must not multiply one systemic timeout by every

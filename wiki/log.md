@@ -12311,3 +12311,27 @@ The state/effect executor does not need a universal timer service to make
 application timers deterministic. The exact node snapshot and semantic
 summary are under
 `.state/results/20260803T114810Z-celld2-fb7-async-example-green`.
+
+## 2026-08-03 — the public counter survives a real process restart
+
+The staged celld2 candidate deployed the checked-in `celld/examples/counter`
+project and serialized 200 concurrent writes into the exact interval 2026
+through 2225. The lab then restarted the service through systemd and
+immediately ran the same semantic probe again. Its baseline was 2226 and the
+next writes formed 2227 through 2426: no reset, duplicate, or gap crossed the
+process-generation boundary. The restored pass completed 201 requests in 532
+ms with p99 49 ms on the one-vCPU colocated-driver setup.
+
+This composes the production SQLite adapter, process-generation directory,
+same-host recovery, Litestream supervision, ownership reacquisition, isolate
+startup, and request serialization. It does not prove SIGKILL or host-loss
+recovery, which remain separate teeth, but it rules out a clean-sheet design
+failure where core state survives only as long as its actor task. Exact before
+and after summaries plus the bound node snapshot are under
+`.state/results/20260803T115132Z-celld2-e4-counter-restart-green`.
+
+The result is now executable as `tests/lab/run-counter-restart-remote.sh`.
+It composes two ordinary public-example probes around the fleet's serial
+restart and feeds both summaries to a separate semantic verifier. Revert teeth
+prove the verifier rejects a reset, a skipped generation edge, an internally
+gapped interval, and a zero-write/vacuous run.
