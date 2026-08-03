@@ -3077,12 +3077,13 @@ Deno.test("celld reconciles a self-node lease create that committed before error
 
 Deno.test("celld routes a live S3 owner and conditionally takes over an expired one", async () => {
   const s3 = new S3Fixture();
+  const liveLeaseExpiresMs = Date.now() + 2_000;
   s3.seed("cells/live-cell/own.json", { node: "node-b", epoch: 7 });
   s3.seed("cells/stale-cell/own.json", { node: "node-b", epoch: 11 });
   s3.seed("nodes/node-b.json", {
     node: "node-b",
     addr: "10.0.0.2:8787",
-    expires_ms: Date.now() + 60_000,
+    expires_ms: liveLeaseExpiresMs,
     peer_protocol: 2,
   });
   const staleEtag = s3.objects.get("cells/stale-cell/own.json")!.etag;
@@ -3104,6 +3105,13 @@ Deno.test("celld routes a live S3 owner and conditionally takes over an expired 
       expires_ms: Date.now() - 1,
       peer_protocol: 2,
     });
+    // Node leases are shared routing authority for every cell owned by that
+    // node. The deterministic core may reuse the live record above until its
+    // observed expiry, but never beyond it; replacing the backing object does
+    // not retroactively invalidate an already-read lease.
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.max(0, liveLeaseExpiresMs - Date.now() + 25))
+    );
     const stale = await json(origin, "/cell/stale-cell");
     assertEquals(stale.response.status, 200);
     assertEquals(s3.read("cells/stale-cell/own.json"), { node: "node-a", epoch: 12 });

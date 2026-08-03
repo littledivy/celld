@@ -295,3 +295,8 @@ pub fn validate_peer_id(value: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_startup_tests {
+    include!(env!("CELLD_CONFORMANCE_STARTUP_TESTS"));
+}

@@ -6,24 +6,18 @@
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listener_queues_more_than_the_legacy_128_reconnects() {
-    use std::collections::HashMap;
     use std::time::Duration;
     use tokio::net::TcpStream;
     use tokio::task::JoinSet;
     use tokio::time::timeout;
 
-    let settings = super::run(
-        super::parse_action(
-            vec![
-                "--control-plane".to_string(),
-                "--listen".to_string(),
-                "127.0.0.1:0".to_string(),
-            ],
-            &HashMap::new(),
-        )
-        .unwrap(),
-    );
-    let bound = super::super::bind_listener(&settings).await.unwrap();
+    let bound = super::bind_listener(&super::RuntimeSettings {
+        listen: super::Listen::Explicit("127.0.0.1:0".to_string()),
+        advertise: None,
+        unsafe_public_advertise: false,
+    })
+    .await
+    .unwrap();
     let address = bound.listen;
     let mut attempts = JoinSet::new();
     for _ in 0..256 {

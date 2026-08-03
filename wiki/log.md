@@ -12624,3 +12624,27 @@ execution, so this is carried-forward runtime-adapter debt rather than an
 effect/event regression. Ten thousand residents fit across the ten 8 GiB
 nodes, but denser single-node targets will require a bounded or sharded V8
 materialization design.
+
+The first complete promoted-engine gate after the directory swap exposed two
+test-boundary lies before a product defect. The runner still exported three
+private conformance paths that the new crate did not include, so the listener
+backlog and pressure-hysteresis tests were silently absent. Both now compile
+against the shipping listener and `celld_logic::pressure` transition. A peer
+takeover fixture also rewrote a node lease behind the core's live shared cache
+and expected the rewrite to invalidate authority retroactively; it now waits
+through the observed lease expiry and proves takeover at the real boundary.
+The remote Linux gate passes 206 of 207 injected production tests (one
+intentional ignore), all 153 DST tests, strict Clippy, and all 46 focused
+production-process tests.
+
+The next aggregate process red is a real parity gap. In the four-node
+`concurrentCapacityHandoffsReserveBeforeActivation` cohort, both burst requests
+returned HTTP 200, but the three-cell target A stayed at three instead of
+accepting its last slot, full target B stayed at four, and no handoff reached
+target C. The promoted core has local FIFO admission and existing-owner peer
+routing, but no effect vocabulary for celld's unowned-cell capacity-peer
+selection. The 10,000-resident lab hid this because its manifest deliberately
+sharded ingress across ten nodes. An arbitrary load balancer can still
+concentrate every new owner on its ingress node. Capacity placement must become
+versioned core state (membership/load observations, reservations, distinct
+peer traversal, and rejection) rather than copying the retired shell cache.
