@@ -12431,3 +12431,38 @@ This is a publication gate, not a migration implementation. Native deploy can
 no longer create the unsupported state transition, but CMCP-published
 manifests and historical bucket classes still need a named quarantine,
 rename, or deletion contract before the dirty-bucket lab item is complete.
+
+## 2026-08-03 — managed class migrations fail before artifacts move
+
+The native refusal gate still left the other publisher open. CMCP's Wrangler
+adapter derived `sqlite_classes` with a permissive `flatMap`: a rename, delete,
+non-array step, or malformed class simply disappeared while the deployment was
+queued. The celld2 agent then trusted both that derived list and the raw
+migration metadata and wrote modules, the manifest, and current pointers.
+
+Commit `a0d89a71a02a3fb3ab8289f9d9a16c1c8dc35c30` closes both sides of that
+boundary. CMCP accepts only normalized `old_tag`/`new_tag`/`steps` metadata and
+uniquely introduced, non-empty `new_sqlite_classes`; unsupported rename,
+delete, transfer, and non-SQLite operations return HTTP 400 before an artifact
+or deployment row is created. The celld2 receiver independently validates the
+same state contract, requires `manifest.sqlite_classes` to agree with the raw
+steps and exported Durable Object classes, and does so before the first module
+download or bucket write. A compromised, stale, or buggy publisher therefore
+cannot bypass the upload-side check.
+
+The positive teeth matter as much as the refusal. A supported SQLite
+introduction still creates the CMCP manifest, and a real celld2 process accepts
+the managed command, downloads exactly one module, writes its immutable
+module/manifest, and advances `deploy/current.json`. The negative process tooth
+keeps an existing deployment serving, reports `{ success: false }`, downloads
+zero modules, writes zero `deploy/` keys, and leaves the old pointer selected
+when a second step contains `renamed_classes`. Removing either validator makes
+its corresponding tooth fail.
+
+All five Wrangler protocol tests, both focused managed-migration process tests,
+the repository Deno check, a throttled native celld2 build, and strict celld2
+Clippy are green. The broader managed-storage process test was also run twice:
+both runs accepted and served the supported actor, then failed at its later,
+unrelated explorer fault tooth because a supposedly hung inspection returned
+success. This entry therefore does not claim the complete runtime process file
+is green; that explorer/restore timing assertion remains a separate audit item.
