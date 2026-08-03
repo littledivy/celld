@@ -11513,3 +11513,28 @@ the `shedding` field but those five expected objects do not include it. The
 unchanged Workerd corpus advances through this request-routing slice and stops
 at the next independent parity frontier: a regular inbound Durable Object
 WebSocket reports close code 1005 instead of echoing clean close code 1000.
+
+## 2026-08-03 — inbound WebSocket close output reaches the wire
+
+The next unchanged Workerd failure was an executor ordering bug, not a V8
+adapter gap. celld2 delivered the peer close into the Durable Object and the
+handler emitted its chosen `close(1000, reason)`, but the shell immediately
+unregistered the socket and dropped the transport. The queued close frame never
+reached the client, which observed the connection disappear as code 1005.
+
+The production path now preserves the same ordering as celld: dispatch the
+close event, flush every handler output, echo a clean peer close only when the
+handler did not choose a response, then withdraw the lifecycle pin and
+unregister the socket. The protocol fallback is a pure `celld-logic` decision;
+the DST covers handler precedence, ordinary echo, the statusless 1005-to-1000
+wire conversion, and abnormal termination. This is not a shell-only model: the
+shell calls the tested function, while the unchanged Workerd fixture proves the
+actual V8 handler frame crosses the real WebSocket transport.
+
+Exact Linux commit `e587ae1a` passed workspace tests, strict all-target and
+all-feature Clippy, and all 80 deterministic tests. The unchanged compatibility
+run completed both regular and hibernatable WebSocket close cases in standalone
+mode and advanced to managed-mode startup, where no new demo port appeared.
+The 36-test celld2 process sweep remains 31 passing and the same five pressure
+snapshot assertions failing because their expected `/state` objects predate the
+new `shedding` field.
