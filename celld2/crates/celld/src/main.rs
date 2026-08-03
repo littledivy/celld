@@ -8,7 +8,7 @@
 use anyhow::Context as _;
 use base64::Engine as _;
 use celld2::fleet;
-use celld2::js::{ArmGate, Compat, DoCallReq, HttpResponse, WorkerConfigOptions};
+use celld2::js::{ArmGate, Compat, DoCallReq, HttpResponse, RpcCallReq, WorkerConfigOptions};
 use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::peer_auth::{self, PeerAuth};
 use celld2::runtime::{Replication, RuntimeManager};
@@ -1102,6 +1102,111 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
     let _ = reply.send(result);
 }
 
+async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
+    let RpcCallReq {
+        scope,
+        name,
+        method,
+        args,
+        reply,
+    } = call;
+    let result = async {
+        let mut dispatcher = celld_logic::routing::Dispatcher::default();
+        loop {
+            let Routed { request, route } = app
+                .request(scope.clone())
+                .await
+                .map_err(|error| anyhow::anyhow!("route RPC {scope}: {error:?}"))?;
+            let (node, addr, epoch, peer_protocol) = match route {
+                Route::Local => {
+                    let _activity = app.activity(request, scope.clone());
+                    return app
+                        .runtime
+                        .as_ref()
+                        .context("no cell runtime")?
+                        .rpc(scope, name, method, args)
+                        .await;
+                }
+                Route::Remote {
+                    node,
+                    addr,
+                    epoch,
+                    peer_protocol,
+                } => (node, addr, epoch, peer_protocol),
+            };
+            anyhow::ensure!(
+                peer_protocol == peer_auth::PROTOCOL_VERSION,
+                "peer {node} speaks incompatible protocol {peer_protocol}"
+            );
+            let structured = matches!(args, celld2::js::RpcData::V8(_));
+            let envelope = match &args {
+                celld2::js::RpcData::Json(json) => serde_json::json!({
+                    "name": &name,
+                    "method": &method,
+                    "args": serde_json::from_str::<serde_json::Value>(json)
+                        .unwrap_or_else(|_| serde_json::json!([])),
+                }),
+                celld2::js::RpcData::V8(bytes) => serde_json::json!({
+                    "name": &name,
+                    "method": &method,
+                    "sc": base64::engine::general_purpose::STANDARD.encode(bytes),
+                }),
+            };
+            let encoded = serde_json::to_vec(&envelope)?;
+            let path = format!("/__rpc/{scope}");
+            let request = app.peer_auth.sign(
+                app.peer_http.post(format!("http://{addr}{path}")),
+                "POST",
+                &path,
+                &encoded,
+                &node,
+            )?;
+            let response = request.body(encoded).send().await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    let attempt = classify_remote_attempt(&anyhow::Error::new(error));
+                    if matches!(
+                        dispatcher.on_failure(attempt),
+                        celld_logic::routing::Next::Redispatch { .. }
+                    ) {
+                        app.invalidate_remote(scope.clone(), node, epoch).await;
+                        continue;
+                    }
+                    return Err(anyhow::anyhow!("remote RPC transport failed"));
+                }
+            };
+            peer_auth::validate_response(response.headers())?;
+            if response
+                .headers()
+                .get(STALE_ROUTE_HEADER)
+                .is_some_and(|value| value == STALE_ROUTE_VALUE)
+            {
+                if matches!(
+                    dispatcher.on_failure(celld_logic::routing::Attempt::NotOwner),
+                    celld_logic::routing::Next::Redispatch { .. }
+                ) {
+                    app.invalidate_remote(scope.clone(), node, epoch).await;
+                    continue;
+                }
+                anyhow::bail!("remote RPC owner was stale");
+            }
+            anyhow::ensure!(
+                response.status().is_success(),
+                "remote RPC failed with {}",
+                response.status()
+            );
+            return Ok(if structured {
+                celld2::js::RpcData::V8(response.bytes().await?.to_vec())
+            } else {
+                celld2::js::RpcData::Json(response.text().await?)
+            });
+        }
+    }
+    .await;
+    let _ = reply.send(result);
+}
+
 async fn request_payload(
     request: Request<Incoming>,
 ) -> Result<(String, String, Vec<u8>, Vec<(String, String)>), HttpReply> {
@@ -1252,6 +1357,124 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
         ),
     };
     peer_response(result)
+}
+
+async fn internal_rpc(request: Request<Incoming>, app: AppHandle, scope: String) -> HttpReply {
+    let method = request.method().clone();
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| request.uri().path().to_string(), ToString::to_string);
+    let request_headers = request.headers().clone();
+    let body = match request.into_body().collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid body: {error}"),
+            ));
+        }
+    };
+    if let Err(error) = app.peer_auth.verify(
+        &method,
+        &path_and_query,
+        &request_headers,
+        &body,
+        app.peer_auth.source(),
+    ) {
+        let mut denied = response(error.status(), error.message());
+        if matches!(error, peer_auth::VerifyError::WrongTarget) {
+            denied.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+        }
+        return peer_response(denied);
+    }
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON: {error}"),
+            ));
+        }
+    };
+    let name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let rpc_method = value
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let args = match value.get("sc").and_then(serde_json::Value::as_str) {
+        Some(bytes) => celld2::js::RpcData::V8(
+            base64::engine::general_purpose::STANDARD
+                .decode(bytes)
+                .unwrap_or_default(),
+        ),
+        None => celld2::js::RpcData::Json(
+            value
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]))
+                .to_string(),
+        ),
+    };
+    let result = match app.request(scope.clone()).await {
+        Ok(Routed {
+            request,
+            route: Route::Local,
+        }) => {
+            let _activity = app.activity(request, scope.clone());
+            let Some(runtime) = &app.runtime else {
+                return peer_response(response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"));
+            };
+            runtime.rpc(scope, name, rpc_method, args).await
+        }
+        Ok(Routed {
+            route: Route::Remote { .. },
+            ..
+        }) => {
+            let mut stale = response(StatusCode::CONFLICT, "stale route");
+            stale.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+            return peer_response(stale);
+        }
+        Err(error) => Err(anyhow::anyhow!("route failed: {error:?}")),
+    };
+    match result {
+        Ok(celld2::js::RpcData::Json(json)) => peer_response(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(
+                    Full::new(Bytes::from(json))
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
+                .expect("RPC JSON response"),
+        ),
+        Ok(celld2::js::RpcData::V8(bytes)) => peer_response(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/octet-stream")
+                .body(
+                    Full::new(Bytes::from(bytes))
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
+                .expect("RPC clone response"),
+        ),
+        Err(error) => peer_response(response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("RPC failed: {error:#}"),
+        )),
+    }
 }
 
 async fn dispatch_ws_message(
@@ -1953,6 +2176,9 @@ async fn handle(
         _ if path.starts_with("/__do/") && app.runtime.is_some() => {
             internal_do(request, app, path[6..].to_string()).await
         }
+        _ if path.starts_with("/__rpc/") && app.runtime.is_some() => {
+            internal_rpc(request, app, path[7..].to_string()).await
+        }
         _ if path.starts_with("/do/") && app.runtime.is_some() => {
             let runtime = app.runtime.as_ref().expect("checked runtime");
             let cell = match runtime.cell_scope(&path[4..]) {
@@ -2375,6 +2601,8 @@ async fn main() -> anyhow::Result<()> {
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld2::js::set_do_call_tx(do_call_tx);
+    let (rpc_call_tx, mut rpc_call_rx) = mpsc::unbounded_channel();
+    celld2::js::set_rpc_call_tx(rpc_call_tx);
     let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
     celld2::js::set_outbound_ws_tx(outbound_ws_tx);
     tokio::spawn(actor.run(rx));
@@ -2429,6 +2657,12 @@ async fn main() -> anyhow::Result<()> {
                 do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
             }
             Some(()) = do_calls.next(), if !do_calls.is_empty() => {}
+            call = rpc_call_rx.recv() => {
+                let Some(call) = call else {
+                    anyhow::bail!("Durable Object RPC channel closed");
+                };
+                do_calls.push(Box::pin(dispatch_rpc_call(app.clone(), call)));
+            }
             socket = websocket_rx.recv() => {
                 let Some(socket) = socket else {
                     anyhow::bail!("WebSocket channel closed");

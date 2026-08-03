@@ -462,6 +462,26 @@ impl RuntimeManager {
             .context("cell isolate dropped WebSocket open")?
     }
 
+    pub async fn rpc(
+        &self,
+        cell: String,
+        name: Option<String>,
+        method: String,
+        args: js::RpcData,
+    ) -> anyhow::Result<js::RpcData> {
+        let tx = self.cell_sender(&cell)?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tx.send(CellJob::Rpc {
+            scope: cell,
+            name,
+            method,
+            args,
+            reply,
+        })
+        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        receive.await.context("cell isolate dropped RPC result")?
+    }
+
     pub async fn ws_message(&self, cell: String, ws_id: u64, data: js::WsIn) -> anyhow::Result<()> {
         let tx = self.cell_sender(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
@@ -730,6 +750,19 @@ fn run_cell(
                 reply,
             } => {
                 let result = worker.dispatch_ws_open(&scope, ws_id, &protocol, &rx);
+                let _ = reply.send(result);
+            }
+            CellJob::Rpc {
+                scope,
+                name,
+                method,
+                args,
+                reply,
+            } => {
+                let result = name
+                    .as_deref()
+                    .map_or(Ok(()), |name| worker.set_id_name(&scope, name))
+                    .and_then(|()| worker.dispatch_rpc_data(&scope, &method, args, &rx));
                 let _ = reply.send(result);
             }
             CellJob::WsMessage {

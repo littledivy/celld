@@ -987,6 +987,78 @@ Deno.test("celld2 routes a production Durable Object namespace binding through t
   }
 });
 
+Deno.test("celld2 routes native structured-clone RPC through the core", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/native_rpc.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-native-rpc-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "RpcActor",
+    CELLD2_DO_BINDINGS: "RPC=RpcActor",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  try {
+    assertEquals(await (await fetch(`${origin}/`)).json(), {
+      calls: 1,
+      sum: 42,
+      bytes: [1, 2, 3, 255],
+      answer: 42,
+    });
+    assertEquals(await (await fetch(`${origin}/`)).json(), {
+      calls: 2,
+      sum: 42,
+      bytes: [1, 2, 3, 255],
+      answer: 42,
+    });
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 preserves structured-clone RPC across peer routing", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/native_rpc.js", import.meta.url).pathname,
+  );
+  const dataA = await Deno.makeTempDir({ prefix: "celld2-rpc-peer-a-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld2-rpc-peer-b-" });
+  const common = {
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "RpcActor",
+    CELLD2_DO_BINDINGS: "RPC=RpcActor",
+  };
+  const owner = await start({
+    ...s3Environment(s3, "rpc-owner"),
+    ...common,
+    CELLD2_DATA_DIR: dataA,
+  });
+  let ingress: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    assertEquals((await (await fetch(`${owner.origin}/`)).json()).calls, 1);
+    ingress = await start({
+      ...s3Environment(s3, "rpc-ingress"),
+      ...common,
+      CELLD2_DATA_DIR: dataB,
+    });
+    assertEquals(await (await fetch(`${ingress.origin}/`)).json(), {
+      calls: 2,
+      sum: 42,
+      bytes: [1, 2, 3, 255],
+      answer: 42,
+    });
+    assertEquals((await json(ingress.origin, "/state")).body.occupied, 0);
+    assertEquals((await json(owner.origin, "/state")).body.occupied, 1);
+  } finally {
+    if (ingress) await stop(ingress.child, ingress.origin);
+    await stop(owner.child, owner.origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataA, { recursive: true });
+    await Deno.remove(dataB, { recursive: true });
+  }
+});
+
 Deno.test("celld2 rejects unsigned internal Durable Object calls", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
