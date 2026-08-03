@@ -980,6 +980,71 @@ Deno.test("celld2 restores a taken-over cell through the production Litestream a
   }
 });
 
+Deno.test("celld2 streams a forwarded response instead of buffering it", async () => {
+  // The Workerd corpus covers this for celld through its own proxy internals,
+  // which celld2 does not have: it forwards through the dispatcher instead. The
+  // property is the same either way -- a response crosses the hop incrementally
+  // -- so it is re-expressed here against the path celld2 actually uses rather
+  // than left uncovered.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const firstData = await Deno.makeTempDir({ prefix: "celld2-stream-first-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld2-stream-second-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const owner = await start(
+    { ...credentials, CELLD2_NODE: "stream-owner", CELLD2_DATA_DIR: firstData },
+    args,
+  );
+  const forwarder = await start(
+    { ...credentials, CELLD2_NODE: "stream-forwarder", CELLD2_DATA_DIR: secondData },
+    args,
+  );
+  try {
+    // The owner takes the cell first, so the second node has to forward.
+    assertEquals(await (await fetch(`${owner.origin}/counter?name=streamed`)).text(), "1");
+
+    const started = Date.now();
+    const response = await fetch(`${forwarder.origin}/counter?name=streamed&stream=1`);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    const firstAt = Date.now() - started;
+    assertEquals(new TextDecoder().decode(first.value), "first\n");
+
+    const rest: Uint8Array[] = [];
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      rest.push(chunk.value);
+    }
+    const completedAt = Date.now() - started;
+    assertEquals(
+      new TextDecoder().decode(new Uint8Array(rest.flatMap((c) => [...c]))),
+      "second\n",
+    );
+    // The fixture holds the second chunk for 1.5s. Receiving the first well
+    // before the response completes is the whole property: a node that
+    // buffered the body would deliver both at the same moment.
+    assert(
+      firstAt < completedAt - 750,
+      `forwarded body did not stream: first chunk at ${firstAt}ms, complete at ${completedAt}ms`,
+    );
+  } finally {
+    await stop(forwarder.child, forwarder.origin);
+    await stop(owner.child, owner.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
 Deno.test("celld2 deploys and serves the existing lab Worker through the fleet CLI", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(

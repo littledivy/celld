@@ -3,7 +3,24 @@ export class Counter {
     this.state = state;
   }
 
-  async fetch() {
+  async fetch(request) {
+    // A response the caller must receive incrementally: the first chunk is
+    // immediate, the rest arrives much later. A forwarding node that buffers
+    // instead of streaming cannot tell the difference until it is measured.
+    if (request && new URL(request.url).searchParams.has("stream")) {
+      const encoder = new TextEncoder();
+      return new Response(
+        new ReadableStream({
+          async start(controller) {
+            controller.enqueue(encoder.encode("first\n"));
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            controller.enqueue(encoder.encode("second\n"));
+            controller.close();
+          },
+        }),
+        { headers: { "content-type": "text/plain" } },
+      );
+    }
     const count = (await this.state.storage.get("count")) ?? 0;
     await this.state.storage.put("count", count + 1);
     return new Response(String(count + 1), {
