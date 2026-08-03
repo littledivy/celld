@@ -1177,6 +1177,11 @@ Deno.test("release lab stages runtime candidates without stopping live services"
       /git -C "\$REPO" archive/,
       "fixture deployment must upload the exact current fixture commit",
     );
+    assert.match(
+      functionBody("deploy_fixture"),
+      /sudo install -d -o.*id -un.*remote_source/,
+      "fixture deployment must create its source directory on a fresh node",
+    );
     assert.doesNotMatch(
       functionBody("deploy_fixture"),
       /runtime-image\.env|LAB_RUNTIME_CANDIDATE_COMMIT/,

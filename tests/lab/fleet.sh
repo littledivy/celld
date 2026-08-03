@@ -2258,7 +2258,8 @@ deploy_fixture() {
   fi
   git -C "$REPO" cat-file -e "$commit:$fixture"
   remote_source="/opt/cells-lab/source/$commit/$fixture"
-  ssh "${SSH_OPTS[@]}" "$(target "$node")" "mkdir -p '$remote_source'"
+  ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+    "sudo install -d -o \"\$(id -un)\" -g \"\$(id -gn)\" -m 755 '$remote_source'"
   git -C "$REPO" archive "$commit:$fixture" |
     ssh "${SSH_OPTS[@]}" "$(target "$node")" "tar -xf - -C '$remote_source'"
   if [[ -n "$prepare" ]]; then
