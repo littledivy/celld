@@ -174,6 +174,7 @@ fn establish_node_lease(state: &mut State, ttl_ms: u64) -> Vec<Effect> {
 
 fn op(effect: &Effect) -> OpId {
     match effect {
+        Effect::CloseWebSocket { .. } => panic!("a refused socket carries no op"),
         Effect::ReadSelfNodeLease { op }
         | Effect::CasNodeLease { op, .. }
         | Effect::ReadOwner { op, .. }
@@ -1541,7 +1542,8 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
         let delay = 1 + rng.next() % 5;
         let fail = rng.next().is_multiple_of(17);
         let event = match effect {
-            Effect::ScheduleTimer { .. }
+            Effect::CloseWebSocket { .. }
+            | Effect::ScheduleTimer { .. }
             | Effect::ReadSelfNodeLease { .. }
             | Effect::CasNodeLease { .. }
             | Effect::ObserveNodeLeaseShadowRelease { .. }

@@ -584,4 +584,63 @@ mod tests {
             "the walk down lands on the low watermark, not past it"
         );
     }
+
+    /// A node cannot be pinned out of existence by its own applications.
+    ///
+    /// An outbound WebSocket registers against the cell that opened it and
+    /// pins that cell resident, which is right -- a live transport cannot move
+    /// with ownership. What is not right is letting it pin without limit. A
+    /// Worker that opens one socket per cell holds every cell on the node, so
+    /// nothing is shed-eligible, pressure cannot drain, and every request for
+    /// a new cell queues behind a node that will never have room again. That
+    /// is a denial of service written in ordinary application code.
+    ///
+    /// celld capped it at half the ceiling for exactly this reason.
+    #[test]
+    fn outbound_sockets_cannot_pin_the_whole_node() {
+        let mut state = State::new("n1", ceiling_below_cap(100, 8, 2));
+        for i in 0..8 {
+            resident_and_idle(&mut state, i, &format!("c{i}"));
+        }
+        // Every cell opens an outbound socket of its own.
+        let mut pinned = 0;
+        for i in 0..8 {
+            on_event(
+                &mut state,
+                Event::WebSocketOpened {
+                    cell: format!("c{i}"),
+                    websocket: 1_000 + i as u64,
+                    kind: celld_logic::WebSocketKind::Outbound,
+                },
+            );
+            if state.is_active(&format!("c{i}")) {
+                pinned += 1;
+            }
+        }
+        // Exactly the budget: half of a ceiling of eight. Fewer would mean an
+        // outbound socket no longer holds its cell -- and a live transport
+        // whose cell is evicted underneath it is simply dropped. More would
+        // mean the node can be wedged with no shed candidate left.
+        assert_eq!(
+            pinned, 4,
+            "{pinned} of 8 cells are held by outbound sockets against a budget \
+             of 4"
+        );
+
+        // And the node can still give something back under pressure.
+        let sample = load(state.occupied());
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: sample,
+                now_mono_ms: 0,
+            },
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "a node at its ceiling found nothing to shed: every cell is pinned"
+        );
+    }
 }

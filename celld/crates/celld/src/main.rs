@@ -1380,6 +1380,17 @@ impl Actor {
                     }
                 }
             }
+            Effect::CloseWebSocket { cell, websocket } => {
+                // The core declined to hold this transport. Drop it and tell
+                // the core it is gone, so the cell is not left believing it
+                // has a socket the node already closed.
+                eprintln!(
+                    "celld refused an outbound WebSocket for {cell}: the node's \
+                     outbound pin budget is spent"
+                );
+                celld::js::ws_unregister(websocket);
+                immediate.push_back(Event::WebSocketClosed { cell, websocket });
+            }
             Effect::Halt { code } => {
                 let _ = self.fence.send(code);
             }
@@ -2503,7 +2514,7 @@ impl OutboundWebSocketSink {
                     "outbound WebSocket cell moved off node"
                 );
                 let _activity = app.activity(request, scope.clone());
-                app.websocket_opened(scope.clone(), websocket, WebSocketKind::Regular)
+                app.websocket_opened(scope.clone(), websocket, WebSocketKind::Outbound)
                     .await?;
                 let result = app
                     .runtime

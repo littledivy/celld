@@ -165,3 +165,28 @@ pub fn may_admit(
     }
     resident_high.is_none_or(|high| owned.saturating_add(pending) < high)
 }
+
+pub const MAX_OUTBOUND_PIN_PERCENT: usize = 50;
+
+/// May another cell be pinned resident by an outbound WebSocket?
+///
+/// An outbound socket is not hibernatable, so `plan_candidates` refuses to
+/// evict its cell for as long as it is open. That is correct — a live host
+/// transport cannot survive hibernation — but it means every pinned cell is
+/// permanently removed from the eviction pool. Pin the whole ceiling and the
+/// sweep has nothing left to nominate: residency can never fall, admission
+/// waits for capacity that cannot be freed, and the node serves
+/// `capacity_exhausted` until an application happens to close a socket.
+///
+/// A per-cell ceiling does not bound this. One socket each across a thousand
+/// cells pins a thousand cells. The budget has to be node-wide, counted in
+/// pinned *cells* rather than sockets, because one socket is enough to pin.
+pub fn may_pin_outbound(pinned_cells: usize, resident_high: Option<usize>) -> bool {
+    resident_high.is_none_or(|high| {
+        // At least one, always. The share alone rounds to zero below a
+        // ceiling of two, which would make an outbound socket impossible on a
+        // small node rather than merely budgeted -- celld's ceilings were
+        // large enough that the floor never came up.
+        pinned_cells < (high.saturating_mul(MAX_OUTBOUND_PIN_PERCENT) / 100).max(1)
+    })
+}

@@ -296,6 +296,12 @@ pub enum Failure {
 pub enum WebSocketKind {
     Hibernatable,
     Regular,
+    /// A transport the cell opened itself with `new WebSocket(url)`. It pins
+    /// its cell exactly as a regular one does -- a live transport cannot move
+    /// with ownership -- but unlike an inbound client socket it is created by
+    /// application code at a rate the application chooses, so how much of the
+    /// node it may hold is budgeted.
+    Outbound,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -578,6 +584,12 @@ pub enum Effect {
     CompleteWorker {
         request: RequestId,
         route: Option<WorkerRoute>,
+    },
+    /// Refuse a transport the node cannot afford to hold. The shell closes it;
+    /// the cell carries on without it.
+    CloseWebSocket {
+        cell: CellId,
+        websocket: WebSocketId,
     },
     Halt {
         code: i32,
@@ -1170,14 +1182,14 @@ impl State {
             if cell
                 .websockets
                 .values()
-                .any(|kind| *kind == WebSocketKind::Regular)
+                .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
                 && !matches!(
                     cell.phase,
                     Phase::Resident { .. } | Phase::EnsuringDurability { .. }
                 )
             {
                 return Err(format!(
-                    "cell {id:?} has a regular WebSocket while not resident"
+                    "cell {id:?} has a live transport while not resident"
                 ));
             }
         }
@@ -1205,7 +1217,7 @@ impl State {
             || self.cells.get(id).is_some_and(|cell| {
                 cell.websockets
                     .values()
-                    .any(|kind| *kind == WebSocketKind::Regular)
+                    .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
             })
     }
 
@@ -3271,8 +3283,49 @@ impl State {
         self.shed_one(effects);
     }
 
-    fn websocket_opened(&mut self, id: &str, websocket: WebSocketId, kind: WebSocketKind) {
+    /// How many cells are currently held resident by a non-hibernatable
+    /// transport.
+    fn outbound_pinned(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| {
+                cell.websockets
+                    .values()
+                    .any(|kind| *kind == WebSocketKind::Outbound)
+            })
+            .count()
+    }
+
+    fn websocket_opened(
+        &mut self,
+        id: &str,
+        websocket: WebSocketId,
+        kind: WebSocketKind,
+        effects: &mut Vec<Effect>,
+    ) {
         if self.fenced {
+            return;
+        }
+        // A non-hibernatable transport holds its cell resident for as long as
+        // it is open, so every one of them is a cell the node can never shed.
+        // Pin the whole ceiling and there is nothing left to nominate:
+        // residency cannot fall, admission waits on capacity that will never
+        // be freed, and the node is wedged by its own applications. Cells that
+        // already hold one are not counted again -- the budget is on how much
+        // of the node is held, not on how many sockets exist.
+        let already_pinned = self.cells.get(id).is_some_and(|cell| {
+            cell.websockets
+                .values()
+                .any(|kind| *kind == WebSocketKind::Outbound)
+        });
+        if kind == WebSocketKind::Outbound
+            && !already_pinned
+            && !pressure::may_pin_outbound(self.outbound_pinned(), self.config.pressure.resident_high)
+        {
+            effects.push(Effect::CloseWebSocket {
+                cell: id.to_string(),
+                websocket,
+            });
             return;
         }
         let Some(cell) = self.cells.get_mut(id) else {
@@ -3456,7 +3509,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             cell,
             websocket,
             kind,
-        } => state.websocket_opened(&cell, websocket, kind),
+        } => state.websocket_opened(&cell, websocket, kind, &mut effects),
         Event::WebSocketClosed { cell, websocket } => {
             state.websocket_closed(&cell, websocket, &mut effects)
         }
