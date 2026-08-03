@@ -34,6 +34,21 @@ struct NodeLeaseWire {
     peer_protocol: u16,
     #[serde(default, rename = "ownership_index_generation")]
     generation: String,
+    #[serde(default)]
+    load: NodeLoadWire,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct NodeLoadWire {
+    pub sampled_ms: u64,
+    pub resident_cells: usize,
+    pub host_websockets: usize,
+    pub rss_bytes: u64,
+    pub cpu_percent_x100: u64,
+    pub open_fds: u64,
+    pub fd_limit: u64,
+    pub pressured: bool,
+    pub shed_cells: u64,
 }
 
 pub fn now_ms() -> u64 {
@@ -53,6 +68,14 @@ pub struct S3Ownership {
 }
 
 impl S3Ownership {
+    pub fn new(client: Client, bucket: String, node: String) -> Self {
+        Self {
+            client,
+            bucket,
+            node,
+        }
+    }
+
     pub async fn from_environment(bucket: String, node: String) -> anyhow::Result<Self> {
         let endpoint = std::env::var("CELLD2_S3_ENDPOINT")
             .ok()
@@ -81,11 +104,7 @@ impl S3Ownership {
         let config = aws_sdk_s3::config::Builder::from(&shared)
             .force_path_style(endpoint.is_some())
             .build();
-        Ok(Self {
-            client: Client::from_conf(config),
-            bucket,
-            node,
-        })
+        Ok(Self::new(Client::from_conf(config), bucket, node))
     }
 
     pub async fn read_owner(&self, cell: &str) -> anyhow::Result<Option<OwnerRecord>> {
@@ -160,6 +179,7 @@ impl S3Ownership {
             addr: record.addr.clone(),
             peer_protocol: record.peer_protocol,
             generation: record.generation.clone(),
+            load: process_load(),
         })?);
         let request = self
             .client
@@ -214,5 +234,46 @@ impl S3Ownership {
                 Err(anyhow::anyhow!(error).context(format!("read s3://{}/{key}", self.bucket)))
             }
         }
+    }
+}
+
+fn process_load() -> NodeLoadWire {
+    #[cfg(target_os = "linux")]
+    let rss_bytes = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map(|pages| pages.saturating_mul(4_096))
+        .unwrap_or(1);
+    #[cfg(not(target_os = "linux"))]
+    let rss_bytes = 1;
+
+    #[cfg(target_os = "linux")]
+    let open_fds = std::fs::read_dir("/proc/self/fd")
+        .map(|entries| entries.count() as u64)
+        .unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
+    let open_fds = 0;
+
+    #[cfg(unix)]
+    let fd_limit = {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            limit.rlim_cur
+        } else {
+            0
+        }
+    };
+    #[cfg(not(unix))]
+    let fd_limit = 0;
+
+    NodeLoadWire {
+        sampled_ms: now_ms(),
+        rss_bytes,
+        open_fds,
+        fd_limit,
+        ..NodeLoadWire::default()
     }
 }

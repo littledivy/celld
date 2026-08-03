@@ -10,9 +10,13 @@ function freePort(): number {
   return port;
 }
 
-async function start(extraEnv: Record<string, string> = {}) {
+async function start(
+  extraEnv: Record<string, string> = {},
+  args: string[] = [],
+) {
   const port = freePort();
   const child = new Deno.Command(binary, {
+    args,
     env: {
       ...Deno.env.toObject(),
       CELLD2_ADDR: `127.0.0.1:${port}`,
@@ -106,6 +110,33 @@ class S3Fixture {
     if (!url.pathname.startsWith(prefix)) return new Response(null, { status: 404 });
     const key = decodeURIComponent(url.pathname.slice(prefix.length));
     this.requests.push({ method: request.method, key });
+    if (request.method === "GET" && url.searchParams.get("list-type") === "2") {
+      const requestedPrefix = url.searchParams.get("prefix") ?? "";
+      const contents = [...this.objects.keys()]
+        .filter((storedKey) => storedKey.startsWith(requestedPrefix))
+        .map((storedKey) => `<Contents><Key>${storedKey}</Key></Contents>`)
+        .join("");
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>managed-test</Name><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`,
+        { headers: { "Content-Type": "application/xml" } },
+      );
+    }
+    if (request.method === "HEAD") {
+      if (key === "") return new Response(null);
+      const object = this.objects.get(key);
+      if (!object) {
+        return new Response("<Error><Code>NoSuchKey</Code></Error>", {
+          status: 404,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      return new Response(null, {
+        headers: {
+          ETag: object.etag,
+          "Content-Length": String(new TextEncoder().encode(object.body).length),
+        },
+      });
+    }
     if (request.method === "GET") {
       if (this.delayedGet?.key === key) {
         await new Promise((resolve) => setTimeout(resolve, this.delayedGet!.milliseconds));
@@ -164,6 +195,85 @@ function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
     AWS_MAX_ATTEMPTS: "1",
   };
 }
+
+Deno.test("celld2 deploys and serves the existing lab Worker through the fleet CLI", async () => {
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(
+    new URL("../lab/worker-bench", import.meta.url).pathname,
+  );
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const deployed = await new Deno.Command(binary, {
+    args: [
+      "deploy",
+      project,
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      s3.origin(),
+      "--region",
+      "auto",
+    ],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  assert(
+    deployed.success,
+    new TextDecoder().decode(deployed.stderr),
+  );
+  assert(s3.objects.has("deploy/current.json"));
+
+  const { child, origin } = await start(
+    { ...credentials, CELLD2_NODE: "node-a" },
+    [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      s3.origin(),
+      "--region",
+      "auto",
+    ],
+  );
+  try {
+    const response = await fetch(`${origin}/worker/noop?seed=1`);
+    assertEquals(response.status, 200);
+    assertEquals(await response.json(), {
+      source: "worker",
+      version: "baseline",
+      profile: "noop",
+      seed: 1,
+    });
+    const diagnosed = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--listen",
+        "127.0.0.1:0",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        s3.origin(),
+        "--region",
+        "auto",
+      ],
+      env: { ...Deno.env.toObject(), ...credentials },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert(diagnosed.success, new TextDecoder().decode(diagnosed.stderr));
+    assert(
+      new TextDecoder().decode(diagnosed.stdout).includes("ok peer node-a"),
+    );
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+  }
+});
 
 Deno.test("celld2 serves a response from the production V8 adapter", async () => {
   const scriptPath = decodeURIComponent(
@@ -358,13 +468,16 @@ Deno.test("celld2 reconciles a self-node lease create that committed before erro
   const { child, origin } = await start(s3Environment(s3, "node-a"));
   try {
     assertEquals((await json(origin, "/state")).body.ownership, "s3");
-    assertEquals(s3.read("nodes/node-a.json"), {
+    const lease = s3.read("nodes/node-a.json");
+    const { load, ...leaseFields } = lease;
+    assertEquals(leaseFields, {
       node: "node-a",
-      expires_ms: s3.read("nodes/node-a.json").expires_ms,
-      addr: s3.read("nodes/node-a.json").addr,
+      expires_ms: lease.expires_ms,
+      addr: lease.addr,
       peer_protocol: 2,
       ownership_index_generation: "node-a-generation",
     });
+    assert(typeof (load as Record<string, unknown>).sampled_ms === "number");
     assertEquals(
       s3.requests.filter((request) =>
         request.method === "GET" && request.key === "nodes/node-a.json"

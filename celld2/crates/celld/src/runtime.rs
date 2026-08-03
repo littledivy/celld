@@ -50,11 +50,8 @@ pub struct RuntimeManager {
 
 impl RuntimeManager {
     pub fn start(
-        source: String,
+        options: WorkerConfigOptions,
         workers: usize,
-        node: String,
-        do_classes: Vec<String>,
-        bindings: Vec<(String, String)>,
         data_dir: PathBuf,
     ) -> anyhow::Result<Self> {
         if workers == 0 {
@@ -63,19 +60,9 @@ impl RuntimeManager {
         static V8_INIT: Once = Once::new();
         V8_INIT.call_once(js::Engine::init);
 
-        let default_do_class = (do_classes.len() == 1).then(|| Arc::from(do_classes[0].as_str()));
-        let config = Arc::new(WorkerConfig::new(WorkerConfigOptions {
-            src: source,
-            script_name: "celld2-main".into(),
-            do_classes,
-            bindings,
-            r2_bindings: Vec::new(),
-            ai_binding: None,
-            vars: Vec::new(),
-            node,
-            text: Vec::new(),
-            compat: js::Compat::default(),
-        }));
+        let default_do_class =
+            (options.do_classes.len() == 1).then(|| Arc::from(options.do_classes[0].as_str()));
+        let config = Arc::new(WorkerConfig::new(options));
         let stateless = StatelessRuntime::start(config.clone(), workers)?;
         Ok(Self {
             config,

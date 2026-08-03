@@ -5,8 +5,11 @@
 //! versioned completion events back through its mailbox.
 
 pub mod asyncrt;
+pub mod deploy;
+pub mod fleet;
 pub mod js;
 pub mod ownership_store;
+pub mod protocol;
 pub mod runtime;
 pub mod storage;
 pub mod wake;

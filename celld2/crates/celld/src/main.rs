@@ -5,6 +5,8 @@
 //! execution shape required for monotonic lease ticks to fence the node even
 //! when a storage operation remains hung, without spawning a task per effect.
 
+use celld2::fleet;
+use celld2::js::{Compat, WorkerConfigOptions};
 use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::runtime::RuntimeManager;
 use celld_logic::{
@@ -18,6 +20,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use rand::RngCore;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
@@ -227,18 +230,11 @@ impl Actor {
         advertise: String,
         fence: mpsc::UnboundedSender<i32>,
         runtime: Option<RuntimeManager>,
+        ownership: Option<Ownership>,
+        node: String,
     ) -> anyhow::Result<Self> {
-        let node = std::env::var("CELLD2_NODE")
-            .ok()
-            .or_else(|| std::env::var("CELLD_NODE").ok())
-            .unwrap_or_else(|| "celld2-local".into());
-        let bucket = std::env::var("CELLD2_BUCKET")
-            .ok()
-            .or_else(|| std::env::var("CELLD_BUCKET").ok());
-        let ownership = if let Some(bucket) = bucket {
-            Ownership::S3(Arc::new(
-                S3Ownership::from_environment(bucket, node.clone()).await?,
-            ))
+        let ownership = if let Some(ownership) = ownership {
+            ownership
         } else {
             Ownership::Memory(Arc::new(Mutex::new(MemoryOwnership {
                 node: node.clone(),
@@ -249,10 +245,14 @@ impl Actor {
         };
         let ttl_ms = std::env::var("CELLD2_TTL_MS")
             .ok()
+            .or_else(|| std::env::var("CELLD_TTL_MS").ok())
             .and_then(|value| value.parse().ok())
             .unwrap_or(10_000);
         let lease_spec = NodeLeaseSpec {
-            addr: std::env::var("CELLD2_ADVERTISE").unwrap_or(advertise),
+            addr: std::env::var("CELLD2_ADVERTISE")
+                .ok()
+                .or_else(|| std::env::var("CELLD_ADVERTISE").ok())
+                .unwrap_or(advertise),
             peer_protocol: 2,
             generation: std::env::var("CELLD2_GENERATION")
                 .unwrap_or_else(|_| format!("{node}-generation")),
@@ -658,65 +658,251 @@ async fn handle(
             app.evict(path[7..].to_string()).await;
             response(StatusCode::OK, "{\"ok\":true}")
         }
+        _ if app.runtime.is_some() => {
+            let runtime = app.runtime.as_ref().expect("checked runtime");
+            let (url, method, body, headers) = match request_payload(request).await {
+                Ok(payload) => payload,
+                Err(response) => return Ok(response),
+            };
+            match runtime.fetch_worker(url, method, body, headers).await {
+                Ok(worker_response) => runtime_response(worker_response),
+                Err(error) => response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Worker failed: {error:#}"),
+                ),
+            }
+        }
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
     Ok(result)
 }
+
+struct Settings {
+    bucket: Option<String>,
+    load_deployment: bool,
+    endpoint: Option<String>,
+    region: String,
+    listen: String,
+    advertise: Option<String>,
+}
+
+enum Action {
+    Run(Settings),
+    Diagnose(Settings),
+    Deploy(Vec<String>),
+    Help,
+    Version,
+}
+
+fn action_from_process() -> anyhow::Result<Action> {
+    let mut arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments.first().is_some_and(|value| value == "deploy") {
+        arguments.remove(0);
+        return Ok(Action::Deploy(arguments));
+    }
+    let diagnose = arguments.first().is_some_and(|value| value == "diagnose");
+    if diagnose {
+        arguments.remove(0);
+    }
+    if matches!(
+        arguments.first().map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        return Ok(Action::Help);
+    }
+    if matches!(
+        arguments.first().map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        return Ok(Action::Version);
+    }
+    let env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let celld_bucket = env("CELLD_BUCKET");
+    let mut settings = Settings {
+        bucket: env("CELLD2_BUCKET")
+            .or_else(|| celld_bucket.clone())
+            .map(|value| value.trim_start_matches("s3://").to_string()),
+        load_deployment: celld_bucket.is_some(),
+        endpoint: env("CELLD2_S3_ENDPOINT").or_else(|| env("S3_ENDPOINT")),
+        region: env("AWS_REGION")
+            .or_else(|| env("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|| "us-east-1".to_string()),
+        listen: env("CELLD2_ADDR")
+            .or_else(|| env("CELLD_ADDR"))
+            .unwrap_or_else(|| "127.0.0.1:8787".to_string()),
+        advertise: env("CELLD2_ADVERTISE").or_else(|| env("CELLD_ADVERTISE")),
+    };
+    let mut args = arguments.into_iter();
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--bucket" => {
+                let bucket = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--bucket requires a value"))?;
+                settings.bucket = Some(bucket.trim_start_matches("s3://").to_string());
+                settings.load_deployment = true;
+            }
+            "--endpoint" => {
+                settings.endpoint = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--endpoint requires a value"))?,
+                );
+            }
+            "--region" => {
+                settings.region = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--region requires a value"))?;
+            }
+            "--listen" => {
+                settings.listen = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--listen requires a value"))?;
+            }
+            "--advertise" => {
+                settings.advertise = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--advertise requires a value"))?,
+                );
+            }
+            "--no-control-plane" => {}
+            other => {
+                anyhow::bail!("unknown command or option: {other}; run `celld2 --help` for usage")
+            }
+        }
+    }
+    Ok(if diagnose {
+        Action::Diagnose(settings)
+    } else {
+        Action::Run(settings)
+    })
+}
+
+fn print_help() {
+    println!(
+        "celld2 — deterministic decision core experiment\n\n\
+USAGE:\n  celld2 --bucket s3://NAME [OPTIONS]\n  celld2 deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n\n\
+OPTIONS:\n  --bucket s3://NAME\n  --endpoint URL\n  --region REGION\n  --listen IP:PORT\n  --advertise ADDR:PORT\n  -h, --help\n  -V, --version"
+    );
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let addr = std::env::var("CELLD2_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
+    let settings = match action_from_process()? {
+        Action::Deploy(arguments) => return fleet::run_deploy(arguments).await,
+        Action::Help => {
+            print_help();
+            return Ok(());
+        }
+        Action::Version => {
+            println!("celld2 {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Action::Diagnose(settings) => {
+            let bucket = settings
+                .bucket
+                .ok_or_else(|| anyhow::anyhow!("celld2 diagnose requires --bucket"))?;
+            let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
+            return fleet::diagnose(&client, &bucket).await;
+        }
+        Action::Run(settings) => settings,
+    };
     let max_resident = std::env::var("CELLD2_MAX_RESIDENT")
         .ok()
+        .or_else(|| std::env::var("CELLD_MAX_RESIDENT_CELLS").ok())
         .and_then(|value| value.parse().ok())
         .unwrap_or(8);
     let fail_publish_once = std::env::var_os("CELLD2_FAIL_PUBLISH_ONCE").is_some();
-    let listener = TcpListener::bind(&addr).await?;
-    let advertise = listener.local_addr()?.to_string();
+    let listener = TcpListener::bind(&settings.listen).await?;
+    let advertise = settings
+        .advertise
+        .clone()
+        .unwrap_or_else(|| listener.local_addr().expect("bound listener").to_string());
     let (tx, rx) = mpsc::unbounded_channel();
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
-    let runtime = if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
-        let source = std::fs::read_to_string(&script_path)?;
-        let workers = std::env::var("CELLD2_WORKERS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(usize::from)
-                    .unwrap_or(1)
-            });
-        let node = std::env::var("CELLD2_NODE")
-            .ok()
-            .or_else(|| std::env::var("CELLD_NODE").ok())
-            .unwrap_or_else(|| "celld2-local".into());
-        let do_classes = std::env::var("CELLD2_DO_CLASSES")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .collect();
-        let bindings = std::env::var("CELLD2_DO_BINDINGS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|value| value.split_once('='))
-            .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
-            .filter(|(name, class)| !name.is_empty() && !class.is_empty())
-            .collect();
-        let data_dir = std::env::var_os("CELLD2_DATA_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("celld2-{}", std::process::id())));
-        Some(RuntimeManager::start(
-            source, workers, node, do_classes, bindings, data_dir,
-        )?)
-    } else {
-        None
-    };
+    let node = std::env::var("CELLD2_NODE")
+        .ok()
+        .or_else(|| std::env::var("CELLD_NODE").ok())
+        .unwrap_or_else(random_node_session_id);
+    let workers = std::env::var("CELLD2_WORKERS")
+        .ok()
+        .or_else(|| std::env::var("CELLD_WORKERS").ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+        });
+    let data_dir = std::env::var_os("CELLD2_DATA_DIR")
+        .or_else(|| std::env::var_os("CELLD_WATCH"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("celld2-{}", std::process::id())));
+    let (runtime, ownership) =
+        if let Some(bucket) = settings.bucket.clone().filter(|_| settings.load_deployment) {
+            let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
+            fleet::validate_bucket(&client, &bucket).await?;
+            let options = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
+            let runtime = RuntimeManager::start(options, workers, data_dir)?;
+            let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
+            (Some(runtime), Some(ownership))
+        } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
+            let source = std::fs::read_to_string(&script_path)?;
+            let do_classes = std::env::var("CELLD2_DO_CLASSES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect();
+            let bindings = std::env::var("CELLD2_DO_BINDINGS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|value| value.split_once('='))
+                .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
+                .filter(|(name, class)| !name.is_empty() && !class.is_empty())
+                .collect();
+            let options = WorkerConfigOptions {
+                src: source,
+                script_name: "celld2-local".to_string(),
+                do_classes,
+                bindings,
+                r2_bindings: Vec::new(),
+                ai_binding: None,
+                vars: Vec::new(),
+                node: node.clone(),
+                text: Vec::new(),
+                compat: Compat::default(),
+            };
+            let ownership = match settings.bucket {
+                Some(bucket) => Some(Ownership::S3(Arc::new(
+                    S3Ownership::from_environment(bucket, node.clone()).await?,
+                ))),
+                None => None,
+            };
+            (
+                Some(RuntimeManager::start(options, workers, data_dir)?),
+                ownership,
+            )
+        } else {
+            let ownership = match settings.bucket {
+                Some(bucket) => Some(Ownership::S3(Arc::new(
+                    S3Ownership::from_environment(bucket, node.clone()).await?,
+                ))),
+                None => None,
+            };
+            (None, ownership)
+        };
     let actor = Actor::from_environment(
         max_resident,
         fail_publish_once,
         advertise,
         fence_tx,
         runtime.clone(),
+        ownership,
+        node,
     )
     .await?;
     let ownership_name = actor.ownership.name();
@@ -755,4 +941,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn random_node_session_id() -> String {
+    let mut bytes = [0_u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let suffix = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("node_{suffix}")
 }

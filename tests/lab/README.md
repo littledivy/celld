@@ -263,6 +263,17 @@ Docker BuildKit caches without creating a host Cargo target directory. It compre
 loads it on every configured node in parallel, and records the image identity under ignored
 `.state/dev-artifacts/`. `--build-only` prepares that exact cached image before any fleet node
 exists; rerunning without it reuses the archive and performs only the upload/install stage.
+
+The clean-sheet `celld2` experiment uses the same fleet, deploy commands, and workloads. Its helper
+only swaps the Linux executable through the existing fast-loop binary lane:
+
+```sh
+./fast-celld2.sh --build-only HEAD
+./fast-celld2.sh HEAD
+./fleet.sh configure
+./fleet.sh start-loaded
+```
+
 `configure` then runs the image under systemd with host networking and `/var/lib/celld` mounted from
 the VM. Candidate upload and `configure` only stage the next image and unit; they never stop or
 restart an already-running service. This keeps image transfer outside the measured rollout and
