@@ -184,6 +184,7 @@ class S3Fixture {
     ifNoneMatch: string | null;
   }> = [];
   readonly requests: Array<{ method: string; key: string }> = [];
+  readonly signedAccessKeys = new Set<string>();
   readonly server: Deno.HttpServer;
   failAfterCommitKey: string | null = null;
   delayedGet: { key: string; milliseconds: number } | null = null;
@@ -231,6 +232,8 @@ class S3Fixture {
 
   async fetch(request: Request): Promise<Response> {
     const authorization = request.headers.get("authorization");
+    const accessKey = /Credential=([^/,\s]+)/.exec(authorization ?? "")?.[1];
+    if (accessKey) this.signedAccessKeys.add(accessKey);
     if (
       authorization && this.requiredSignedAccessKey &&
       !authorization.includes(`Credential=${this.requiredSignedAccessKey}/`)
@@ -369,6 +372,7 @@ class ControlPlaneFixture {
   #deploymentSent = false;
   #presenceSocket: WebSocket | null = null;
   #nextExplorerRequest = 1;
+  #credentialRotationPending = false;
 
   constructor(
     private readonly s3: S3Fixture,
@@ -399,7 +403,10 @@ class ControlPlaneFixture {
         capabilities: request.headers.get("x-cells-capabilities"),
         hostname: request.headers.get("x-cells-hostname"),
       });
-      if (authorization !== "Bearer managed-installation-token") {
+      if (
+        authorization !== "Bearer managed-installation-token" &&
+        authorization !== "Bearer managed-installation-token-v2"
+      ) {
         return new Response(null, { status: 401 });
       }
       const { socket, response } = Deno.upgradeWebSocket(request);
@@ -443,12 +450,41 @@ class ControlPlaneFixture {
         session_token: "managed-session",
       });
     }
-    if (url.pathname.startsWith("/api/agent/")) {
+    if (url.pathname === "/api/agent/credentials/next") {
       if (request.headers.get("authorization") !== "Bearer managed-installation-token") {
+        return new Response(null, { status: 401 });
+      }
+      if (!this.#credentialRotationPending) {
+        return new Response(null, { status: 204 });
+      }
+      return json({
+        status: "rotation_pending",
+        credential_handoff_id: "managed-rotation-v2",
+        credential_version: 2,
+        instance_token: "managed-installation-token-v2",
+        bucket: "managed-test",
+        endpoint: this.s3.origin(),
+        region: "auto",
+        access_key_id: "managed-access-v2",
+        secret_access_key: "managed-secret-v2",
+        session_token: "managed-session-v2",
+      });
+    }
+    if (url.pathname.startsWith("/api/agent/")) {
+      const authorization = request.headers.get("authorization");
+      if (
+        authorization !== "Bearer managed-installation-token" &&
+        authorization !== "Bearer managed-installation-token-v2"
+      ) {
         return new Response(null, { status: 401 });
       }
     }
     if (url.pathname === "/api/agent/credentials/ack") {
+      if (
+        (JSON.parse(text || "{}") as { handoff_id?: string }).handoff_id === "managed-rotation-v2"
+      ) {
+        this.#credentialRotationPending = false;
+      }
       return json({ ok: true });
     }
     if (url.pathname === "/api/agent/commands/next") {
@@ -542,6 +578,10 @@ class ControlPlaneFixture {
       deployment_id: deploymentId,
       environment_id: "environment-managed",
     }));
+  }
+
+  stageCredentialRotation(): void {
+    this.#credentialRotationPending = true;
   }
 }
 
@@ -902,6 +942,7 @@ Deno.test("celld2 reloads a live managed deployment notification", async () => {
       await (await fetch(`${managed.origin}/`)).text(),
       "managed-live-v1",
     );
+    const initialLease = s3.read("nodes/node-managed-reload.json");
     const presenceConnections = control.presenceRequests.length;
     await seedWorkerDeployment(s3, source("managed-live-v2"), "managed-v2");
     control.notifyDeploymentCurrent("managed-v2");
@@ -921,11 +962,174 @@ Deno.test("celld2 reloads a live managed deployment notification", async () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     assertEquals(observed, "managed-live-v2");
+    const presenceDeadline = Date.now() + 5_000;
+    while (
+      control.presenceRequests.length <= presenceConnections &&
+      Date.now() < presenceDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     assert(
       control.presenceRequests.length > presenceConnections,
       "the re-exec must reconnect managed presence",
     );
+    const reloadedLease = s3.read("nodes/node-managed-reload.json");
+    assertEquals(
+      reloadedLease.ownership_index_generation,
+      initialLease.ownership_index_generation,
+      "deployment exec must retain the live node-lease generation",
+    );
+    assertEquals(
+      reloadedLease.probe_public_key,
+      initialLease.probe_public_key,
+      "deployment exec must retain the advertised diagnostic signer",
+    );
     assertEquals(s3.read("deploy/current.json").version, "managed-v2");
+  } finally {
+    await stop(managed.child, managed.origin);
+    await control.server.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(configDir, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 rebuilds every managed adapter after a live credential rotation", async () => {
+  if (Deno.build.os === "windows") return;
+  const s3 = new S3Fixture();
+  s3.requiredSignedAccessKey = "managed-access";
+  s3.requiredSignedSessionToken = "managed-session";
+  const expectedBody = `managed-rotation-${crypto.randomUUID()}`;
+  await seedWorkerDeployment(
+    s3,
+    `export default { fetch() { return new Response(${JSON.stringify(expectedBody)}); } };`,
+    "managed-rotation-v1",
+  );
+  const control = new ControlPlaneFixture(s3);
+  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-rotation-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-rotation-data-" });
+  const litestreamEnv = `${dataDir}/litestream.env`;
+  await Deno.writeTextFile(
+    `${configDir}/cloud.json`,
+    JSON.stringify({
+      version: 1,
+      credential_version: 1,
+      installation_id: "inst_managed_rotation",
+      installation_token: "managed-installation-token",
+      fleet_id: "fleet-managed",
+      environment_id: "environment-managed",
+      control_url: control.origin(),
+      environment: "prod",
+      script_name: "counter",
+      storage: {
+        bucket: "managed-test",
+        endpoint: s3.origin(),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+        session_token: "managed-session",
+      },
+    }),
+  );
+  const managed = await start({
+    CELLD_CONFIG_DIR: configDir,
+    CELLD2_DATA_DIR: dataDir,
+    CELLD2_NODE: "node-managed-rotation",
+    CELLD_TTL_MS: "5000",
+    LITESTREAM_BIN: fakeLitestream,
+    CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
+    CELLD_PRESENCE_HEARTBEAT_MS: "50",
+    AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
+    AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
+    AWS_SESSION_TOKEN: "poisoned-ambient-session",
+    AWS_REGION: "poisoned-region",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  }, ["--control-plane"]);
+  try {
+    assertEquals(await (await fetch(`${managed.origin}/`)).text(), expectedBody);
+    const initialLease = s3.read("nodes/node-managed-rotation.json");
+    assert(
+      control.presenceRequests.some((request) =>
+        request.authorization === "Bearer managed-installation-token"
+      ),
+      "the running process must begin on credential version one",
+    );
+    assert(s3.signedAccessKeys.has("managed-access"));
+
+    control.stageCredentialRotation();
+    const refreshed = await runCli(["credentials", "refresh"], {
+      CELLD_CONFIG_DIR: configDir,
+      RUST_LOG: "error",
+    });
+    assert(refreshed.success, refreshed.stderr);
+    assert(refreshed.stdout.includes("version 2"));
+
+    // Acknowledgement revokes version one. From this edge onward, every
+    // credentialed adapter must use the replacement; ordinary ingress should
+    // return after the process image rebuilds.
+    s3.requiredSignedAccessKey = "managed-access-v2";
+    s3.requiredSignedSessionToken = "managed-session-v2";
+    const deadline = Date.now() + 15_000;
+    let observedBody = "";
+    let inherited = "";
+    while (Date.now() < deadline) {
+      try {
+        observedBody = await (await fetch(`${managed.origin}/`, {
+          signal: AbortSignal.timeout(500),
+        })).text();
+      } catch {
+        // Re-exec briefly releases the listener before rebinding the same
+        // address; the original child PID remains the supervised process.
+      }
+      inherited = await Deno.readTextFile(litestreamEnv).catch(() => "");
+      if (
+        observedBody === expectedBody &&
+        control.presenceRequests.some((request) =>
+          request.authorization === "Bearer managed-installation-token-v2"
+        ) &&
+        s3.signedAccessKeys.has("managed-access-v2") &&
+        inherited.includes("AWS_ACCESS_KEY_ID=managed-access-v2") &&
+        inherited.includes("AWS_SECRET_ACCESS_KEY=managed-secret-v2") &&
+        inherited.includes("AWS_SESSION_TOKEN=managed-session-v2")
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assertEquals(observedBody, expectedBody);
+    assert(
+      control.presenceRequests.some((request) =>
+        request.authorization === "Bearer managed-installation-token-v2"
+      ),
+      "presence must reconnect with the replacement installation token",
+    );
+    assert(
+      s3.signedAccessKeys.has("managed-access-v2"),
+      "ordinary and lease S3 clients must be rebuilt with the replacement access key",
+    );
+    assert(inherited.includes("AWS_ACCESS_KEY_ID=managed-access-v2"));
+    assert(inherited.includes("AWS_SECRET_ACCESS_KEY=managed-secret-v2"));
+    assert(inherited.includes("AWS_SESSION_TOKEN=managed-session-v2"));
+    const rotatedLease = s3.read("nodes/node-managed-rotation.json");
+    assertEquals(
+      rotatedLease.ownership_index_generation,
+      initialLease.ownership_index_generation,
+      "exec must retain the exact live node-lease generation",
+    );
+    assertEquals(
+      rotatedLease.probe_public_key,
+      initialLease.probe_public_key,
+      "exec must retain the diagnostic signing identity advertised by the lease",
+    );
+    const rotatedPresence = control.presenceRequests.find((request) =>
+      request.authorization === "Bearer managed-installation-token-v2"
+    );
+    assertEquals(rotatedPresence?.url.searchParams.get("node_session_id"), "node-managed-rotation");
+    const config = JSON.parse(await Deno.readTextFile(`${configDir}/cloud.json`));
+    assertEquals(config.credential_version, 2);
+    assertEquals(config.credential_handoff_id, null);
+    assertEquals(config.previous_credential, null);
   } finally {
     await stop(managed.child, managed.origin);
     await control.server.shutdown();

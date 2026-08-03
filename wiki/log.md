@@ -12200,3 +12200,43 @@ in-flight residency accounting, runtime stop, local-replica cleanup, and
 conditional ownership handoff. A semaphore in the celld2 shell would therefore
 create a second owner of lifecycle and capacity truth; the limit belongs in the
 state/effect eviction queue after the concurrently edited pressure core lands.
+
+## 2026-08-03 — live credential rotation exposes and fixes re-exec identity
+
+Celld2's managed credential command already performed the durable two-phase
+handoff, but a running process kept every adapter on the revoked credential.
+The shell now watches the credential version from the exact config snapshot
+that constructed its adapters. When the persisted version changes, Unix
+re-exec rebuilds ordinary S3, the isolated lease client, Litestream,
+deployment polling, presence, and explorer together. This is intentionally a
+whole-process adapter outcome rather than independent hot swaps which could
+leave one authority path stale. The existing presence-agent task owns the
+one-second file observation, including its reconnect backoff; no task was
+added per request, effect, or credentialed adapter.
+
+The first real-process tooth found a deeper bug. Re-exec regenerated the node's
+session fallback and Ed25519 probe signer, so a configured node ID correctly
+refused to steal its own still-live lease and startup failed before the wake
+scan. Stateless deployment reload had hidden this behind a short TTL and a
+Worker with no cell ownership. Re-exec now passes the current node-session ID
+and signing secret directly into the replacement image. The new process
+consumes and removes the secret before launching adapter subprocesses.
+Ordinary supervisor restarts receive neither handoff and still generate fresh
+identities, preserving the crash-fencing contract.
+
+The release-process tooth begins on credential version one, completes the real
+`celld2 credentials refresh` command while Worker ingress remains active, and
+then requires four independent version-two signals: the Worker returns after
+re-exec, advisory presence authenticates with the new installation token,
+signed S3 traffic uses the new access/session credential, and fake Litestream
+inherits the new access key, secret, and session token. It also requires the
+node lease's ownership-index generation and diagnostic public key to remain
+byte-identical across exec. Reverting either identity handoff reproduces the
+authority failure. The existing live deployment reload tooth now asserts the
+same identity continuity and waits independently for advisory presence rather
+than racing it against the first v2 Worker response.
+
+The focused Linux managed trio passes against the release binary: initial
+enrollment/storage scoping, live deployment reload, and live credential
+rotation. Release workspace tests and strict all-target/all-feature Clippy
+also pass.

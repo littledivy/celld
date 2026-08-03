@@ -75,6 +75,10 @@ expands to the full `Class:id` scope. Restore selects replicated or same-host cr
 `credentials refresh`, and `disconnect` share celld's installation record. Issued temporary storage
 credentials override the ambient AWS chain for the SDK and are passed explicitly to Litestream;
 the deploy agent writes the same immutable bucket artifacts before the runtime loads them. Managed
+credential refreshes persist their two-phase handoff, then the running Unix process re-execs with
+the same node-session and diagnostic signer. The new image rebuilds ordinary S3, the isolated lease
+pool, Litestream, deployment polling, presence, and explorer from one credential version; an
+external supervisor handles the equivalent exit on non-Unix platforms.
 presence is projected directly from `celld-logic`: only published runtimes appear, with their exact
 epochs, and fencing atomically withdraws both serving status and inventory. The remote SQLite
 explorer uses that same projection to copy an active epoch or restore a private replicated snapshot;
@@ -93,10 +97,9 @@ corpus, real Litestream restore/fencing, peer routing and cancellation, native d
 enrollment and live deployment reload, alarms, assets, service bindings, Worker Loader/Code Mode,
 AI, and HTTP/WebSocket paths all run through celld2. The highest-risk remaining boundaries are the
 separately owned multi-node capacity/pressure work, lazy node-lease/owner-release lifecycle, the
-deterministic cold-activation budget behind `CELLD_ACTIVATIONS`, running-fleet credential rotation
-(celld currently requires a stopped installation for refresh), and a systematic silent-degradation
-audit. Those are state/effect or explicit shell-outcome slices, not reasons to move lifecycle
-decisions back out of `celld-logic`.
+deterministic cold-activation budget behind `CELLD_ACTIVATIONS`, and a systematic
+silent-degradation audit. Those are state/effect or explicit shell-outcome slices, not reasons to
+move lifecycle decisions back out of `celld-logic`.
 
 Serving JavaScript hello world remains a performance gate after every high-risk adapter import.
 Benchmark both direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at

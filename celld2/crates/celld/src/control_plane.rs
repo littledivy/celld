@@ -34,7 +34,7 @@ fn restart_on_deployment_enabled() -> bool {
 }
 
 #[cfg(unix)]
-fn restart_for_deployment() -> ! {
+fn restart_process(trigger: &'static str) -> ! {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
@@ -43,26 +43,57 @@ fn restart_for_deployment() -> ! {
         Err(error) => {
             warn!(
                 event = "control_plane_restart_exec_failed",
+                trigger,
                 %error,
-                "could not locate celld for deployment reload; exiting for an external supervisor"
+                "could not locate celld for process reload; exiting for an external supervisor"
             );
             std::process::exit(75);
         }
     };
-    let error = Command::new(executable)
+    let signer = match crate::peer_probe::reexec_signer_secret() {
+        Ok(signer) => signer,
+        Err(error) => {
+            warn!(
+                event = "control_plane_restart_exec_failed",
+                trigger,
+                %error,
+                "could not preserve process probe identity; exiting for an external supervisor"
+            );
+            std::process::exit(75);
+        }
+    };
+    let mut command = Command::new(executable);
+    command
         .args(std::env::args_os().skip(1))
-        .exec();
+        .env(crate::peer_probe::REEXEC_SIGNER_ENV, signer);
+    if let Some(node) = REEXEC_NODE_SESSION_ID.get() {
+        command.env("CELLD2_NODE", node);
+    }
+    let error = command.exec();
     warn!(
         event = "control_plane_restart_exec_failed",
+        trigger,
         %error,
-        "could not re-exec celld for deployment reload; exiting for an external supervisor"
+        "could not re-exec celld for process reload; exiting for an external supervisor"
     );
     std::process::exit(75);
 }
 
 #[cfg(not(unix))]
-fn restart_for_deployment() -> ! {
+fn restart_process(_trigger: &'static str) -> ! {
     std::process::exit(75);
+}
+
+fn restart_for_deployment() -> ! {
+    restart_process("deployment")
+}
+
+static REEXEC_NODE_SESSION_ID: OnceLock<String> = OnceLock::new();
+
+pub fn install_reexec_node_session_id(node: &str) -> anyhow::Result<()> {
+    REEXEC_NODE_SESSION_ID
+        .set(node.to_string())
+        .map_err(|_| anyhow!("re-exec node-session identity is already installed"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -696,15 +727,25 @@ pub async fn connect_on_startup_with_storage(
 }
 
 pub fn installation_storage() -> anyhow::Result<InstallationStorageConfig> {
+    installation_storage_with_version().map(|(storage, _)| storage)
+}
+
+pub fn installation_storage_with_version() -> anyhow::Result<(InstallationStorageConfig, u64)> {
     let config = connected_config()?.context("managed installation is not connected")?;
-    match (config.storage, config.byo_storage) {
-        (Some(storage), None) => Ok(InstallationStorageConfig::Managed(storage)),
-        (None, Some(storage)) => Ok(InstallationStorageConfig::Byo(storage)),
-        (None, None) => Err(anyhow!("managed installation record has no storage target")),
-        (Some(_), Some(_)) => Err(anyhow!(
-            "managed installation record contains conflicting storage targets"
-        )),
-    }
+    let credential_version = config.credential_version;
+    let storage = match (config.storage, config.byo_storage) {
+        (Some(storage), None) => InstallationStorageConfig::Managed(storage),
+        (None, Some(storage)) => InstallationStorageConfig::Byo(storage),
+        (None, None) => {
+            return Err(anyhow!("managed installation record has no storage target"));
+        }
+        (Some(_), Some(_)) => {
+            return Err(anyhow!(
+                "managed installation record contains conflicting storage targets"
+            ));
+        }
+    };
+    Ok((storage, credential_version))
 }
 
 pub type PresenceSnapshotFuture = Pin<Box<dyn Future<Output = Option<PresenceSnapshot>> + Send>>;
@@ -720,6 +761,10 @@ pub struct PresenceRuntime {
     pub node_session_id: String,
     pub advertise: String,
     pub listen: String,
+    /// Credential version used to construct S3, lease, Litestream, explorer,
+    /// and deployment adapters. This intentionally comes from the same config
+    /// snapshot as those credentials, not from a later presence-agent read.
+    pub credential_version: u64,
     pub snapshot: PresenceSnapshotSource,
 }
 
@@ -737,7 +782,12 @@ pub fn start_presence_agent(runtime: PresenceRuntime) -> bool {
         let mut consecutive_failures = 0_u32;
         loop {
             let started = Instant::now();
-            let result = presence_session(&config, &runtime, &hostname).await;
+            let result = tokio::select! {
+                result = presence_session(&config, &runtime, &hostname) => result,
+                credential_version = wait_for_credential_rotation(runtime.credential_version) => {
+                    restart_for_credential_rotation(runtime.credential_version, credential_version);
+                }
+            };
             if started.elapsed() >= Duration::from_secs(30) {
                 consecutive_failures = 0;
             }
@@ -763,10 +813,75 @@ pub fn start_presence_agent(runtime: PresenceRuntime) -> bool {
             let exponent = consecutive_failures.saturating_sub(1).min(5);
             let seconds = 2_u64.saturating_mul(1_u64 << exponent).min(60);
             let jitter_ms = (rand::random::<u16>() as u64) % 1000;
-            tokio::time::sleep(Duration::from_millis(seconds * 1000 + jitter_ms)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(seconds * 1000 + jitter_ms)) => {}
+                credential_version = wait_for_credential_rotation(runtime.credential_version) => {
+                    restart_for_credential_rotation(runtime.credential_version, credential_version);
+                }
+            }
         }
     });
     true
+}
+
+fn restart_for_credential_rotation(previous_version: u64, credential_version: u64) -> ! {
+    info!(
+        event = "control_plane_restart_for_credentials",
+        previous_credential_version = previous_version,
+        credential_version,
+        "managed credential changed; restarting celld to rebuild every credentialed adapter"
+    );
+    restart_process("credential_rotation")
+}
+
+/// Watch the durable installation record for the lifetime of the advisory
+/// presence agent. `celld credentials refresh` persists the replacement before
+/// acknowledging its handoff; seeing that version is therefore enough to
+/// rebuild the complete adapter graph. Replacing only one S3 client here would
+/// leave the lease pool, Litestream, explorer, or deploy agent on revoked
+/// credentials.
+async fn wait_for_credential_rotation(current_version: u64) -> u64 {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut unavailable = false;
+    loop {
+        tick.tick().await;
+        match connected_config() {
+            Ok(Some(config)) => {
+                if unavailable {
+                    info!(
+                        event = "control_plane_credential_watch_recovered",
+                        "managed installation record is readable again"
+                    );
+                    unavailable = false;
+                }
+                if config.credential_version != current_version {
+                    return config.credential_version;
+                }
+            }
+            Ok(None) => {
+                if !unavailable {
+                    warn!(
+                        event = "control_plane_credential_watch_unavailable",
+                        reason = "installation_not_connected",
+                        "cannot observe managed credential rotation"
+                    );
+                    unavailable = true;
+                }
+            }
+            Err(error) => {
+                if !unavailable {
+                    warn!(
+                        event = "control_plane_credential_watch_unavailable",
+                        reason = "installation_read_failed",
+                        %error,
+                        "cannot observe managed credential rotation"
+                    );
+                    unavailable = true;
+                }
+            }
+        }
+    }
 }
 
 async fn presence_session(
@@ -2427,7 +2542,7 @@ fn print_connect_help() {
 
 fn print_credentials_help() {
     println!(
-        "Refresh a staged Managed Control Plane credential.\n\nUSAGE:\n  celld credentials refresh\n\nStop every celld process sharing this installation before refreshing."
+        "Refresh a staged Managed Control Plane credential.\n\nUSAGE:\n  celld credentials refresh\n\nRunning celld2 processes sharing this installation automatically reload after the replacement is saved. Unix processes re-exec; other platforms exit 75 for their supervisor."
     );
 }
 

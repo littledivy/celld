@@ -3171,6 +3171,7 @@ async fn async_main() -> anyhow::Result<()> {
     let advertise = bound.advertise.to_string();
     let listen = bound.listen.to_string();
     let listener = bound.listener;
+    let mut adapter_credential_version = None;
     let managed_storage = if settings.control_plane {
         let requested_byo =
             settings
@@ -3183,7 +3184,10 @@ async fn async_main() -> anyhow::Result<()> {
                 });
         celld2::control_plane::connect_on_startup_with_storage(requested_byo).await?;
         settings.load_deployment = true;
-        match celld2::control_plane::installation_storage()? {
+        let (storage, credential_version) =
+            celld2::control_plane::installation_storage_with_version()?;
+        adapter_credential_version = Some(credential_version);
+        match storage {
             celld2::control_plane::InstallationStorageConfig::Managed(storage) => {
                 settings.bucket = Some(storage.bucket.clone());
                 settings.endpoint = Some(storage.endpoint.clone());
@@ -3223,6 +3227,7 @@ async fn async_main() -> anyhow::Result<()> {
         .ok()
         .or_else(|| std::env::var("CELLD_NODE").ok())
         .unwrap_or_else(random_node_session_id);
+    celld2::control_plane::install_reexec_node_session_id(&node)?;
     let probe_public_key = celld2::peer_probe::install_signer()?;
     let workers = std::env::var("CELLD2_WORKERS")
         .ok()
@@ -3611,6 +3616,8 @@ async fn async_main() -> anyhow::Result<()> {
             node_session_id: node,
             advertise,
             listen,
+            credential_version: adapter_credential_version
+                .expect("managed adapters have a credential version"),
             snapshot: Arc::new(move || {
                 let app = presence_app.clone();
                 Box::pin(async move { app.presence().await })

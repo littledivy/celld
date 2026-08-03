@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 const PROBE_DOMAIN: &str = "cells-peer-probe-v1";
 const CHALLENGE_BYTES: usize = 32;
 const MAX_RESPONSE_BYTES: usize = 4096;
+pub(crate) const REEXEC_SIGNER_ENV: &str = "CELLD2_REEXEC_PROBE_SIGNING_KEY";
 static INSTALLED_SIGNER: OnceLock<PeerProbeSigner> = OnceLock::new();
 
 pub struct PeerProbeSigner {
@@ -28,6 +29,10 @@ impl PeerProbeSigner {
     fn generate() -> Self {
         let mut secret = [0_u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut secret);
+        Self::from_secret(secret)
+    }
+
+    fn from_secret(mut secret: [u8; 32]) -> Self {
         let key = SigningKey::from_bytes(&secret);
         secret.fill(0);
         Self { key }
@@ -58,12 +63,36 @@ impl PeerProbeSigner {
 }
 
 pub fn install_signer() -> anyhow::Result<String> {
-    let signer = PeerProbeSigner::generate();
+    let signer = match std::env::var(REEXEC_SIGNER_ENV) {
+        Ok(encoded) => {
+            // The handoff exists only in the new image's initial environment.
+            // Remove it before any adapter subprocess is launched.
+            std::env::remove_var(REEXEC_SIGNER_ENV);
+            PeerProbeSigner::from_secret(
+                decode_hex(&encoded).context("invalid re-exec peer probe signing key")?,
+            )
+        }
+        Err(std::env::VarError::NotPresent) => PeerProbeSigner::generate(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            std::env::remove_var(REEXEC_SIGNER_ENV);
+            return Err(anyhow!("re-exec peer probe signing key is not UTF-8"));
+        }
+    };
     let public_key = signer.public_key_hex();
     INSTALLED_SIGNER
         .set(signer)
         .map_err(|_| anyhow!("peer probe signer is already installed"))?;
     Ok(public_key)
+}
+
+pub(crate) fn reexec_signer_secret() -> anyhow::Result<String> {
+    let signer = INSTALLED_SIGNER
+        .get()
+        .context("peer probe signer is not installed")?;
+    let mut secret = signer.key.to_bytes();
+    let encoded = encode_hex(&secret);
+    secret.fill(0);
+    Ok(encoded)
 }
 
 pub fn respond(node: &str, advertise: &str, challenge: &str) -> anyhow::Result<PeerProbeResponse> {
