@@ -2433,6 +2433,96 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
   }
 });
 
+Deno.test("celld fires an alarm the caller was promised even if the node is killed", async () => {
+  // The boot-scan case next door hibernates the cell and stops the node
+  // cleanly, so the alarm is written down by an orderly shutdown. This is the
+  // case an orderly shutdown cannot speak for: the acknowledgement is the
+  // whole promise. `setAlarm` withholds its response until the wake entry is
+  // durable in the bucket, which means a 202 is a claim that the alarm now
+  // survives this process -- so the honest test is to destroy the process the
+  // instant the claim is made, with nothing evicted and nothing flushed.
+  //
+  // The assertion is that a cell reactivates on a node that was never asked
+  // for it. Nothing else can cause that: no request is ever sent to the second
+  // node, so the only thing that can wake a cell there is an entry the first
+  // node left behind before it died.
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(
+    new URL("../lab/chatroom", import.meta.url).pathname,
+  );
+  const firstData = await Deno.makeTempDir({ prefix: "celld-killed-alarm-first-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-killed-alarm-second-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  const first = await start({
+    ...credentials,
+    CELLD_NODE: "killed-a",
+    CELLD_TEST_DATA_DIR: firstData,
+  }, args);
+  const scheduledAt = Date.now() + 1_000;
+  const armed = await fetch(`${first.origin}/rooms/killed/alarm`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      message_id: "survived-the-kill",
+      body: "fired",
+      scheduled_at_ms: scheduledAt,
+    }),
+  });
+  assertEquals(armed.status, 202, "the arm was acknowledged, so it is promised");
+
+  // No eviction, no shutdown, no chance to flush anything.
+  first.child.kill("SIGKILL");
+  await first.child.status;
+
+  const lease = s3.read("nodes/killed-a.json");
+  s3.seed("nodes/killed-a.json", { ...lease, expires_ms: Date.now() - 1 });
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, scheduledAt - Date.now() + 50)));
+
+  const second = await start({
+    ...credentials,
+    CELLD_NODE: "killed-b",
+    CELLD_TEST_DATA_DIR: secondData,
+  }, args);
+  try {
+    const deadline = Date.now() + 8_000;
+    let woke = false;
+    while (Date.now() < deadline) {
+      const state = (await json(second.origin, "/state")).body;
+      if ((state.publishes as number) > 0) {
+        woke = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert(
+      woke,
+      "no cell reactivated on a node nobody asked, so the acknowledged alarm \
+       did not survive the kill",
+    );
+  } finally {
+    await stop(second.child, second.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
 Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(new URL("../lab/chatroom", import.meta.url).pathname);
