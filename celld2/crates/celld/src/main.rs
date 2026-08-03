@@ -221,6 +221,7 @@ impl Drop for ActivityGuard {
 type EffectFuture = Pin<Box<dyn Future<Output = Event> + Send>>;
 type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type DoCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type WebSocketFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Clone)]
 struct AppHandle {
@@ -228,6 +229,7 @@ struct AppHandle {
     runtime: Option<RuntimeManager>,
     peer_http: reqwest::Client,
     peer_auth: Arc<PeerAuth>,
+    websockets: mpsc::UnboundedSender<WebSocketFuture>,
 }
 
 impl AppHandle {
@@ -1109,11 +1111,178 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
     peer_response(result)
 }
 
+async fn dispatch_ws_message(
+    app: &AppHandle,
+    scope: &str,
+    ws_id: u64,
+    data: celld2::js::WsIn,
+) -> anyhow::Result<()> {
+    let Routed { request, route } = app
+        .request(scope.to_string())
+        .await
+        .map_err(|error| anyhow::anyhow!("route WebSocket {scope}: {error:?}"))?;
+    anyhow::ensure!(route == Route::Local, "WebSocket owner moved off node");
+    let _activity = app.activity(request, scope.to_string());
+    app.runtime
+        .as_ref()
+        .context("no cell runtime")?
+        .ws_message(scope.to_string(), ws_id, data)
+        .await
+}
+
+async fn dispatch_ws_closed(
+    app: &AppHandle,
+    scope: &str,
+    ws_id: u64,
+    code: u16,
+    reason: String,
+    was_clean: bool,
+) -> anyhow::Result<()> {
+    let Routed { request, route } = app
+        .request(scope.to_string())
+        .await
+        .map_err(|error| anyhow::anyhow!("route WebSocket close {scope}: {error:?}"))?;
+    anyhow::ensure!(route == Route::Local, "WebSocket owner moved off node");
+    let _activity = app.activity(request, scope.to_string());
+    app.runtime
+        .as_ref()
+        .context("no cell runtime")?
+        .ws_closed(scope.to_string(), ws_id, code, reason, was_clean)
+        .await
+}
+
+fn websocket_close_details(payload: &[u8]) -> (u16, String, bool) {
+    match payload {
+        [] => (1005, String::new(), true),
+        [_] => (1002, String::new(), false),
+        [first, second, reason @ ..] => match std::str::from_utf8(reason) {
+            Ok(reason) => (
+                u16::from_be_bytes([*first, *second]),
+                reason.to_string(),
+                true,
+            ),
+            Err(_) => (1007, String::new(), false),
+        },
+    }
+}
+
+async fn write_ws_out<S>(
+    ws: &mut fastwebsockets::FragmentCollector<S>,
+    out: celld2::js::WsOut,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use fastwebsockets::Frame;
+    let keep_open = matches!(
+        out,
+        celld2::js::WsOut::Text(_) | celld2::js::WsOut::Binary(_)
+    );
+    let frame = match out {
+        celld2::js::WsOut::Text(text) => Frame::text(text.into_bytes().into()),
+        celld2::js::WsOut::Binary(data) => Frame::binary(data.into()),
+        celld2::js::WsOut::Close(code, reason) => Frame::close(code, reason.as_bytes()),
+    };
+    ws.write_frame(frame).await.is_ok() && keep_open
+}
+
+async fn websocket_task<S>(
+    app: AppHandle,
+    target: celld2::js::WsTarget,
+    mut socket: fastwebsockets::WebSocket<S>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use fastwebsockets::OpCode;
+    socket.set_auto_close(false);
+    let mut socket = fastwebsockets::FragmentCollector::new(socket);
+    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    celld2::js::ws_register(target.id, outbound);
+    let mut close = (1006, String::new(), false);
+    loop {
+        tokio::select! {
+            frame = socket.read_frame() => {
+                let Ok(frame) = frame else { break };
+                let result = match frame.opcode {
+                    OpCode::Text => dispatch_ws_message(
+                        &app,
+                        &target.scope,
+                        target.id,
+                        celld2::js::WsIn::Text(String::from_utf8_lossy(&frame.payload).into_owned()),
+                    ).await,
+                    OpCode::Binary => dispatch_ws_message(
+                        &app,
+                        &target.scope,
+                        target.id,
+                        celld2::js::WsIn::Binary(frame.payload.to_vec()),
+                    ).await,
+                    OpCode::Close => {
+                        close = websocket_close_details(&frame.payload);
+                        break;
+                    }
+                    _ => Ok(()),
+                };
+                if result.is_err() { break; }
+            }
+            output = outputs.recv() => {
+                let Some(output) = output else { break };
+                if !write_ws_out(&mut socket, output).await { break; }
+            }
+        }
+    }
+    let _ = dispatch_ws_closed(&app, &target.scope, target.id, close.0, close.1, close.2).await;
+    celld2::js::ws_unregister(target.id);
+}
+
+async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> HttpReply {
+    let (upgrade_response, upgrade) = match fastwebsockets::upgrade::upgrade(&mut request) {
+        Ok(upgrade) => upgrade,
+        Err(error) => return response(StatusCode::BAD_REQUEST, format!("ws upgrade: {error}")),
+    };
+    let runtime = app.runtime.as_ref().expect("WebSocket runtime checked");
+    let (url, method, body, headers) = match request_payload(request).await {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let worker_response = match runtime.fetch_worker(url, method, body, headers).await {
+        Ok(response) => response,
+        Err(error) => {
+            return response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Worker failed: {error:#}"),
+            );
+        }
+    };
+    let Some(target) = worker_response.ws else {
+        return runtime_response(worker_response);
+    };
+    if worker_response.status != 101 || target.peer_node.is_some() {
+        return response(StatusCode::BAD_GATEWAY, "unsupported WebSocket route");
+    }
+    let task_app = app.clone();
+    let task = Box::pin(async move {
+        match upgrade.await {
+            Ok(socket) => websocket_task(task_app, target, socket).await,
+            Err(error) => eprintln!("celld2 WebSocket upgrade failed: {error}"),
+        }
+    });
+    if app.websockets.send(task).is_err() {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WebSocket executor stopped",
+        );
+    }
+    upgrade_response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
+}
+
 async fn handle(
     request: Request<Incoming>,
     app: AppHandle,
     shutdown: mpsc::UnboundedSender<()>,
 ) -> Result<HttpReply, Infallible> {
+    if app.runtime.is_some() && fastwebsockets::upgrade::is_upgrade_request(&request) {
+        return Ok(handle_websocket(request, app).await);
+    }
     let path = request.uri().path().to_string();
     let result = match path.as_str() {
         "/js" if app.runtime.is_some() => {
@@ -1552,11 +1721,13 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     let ownership_name = actor.ownership.name();
+    let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
     let app = AppHandle {
         tx,
         runtime,
         peer_http: reqwest::Client::new(),
         peer_auth,
+        websockets: websocket_tx,
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld2::js::set_do_call_tx(do_call_tx);
@@ -1583,6 +1754,7 @@ async fn main() -> anyhow::Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
+    let mut websockets: FuturesUnordered<WebSocketFuture> = FuturesUnordered::new();
     let mut replication_health = tokio::time::interval(std::time::Duration::from_millis(250));
     loop {
         tokio::select! {
@@ -1596,6 +1768,7 @@ async fn main() -> anyhow::Result<()> {
                     });
                     if let Err(error) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
+                        .with_upgrades()
                         .await
                     {
                         eprintln!("celld2 connection failed: {error}");
@@ -1610,6 +1783,13 @@ async fn main() -> anyhow::Result<()> {
                 do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
             }
             Some(()) = do_calls.next(), if !do_calls.is_empty() => {}
+            socket = websocket_rx.recv() => {
+                let Some(socket) = socket else {
+                    anyhow::bail!("WebSocket channel closed");
+                };
+                websockets.push(socket);
+            }
+            Some(()) = websockets.next(), if !websockets.is_empty() => {}
             _ = shutdown_rx.recv() => break,
             code = fence_rx.recv() => {
                 std::process::exit(code.unwrap_or(3));

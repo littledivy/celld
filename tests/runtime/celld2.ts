@@ -58,6 +58,32 @@ async function json(origin: string, path: string) {
   return { response, body: await response.json() };
 }
 
+function socketEvent(
+  socket: WebSocket,
+  name: "open" | "message" | "close",
+  timeoutMs = 5_000,
+): Promise<Event> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error(`WebSocket did not emit ${name}`)),
+      timeoutMs,
+    );
+    const cleanup = () => {
+      clearTimeout(timeout);
+      socket.removeEventListener("error", onError);
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error(`WebSocket failed before ${name}`));
+    };
+    socket.addEventListener(name, (event) => {
+      cleanup();
+      resolve(event);
+    }, { once: true });
+    socket.addEventListener("error", onError, { once: true });
+  });
+}
+
 interface StoredObject {
   body: Uint8Array;
   etag: string;
@@ -492,6 +518,55 @@ Deno.test("celld2 runs the existing actor lab self and cycle paths", async () =>
       assertEquals(body.final_index, finalIndex);
     }
   } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 reactivates a hibernated chatroom from a WebSocket frame", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../lab/chatroom/index.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-websocket-lab-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "ChatRoom",
+    CELLD2_DO_BINDINGS: "CHATROOM=ChatRoom",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  const socket = new WebSocket(
+    `${origin.replace("http://", "ws://")}/rooms/socket-room?client_id=client-1&after=0`,
+  );
+  try {
+    const opened = socketEvent(socket, "open");
+    const ready = socketEvent(socket, "message");
+    await opened;
+    const readyEvent = await ready as MessageEvent;
+    assertEquals(JSON.parse(String(readyEvent.data)).type, "ready");
+
+    const resident = (await json(origin, "/state")).body.residents[0];
+    assert(String(resident).startsWith("ChatRoom:"));
+    assert((await fetch(`${origin}/evict/${resident}`)).ok);
+    assertEquals((await json(origin, "/state")).body.occupied, 0);
+
+    const broadcast = socketEvent(socket, "message");
+    socket.send(JSON.stringify({
+      type: "message",
+      message_id: "after-hibernation",
+      body: "hello from the same socket",
+    }));
+    const broadcastEvent = await broadcast as MessageEvent;
+    const message = JSON.parse(String(broadcastEvent.data));
+    assertEquals(message.type, "message");
+    assertEquals(message.message_id, "after-hibernation");
+    assertEquals(message.client_id, "client-1");
+    assertEquals((await json(origin, "/state")).body.occupied, 1);
+
+    const closed = socketEvent(socket, "close");
+    socket.close(1000, "test complete");
+    await closed;
+  } finally {
+    if (socket.readyState < WebSocket.CLOSING) socket.close();
     await stop(child, origin);
     await Deno.remove(dataDir, { recursive: true });
   }

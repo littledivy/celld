@@ -438,6 +438,70 @@ impl RuntimeManager {
         Ok((at_ms, self.alarm_covered(&cell, at_ms)))
     }
 
+    pub async fn ws_open(&self, cell: String, ws_id: u64, protocol: String) -> anyhow::Result<()> {
+        let tx = self.cell_sender(&cell)?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tx.send(CellJob::WsOpen {
+            scope: cell,
+            ws_id,
+            protocol,
+            reply,
+        })
+        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        receive
+            .await
+            .context("cell isolate dropped WebSocket open")?
+    }
+
+    pub async fn ws_message(&self, cell: String, ws_id: u64, data: js::WsIn) -> anyhow::Result<()> {
+        let tx = self.cell_sender(&cell)?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tx.send(CellJob::WsMessage {
+            scope: cell,
+            ws_id,
+            data,
+            reply,
+        })
+        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        receive
+            .await
+            .context("cell isolate dropped WebSocket message")?
+    }
+
+    pub async fn ws_closed(
+        &self,
+        cell: String,
+        ws_id: u64,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+    ) -> anyhow::Result<()> {
+        let tx = self.cell_sender(&cell)?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tx.send(CellJob::WsClosed {
+            scope: cell,
+            ws_id,
+            code,
+            reason,
+            was_clean,
+            reply,
+        })
+        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        receive
+            .await
+            .context("cell isolate dropped WebSocket close")?
+    }
+
+    fn cell_sender(&self, cell: &str) -> anyhow::Result<mpsc::Sender<CellJob>> {
+        self.cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(cell)
+            .map(|handle| handle.tx.clone())
+            .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
+    }
+
     fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
         self.data_dir
             .join(cell)
@@ -648,6 +712,36 @@ fn run_cell(
                     }
                     Ok(storage::get_alarm(&scope))
                 };
+                let _ = reply.send(result);
+            }
+            CellJob::WsOpen {
+                scope,
+                ws_id,
+                protocol,
+                reply,
+            } => {
+                let result = worker.dispatch_ws_open(&scope, ws_id, &protocol, &rx);
+                let _ = reply.send(result);
+            }
+            CellJob::WsMessage {
+                scope,
+                ws_id,
+                data,
+                reply,
+            } => {
+                let result = worker.dispatch_ws(&scope, ws_id, data, &rx);
+                let _ = reply.send(result);
+            }
+            CellJob::WsClosed {
+                scope,
+                ws_id,
+                code,
+                reason,
+                was_clean,
+                reply,
+            } => {
+                let result =
+                    worker.dispatch_ws_closed(&scope, ws_id, code, &reason, was_clean, &rx);
                 let _ = reply.send(result);
             }
             CellJob::Shutdown => break,
