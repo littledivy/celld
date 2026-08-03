@@ -144,6 +144,27 @@ Deno.test("celld2 reserves and validates the production listener boundary", asyn
 
   const hostname = await start({}, ["--advertise", "node1.example.com:8080"]);
   await stop(hostname.child, hostname.origin);
+
+  if (Deno.build.os === "linux") {
+    const taskCount = async (workers: number): Promise<number> => {
+      const process = await start({ CELLD_TOKIO_THREADS: String(workers) });
+      try {
+        let count = 0;
+        for await (const entry of Deno.readDir(`/proc/${process.child.pid}/task`)) {
+          if (entry.isDirectory) count++;
+        }
+        return count;
+      } finally {
+        await stop(process.child, process.origin);
+      }
+    };
+    const oneWorker = await taskCount(1);
+    const threeWorkers = await taskCount(3);
+    assert(
+      threeWorkers >= oneWorker + 2,
+      `CELLD_TOKIO_THREADS is not reflected in the process: one=${oneWorker}, three=${threeWorkers}`,
+    );
+  }
 });
 
 interface StoredObject {

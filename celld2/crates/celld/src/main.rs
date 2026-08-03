@@ -3020,12 +3020,27 @@ const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// The walk is O(cached cells), so keep it off the hot maintenance cadence.
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
-    celld2::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+fn main() -> anyhow::Result<()> {
     if celld2::replication::is_litestream_supervisor_invocation() {
         return celld2::replication::run_litestream_supervisor();
     }
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(workers) = std::env::var("CELLD_TOKIO_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|workers| *workers > 0)
+    {
+        builder.worker_threads(workers);
+    }
+    builder.build()?.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
+    celld2::asyncrt::set_host_handle(tokio::runtime::Handle::current());
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
