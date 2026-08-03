@@ -11563,3 +11563,31 @@ and BYO storage. That six-mode vertical covers real deployment loading, V8 and
 Durable Object execution, request signals, alarms, regular and hibernatable
 WebSockets, failure semantics, authenticated online presence, and offline
 bucket-backed serving.
+
+## 2026-08-03 — presence activity is a replayable core projection
+
+Management activity had been observable in celld but was not yet represented in
+celld2's clean-sheet boundary. The tempting port was a second set of atomics in
+the process shell. That would make dashboards look familiar while allowing the
+reported lifecycle to disagree with the deterministic state machine.
+
+celld2 now derives acquisition, remote-routing, expired-owner takeover, epoch
+advance, and successful-restore counters from `celld-logic::State`. Restore
+provenance is deliberately an explicit effect outcome: the pure core cannot
+know whether the replication adapter recovered a local hibernation file, a
+crash epoch, remote LTX, or created a fresh database. Replaying the same event
+stream produces the same management snapshot, and the production presence
+message is only a serialization of that snapshot.
+
+An off-by-default `CELLD_PRESENCE_SHADOW=on` observation separately reads the
+node lease from S3 so rollout experiments can compare process intent with
+bucket truth. It is read-only and never feeds serving policy back into the
+core. This preserves one decision authority while retaining a way to catch
+adapter or control-plane divergence in the lab.
+
+Exact commit `69719f9a` passes all 81 private deterministic tests, including a
+direct replayable-activity proof. The same files passed the celld2 workspace
+suite and strict release all-target/all-feature Clippy on the Linux builder,
+and `deno task check` passes locally. The unchanged origins corpus accepts both
+the activity counters and the independent live-lease shadow, then advances to
+the next parity frontier: celld2 does not yet accept `diagnose --peer`.
