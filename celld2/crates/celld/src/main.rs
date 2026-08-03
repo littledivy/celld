@@ -164,6 +164,9 @@ enum Message {
         at_ms: Option<i64>,
         covered: bool,
     },
+    WakeHint {
+        cell: String,
+    },
     Evict {
         cell: String,
         reply: oneshot::Sender<()>,
@@ -438,6 +441,9 @@ impl Actor {
                         }
                     }
                 }
+            }
+            Message::WakeHint { cell } => {
+                self.drive(Event::WakeHint { cell }, in_flight);
             }
             Message::Evict { cell, reply } if self.state.is_active(&cell) => {
                 let _ = reply.send(());
@@ -1390,6 +1396,14 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| listener.local_addr().expect("bound listener").to_string());
     let (tx, rx) = mpsc::unbounded_channel();
+    let alarm_tx = tx.clone();
+    let alarm_observer: celld2::runtime::AlarmObserver = Arc::new(move |cell, at_ms| {
+        let _ = alarm_tx.send(Message::AlarmObserved {
+            cell,
+            at_ms,
+            covered: false,
+        });
+    });
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
     let node = std::env::var("CELLD2_NODE")
         .ok()
@@ -1408,7 +1422,7 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld2-{}", std::process::id())));
-    let (runtime, ownership, peer_key, _wake) = if let Some(bucket) =
+    let (runtime, ownership, peer_key, wake_scan) = if let Some(bucket) =
         settings.bucket.clone().filter(|_| settings.load_deployment)
     {
         let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
@@ -1432,10 +1446,17 @@ async fn main() -> anyhow::Result<()> {
                 settings.region.clone(),
             )?)
         };
-        let runtime =
-            RuntimeManager::start(options, workers, data_dir, replication, Some(wake.clone()))?;
+        let runtime = RuntimeManager::start(
+            options,
+            workers,
+            data_dir,
+            replication,
+            Some(wake.clone()),
+            alarm_observer.clone(),
+        )?;
+        let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
         let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
-        (Some(runtime), Some(ownership), peer_key, Some(wake))
+        (Some(runtime), Some(ownership), peer_key, wake_scan)
     } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
         let source = std::fs::read_to_string(&script_path)?;
         let do_classes = std::env::var("CELLD2_DO_CLASSES")
@@ -1464,7 +1485,7 @@ async fn main() -> anyhow::Result<()> {
             text: Vec::new(),
             compat: Compat::default(),
         };
-        let (ownership, peer_key, wake) = match settings.bucket.clone() {
+        let (ownership, peer_key, wake, wake_scan) = match settings.bucket.clone() {
             Some(bucket) => {
                 let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
                 let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
@@ -1474,6 +1495,7 @@ async fn main() -> anyhow::Result<()> {
                     bucket: bucket.clone(),
                     flusher: wake.clone(),
                 });
+                let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
                 (
                     Some(Ownership::S3(Arc::new(S3Ownership::new(
                         client,
@@ -1482,9 +1504,10 @@ async fn main() -> anyhow::Result<()> {
                     )))),
                     peer_key,
                     Some(wake),
+                    wake_scan,
                 )
             }
-            None => (None, random_peer_key(), None),
+            None => (None, random_peer_key(), None, None),
         };
         (
             Some(RuntimeManager::start(
@@ -1493,10 +1516,11 @@ async fn main() -> anyhow::Result<()> {
                 data_dir,
                 None,
                 wake.clone(),
+                alarm_observer.clone(),
             )?),
             ownership,
             peer_key,
-            wake,
+            wake_scan,
         )
     } else {
         let (ownership, peer_key) = match settings.bucket.clone() {
@@ -1537,6 +1561,20 @@ async fn main() -> anyhow::Result<()> {
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld2::js::set_do_call_tx(do_call_tx);
     tokio::spawn(actor.run(rx));
+
+    if let Some((client, bucket, wake)) = wake_scan {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while !app.healthy().await {
+            if Instant::now() >= deadline {
+                anyhow::bail!("node authority was not established before wake scan");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        for (cell, due_ms) in celld2::wake::due_scan(&client, &bucket, now_ms() as i64).await {
+            wake.adopt(&cell, due_ms);
+            let _ = app.tx.send(Message::WakeHint { cell });
+        }
+    }
 
     println!(
         "celld2 listening on {} (ownership={ownership_name})",

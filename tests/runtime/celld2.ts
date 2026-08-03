@@ -618,6 +618,87 @@ Deno.test("celld2 hibernates a covered alarm and wakes it without a request", as
   }
 });
 
+Deno.test("celld2 boot scan restores and fires a hibernated alarm", async () => {
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(new URL("../lab/chatroom", import.meta.url).pathname);
+  const firstData = await Deno.makeTempDir({ prefix: "celld2-alarm-boot-a-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld2-alarm-boot-b-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  const first = await start({
+    ...credentials,
+    CELLD2_NODE: "node-a",
+    CELLD2_DATA_DIR: firstData,
+  }, args);
+  const scheduledAt = Date.now() + 1_000;
+  const armed = await fetch(`${first.origin}/rooms/restart/alarm`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      message_id: "boot-wake",
+      body: "fired",
+      scheduled_at_ms: scheduledAt,
+    }),
+  });
+  assertEquals(armed.status, 202);
+  const resident = (await json(first.origin, "/state")).body.residents[0];
+  assert((await fetch(`${first.origin}/evict/${resident}`)).ok);
+  await waitForReplica(s3);
+  await stop(first.child, first.origin);
+  const lease = s3.read("nodes/node-a.json");
+  s3.seed("nodes/node-a.json", { ...lease, expires_ms: Date.now() - 1 });
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, scheduledAt - Date.now() + 50)));
+
+  const second = await start({
+    ...credentials,
+    CELLD2_NODE: "node-b",
+    CELLD2_DATA_DIR: secondData,
+  }, args);
+  try {
+    const deadline = Date.now() + 5_000;
+    let fired = false;
+    while (Date.now() < deadline) {
+      const state = (await json(second.origin, "/state")).body;
+      if (state.publishes > 0) {
+        const history = await (await fetch(`${second.origin}/rooms/restart/messages`)).json();
+        fired = history.messages.some((message: { message_id: string }) =>
+          message.message_id === "boot-wake"
+        );
+        if (fired) break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(fired, "boot wake did not fire the persisted alarm");
+  } finally {
+    await stop(second.child, second.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
 Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,

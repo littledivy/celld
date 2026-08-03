@@ -773,6 +773,40 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
 }
 
 #[test]
+fn a_boot_wake_hint_creates_activation_demand_without_a_request() {
+    let mut state = State::new("n1", config(1));
+    let read = one(on_event(
+        &mut state,
+        Event::WakeHint {
+            cell: "alarm-cell".into(),
+        },
+    ));
+    assert!(matches!(
+        read,
+        Effect::ReadOwner { ref cell, .. } if cell == "alarm-cell"
+    ));
+    let acquire = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            result: Ok(Some(OwnerRecord {
+                node: Some("n1".into()),
+                epoch: 7,
+                etag: "owner-e7".into(),
+            })),
+        },
+    ));
+    assert!(matches!(
+        acquire,
+        Effect::CasOwner {
+            ref cell,
+            epoch: 8,
+            ..
+        } if cell == "alarm-cell"
+    ));
+}
+
+#[test]
 fn failed_durability_proof_cancels_eviction_and_keeps_routing() {
     let mut state = State::new("n1", config(1));
     let publish = drive_to_publish(&mut state, 1, "a");

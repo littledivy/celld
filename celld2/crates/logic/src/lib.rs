@@ -172,6 +172,9 @@ pub enum Event {
         now_mono_ms: u64,
         result: Result<(Option<i64>, bool), Failure>,
     },
+    WakeHint {
+        cell: CellId,
+    },
     OwnerRead {
         op: OpId,
         result: Result<Option<OwnerRecord>, Failure>,
@@ -1321,6 +1324,36 @@ impl State {
         self.cells.insert(id, cell);
     }
 
+    fn wake_hint(&mut self, id: CellId, effects: &mut Vec<Effect>) {
+        if self.fenced || !self.node_authoritative() {
+            return;
+        }
+        let mut cell = self.cells.remove(&id).unwrap_or_default();
+        cell.alarm_wake = true;
+        match cell.phase {
+            Phase::Dormant | Phase::Remote { .. } => {
+                let op = self.op();
+                cell.phase = Phase::ReadingOwner { op };
+                effects.push(Effect::ReadOwner {
+                    op,
+                    cell: id.clone(),
+                });
+            }
+            Phase::OwnedDormant { epoch } => self.activate_or_wait(
+                &id,
+                &mut cell,
+                Activation::Restore(RestoreSpec {
+                    epoch,
+                    fresh: false,
+                    took_over: false,
+                }),
+                effects,
+            ),
+            _ => {}
+        }
+        self.cells.insert(id, cell);
+    }
+
     fn cancel(&mut self, request: RequestId) {
         let Some(id) = self.request_cells.remove(&request) else {
             return;
@@ -1936,6 +1969,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             now_mono_ms,
             result,
         } => state.alarm_finished(op, now_ms, now_mono_ms, result, &mut effects),
+        Event::WakeHint { cell } => state.wake_hint(cell, &mut effects),
         Event::OwnerRead { op, result } => state.owner_read(op, result, &mut effects),
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)

@@ -39,6 +39,8 @@ struct CellHandle {
     next_alarm_ms: Arc<AtomicI64>,
 }
 
+pub type AlarmObserver = Arc<dyn Fn(String, Option<i64>) + Send + Sync>;
+
 #[derive(Default)]
 struct CellRegistry {
     starting: HashMap<String, CellHandle>,
@@ -54,6 +56,7 @@ pub struct RuntimeManager {
     default_do_class: Option<Arc<str>>,
     replication: Option<Replication>,
     wake: Option<Arc<WakeFlusher>>,
+    alarm_observer: AlarmObserver,
 }
 
 #[derive(Clone)]
@@ -153,6 +156,7 @@ impl RuntimeManager {
         data_dir: PathBuf,
         replication: Option<Replication>,
         wake: Option<Arc<WakeFlusher>>,
+        alarm_observer: AlarmObserver,
     ) -> anyhow::Result<Self> {
         if workers == 0 {
             return Err(anyhow!("stateless runtime requires at least one worker"));
@@ -172,6 +176,7 @@ impl RuntimeManager {
             default_do_class,
             replication,
             wake,
+            alarm_observer,
         })
     }
 
@@ -243,10 +248,19 @@ impl RuntimeManager {
         let thread_tx = tx.clone();
         let next_alarm_ms = Arc::new(AtomicI64::new(-1));
         let thread_alarm = next_alarm_ms.clone();
+        let alarm_observer = self.alarm_observer.clone();
         std::thread::Builder::new()
             .name(format!("celld2-cell-{cell}"))
             .spawn(move || {
-                run_cell(thread_cell, db_path, config, rx, startup_tx, thread_alarm);
+                run_cell(
+                    thread_cell,
+                    db_path,
+                    config,
+                    rx,
+                    startup_tx,
+                    thread_alarm,
+                    alarm_observer,
+                );
                 let _ = stopped_tx.send(());
             })
             .with_context(|| format!("spawn cell isolate {cell}"))?;
@@ -538,6 +552,7 @@ fn run_cell(
     rx: mpsc::Receiver<CellJob>,
     startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     next_alarm_ms: Arc<AtomicI64>,
+    alarm_observer: AlarmObserver,
 ) {
     asyncrt::init();
     let opened = storage::open(&cell, path_text(&db_path));
@@ -546,6 +561,7 @@ fn run_cell(
         return;
     }
     storage::watch_alarm(&cell, next_alarm_ms);
+    alarm_observer(cell.clone(), storage::get_alarm(&cell));
     js::touch(&cell);
     let mut worker = match Worker::load_config(config, std::slice::from_ref(&cell)) {
         Ok(worker) => worker,
