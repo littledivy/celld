@@ -66,6 +66,7 @@ fn config(max_resident: usize) -> Config {
     Config {
         max_resident,
         max_activations: max_resident.max(1),
+        max_hibernations: 4,
         require_node_lease: false,
         peer_protocol: 2,
         // Untimed slices drive completions by hand, so a deadline would only
@@ -94,6 +95,7 @@ fn node_config(max_resident: usize) -> Config {
     Config {
         max_resident,
         max_activations: max_resident.max(1),
+        max_hibernations: 4,
         require_node_lease: true,
         peer_protocol: 2,
         operation_deadline_ms: None,

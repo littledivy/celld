@@ -96,6 +96,15 @@ pub struct Config {
     /// request consumes no activation slot, while a cold request holds one
     /// across ownership resolution, capacity waiting, restore, and publish.
     pub max_activations: usize,
+    /// Evictions that may hold a durability proof in flight at once.
+    ///
+    /// A proof is a round trip to the bucket, so draining a node one cell at a
+    /// time takes the number of cells times that latency -- a node shedding
+    /// five hundred cells against a two hundred millisecond proof refuses
+    /// admission for a minute and a half while it walks down. Bounded
+    /// concurrency is what makes the walk down finish in a time anyone can
+    /// reason about.
+    pub max_hibernations: usize,
     /// Production executors require a live self-node lease before serving.
     /// Deterministic unit slices which do not exercise node authority can
     /// disable this explicitly.
@@ -759,6 +768,11 @@ pub struct State {
     /// instead of inferring it from executor tasks, makes the concurrency bound
     /// part of the replayable state machine.
     activation_permits: BTreeSet<CellId>,
+    /// Cells with an eviction in flight -- from the durability proof through
+    /// the runtime stop. Explicit for the same reason as the activation
+    /// permits: the bound belongs in the replayable state machine rather than
+    /// being implied by how many executor tasks happen to exist.
+    hibernation_permits: BTreeSet<CellId>,
     capacity_waiters: VecDeque<CellId>,
     /// Live routing authority is shared by every cell owned by the same node.
     /// Keeping that cache here makes expiry and invalidation deterministic,
@@ -804,6 +818,10 @@ pub struct State {
 impl State {
     pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
         assert!(
+            config.max_hibernations > 0,
+            "max_hibernations must be positive"
+        );
+        assert!(
             config.max_activations > 0,
             "max_activations must be positive"
         );
@@ -820,6 +838,7 @@ impl State {
             activity: ActivitySnapshot::default(),
             activation_waiters: VecDeque::new(),
             activation_permits: BTreeSet::new(),
+            hibernation_permits: BTreeSet::new(),
             capacity_waiters: VecDeque::new(),
             node_lease_cache: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
@@ -969,6 +988,13 @@ impl State {
                 "occupied {} exceeds ceiling {}",
                 self.occupied(),
                 self.config.max_resident
+            ));
+        }
+        if self.hibernation_permits.len() > self.config.max_hibernations {
+            return Err(format!(
+                "hibernating {} exceeds ceiling {}",
+                self.hibernation_permits.len(),
+                self.config.max_hibernations
             ));
         }
         if self.activation_permits.len() > self.config.max_activations {
@@ -2763,17 +2789,23 @@ impl State {
             }
             StopCause::Evict if cell.requests.is_empty() => {
                 cell.phase = Phase::OwnedDormant { epoch };
+                self.hibernation_permits.remove(&id);
             }
-            StopCause::Evict => self.admit_or_queue_activation(
-                &id,
-                &mut cell,
-                ColdStart::Restore(RestoreSpec {
-                    epoch,
-                    fresh: false,
-                    took_over: false,
-                }),
-                effects,
-            ),
+            StopCause::Evict => {
+                // A request arrived mid-eviction, so the cell turns straight
+                // back around. The eviction is over either way.
+                self.hibernation_permits.remove(&id);
+                self.admit_or_queue_activation(
+                    &id,
+                    &mut cell,
+                    ColdStart::Restore(RestoreSpec {
+                        epoch,
+                        fresh: false,
+                        took_over: false,
+                    }),
+                    effects,
+                );
+            }
             StopCause::Fence => unreachable!("fenced cells do not wait for runtime shutdown"),
         }
         self.cells.insert(id, cell);
@@ -2812,7 +2844,10 @@ impl State {
                     cause: StopCause::Evict,
                 });
             }
-            Err(_) => cell.phase = Phase::Resident { epoch },
+            Err(_) => {
+                cell.phase = Phase::Resident { epoch };
+                self.hibernation_permits.remove(&id);
+            }
         }
     }
 
@@ -2838,6 +2873,7 @@ impl State {
             return false;
         };
         cell.phase = Phase::EnsuringDurability { op, epoch };
+        self.hibernation_permits.insert(id.to_string());
         effects.push(Effect::EnsureDurable {
             op,
             cell: id.to_string(),
@@ -2855,16 +2891,7 @@ impl State {
         // another. That empties the node.
         if self.shedding
             || self.capacity_waiters.is_empty()
-            || self.cells.values().any(|cell| {
-                matches!(
-                    cell.phase,
-                    Phase::EnsuringDurability { .. }
-                        | Phase::Cleaning {
-                            cause: StopCause::Evict,
-                            ..
-                        }
-                )
-            })
+            || self.hibernation_permits.len() >= self.config.max_hibernations
         {
             return;
         }
@@ -2964,20 +2991,29 @@ impl State {
         if !self.shedding || self.occupied() <= self.shed_floor {
             return;
         }
-        if self.cells.values().any(|cell| {
-            matches!(
-                cell.phase,
-                Phase::EnsuringDurability { .. }
-                    | Phase::Cleaning {
-                        cause: StopCause::Evict,
-                        ..
-                    }
-            )
-        }) {
-            return;
-        }
-        if let Some(victim) = self.shed_candidate() {
-            self.begin_eviction(&victim, effects);
+        // Fill the permits rather than starting one and waiting for it. Each
+        // proof is a round trip, so a serialized drain costs the number of
+        // cells times that latency; running the bound's worth at once is the
+        // difference between a walk down measured in seconds and one measured
+        // in minutes.
+        // Count what is already leaving against the target. `occupied` still
+        // includes a cell whose proof is in flight, so comparing it directly
+        // nominates cells the evictions already under way will account for,
+        // and the node settles below its floor by up to the whole bound --
+        // the mistake celld's eviction budget documents: spend the cut on
+        // commit, never on nomination.
+        while self.hibernation_permits.len() < self.config.max_hibernations
+            && self
+                .occupied()
+                .saturating_sub(self.hibernation_permits.len())
+                > self.shed_floor
+        {
+            let Some(victim) = self.shed_candidate() else {
+                return;
+            };
+            if !self.begin_eviction(&victim, effects) {
+                return;
+            }
         }
     }
 

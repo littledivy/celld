@@ -619,6 +619,7 @@ struct Actor {
 struct AdmissionLimits {
     resident: usize,
     activations: usize,
+    hibernations: usize,
 }
 
 struct ActorIdentity {
@@ -687,6 +688,7 @@ impl Actor {
                 Config {
                     max_resident: limits.resident,
                     max_activations: limits.activations,
+                    max_hibernations: limits.hibernations,
                     require_node_lease: true,
                     peer_protocol: celld::peer_auth::PROTOCOL_VERSION,
                     operation_deadline_ms: Some(
@@ -3703,6 +3705,7 @@ ENVIRONMENT:
   LITESTREAM_BIN, CELLD_ESBUILD   Override helper executable paths
   CELLD_WORKERS                   Stateless Worker pool size
   CELLD_ACTIVATIONS               Concurrent cold activations
+  CELLD_HIBERNATIONS              Concurrent evictions (default: 4)
   CELLD_MAX_COHOSTED              Service-binding isolate limit (default: 8)
   CELLD_VARS_FILE, CELLD_VAR_*    Worker variable overrides
   CELLD_ASSET_CACHE_DIR           Downloaded static-asset cache directory
@@ -3747,6 +3750,11 @@ const DEFAULT_OPERATION_DEADLINE_MS: u64 = 15_000;
 /// Cold routes are I/O concurrency, but must stay below the point where they
 /// can starve the node lease heartbeat or object store.
 const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: usize = 128;
+/// celld's own default. Evictions are bounded far tighter than activations
+/// because each one carries a durability proof, and a node that lets its whole
+/// working set prove durability at once turns a walk down into a thundering
+/// herd against the bucket.
+const DEFAULT_MAX_CONCURRENT_HIBERNATIONS: usize = 4;
 /// Preserved SQLite snapshots make a same-node wake a rename instead of a
 /// remote restore, but must not grow with the lifetime population of a node.
 const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -3943,6 +3951,8 @@ async fn async_main() -> anyhow::Result<()> {
         });
     let max_activations = positive_environment::<usize>("CELLD_ACTIVATIONS")?
         .unwrap_or_else(|| workers.min(DEFAULT_MAX_CONCURRENT_ACTIVATIONS));
+    let max_hibernations = positive_environment::<usize>("CELLD_HIBERNATIONS")?
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_HIBERNATIONS);
     let data_dir = std::env::var_os("CELLD_TEST_DATA_DIR")
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
@@ -4198,6 +4208,7 @@ async fn async_main() -> anyhow::Result<()> {
         AdmissionLimits {
             resident: max_resident,
             activations: max_activations,
+            hibernations: max_hibernations,
         },
         fail_publish_once,
         fence_tx,

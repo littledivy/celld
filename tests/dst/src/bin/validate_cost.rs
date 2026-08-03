@@ -8,6 +8,7 @@ fn main() {
             "bench",
             Config {
                 max_resident: n,
+                max_hibernations: 4,
                 max_activations: n,
                 require_node_lease: false,
                 peer_protocol: 2,

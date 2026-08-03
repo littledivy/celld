@@ -534,4 +534,54 @@ mod tests {
              {samples}s at the default cadence, on a node under its hard cap"
         );
     }
+
+    /// Evictions run concurrently, up to the configured bound and no further.
+    ///
+    /// Each carries a durability proof, which on real storage is a round trip.
+    /// Draining single file costs the number of cells times that latency, so a
+    /// node shedding a large working set refuses admission for as long as it
+    /// takes to walk down one at a time. The bound is what makes the drain
+    /// finish in a time anyone can reason about, and it is a bound rather than
+    /// "as many as possible" because a whole working set proving durability at
+    /// once is a thundering herd at the bucket.
+    #[test]
+    fn evictions_run_concurrently_up_to_the_bound() {
+        let mut state = State::new("n1", ceiling_below_cap(100, 20, 5));
+        for i in 0..20 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+
+        // Take the sample but answer nothing, so every eviction it starts is
+        // still in flight and can be counted.
+        let sample = load(state.occupied());
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: sample,
+                now_mono_ms: 0,
+            },
+        );
+        let in_flight = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::EnsureDurable { .. }))
+            .count();
+        assert_eq!(
+            in_flight, 4,
+            "one sample should fill the hibernation bound, got {in_flight} \
+             proofs in flight"
+        );
+        assert!(
+            state.validate().is_ok(),
+            "the bound is a core invariant: {:?}",
+            state.validate()
+        );
+
+        // And the drain still stops where it should.
+        settle(&mut state, effects);
+        assert_eq!(
+            state.occupied(),
+            5,
+            "the walk down lands on the low watermark, not past it"
+        );
+    }
 }
