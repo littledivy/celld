@@ -891,6 +891,49 @@ fn runtime_response(worker_response: celld2::js::HttpResponse) -> HttpReply {
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker headers"))
 }
 
+fn peer_runtime_response(worker_response: celld2::js::HttpResponse) -> HttpReply {
+    let wire_status = if worker_response.status == 101 && worker_response.ws.is_some() {
+        StatusCode::OK
+    } else {
+        let Ok(status) = StatusCode::from_u16(worker_response.status) else {
+            return peer_response(response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid Worker status",
+            ));
+        };
+        status
+    };
+    let mut builder = Response::builder().status(wire_status);
+    for (name, value) in worker_response.headers {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "connection" | "content-length" | "transfer-encoding"
+        ) {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    if let Some(target) = worker_response.ws {
+        if let Ok(value) = serde_json::to_string(&target) {
+            builder = builder.header("x-celld-ws-target", value);
+        }
+    }
+    let body = match worker_response.stream {
+        Some(stream) => {
+            let stream = stream.map(|chunk| {
+                chunk
+                    .map(|bytes| Frame::data(Bytes::from(bytes)))
+                    .map_err(std::io::Error::other)
+            });
+            StreamBody::new(stream).boxed_unsync()
+        }
+        None => Full::new(Bytes::from(worker_response.body))
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    };
+    peer_response(builder.body(body).expect("Worker peer response"))
+}
+
 #[derive(Debug)]
 struct StalePeerRoute {
     scope: String,
@@ -995,10 +1038,25 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         scope: scope.clone(),
                     }));
                 }
-                let status = response.status().as_u16();
+                let mut websocket: Option<celld2::js::WsTarget> = response
+                    .headers()
+                    .get("x-celld-ws-target")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| serde_json::from_str(value).ok());
+                if let Some(target) = websocket.as_mut() {
+                    target.peer_node = Some(node.clone());
+                    target.peer_addr = Some(addr.clone());
+                    target.peer_epoch = Some(epoch);
+                }
+                let status = if websocket.is_some() && response.status() == StatusCode::OK {
+                    101
+                } else {
+                    response.status().as_u16()
+                };
                 let headers = response
                     .headers()
                     .iter()
+                    .filter(|(name, _)| name.as_str() != "x-celld-ws-target")
                     .filter_map(|(name, value)| {
                         value
                             .to_str()
@@ -1006,12 +1064,15 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .map(|value| (name.to_string(), value.to_string()))
                     })
                     .collect();
+                let stream = websocket
+                    .is_none()
+                    .then(|| celld2::js::reqwest_response_stream(response));
                 Ok(HttpResponse {
                     status,
                     headers,
                     body: Vec::new(),
-                    ws: None,
-                    stream: Some(celld2::js::reqwest_response_stream(response)),
+                    ws: websocket,
+                    stream,
                 })
             }
             .await;
@@ -1149,7 +1210,25 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                 .fetch_cell(scope, name, url, method, request_body, headers)
                 .await
             {
-                Ok(worker_response) => runtime_response(worker_response),
+                Ok(worker_response) => {
+                    if let Some(target) = &worker_response.ws {
+                        let kind = if celld2::js::ws_hibernatable(target.id).unwrap_or(false) {
+                            WebSocketKind::Hibernatable
+                        } else {
+                            WebSocketKind::Regular
+                        };
+                        if let Err(error) = app
+                            .websocket_opened(target.scope.clone(), target.id, kind)
+                            .await
+                        {
+                            return peer_response(response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!("WebSocket core registration failed: {error:#}"),
+                            ));
+                        }
+                    }
+                    peer_runtime_response(worker_response)
+                }
                 Err(error) => response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("cell Worker failed: {error:#}"),
@@ -1309,6 +1388,217 @@ async fn websocket_task<S>(
     finish_websocket(&app, &target, close.0, close.1, close.2).await;
 }
 
+async fn remote_websocket_task<S>(
+    app: AppHandle,
+    target: celld2::js::WsTarget,
+    mut client: fastwebsockets::WebSocket<S>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use fastwebsockets::{FragmentCollector, Frame as WsFrame, OpCode};
+    use futures_util::{SinkExt, StreamExt as _};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let node = target
+        .peer_node
+        .as_deref()
+        .context("remote WebSocket target has no node")?;
+    let addr = target
+        .peer_addr
+        .as_deref()
+        .context("remote WebSocket target has no address")?;
+    let epoch = target
+        .peer_epoch
+        .context("remote WebSocket target has no owner epoch")?;
+    let path = format!("/__ws/{}?id={}&epoch={epoch}", target.scope, target.id);
+    let mut request = format!("ws://{addr}{path}")
+        .into_client_request()
+        .context("build peer WebSocket request")?;
+    request
+        .headers_mut()
+        .extend(app.peer_auth.signed_headers("GET", &path, &[], node)?);
+    let (peer, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .with_context(|| format!("connect WebSocket tunnel to peer {node} at {addr}"))?;
+    peer_auth::validate_response(response.headers())?;
+
+    client.set_auto_close(false);
+    let mut client = FragmentCollector::new(client);
+    let (mut peer_write, mut peer_read) = peer.split();
+    let mut client_open = true;
+    loop {
+        tokio::select! {
+            frame = client.read_frame(), if client_open => {
+                let frame = frame.context("read client WebSocket frame")?;
+                let message = match frame.opcode {
+                    OpCode::Text => WsMessage::Text(
+                        String::from_utf8_lossy(&frame.payload).into_owned().into(),
+                    ),
+                    OpCode::Binary => WsMessage::Binary(frame.payload.to_vec().into()),
+                    OpCode::Ping => WsMessage::Ping(frame.payload.to_vec().into()),
+                    OpCode::Pong => WsMessage::Pong(frame.payload.to_vec().into()),
+                    OpCode::Close => {
+                        let (code, reason, _) = websocket_close_details(&frame.payload);
+                        client_open = false;
+                        WsMessage::Close(Some(CloseFrame {
+                            code: CloseCode::from(if code == 1005 { 1000 } else { code }),
+                            reason: reason.into(),
+                        }))
+                    }
+                    _ => continue,
+                };
+                if peer_write.send(message).await.is_err() {
+                    if client_open {
+                        let _ = client
+                            .write_frame(WsFrame::close(1012, b"owner unavailable"))
+                            .await;
+                    }
+                    break;
+                }
+            }
+            message = peer_read.next() => {
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => {
+                        if client_open {
+                            let _ = client
+                                .write_frame(WsFrame::close(1012, b"owner unavailable"))
+                                .await;
+                        }
+                        return Err(error).context("read owner WebSocket frame");
+                    }
+                    None => {
+                        if client_open {
+                            let _ = client
+                                .write_frame(WsFrame::close(1012, b"owner unavailable"))
+                                .await;
+                        }
+                        break;
+                    }
+                };
+                let (frame, keep_open) = match message {
+                    WsMessage::Text(text) => (WsFrame::text(text.as_bytes().to_vec().into()), true),
+                    WsMessage::Binary(bytes) => (WsFrame::binary(bytes.to_vec().into()), true),
+                    WsMessage::Ping(bytes) => (
+                        WsFrame::new(true, OpCode::Ping, None, bytes.to_vec().into()),
+                        true,
+                    ),
+                    WsMessage::Pong(bytes) => (
+                        WsFrame::new(true, OpCode::Pong, None, bytes.to_vec().into()),
+                        true,
+                    ),
+                    WsMessage::Close(frame) => {
+                        let (code, reason) = frame
+                            .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
+                            .unwrap_or((1000, String::new()));
+                        (WsFrame::close(code, reason.as_bytes()), false)
+                    }
+                    WsMessage::Frame(_) => continue,
+                };
+                client
+                    .write_frame(frame)
+                    .await
+                    .context("write client WebSocket frame")?;
+                if !keep_open {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_peer_websocket(
+    mut request: Request<Incoming>,
+    app: AppHandle,
+    path: &str,
+) -> HttpReply {
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| path.to_string(), ToString::to_string);
+    if let Err(error) = app.peer_auth.verify(
+        request.method(),
+        &path_and_query,
+        request.headers(),
+        &[],
+        app.peer_auth.source(),
+    ) {
+        return peer_response(response(error.status(), error.message()));
+    }
+    let Some(encoded_scope) = path.strip_prefix("/__ws/") else {
+        return peer_response(response(StatusCode::NOT_FOUND, "missing WebSocket scope"));
+    };
+    let scope = match percent_encoding::percent_decode_str(encoded_scope).decode_utf8() {
+        Ok(scope) => scope.into_owned(),
+        Err(_) => return peer_response(response(StatusCode::BAD_REQUEST, "invalid scope")),
+    };
+    let query: BTreeMap<String, String> = request
+        .uri()
+        .query()
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let websocket = query.get("id").and_then(|value| value.parse::<u64>().ok());
+    let epoch = query
+        .get("epoch")
+        .and_then(|value| value.parse::<u64>().ok());
+    let (Some(websocket), Some(epoch)) = (websocket, epoch) else {
+        return peer_response(response(
+            StatusCode::BAD_REQUEST,
+            "invalid WebSocket target",
+        ));
+    };
+    let Some(runtime) = &app.runtime else {
+        return peer_response(response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"));
+    };
+    if runtime.published_epoch(&scope) != Some(epoch) {
+        let mut stale = peer_response(response(StatusCode::CONFLICT, "stale route"));
+        stale.headers_mut().insert(
+            hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+            hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+        );
+        return stale;
+    }
+    let (upgrade_response, upgrade) = match fastwebsockets::upgrade::upgrade(&mut request) {
+        Ok(upgrade) => upgrade,
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("ws upgrade: {error}"),
+            ));
+        }
+    };
+    let target = celld2::js::WsTarget {
+        id: websocket,
+        scope,
+        peer_node: None,
+        peer_addr: None,
+        peer_epoch: None,
+    };
+    let task_app = app.clone();
+    let task = Box::pin(async move {
+        match upgrade.await {
+            Ok(socket) => websocket_task(task_app, target, socket).await,
+            Err(error) => eprintln!("celld2 peer WebSocket upgrade failed: {error}"),
+        }
+    });
+    if app.websockets.send(task).is_err() {
+        return peer_response(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WebSocket executor stopped",
+        ));
+    }
+    peer_response(upgrade_response.map(|body| body.map_err(|never| match never {}).boxed_unsync()))
+}
+
 async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> HttpReply {
     let (upgrade_response, upgrade) = match fastwebsockets::upgrade::upgrade(&mut request) {
         Ok(upgrade) => upgrade,
@@ -1331,16 +1621,23 @@ async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> Htt
     let Some(target) = worker_response.ws else {
         return runtime_response(worker_response);
     };
-    if worker_response.status != 101 || target.peer_node.is_some() {
+    if worker_response.status != 101 {
         return response(StatusCode::BAD_GATEWAY, "unsupported WebSocket route");
     }
     let task_app = app.clone();
     let task = Box::pin(async move {
         match upgrade.await {
+            Ok(socket) if target.peer_node.is_some() => {
+                if let Err(error) = remote_websocket_task(task_app, target, socket).await {
+                    eprintln!("celld2 remote WebSocket tunnel failed: {error:#}");
+                }
+            }
             Ok(socket) => websocket_task(task_app, target, socket).await,
             Err(error) => {
                 eprintln!("celld2 WebSocket upgrade failed: {error}");
-                finish_websocket(&task_app, &target, 1006, String::new(), false).await;
+                if target.peer_node.is_none() {
+                    finish_websocket(&task_app, &target, 1006, String::new(), false).await;
+                }
             }
         }
     });
@@ -1358,10 +1655,13 @@ async fn handle(
     app: AppHandle,
     shutdown: mpsc::UnboundedSender<()>,
 ) -> Result<HttpReply, Infallible> {
+    let path = request.uri().path().to_string();
+    if path.starts_with("/__ws/") && fastwebsockets::upgrade::is_upgrade_request(&request) {
+        return Ok(handle_peer_websocket(request, app, &path).await);
+    }
     if app.runtime.is_some() && fastwebsockets::upgrade::is_upgrade_request(&request) {
         return Ok(handle_websocket(request, app).await);
     }
-    let path = request.uri().path().to_string();
     let result = match path.as_str() {
         "/js" if app.runtime.is_some() => {
             let runtime = app.runtime.as_ref().expect("checked runtime");

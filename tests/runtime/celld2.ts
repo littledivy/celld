@@ -607,6 +607,70 @@ Deno.test("celld2 keeps a regular WebSocket resident until it closes", async () 
   }
 });
 
+Deno.test("celld2 tunnels a chatroom WebSocket to its authenticated peer owner", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../lab/chatroom/index.js", import.meta.url).pathname,
+  );
+  const dataA = await Deno.makeTempDir({ prefix: "celld2-websocket-peer-a-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld2-websocket-peer-b-" });
+  const common = {
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "ChatRoom",
+    CELLD2_DO_BINDINGS: "CHATROOM=ChatRoom",
+  };
+  const owner = await start({
+    ...s3Environment(s3, "websocket-owner"),
+    ...common,
+    CELLD2_DATA_DIR: dataA,
+  });
+  let ingress: Awaited<ReturnType<typeof start>> | undefined;
+  let socket: WebSocket | undefined;
+  try {
+    const seeded = await fetch(`${owner.origin}/rooms/peer-room/messages`);
+    assert(seeded.ok);
+    ingress = await start({
+      ...s3Environment(s3, "websocket-ingress"),
+      ...common,
+      CELLD2_DATA_DIR: dataB,
+    });
+    socket = new WebSocket(
+      `${ingress.origin.replace("http://", "ws://")}/rooms/peer-room?client_id=peer-client&after=0`,
+    );
+    const opened = socketEvent(socket, "open");
+    const ready = socketEvent(socket, "message");
+    await opened;
+    assertEquals(JSON.parse(String((await ready as MessageEvent).data)).type, "ready");
+
+    const ownerResident = (await json(owner.origin, "/state")).body.residents[0];
+    assert((await fetch(`${owner.origin}/evict/${ownerResident}`)).ok);
+    assertEquals((await json(owner.origin, "/state")).body.occupied, 0);
+
+    const broadcast = socketEvent(socket, "message");
+    socket.send(JSON.stringify({
+      type: "message",
+      message_id: "through-peer-tunnel",
+      body: "remote hello",
+    }));
+    const message = JSON.parse(String((await broadcast as MessageEvent).data));
+    assertEquals(message.message_id, "through-peer-tunnel");
+    assertEquals(message.client_id, "peer-client");
+    assertEquals((await json(ingress.origin, "/state")).body.occupied, 0);
+    assertEquals((await json(owner.origin, "/state")).body.occupied, 1);
+
+    const closed = socketEvent(socket, "close");
+    socket.close(1000, "test complete");
+    await closed;
+  } finally {
+    if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+    if (ingress) await stop(ingress.child, ingress.origin);
+    await stop(owner.child, owner.origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataA, { recursive: true });
+    await Deno.remove(dataB, { recursive: true });
+  }
+});
+
 Deno.test("celld2 drives the existing chatroom alarm through a core timer", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,

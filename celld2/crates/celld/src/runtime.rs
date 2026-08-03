@@ -389,6 +389,15 @@ impl RuntimeManager {
         result
     }
 
+    pub fn published_epoch(&self, cell: &str) -> Option<u64> {
+        self.cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(cell)
+            .map(|handle| handle.epoch)
+    }
+
     pub fn alarm(&self, cell: &str) -> Option<i64> {
         let cells = self.cells.lock().expect("cell registry poisoned");
         let at_ms = cells
