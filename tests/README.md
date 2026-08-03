@@ -9,8 +9,8 @@ Tests are grouped by the system they exercise:
   Despite exercising both managed and standalone modes, these tests do not depend on CMCP.
 - `dst/` drives the real coordination core under deterministic faults.
 - `celld2-dst/` drives the experimental clean-sheet core. Its scripted process conformance lives in
-  `runtime/celld2.ts`; both remain behind the separate `deno task test:celld2` gate until real
-  storage/runtime adapters move over.
+  `runtime/celld2.ts`; both remain behind the separate `deno task test:celld2` gate. That gate also
+  runs the shared Workerd process matrix and managed credential lifecycle unchanged against celld2.
 - `p0/` contains deterministic falsification and performance fixtures.
 - `workerd/` contains the Workerd-derived Durable Object conformance corpus.
 - `fixtures/` contains data shared by the private test suites.

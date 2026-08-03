@@ -13,6 +13,7 @@ if (
     "all",
     "workerd",
     "byo",
+    "credentials",
     "origins",
     "explorer",
     "routing",
@@ -38,7 +39,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 
@@ -10605,6 +10606,11 @@ if (selectedSuite === "replication") {
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
 } else if (selectedSuite === "byo") {
   await byoEnrollmentColdStartsWithoutControlPlane();
+} else if (selectedSuite === "credentials") {
+  await freshEnrollmentAndExpiredClaims();
+  await simultaneousFirstEnrollment();
+  await secondMachineEnrollment();
+  await credentialLifecycleCommands();
 } else if (selectedSuite === "wake-entries") {
   await wakeEntriesMirrorCommittedAlarms();
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
@@ -10649,6 +10655,7 @@ if (selectedSuite === "replication") {
 }
 if (
   selectedSuite !== "byo" &&
+  selectedSuite !== "credentials" &&
   selectedSuite !== "explorer" &&
   selectedSuite !== "routing" &&
   selectedSuite !== "reentrant" &&

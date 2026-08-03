@@ -11966,3 +11966,21 @@ Celld2 currently retains an `OwnedDormant` record after eviction and has no
 release-owner effect, so adding only `CELLD_LAZY_NODE_LEASE` would be unsafe.
 That parity slice should land on top of the explicit pressure/owner-release
 model rather than creating a second release path in parallel.
+
+## 2026-08-03 — celld2 promotes shared process parity into its gate
+
+The clean-sheet gate previously ran the celld2-specific process fixtures but
+left its strongest production compatibility result as a manually invoked
+corpus. `deno task test:celld2` now also runs the shared Workerd process matrix
+and a focused managed-credential selector against the same debug binary it
+just built.
+
+The unchanged Workerd matrix passes standalone, managed-online, and
+managed-offline startup under both managed R2 and BYO storage. The focused
+credential matrix passes fresh and expired enrollment, two simultaneous
+first-start processes sharing exactly one claim, independent second-machine
+enrollment, refresh/ack, revoked-token record preservation, and disconnect
+archival. The exact Linux debug commands and the release `origins` path pass;
+the latter continues until the separately owned watchdog-liveness assertion.
+This turns copied control-plane and V8 adapter parity into a regression gate
+without adding lifecycle policy or test hooks to the celld2 shell.
