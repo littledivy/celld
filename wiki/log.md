@@ -12677,3 +12677,38 @@ fails on unmodified main because the maintenance sweep no longer issues the
 `/ltx/e` replica LIST its fixture blocks on — likely fallout from teaching the
 fake Litestream to replicate only changed sqlite snapshots. It needs its own
 investigation.
+
+## 2026-08-03 — celld2 remeasure on the live tenk fleet
+
+Re-ran the headline density and wake measurements against the promoted engine
+(`57151f5` deployed) using the still-leased ten-node Vultr fleet carrying the
+20,000-room tenk corpus at 10,775 residents.
+
+**Memory per cell.** All-in RSS (celld + Litestream) divided by residents is
+3.97–4.21 MB across the ten nodes (mean 3.96 MB) at 1,003–1,121 residents per
+node — the 4 MB planning figure holds on celld2 for the ~100 KB-heap chat
+workload. The within-fleet regression puts the marginal cell nearer 1.9 MB
+(1.73 celld + 0.21 Litestream) over a ~2.2 GB per-node intercept. Nodes used
+4.8–5.0 GB of 7.75, so 1,000 cells per 8 GB node keeps ~38% headroom and
+remains an easy fit. Thread count is exactly residents + 74 on every node —
+the one-thread-per-resident adapter debt, confirmed live.
+
+**Hibernated wake.** One hundred wakes of locally-hibernated cells on the
+unlatched node: activation p50 44 ms / p90 68 ms / max 102 ms; full request
+p50 76 ms / p99 151 ms. Isolate startup is 33 ms at p50 — three quarters of
+the wake — while the hibernation-snapshot restore is ~1 ms and the wake
+performs zero bucket operations (ownership is retained through hibernation).
+The old 1.28 ms figure was a bare isolate + context + trivial script; the
+shipping wake pays the full DO surface and is ~30–50x that. Waking a cell
+whose owner is a latched node does not complete at all: 16 of 17 probes hit
+the 30-second client deadline, and n1 is still retrying the pilot's four-cell
+eviction cohort at 1 Hz nine hours later — the 404 retry-forever loop and the
+latch are the whole cold-availability story on this build.
+
+**Hibernated density.** The 10k/node disk-bound figure stays falsified, and
+the binding constraint moved: Litestream registration caps at 727–872
+databases per node (65–78% of residents — the live coverage bug), so the
+watcher ceiling bites before memory. Litestream RSS sits pinned at its 512 MiB
+GOMEMLIMIT (417–459 MB), roughly 0.53–0.57 MB per registered database under
+GC pressure. Until registration covers every published cell, per-node
+hibernated density is not a memory question at all.
