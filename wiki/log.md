@@ -12712,3 +12712,52 @@ watcher ceiling bites before memory. Litestream RSS sits pinned at its 512 MiB
 GOMEMLIMIT (417–459 MB), roughly 0.53–0.57 MB per registered database under
 GC pressure. Until registration covers every published cell, per-node
 hibernated density is not a memory question at all.
+
+## 2026-08-03 — c506f7d on the fleet: the 404 cohort stops, cold wakes return
+
+Redeployed the ten loaded Vultr nodes from `57151f5` to `c506f7d` (native
+x86 build, binary candidate lane, serial restart) and re-drove all 20,000
+tenk rooms against the empty fleet. The measurement list, in order:
+
+1. **The eviction-404 cohort stops growing.** Pre-deploy the fleet logged
+   ~2,400 sync-wait 404s per node per ten minutes, indefinitely, on a
+   handful of wedged cells. Post-deploy each node logged its 404s in the
+   initial cold burst and then froze — identical counts across three
+   snapshots twenty minutes apart, through sustained 20k-room thrash.
+2. **No ceiling pinning.** Every node walked down to its low water
+   (1,001–1,002 of 1,000) once demand eased; unregistered-unevictable
+   cells did not trap occupancy.
+3. **Shedding makes progress under the latch.** Under drive pressure nodes
+   oscillated 1,084–1,212 and drained to low water within one snapshot
+   interval of the load ending — no livelock on the fleet.
+4. **`capacitySamplingOutrunsSlowMaintenanceSweep` is green** on `c506f7d`
+   locally.
+
+Cold availability came back with it: forty first-requests to cold rooms
+through one ingress completed 39/39 measured at p50 86 ms / p90 116 ms /
+max 168 ms, where the same probe on the latched `57151f5` fleet had 16 of
+17 hit the 30-second client deadline. Local hibernated wakes measured
+earlier: activation p50 44 ms (isolate startup 33 ms of it, restore ~1 ms,
+zero bucket ops).
+
+Two costs stayed on the table. Driving 20,000 rooms against a 12,500-cell
+ceiling timed out 5,052 requests at the client's 30 s deadline — capacity
+exhaustion now fails at the deadline instead of wedging forever, but
+over-demand cold traffic still has no backpressure story. And two nodes
+self-fenced (exit 3) under sustained pressure today — n5 on `57151f5`
+after queued requests aged 1.9 hours, n7 on `c506f7d` mid-thrash. The
+fence is the designed failsafe, but lease-renewal starvation under load
+deserves its own investigation.
+
+Registration coverage on this run was 100% on every node (published ==
+registered, ~1,000 each) — because the drive activated cells through the
+*restore* path, whose atomic rename the watcher catches reliably. The
+pilot's 65–78% coverage came from the *fresh-create* path during seeding.
+That localizes the watcher bug to create-event handling. `d40aa70` makes
+celld register explicitly either way: a delayed idempotent POST /register
+after every activation, and a register-then-retry when sync-wait 404s.
+
+Known local reds, not from today's fixes: the replication-gate wake-entry
+consume-delete fails for every sync mode (predates `22cb3ae`; likely the
+engine promotion) and `transientCapacityWaitsForPressureShedding` is
+flaky under host load (its 250 ms pending-window races alarm coverage).
