@@ -11210,3 +11210,22 @@ restart returned HTTP 500 while the stopped process's ownership lease still
 looked live; retrying after the handoff window restored and succeeded without
 advancing the count. That is not a service-graph loading failure, but it is a
 real restart/request-progress edge for the routing/deadline work to explain.
+
+## 2026-08-02 — celld2 runs celld's public examples in the lab
+
+The native `65b6d6f` binary was also swept through celld's existing public
+fixtures using the normal `fleet.sh deploy-example` path, a real R2 bucket,
+and a process restart for each immutable deployment. `hello` and `webapi`
+proved ordinary bundling plus URL, search params, Headers, TextEncoder,
+atob/btoa, and response metadata. `body` preserved two JSON POST bodies into a
+SQLite Durable Object and advanced its sum from 7 to 12. `router` kept two
+named cells independent and advanced one from 1 to 2. `async` observed a 32 ms
+timer, completed an outbound fetch back through celld2's own `/health`, and
+then performed a timer-gated SQLite update.
+
+This was a compatibility sweep rather than a benchmark, but it exercises the
+same public examples celld ships without celld2-specific source changes. No
+new V8, request-body, async-op, deployment, or storage adapter failure was
+found. The remaining highest-risk parity work is therefore weighted toward
+managed startup/control-plane and distributed fleet behavior rather than the
+copied single-node JavaScript surface.
