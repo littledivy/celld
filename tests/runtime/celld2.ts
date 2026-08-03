@@ -572,6 +572,41 @@ Deno.test("celld2 reactivates a hibernated chatroom from a WebSocket frame", asy
   }
 });
 
+Deno.test("celld2 keeps a regular WebSocket resident until it closes", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/regular_websocket.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-regular-websocket-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "RegularSocket",
+    CELLD2_DO_BINDINGS: "REGULAR=RegularSocket",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  const socket = new WebSocket(`${origin.replace("http://", "ws://")}/regular`);
+  try {
+    await socketEvent(socket, "open");
+    const resident = (await json(origin, "/state")).body.residents[0];
+    assert(String(resident).startsWith("RegularSocket:"));
+
+    assert((await fetch(`${origin}/evict/${resident}`)).ok);
+    assertEquals((await json(origin, "/state")).body.occupied, 1);
+    const echoed = socketEvent(socket, "message");
+    socket.send("still-resident");
+    assertEquals(String((await echoed as MessageEvent).data), "echo:still-resident");
+
+    const closed = socketEvent(socket, "close");
+    socket.close(1000, "test complete");
+    await closed;
+    assert((await fetch(`${origin}/evict/${resident}`)).ok);
+    assertEquals((await json(origin, "/state")).body.occupied, 0);
+  } finally {
+    if (socket.readyState < WebSocket.CLOSING) socket.close();
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld2 drives the existing chatroom alarm through a core timer", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,

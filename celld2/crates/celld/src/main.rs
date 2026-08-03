@@ -15,6 +15,7 @@ use celld2::runtime::{Replication, RuntimeManager};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
+    WebSocketKind,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -159,6 +160,16 @@ enum Message {
     ActivityFinished {
         request: u64,
     },
+    WebSocketOpened {
+        cell: String,
+        websocket: u64,
+        kind: WebSocketKind,
+        reply: oneshot::Sender<()>,
+    },
+    WebSocketClosed {
+        cell: String,
+        websocket: u64,
+    },
     AlarmObserved {
         cell: String,
         at_ms: Option<i64>,
@@ -248,6 +259,30 @@ impl AppHandle {
             runtime: self.runtime.clone(),
             cell,
         }
+    }
+
+    async fn websocket_opened(
+        &self,
+        cell: String,
+        websocket: u64,
+        kind: WebSocketKind,
+    ) -> anyhow::Result<()> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .send(Message::WebSocketOpened {
+                cell,
+                websocket,
+                kind,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("core stopped before WebSocket opened"))?;
+        receive
+            .await
+            .context("core stopped while opening WebSocket")
+    }
+
+    fn websocket_closed(&self, cell: String, websocket: u64) {
+        let _ = self.tx.send(Message::WebSocketClosed { cell, websocket });
     }
 
     async fn evict(&self, cell: String) {
@@ -416,6 +451,25 @@ impl Actor {
             }
             Message::ActivityFinished { request } => {
                 self.drive(Event::ActivityFinished { request }, in_flight);
+            }
+            Message::WebSocketOpened {
+                cell,
+                websocket,
+                kind,
+                reply,
+            } => {
+                self.drive(
+                    Event::WebSocketOpened {
+                        cell,
+                        websocket,
+                        kind,
+                    },
+                    in_flight,
+                );
+                let _ = reply.send(());
+            }
+            Message::WebSocketClosed { cell, websocket } => {
+                self.drive(Event::WebSocketClosed { cell, websocket }, in_flight);
             }
             Message::AlarmObserved {
                 cell,
@@ -887,9 +941,19 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 Route::Local => {
                     let _activity = app.activity(request, scope.clone());
                     let runtime = app.runtime.as_ref().context("no cell runtime")?;
-                    break runtime
+                    let response = runtime
                         .fetch_cell(scope, name, url, method, body, headers)
-                        .await;
+                        .await?;
+                    if let Some(target) = &response.ws {
+                        let kind = if celld2::js::ws_hibernatable(target.id).unwrap_or(false) {
+                            WebSocketKind::Hibernatable
+                        } else {
+                            WebSocketKind::Regular
+                        };
+                        app.websocket_opened(target.scope.clone(), target.id, kind)
+                            .await?;
+                    }
+                    break Ok(response);
                 }
                 Route::Remote {
                     node,
@@ -1151,6 +1215,18 @@ async fn dispatch_ws_closed(
         .await
 }
 
+async fn finish_websocket(
+    app: &AppHandle,
+    target: &celld2::js::WsTarget,
+    code: u16,
+    reason: String,
+    was_clean: bool,
+) {
+    let _ = dispatch_ws_closed(app, &target.scope, target.id, code, reason, was_clean).await;
+    app.websocket_closed(target.scope.clone(), target.id);
+    celld2::js::ws_unregister(target.id);
+}
+
 fn websocket_close_details(payload: &[u8]) -> (u16, String, bool) {
     match payload {
         [] => (1005, String::new(), true),
@@ -1230,8 +1306,7 @@ async fn websocket_task<S>(
             }
         }
     }
-    let _ = dispatch_ws_closed(&app, &target.scope, target.id, close.0, close.1, close.2).await;
-    celld2::js::ws_unregister(target.id);
+    finish_websocket(&app, &target, close.0, close.1, close.2).await;
 }
 
 async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> HttpReply {
@@ -1263,7 +1338,10 @@ async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> Htt
     let task = Box::pin(async move {
         match upgrade.await {
             Ok(socket) => websocket_task(task_app, target, socket).await,
-            Err(error) => eprintln!("celld2 WebSocket upgrade failed: {error}"),
+            Err(error) => {
+                eprintln!("celld2 WebSocket upgrade failed: {error}");
+                finish_websocket(&task_app, &target, 1006, String::new(), false).await;
+            }
         }
     });
     if app.websockets.send(task).is_err() {

@@ -8,7 +8,9 @@ use celld_logic::{
     RequestError, Route, State,
 };
 #[cfg(test)]
-use celld_logic::{peer, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, Phase, Timer};
+use celld_logic::{
+    peer, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, Phase, Timer, WebSocketKind,
+};
 use std::collections::{BTreeMap, VecDeque};
 
 fn one(effects: Vec<Effect>) -> Effect {
@@ -550,6 +552,82 @@ fn every_local_activity_pins_the_resident_until_it_finishes() {
         )),
         Effect::EnsureDurable { cell, .. } if cell == "a"
     ));
+}
+
+#[test]
+fn regular_websockets_pin_residency_until_the_exact_socket_closes() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(
+        &mut state,
+        Event::WebSocketOpened {
+            cell: "a".into(),
+            websocket: 9,
+            kind: WebSocketKind::Regular,
+        },
+    );
+    assert_eq!(state.websocket_count("a"), 1);
+    assert!(on_event(&mut state, Event::ActivityFinished { request: 1 }).is_empty());
+
+    let resolve_b = begin(&mut state, 2, "b");
+    assert!(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolve_b),
+            result: Ok(None),
+        },
+    )
+    .is_empty());
+    assert!(on_event(&mut state, Event::Evict { cell: "a".into() }).is_empty());
+
+    assert!(matches!(
+        one(on_event(
+            &mut state,
+            Event::WebSocketClosed {
+                cell: "a".into(),
+                websocket: 9,
+            },
+        )),
+        Effect::EnsureDurable { cell, .. } if cell == "a"
+    ));
+    assert_eq!(state.websocket_count("a"), 0);
+    state.validate().unwrap();
+}
+
+#[test]
+fn hibernatable_websockets_do_not_pin_residency() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(
+        &mut state,
+        Event::WebSocketOpened {
+            cell: "a".into(),
+            websocket: 11,
+            kind: WebSocketKind::Hibernatable,
+        },
+    );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+
+    assert!(matches!(
+        one(on_event(&mut state, Event::Evict { cell: "a".into() })),
+        Effect::EnsureDurable { cell, .. } if cell == "a"
+    ));
+    assert_eq!(state.websocket_count("a"), 1);
+    state.validate().unwrap();
 }
 
 #[test]

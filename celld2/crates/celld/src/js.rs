@@ -649,6 +649,14 @@ pub fn has_regular_websocket(scope: &str) -> bool {
         .get(scope)
         .is_some_and(|count| *count > 0)
 }
+pub fn ws_hibernatable(id: u64) -> Option<bool> {
+    ws_registry()
+        .lock()
+        .unwrap()
+        .metadata
+        .get(&id)
+        .map(|meta| meta.hibernatable)
+}
 pub fn ws_next_id() -> u64 {
     NEXT_WS_ID.fetch_add(1, Ordering::Relaxed)
 }

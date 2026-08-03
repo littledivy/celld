@@ -42,6 +42,7 @@ pub trait ObjectStore {
 pub type CellId = String;
 pub type NodeId = String;
 pub type RequestId = u64;
+pub type WebSocketId = u64;
 pub type OpId = u64;
 pub type Epoch = u64;
 
@@ -127,6 +128,12 @@ pub enum Failure {
     Ambiguous,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebSocketKind {
+    Hibernatable,
+    Regular,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     StartNodeLease {
@@ -158,6 +165,15 @@ pub enum Event {
     },
     ActivityFinished {
         request: RequestId,
+    },
+    WebSocketOpened {
+        cell: CellId,
+        websocket: WebSocketId,
+        kind: WebSocketKind,
+    },
+    WebSocketClosed {
+        cell: CellId,
+        websocket: WebSocketId,
     },
     AlarmObserved {
         cell: CellId,
@@ -415,6 +431,7 @@ pub enum Phase {
 struct Cell {
     phase: Phase,
     requests: BTreeSet<RequestId>,
+    websockets: BTreeMap<WebSocketId, WebSocketKind>,
     waiting_for: Option<Activation>,
     alarm: Option<AlarmState>,
     alarm_wake: bool,
@@ -466,6 +483,7 @@ impl Default for Cell {
         Self {
             phase: Phase::Dormant,
             requests: BTreeSet::new(),
+            websockets: BTreeMap::new(),
             waiting_for: None,
             alarm: None,
             alarm_wake: false,
@@ -623,6 +641,19 @@ impl State {
             {
                 return Err(format!("cell {id:?} is firing an alarm while not resident"));
             }
+            if cell
+                .websockets
+                .values()
+                .any(|kind| *kind == WebSocketKind::Regular)
+                && !matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                )
+            {
+                return Err(format!(
+                    "cell {id:?} has a regular WebSocket while not resident"
+                ));
+            }
         }
         Ok(())
     }
@@ -639,6 +670,15 @@ impl State {
 
     pub fn is_active(&self, id: &str) -> bool {
         self.active_requests.values().any(|cell| cell == id)
+            || self.cells.get(id).is_some_and(|cell| {
+                cell.websockets
+                    .values()
+                    .any(|kind| *kind == WebSocketKind::Regular)
+            })
+    }
+
+    pub fn websocket_count(&self, id: &str) -> usize {
+        self.cells.get(id).map_or(0, |cell| cell.websockets.len())
     }
 
     fn complete_request(
@@ -1850,6 +1890,23 @@ impl State {
         self.shed_one(effects);
     }
 
+    fn websocket_opened(&mut self, id: &str, websocket: WebSocketId, kind: WebSocketKind) {
+        if self.fenced {
+            return;
+        }
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        cell.websockets.insert(websocket, kind);
+    }
+
+    fn websocket_closed(&mut self, id: &str, websocket: WebSocketId, effects: &mut Vec<Effect>) {
+        if let Some(cell) = self.cells.get_mut(id) {
+            cell.websockets.remove(&websocket);
+        }
+        self.shed_one(effects);
+    }
+
     fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
         let Some(cell) = self.cells.get_mut(id) else {
             return;
@@ -1896,6 +1953,7 @@ impl State {
             cell.waiting_for = None;
             cell.alarm = None;
             cell.alarm_wake = false;
+            cell.websockets.clear();
             self.cells.insert(id, cell);
         }
     }
@@ -1956,6 +2014,14 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::Request { request, cell } => state.request(request, cell, &mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
+        Event::WebSocketOpened {
+            cell,
+            websocket,
+            kind,
+        } => state.websocket_opened(&cell, websocket, kind),
+        Event::WebSocketClosed { cell, websocket } => {
+            state.websocket_closed(&cell, websocket, &mut effects)
+        }
         Event::AlarmObserved {
             cell,
             at_ms,
