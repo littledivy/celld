@@ -891,9 +891,10 @@ WORKER_PROBE_CONCURRENCIES=64 \
 ```
 
 The distributed summary sums exact request counts/RPS and reports the range of per-node latency
-percentiles. Resource evidence contains simultaneous celld and generator samples on every host;
-interpret their combined CPU because the generator is deliberately colocated. The wrapper uses each
-provider's native SSH target, including exe.dev hostnames when no public IPv4 address is assigned.
+percentiles. Resource evidence contains simultaneous celld and generator samples on every host,
+whether celld is the gated container or a fast-loop host binary; interpret their combined CPU
+because the generator is deliberately colocated. The wrapper uses each provider's native SSH target,
+including exe.dev hostnames when no public IPv4 address is assigned.
 
 The first ten-node staircase on 2026-07-31 established the following lower bound. Each profile ran
 for 30 seconds with one loopback generator and one celld process on every 4-vCPU loaded node; every

@@ -214,9 +214,18 @@ for profile in "${profiles[@]}"; do
       container=${active_containers[$index]}
       (
         ssh "${ssh_opts[@]}" "$target" \
-          "$remote_sudo docker stats --no-stream --format \
-            '{\"container\":\"{{.Name}}\",\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"pids\":{{.PIDs}}}' \
-            celld '$container'" |
+          "if $remote_sudo docker container inspect celld >/dev/null 2>&1; then \
+             $remote_sudo docker stats --no-stream --format \
+               '{\"container\":\"{{.Name}}\",\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"pids\":{{.PIDs}}}' \
+               celld '$container'; \
+           else \
+             $remote_sudo docker stats --no-stream --format \
+               '{\"container\":\"{{.Name}}\",\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"pids\":{{.PIDs}}}' \
+               '$container'; \
+             pid=\$(systemctl show -p MainPID --value celld); \
+             ps -p \"\$pid\" -o %cpu=,rss=,nlwp= | awk \
+               '{printf \"{\\\"container\\\":\\\"celld-host\\\",\\\"cpu\\\":\\\"%s%%\\\",\\\"memory\\\":\\\"%s KiB\\\",\\\"pids\\\":%s}\\n\", \$1, \$2, \$3}'; \
+           fi" |
           jq -c --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg node "$node" \
             '. + {at:$at,node:$node}' >>"$resource_output"
       ) &
