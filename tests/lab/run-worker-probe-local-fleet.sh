@@ -82,6 +82,11 @@ node_target() {
   esac
 }
 
+remote_sudo=
+if [[ "$LAB_PROVIDER" == exe ]]; then
+  remote_sudo=sudo
+fi
+
 declare -a nodes=() targets=()
 for index in $(seq 1 "$LAB_LOADED_NODE_COUNT"); do
   node="${LAB_PREFIX}-n$index"
@@ -106,11 +111,13 @@ for index in "${!nodes[@]}"; do
   target=${targets[$index]}
   (
     ssh "${ssh_opts[@]}" "$target" \
-      "mkdir -p '$remote_source' '$remote_root/$node' '$remote_cache'"
+      "$remote_sudo install -d -o \$(id -u) -g \$(id -g) \
+        '$remote_source' '$remote_root/$node' '$remote_cache'"
     git -C "$REPO" archive --format=tar "$commit" \
       deno.json tests/lab/worker-probe.ts |
       ssh "${ssh_opts[@]}" "$target" "tar -xf - -C '$remote_source'"
-    ssh "${ssh_opts[@]}" "$target" "docker pull '$DENO_IMAGE' >/dev/null"
+    ssh "${ssh_opts[@]}" "$target" \
+      "$remote_sudo docker pull '$DENO_IMAGE' >/dev/null"
   ) &
   setup_pids+=("$!")
 done
@@ -123,7 +130,7 @@ cleanup() {
   local index
   for index in "${!active_containers[@]}"; do
     ssh "${ssh_opts[@]}" "${active_targets[$index]}" \
-      "docker rm -f '${active_containers[$index]}' >/dev/null 2>&1 || true" || true
+      "$remote_sudo docker rm -f '${active_containers[$index]}' >/dev/null 2>&1 || true" || true
   done
   for pid in "${probe_pids[@]}"; do
     kill "$pid" >/dev/null 2>&1 || true
@@ -184,7 +191,7 @@ for profile in "${profiles[@]}"; do
       printf -v command '%q ' "${args[@]}"
       set +e
       ssh "${ssh_opts[@]}" "$target" \
-        "docker run --rm --name '$container' --user root --network host \
+        "$remote_sudo docker run --rm --name '$container' --user root --network host \
           --ulimit nofile=1000000:1000000 \
           -e DENO_DIR=/deno-dir \
           -v '$remote_source:/workspace:ro' \
@@ -207,7 +214,7 @@ for profile in "${profiles[@]}"; do
       container=${active_containers[$index]}
       (
         ssh "${ssh_opts[@]}" "$target" \
-          "docker stats --no-stream --format \
+          "$remote_sudo docker stats --no-stream --format \
             '{\"container\":\"{{.Name}}\",\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"pids\":{{.PIDs}}}' \
             celld '$container'" |
           jq -c --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg node "$node" \
