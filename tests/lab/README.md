@@ -1087,7 +1087,13 @@ reset, skipped value, or non-adjacent generation boundary:
 ```
 
 The two ordinary example-probe result directories preserve their independent semantic evidence; the
-wrapper's result contains the restart log and the cross-generation proof.
+wrapper's result contains the transition log and the cross-generation proof. Escalate the same
+oracle to a crash: `--kill` sends `SIGKILL` only to each loaded service's main process, waits for a
+new authoritative process before moving to the next node, and then runs the adjacent interval:
+
+```sh
+./run-counter-restart-remote.sh --kill "counter-kill-$stamp" 200 32
+```
 
 Population phases print progress every 100 completed requests. Once any request fails, the driver
 stops scheduling new work, drains only the at-most-concurrency requests already in flight, and

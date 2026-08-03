@@ -54,6 +54,7 @@ Commands:
   deploy-example NAME          deploy an exact public celld example to R2
   start-loaded                 start the configured loaded nodes
   restart-loaded               restart loaded nodes serially and wait ready
+  kill-loaded                  SIGKILL loaded nodes serially and wait ready
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
   wait-ready [SECONDS] [PEERS] wait for fresh load metrics from the active fleet
@@ -2354,6 +2355,36 @@ restart_loaded() {
   done
 }
 
+kill_loaded() {
+  local node
+  for node in "${LOADED_NODES[@]}"; do
+    echo "SIGKILLing $node"
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' <<'REMOTE'
+set -euo pipefail
+old=$(systemctl show -p MainPID --value celld)
+if [[ "$old" == 0 ]]; then
+  echo "celld has no main process to kill" >&2
+  exit 1
+fi
+sudo systemctl kill --kill-who=main --signal=SIGKILL celld
+for _ in $(seq 1 150); do
+  new=$(systemctl show -p MainPID --value celld)
+  if [[ "$new" != 0 && "$new" != "$old" ]]; then
+    echo "old_pid=$old new_pid=$new"
+    exit 0
+  fi
+  sleep 0.2
+done
+echo "systemd did not replace celld after SIGKILL" >&2
+exit 1
+REMOTE
+    # Require fresh authoritative state before faulting another node. An old
+    # bucket lease surviving SIGKILL is not evidence that the new process is
+    # healthy.
+    wait_ready 180 "${#LOADED_NODES[@]}" >/dev/null
+  done
+}
+
 wait_ready() {
   local timeout=${1:-120}
   local expected=${2:-${#LOADED_NODES[@]}}
@@ -2933,7 +2964,7 @@ case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
-        deploy-worker-bench | deploy-example | start-loaded | restart-loaded | start-spare | start-all | \
+        deploy-worker-bench | deploy-example | start-loaded | restart-loaded | kill-loaded | start-spare | start-all | \
         wait-ready | listener-backlog | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
@@ -2988,6 +3019,7 @@ case "$command" in
         ;;
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       restart-loaded) restart_loaded ;;
+      kill-loaded) kill_loaded ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
           echo "no spare nodes are provisioned" >&2

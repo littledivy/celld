@@ -4,8 +4,13 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STATE="$ROOT/.state"
 
+transition=restart
+if [[ "${1:-}" == --kill ]]; then
+  transition=kill
+  shift
+fi
 if [[ $# -lt 1 || $# -gt 3 ]]; then
-  echo "usage: ./run-counter-restart-remote.sh LABEL [REQUESTS] [CONCURRENCY]" >&2
+  echo "usage: ./run-counter-restart-remote.sh [--kill] LABEL [REQUESTS] [CONCURRENCY]" >&2
   exit 2
 fi
 label=$1
@@ -32,11 +37,13 @@ done
 mkdir -p "$out"
 
 "$ROOT/run-example-probe-remote.sh" "$before_label" counter "$requests" "$concurrency" 1
-"$ROOT/fleet.sh" restart-loaded | tee "$out/restart.log"
+"$ROOT/fleet.sh" "$transition-loaded" | tee "$out/transition.log"
 EXAMPLE_PROBE_REUSE_DEPLOYMENT=1 \
   "$ROOT/run-example-probe-remote.sh" "$after_label" counter "$requests" "$concurrency" 1
 
-deno run --quiet --allow-read "$ROOT/counter-restart.ts" \
+proof=$(deno run --quiet --allow-read "$ROOT/counter-restart.ts" \
   "$STATE/results/$before_label/summary.json" \
-  "$STATE/results/$after_label/summary.json" >"$out/summary.json"
+  "$STATE/results/$after_label/summary.json")
+jq --arg transition "$transition" '. + {transition:$transition}' \
+  <<<"$proof" >"$out/summary.json"
 echo "results=$out"

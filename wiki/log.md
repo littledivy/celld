@@ -12324,10 +12324,9 @@ ms with p99 49 ms on the one-vCPU colocated-driver setup.
 
 This composes the production SQLite adapter, process-generation directory,
 same-host recovery, Litestream supervision, ownership reacquisition, isolate
-startup, and request serialization. It does not prove SIGKILL or host-loss
-recovery, which remain separate teeth, but it rules out a clean-sheet design
-failure where core state survives only as long as its actor task. Exact before
-and after summaries plus the bound node snapshot are under
+startup, and request serialization. It rules out a clean-sheet design failure
+where core state survives only as long as its actor task. Exact before and
+after summaries plus the bound node snapshot are under
 `.state/results/20260803T115132Z-celld2-e4-counter-restart-green`.
 
 The result is now executable as `tests/lab/run-counter-restart-remote.sh`.
@@ -12335,3 +12334,13 @@ It composes two ordinary public-example probes around the fleet's serial
 restart and feeds both summaries to a separate semantic verifier. Revert teeth
 prove the verifier rejects a reset, a skipped generation edge, an internally
 gapped interval, and a zero-write/vacuous run.
+
+The same oracle also passed after a real crash. A fresh interval ended at
+2527, PID 15704 received `SIGKILL`, systemd started PID 16097, and the restored
+probe observed baseline 2528 before producing the gap-free interval through
+2628. `fleet.sh kill-loaded` now performs that fault serially and refuses to
+move to another node until a distinct process has published fresh
+authoritative state; `run-counter-restart-remote.sh --kill` binds it to the
+counter oracle. This proves same-host SIGKILL recovery, not host loss. The
+exact crash evidence is under
+`.state/results/20260803T115637Z-celld2-e4-counter-sigkill-green`.

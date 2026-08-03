@@ -136,6 +136,18 @@ Deno.test("release lab gives staged binaries an explicit serial restart path", a
   assert.match(fleet, /restart-loaded\) restart_loaded ;;/);
 });
 
+Deno.test("release lab faults loaded processes serially and waits for new authority", async () => {
+  const fleet = await Deno.readTextFile(
+    new URL("./fleet.sh", import.meta.url),
+  );
+  assert.match(fleet, /kill-loaded\s+SIGKILL loaded nodes serially and wait ready/);
+  assert.match(
+    fleet,
+    /kill_loaded\(\) \{[\s\S]*for node in "\$\{LOADED_NODES\[@\]\}"; do[\s\S]*systemctl kill --kill-who=main --signal=SIGKILL celld[\s\S]*"\$new" != "\$old"[\s\S]*wait_ready 180 "\$\{#LOADED_NODES\[@\]\}"/,
+  );
+  assert.match(fleet, /kill-loaded\) kill_loaded ;;/);
+});
+
 Deno.test("release lab restores the OS resolver before enabling it", async () => {
   const fleet = await Deno.readTextFile(
     new URL("./fleet.sh", import.meta.url),
