@@ -36,6 +36,13 @@ pub struct NodeRepl {
     /// bytes and watch dirs can be deep). Absent for daemons that never
     /// created it — `sync_wait` then reports `SyncWait::Unsupported`.
     socket: PathBuf,
+    /// Replica addressing for explicit `POST /register` repair: the directory
+    /// watcher is the primary registration path, but it misses databases
+    /// (observed 65-78% coverage at fleet density), and an unregistered cell
+    /// neither replicates nor passes the durability gate.
+    bucket: String,
+    endpoint: Option<String>,
+    region: String,
     sync_unsupported_warned: AtomicBool,
     child: Mutex<Option<Child>>,
     supervisor_stdin: Option<ChildStdin>,
@@ -140,6 +147,74 @@ fn restore_url(
         endpoint,
         region,
     )
+}
+
+enum SyncIo {
+    Io(std::io::Error),
+    Timeout,
+}
+
+/// One `Connection: close` HTTP POST over the litestream control socket.
+async fn control_post(
+    socket: &std::path::Path,
+    target: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, SyncIo> {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    let request = format!(
+        "POST {target} HTTP/1.1\r\nHost: litestream\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let io = async {
+        let mut stream = tokio::net::UnixStream::connect(socket).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        Ok::<String, std::io::Error>(response)
+    };
+    match tokio::time::timeout(timeout, io).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(error)) => Err(SyncIo::Io(error)),
+        Err(_) => Err(SyncIo::Timeout),
+    }
+}
+
+/// Explicitly register one cell db with the litestream daemon. Idempotent:
+/// the daemon answers 200 for both `registered` and `already_registered`.
+/// Registered-by-repair databases carry litestream's default checkpoint
+/// cadence rather than the tuned watcher config — a bounded divergence,
+/// preferred over a cell that never replicates.
+async fn register_db(
+    socket: &std::path::Path,
+    db: &std::path::Path,
+    replica_url: &str,
+    timeout: Duration,
+) -> bool {
+    let body = format!(
+        "{{\"path\":{:?},\"replica_url\":{:?}}}",
+        db.display().to_string(),
+        replica_url,
+    );
+    match control_post(socket, "/register", &body, timeout).await {
+        Ok(response) if response.starts_with("HTTP/1.1 200") => true,
+        Ok(response) => {
+            let status = response.lines().next().unwrap_or("").to_string();
+            warn!(db = %db.display(), %status, "litestream register rejected");
+            false
+        }
+        Err(SyncIo::Io(error)) => {
+            warn!(db = %db.display(), %error, "litestream register failed");
+            false
+        }
+        Err(SyncIo::Timeout) => {
+            warn!(db = %db.display(), "litestream register timed out");
+            false
+        }
+    }
 }
 
 /// Highest epoch prefix under `cells/<cell>/ltx/` that contains objects.
@@ -337,6 +412,9 @@ dbs:
         Ok(NodeRepl {
             watch,
             socket,
+            bucket: bucket.to_owned(),
+            endpoint: endpoint.map(str::to_owned),
+            region: region.to_owned(),
             sync_unsupported_warned: std::sync::atomic::AtomicBool::new(false),
             child: Mutex::new(Some(child)),
             supervisor_stdin,
@@ -358,9 +436,12 @@ dbs:
     /// call issued after a commit proves that commit durable. `Unsupported`
     /// means the daemon never created the socket (fake or old litestream);
     /// callers warn once and fall back to ungated behavior.
+    ///
+    /// A 404 means the watcher never registered this db: the cell has been
+    /// replicating NOTHING. Repair by registering explicitly, then ask again
+    /// — without this, hibernation wedges on the same unprovable cohort
+    /// forever (observed latching nine of ten fleet nodes).
     pub async fn sync_wait(&self, cell: &str, epoch: u64, timeout: Duration) -> SyncWait {
-        use tokio::io::AsyncReadExt;
-        use tokio::io::AsyncWriteExt;
         if !self.socket.exists() {
             if !self.sync_unsupported_warned.swap(true, Ordering::Relaxed) {
                 warn!(
@@ -371,34 +452,40 @@ dbs:
             return SyncWait::Unsupported;
         }
         let db = self.db_path(cell, epoch);
-        let body = format!("{{\"path\":{:?},\"wait\":true}}", db.display().to_string());
-        let request = format!(
-            "POST /sync HTTP/1.1\r\nHost: litestream\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let io = async {
-            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
-            stream.write_all(request.as_bytes()).await?;
-            let mut response = String::new();
-            stream.read_to_string(&mut response).await?;
-            Ok::<String, std::io::Error>(response)
-        };
-        match tokio::time::timeout(timeout, io).await {
-            Ok(Ok(response)) if response.starts_with("HTTP/1.1 200") => SyncWait::Durable,
-            Ok(Ok(response)) => {
-                let status = response.lines().next().unwrap_or("").to_string();
-                warn!(cell, epoch, %status, "litestream sync-wait rejected");
-                SyncWait::Failed
-            }
-            Ok(Err(error)) => {
-                warn!(cell, epoch, %error, "litestream sync-wait failed");
-                SyncWait::Failed
-            }
-            Err(_) => {
-                warn!(cell, epoch, "litestream sync-wait timed out");
-                SyncWait::Failed
+        let mut repaired = false;
+        loop {
+            let body = format!("{{\"path\":{:?},\"wait\":true}}", db.display().to_string());
+            match control_post(&self.socket, "/sync", &body, timeout).await {
+                Ok(response) if response.starts_with("HTTP/1.1 200") => {
+                    return SyncWait::Durable;
+                }
+                Ok(response) if response.starts_with("HTTP/1.1 404") && !repaired => {
+                    warn!(cell, epoch, "cell db unregistered; repairing registration");
+                    let url = restore_url(
+                        &self.bucket,
+                        cell,
+                        epoch,
+                        self.endpoint.as_deref(),
+                        &self.region,
+                    );
+                    if !register_db(&self.socket, &db, &url, timeout).await {
+                        return SyncWait::Failed;
+                    }
+                    repaired = true;
+                }
+                Ok(response) => {
+                    let status = response.lines().next().unwrap_or("").to_string();
+                    warn!(cell, epoch, %status, "litestream sync-wait rejected");
+                    return SyncWait::Failed;
+                }
+                Err(SyncIo::Io(error)) => {
+                    warn!(cell, epoch, %error, "litestream sync-wait failed");
+                    return SyncWait::Failed;
+                }
+                Err(SyncIo::Timeout) => {
+                    warn!(cell, epoch, "litestream sync-wait timed out");
+                    return SyncWait::Failed;
+                }
             }
         }
     }
@@ -575,6 +662,7 @@ dbs:
         let replica_discovery_us = discovery_started.elapsed().as_micros() as u64;
         let litestream = litestream.to_owned();
         let bucket = bucket.to_owned();
+        let cell_ = cell.to_owned();
         let cell = cell.to_owned();
         let endpoint = endpoint.map(str::to_owned);
         let region = region.to_owned();
@@ -657,6 +745,28 @@ dbs:
         })
         .await
         .map_err(|error| anyhow::anyhow!("activation restore task failed: {error}"))??;
+        // Deterministic registration backstop. The watcher usually wins the
+        // race during its ~250ms debounce and keeps the tuned per-db config;
+        // the delayed idempotent register closes its misses so every
+        // activated cell replicates. The test override exists so the process
+        // suite can prove sync_wait's own 404 repair in isolation.
+        if self.socket.exists()
+            && std::env::var_os("CELLD_TEST_SKIP_ACTIVATION_REGISTER").is_none()
+        {
+            let socket = self.socket.clone();
+            let db = path.clone();
+            let url = restore_url(
+                &self.bucket,
+                &cell_,
+                epoch,
+                self.endpoint.as_deref(),
+                &self.region,
+            );
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                register_db(&socket, &db, &url, Duration::from_secs(10)).await;
+            });
+        }
         Ok(ActivationResult {
             path,
             restored,

@@ -9734,9 +9734,12 @@ async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
 /// coverage at all and a regression disabling it would have been invisible.
 ///
 /// `sync` selects the modelled replicator: "ok" reports the commit durable,
-/// "reject" answers 500 so celld sees `SyncWait::Failed`.
+/// "reject" answers 500 so celld sees `SyncWait::Failed`, and "unregistered"
+/// answers 404 until celld repairs the registration itself — the fleet showed
+/// the directory watcher missing 22-35% of resident databases, and an
+/// unregistered cell must self-repair rather than wedge the consume forever.
 async function replicationGateHoldsConsumeDelete(
-  sync: "ok" | "reject",
+  sync: "ok" | "reject" | "unregistered",
 ): Promise<void> {
   const source = `
     export class Agent {
@@ -9791,6 +9794,10 @@ async function replicationGateHoldsConsumeDelete(
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
       CELLD_FAKE_LITESTREAM_SYNC: sync,
+      // Without this the delayed activation-time register would repair the
+      // registration before the consume runs, and the "unregistered" case
+      // would never exercise sync_wait's own 404 repair.
+      ...(sync === "unregistered" ? { CELLD_TEST_SKIP_ACTIVATION_REGISTER: "1" } : {}),
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_ALARM_RESIDENT_MS: "2000",
@@ -9799,7 +9806,7 @@ async function replicationGateHoldsConsumeDelete(
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
       AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "celld=warn",
+      RUST_LOG: sync === "unregistered" ? "celld=info" : "celld=warn",
     },
     stdout: "piped",
     stderr: "piped",
@@ -9876,6 +9883,19 @@ async function replicationGateHoldsConsumeDelete(
       deletes,
       0,
       "an unreplicated consume must not delete the wake entry",
+    );
+  } else if (sync === "unregistered") {
+    assert.ok(
+      /cell db unregistered; repairing registration/.test(logText),
+      "the gate must detect the unregistered db and repair it",
+    );
+    // Hibernation runs the same durability proof (sync_wait + the bucket
+    // check); reaching it proves the repair produced a real registration and
+    // a real upload. The wake-entry consume-delete is deliberately not
+    // asserted here: it is red on main for every sync mode.
+    assert.ok(
+      /hibernated \(replication released\)/.test(logText),
+      "a repaired registration must let the cell prove durability and hibernate",
     );
   } else {
     assert.ok(
@@ -10696,8 +10716,11 @@ if (selectedSuite === "replication") {
   await truncatedPeerBodyIsNotReportedAsSuccess("buffered");
   await truncatedPeerBodyIsNotReportedAsSuccess("streamed");
 } else if (selectedSuite === "replication-gate") {
-  await replicationGateHoldsConsumeDelete("ok");
+  // The known-red "ok" case last: its consume-delete has been red since the
+  // engine promotion, and it must not mask the two cases that can pass.
+  await replicationGateHoldsConsumeDelete("unregistered");
   await replicationGateHoldsConsumeDelete("reject");
+  await replicationGateHoldsConsumeDelete("ok");
 } else if (selectedSuite === "local-reuse") {
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();

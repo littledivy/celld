@@ -195,27 +195,71 @@ fn serve_control_socket(path: PathBuf) {
     });
 }
 
+fn registered_paths() -> &'static std::sync::Mutex<HashSet<String>> {
+    static REGISTERED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    REGISTERED.get_or_init(Default::default)
+}
+
+/// Pull the string value of `"key"` out of a flat JSON body without a JSON
+/// dependency. Paths never contain quotes here.
+fn json_string_value(body: &str, key: &str) -> Option<String> {
+    let start = body.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    Some(body[start..start + body[start..].find('"')?].to_string())
+}
+
 fn answer_sync(mut stream: UnixStream) {
     let mode = std::env::var("CELLD_FAKE_LITESTREAM_SYNC").unwrap_or_default();
     if mode == "hang" {
         thread::sleep(Duration::from_secs(3600));
         return;
     }
-    // Read the request head so the peer's write completes before we reply.
+    // Read the whole request so the peer's write completes before we reply.
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(clone) => clone,
         Err(_) => return,
     });
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
     let mut line = String::new();
+    let mut content_length = 0_usize;
     while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
         if line == "\r\n" || line == "\n" {
             break;
         }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
         line.clear();
     }
-    let response = if mode == "reject" {
+    let mut body = vec![0_u8; content_length];
+    let _ = std::io::Read::read_exact(&mut reader, &mut body);
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let path = json_string_value(&body, "path").unwrap_or_default();
+
+    let response = if request_line.starts_with("POST /register") {
+        // Idempotent, like litestream's control server. Record for tests.
+        registered_paths().lock().unwrap().insert(path.clone());
+        if let Ok(log) = std::env::var("CELLD_FAKE_LITESTREAM_REGISTER_LOG") {
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = writeln!(file, "{path}");
+            }
+        }
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    } else if mode == "reject" {
         "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+    } else if mode == "unregistered" && !registered_paths().lock().unwrap().contains(&path) {
+        // The directory watcher never saw this db: real litestream's /sync
+        // answers 404 and the db is not replicating at all.
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
     } else {
+        // Deliberately dishonest: 200 without uploading, where real
+        // litestream uploads first. Making the acknowledged sync upload is
+        // filed as its own change — it shifts alarm-coverage timing across
+        // the suite (transientCapacityWaitsForPressureShedding's pinned
+        // residents become evictable before its pending-window assertion).
         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
     };
     let _ = stream.write_all(response.as_bytes());
