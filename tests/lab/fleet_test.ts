@@ -20,10 +20,15 @@ Deno.test("release lab restores the OS resolver before enabling it", async () =>
   const fleet = await Deno.readTextFile(
     new URL("./fleet.sh", import.meta.url),
   );
+  const fallback = fleet.indexOf("FallbackDNS=%s");
   const unmask = fleet.indexOf("systemctl unmask systemd-resolved");
   const enable = fleet.indexOf("systemctl enable --now systemd-resolved");
+  const restart = fleet.indexOf("systemctl restart systemd-resolved");
+  assert.notEqual(fallback, -1, "setup must retain a public DNS upstream");
   assert.notEqual(unmask, -1, "setup must handle provider images that mask resolved");
+  assert.ok(fallback < unmask, "the DNS fallback must exist before resolved starts");
   assert.ok(unmask < enable, "resolved must be unmasked before it is enabled");
+  assert.ok(enable < restart, "idempotent setup must reload resolver configuration");
 });
 
 Deno.test("paid release lab validates frozen intent and current R2 bucket credentials", async () => {

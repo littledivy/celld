@@ -1634,8 +1634,22 @@ fi
 # Keep the OS resolver as Tailscale's upstream across reboot. If Tailscale
 # replaces /etc/resolv.conf directly, its next boot can discover only its own
 # 100.100.100.100 stub and return SERVFAIL for public names.
+resolver_dns=$(awk '
+  $1 == "nameserver" &&
+  $2 != "127.0.0.1" && $2 != "127.0.0.53" && $2 != "100.100.100.100" {
+    printf "%s ", $2
+  }
+' /etc/resolv.conf)
+resolver_dns=${resolver_dns% }
+if [[ -z "$resolver_dns" ]]; then
+  resolver_dns="1.1.1.1 8.8.8.8"
+fi
+sudo install -d -o root -g root -m 755 /etc/systemd/resolved.conf.d
+printf '[Resolve]\nFallbackDNS=%s\n' "$resolver_dns" |
+  sudo tee /etc/systemd/resolved.conf.d/cells-release-lab.conf >/dev/null
 sudo systemctl unmask systemd-resolved
 sudo systemctl enable --now systemd-resolved
+sudo systemctl restart systemd-resolved
 sudo ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 sudo systemctl enable --now tailscaled
 sudo systemctl enable --now docker
