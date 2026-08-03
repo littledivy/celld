@@ -12360,3 +12360,43 @@ Litestream control socket and every registered database, then requires
 control path reported matching local and replica transaction IDs. This proves
 restore from a known-remotely-durable boundary; it deliberately does not claim
 that asynchronous Litestream has zero replication lag.
+
+## 2026-08-03 — stateful code cutover preserves one actor identity
+
+The managed live-reload process test now crosses its production re-exec with a
+real Durable Object instead of an unused stateless class. Version 1 creates a
+counter and a creation marker in SQLite; after the same
+`deployment_current` notification used by CMCP, version 2 must serve new code,
+retain the version-1 marker, advance the prior count, and produce exactly the
+next value on another request. The existing assertions still require node
+lease generation, diagnostic signer, and presence reconnection continuity.
+The focused real-process test passes against celld2.
+
+The private lab now has a separate native-deploy A/B fixture and an oracle with
+revert teeth for reset, skip, stale code, lost creation marker, changed actor
+identity, internally gapped intervals, and a vacuous phase. The runner deploys
+the exact committed fixture to R2, restarts the loaded fleet after each native
+deployment, and supports either an isolated spare driver or a bounded cohosted
+driver in the retained one-node development lab. Its first two preflights
+corrected harness-only exe.dev assumptions before any workload ran: exe
+inventory uses an SSH destination rather than an IPv4 field, and its `exedev`
+user needs driver artifacts under its writable home rather than root-owned
+`/opt` and `/var/lib` paths.
+
+The exact harness commit `2abc24dab41bf8457c3b33d41b790b0af7d89b55`
+then passed on the retained one-vCPU node with the unchanged celld2 candidate.
+Version A (`eaea584b0f417349`) produced baseline 1 and the gap-free interval
+through 201. Version B (`faf8e8d328f26cd4`) loaded after native deploy plus
+restart, still reported creation marker A, and produced baseline 202 through
+402. A second ordinary restart of unchanged B produced baseline 403 through
+603. Thus new code selection, stable script/class/name identity, production
+SQLite, ownership reacquisition, and process generations compose without a
+reset, duplicate, gap, or stale response. The cohosted phase rates (319–445
+RPS at concurrency 32) are semantic-probe telemetry, not a capacity result.
+
+The exact semantic output is under
+`.state/results/stateful-cutover-2abc24d-1`; the bound fleet snapshot is
+`.state/results/20260803T121558Z-celld2-2abc-stateful-cutover-green`.
+Four oracle/fixture tests, all 12 fleet harness tests, the repository-wide Deno
+check, Bash syntax checks, and warning-or-higher ShellCheck on the new scripts
+are green.
