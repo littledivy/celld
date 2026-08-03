@@ -25,6 +25,7 @@ than managed: a runaway object can only affect its own cell.
 - [Support matrix](support.md)
 - [v0.0.1 limitations](limitations.md)
 - [Security](security.md)
+- [Simulations](simulations.md)
 
 ## Install
 
