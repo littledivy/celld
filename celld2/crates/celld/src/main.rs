@@ -2746,6 +2746,8 @@ fn action_from_process() -> anyhow::Result<Action> {
         Some(value) => anyhow::bail!("CELLD_CLOUD must be `on` or `off`, not {value:?}"),
         None => false,
     };
+    let configured_listen = env("CELLD2_ADDR").or_else(|| env("CELLD_ADDR"));
+    let mut listen_configured = configured_listen.is_some();
     let mut settings = Settings {
         control_plane,
         bucket: env("CELLD2_BUCKET")
@@ -2756,11 +2758,13 @@ fn action_from_process() -> anyhow::Result<Action> {
         region: env("AWS_REGION")
             .or_else(|| env("AWS_DEFAULT_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string()),
-        listen: celld2::startup::Listen::Explicit(
-            env("CELLD2_ADDR")
-                .or_else(|| env("CELLD_ADDR"))
-                .unwrap_or_else(|| "127.0.0.1:8787".to_string()),
-        ),
+        // This placeholder is resolved after command-line mode flags. An
+        // explicit environment or CLI address always wins; otherwise managed
+        // mode selects the first free demo port and standalone uses 8080,
+        // matching celld's listener contract.
+        listen: configured_listen
+            .map(celld2::startup::Listen::Explicit)
+            .unwrap_or(celld2::startup::Listen::AutoLoopback),
         advertise: env("CELLD2_ADVERTISE").or_else(|| env("CELLD_ADVERTISE")),
         unsafe_public_advertise: match env("CELLD2_UNSAFE_PUBLIC_ADVERTISE")
             .or_else(|| env("CELLD_UNSAFE_PUBLIC_ADVERTISE"))
@@ -2801,6 +2805,7 @@ fn action_from_process() -> anyhow::Result<Action> {
                     args.next()
                         .ok_or_else(|| anyhow::anyhow!("--listen requires a value"))?,
                 );
+                listen_configured = true;
             }
             "--advertise" => {
                 settings.advertise = Some(
@@ -2814,6 +2819,13 @@ fn action_from_process() -> anyhow::Result<Action> {
                 anyhow::bail!("unknown command or option: {other}; run `celld2 --help` for usage")
             }
         }
+    }
+    if !listen_configured {
+        settings.listen = if settings.control_plane {
+            celld2::startup::Listen::AutoLoopback
+        } else {
+            celld2::startup::Listen::Explicit("127.0.0.1:8080".to_string())
+        };
     }
     Ok(if diagnose {
         Action::Diagnose(settings)
