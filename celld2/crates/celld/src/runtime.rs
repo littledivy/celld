@@ -152,6 +152,7 @@ impl Replication {
 impl RuntimeManager {
     pub fn start(
         options: WorkerConfigOptions,
+        asset_binding: Option<String>,
         workers: usize,
         data_dir: PathBuf,
         replication: Option<Replication>,
@@ -166,7 +167,7 @@ impl RuntimeManager {
 
         let default_do_class =
             (options.do_classes.len() == 1).then(|| Arc::from(options.do_classes[0].as_str()));
-        let config = Arc::new(WorkerConfig::new(options));
+        let config = Arc::new(WorkerConfig::new(options).with_asset_binding(asset_binding));
         let stateless = StatelessRuntime::start(config.clone(), workers)?;
         Ok(Self {
             config,

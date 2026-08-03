@@ -7,8 +7,11 @@
 
 use anyhow::Context as _;
 use base64::Engine as _;
+use celld2::assets::AssetResolver;
 use celld2::fleet;
-use celld2::js::{ArmGate, Compat, DoCallReq, HttpResponse, RpcCallReq, WorkerConfigOptions};
+use celld2::js::{
+    ArmGate, AssetCallReq, Compat, DoCallReq, HttpResponse, RpcCallReq, WorkerConfigOptions,
+};
 use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::peer_auth::{self, PeerAuth};
 use celld2::runtime::{Replication, RuntimeManager};
@@ -232,12 +235,15 @@ impl Drop for ActivityGuard {
 type EffectFuture = Pin<Box<dyn Future<Output = Event> + Send>>;
 type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type DoCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type AssetCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type WebSocketFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Clone)]
 struct AppHandle {
     tx: mpsc::UnboundedSender<Message>,
     runtime: Option<RuntimeManager>,
+    assets: Option<AssetResolver>,
+    asset_script: Option<Arc<str>>,
     peer_http: reqwest::Client,
     peer_auth: Arc<PeerAuth>,
     websockets: mpsc::UnboundedSender<WebSocketFuture>,
@@ -849,6 +855,10 @@ fn response(status: StatusCode, body: impl Into<Bytes>) -> HttpReply {
                 .boxed_unsync(),
         )
         .expect("static HTTP response")
+}
+
+fn asset_response(response: axum::response::Response) -> HttpReply {
+    response.map(|body| body.map_err(std::io::Error::other).boxed_unsync())
 }
 
 fn peer_response(mut response: HttpReply) -> HttpReply {
@@ -2139,6 +2149,62 @@ async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> Htt
     upgrade_response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
 }
 
+async fn handle_ingress(request: Request<Incoming>, app: AppHandle) -> HttpReply {
+    if matches!(*request.method(), hyper::Method::GET | hyper::Method::HEAD) {
+        if let Some(resolver) = &app.assets {
+            let path = request.uri().path();
+            if !resolver.should_run_worker_first(path) {
+                let head = request.method() == hyper::Method::HEAD;
+                match resolver
+                    .ingress_response(path, request.uri().query(), head, request.headers())
+                    .await
+                {
+                    Ok(Some(response)) => return asset_response(response),
+                    Ok(None) if resolver.asset_only() => {
+                        return response(StatusCode::NOT_FOUND, "Not found");
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("celld2 asset response failed for {path}: {error:#}");
+                        return response(
+                            StatusCode::BAD_GATEWAY,
+                            "Active deployment asset is unavailable",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let runtime = app.runtime.as_ref().expect("ingress runtime checked");
+    let (url, method, body, headers) = match request_payload(request).await {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    match runtime.fetch_worker(url, method, body, headers).await {
+        Ok(worker_response) => runtime_response(worker_response),
+        Err(error) => response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Worker failed: {error:#}"),
+        ),
+    }
+}
+
+async fn dispatch_asset_call(app: AppHandle, call: AssetCallReq) {
+    let response = match (&app.assets, &app.asset_script) {
+        (Some(resolver), Some(script)) if script.as_ref() == call.script => {
+            resolver
+                .binding_response(&call.url, &call.method, &call.headers)
+                .await
+        }
+        _ => Err(anyhow::anyhow!(
+            "no asset resolver for script {}",
+            call.script
+        )),
+    };
+    let _ = call.reply.send(response);
+}
+
 async fn handle(
     request: Request<Incoming>,
     app: AppHandle,
@@ -2267,20 +2333,7 @@ async fn handle(
             app.evict(path[7..].to_string()).await;
             response(StatusCode::OK, "{\"ok\":true}")
         }
-        _ if app.runtime.is_some() => {
-            let runtime = app.runtime.as_ref().expect("checked runtime");
-            let (url, method, body, headers) = match request_payload(request).await {
-                Ok(payload) => payload,
-                Err(response) => return Ok(response),
-            };
-            match runtime.fetch_worker(url, method, body, headers).await {
-                Ok(worker_response) => runtime_response(worker_response),
-                Err(error) => response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Worker failed: {error:#}"),
-                ),
-            }
-        }
+        _ if app.runtime.is_some() => handle_ingress(request, app).await,
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
     Ok(result)
@@ -2461,20 +2514,20 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld2-{}", std::process::id())));
-    let (runtime, ownership, peer_key, wake_scan) = if let Some(bucket) =
+    let (runtime, ownership, peer_key, wake_scan, assets, asset_script) = if let Some(bucket) =
         settings.bucket.clone().filter(|_| settings.load_deployment)
     {
         let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
         fleet::validate_bucket(&client, &bucket).await?;
         let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
-        let options = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
+        let deployment = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
         let wake = Arc::new(celld2::wake::WakeFlusher::new());
         celld2::js::set_arm_gate(ArmGate {
             c: client.clone(),
             bucket: bucket.clone(),
             flusher: wake.clone(),
         });
-        let replication = if options.do_classes.is_empty() {
+        let replication = if deployment.options.do_classes.is_empty() {
             None
         } else {
             Some(Replication::start(
@@ -2485,8 +2538,11 @@ async fn main() -> anyhow::Result<()> {
                 settings.region.clone(),
             )?)
         };
+        let asset_script = Some(Arc::<str>::from(deployment.script_name));
+        let assets = deployment.assets;
         let runtime = RuntimeManager::start(
-            options,
+            deployment.options,
+            deployment.asset_binding,
             workers,
             data_dir,
             replication,
@@ -2495,7 +2551,14 @@ async fn main() -> anyhow::Result<()> {
         )?;
         let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
         let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
-        (Some(runtime), Some(ownership), peer_key, wake_scan)
+        (
+            Some(runtime),
+            Some(ownership),
+            peer_key,
+            wake_scan,
+            assets,
+            asset_script,
+        )
     } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
         let source = std::fs::read_to_string(&script_path)?;
         let do_classes = std::env::var("CELLD2_DO_CLASSES")
@@ -2551,6 +2614,7 @@ async fn main() -> anyhow::Result<()> {
         (
             Some(RuntimeManager::start(
                 options,
+                None,
                 workers,
                 data_dir,
                 None,
@@ -2560,6 +2624,8 @@ async fn main() -> anyhow::Result<()> {
             ownership,
             peer_key,
             wake_scan,
+            None,
+            None,
         )
     } else {
         let (ownership, peer_key) = match settings.bucket.clone() {
@@ -2577,7 +2643,7 @@ async fn main() -> anyhow::Result<()> {
             }
             None => (None, random_peer_key()),
         };
-        (None, ownership, peer_key, None)
+        (None, ownership, peer_key, None, None, None)
     };
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     let actor = Actor::from_environment(
@@ -2595,6 +2661,8 @@ async fn main() -> anyhow::Result<()> {
     let app = AppHandle {
         tx,
         runtime,
+        assets,
+        asset_script,
         peer_http: reqwest::Client::new(),
         peer_auth,
         websockets: websocket_tx,
@@ -2603,6 +2671,8 @@ async fn main() -> anyhow::Result<()> {
     celld2::js::set_do_call_tx(do_call_tx);
     let (rpc_call_tx, mut rpc_call_rx) = mpsc::unbounded_channel();
     celld2::js::set_rpc_call_tx(rpc_call_tx);
+    let (asset_call_tx, mut asset_call_rx) = mpsc::unbounded_channel();
+    celld2::js::set_asset_call_tx(asset_call_tx);
     let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
     celld2::js::set_outbound_ws_tx(outbound_ws_tx);
     tokio::spawn(actor.run(rx));
@@ -2628,6 +2698,7 @@ async fn main() -> anyhow::Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
+    let mut asset_calls: FuturesUnordered<AssetCallFuture> = FuturesUnordered::new();
     let mut websockets: FuturesUnordered<WebSocketFuture> = FuturesUnordered::new();
     let mut replication_health = tokio::time::interval(std::time::Duration::from_millis(250));
     loop {
@@ -2663,6 +2734,13 @@ async fn main() -> anyhow::Result<()> {
                 };
                 do_calls.push(Box::pin(dispatch_rpc_call(app.clone(), call)));
             }
+            call = asset_call_rx.recv() => {
+                let Some(call) = call else {
+                    anyhow::bail!("asset call channel closed");
+                };
+                asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
+            }
+            Some(()) = asset_calls.next(), if !asset_calls.is_empty() => {}
             socket = websocket_rx.recv() => {
                 let Some(socket) = socket else {
                     anyhow::bail!("WebSocket channel closed");

@@ -184,7 +184,7 @@ pub async fn load_current_worker(
     client: &Client,
     bucket: &str,
     node: String,
-) -> anyhow::Result<WorkerConfigOptions> {
+) -> anyhow::Result<LoadedDeployment> {
     let pointer: DeployPointer =
         serde_json::from_str(&get_string(client, bucket, "deploy/current.json").await?)
             .context("decode deploy/current.json")?;
@@ -192,14 +192,20 @@ pub async fn load_current_worker(
         &get_string(client, bucket, &format!("{}/manifest.json", pointer.prefix)).await?,
     )
     .context("decode deployment manifest")?;
-    let main = manifest
-        .main_module
-        .as_deref()
-        .context("celld2 does not yet serve asset-only deployments")?;
-    let src = get_string(client, bucket, &format!("{}/{main}", pointer.prefix)).await?;
+    let src = match manifest.main_module.as_deref() {
+        Some(main) => get_string(client, bucket, &format!("{}/{main}", pointer.prefix)).await?,
+        None if manifest.assets.is_some() => {
+            // Ingress is handled by the immutable asset resolver. Keeping a
+            // synthetic Worker makes the runtime construction path uniform
+            // and is a fail-closed guard if an asset-only request escapes it.
+            "export default { fetch() { return new Response('Not found', { status: 404 }); } };"
+                .to_string()
+        }
+        None => bail!("deployment has neither a main module nor assets"),
+    };
     let mut text = Vec::new();
     for module in &manifest.modules {
-        if module.name == main {
+        if manifest.main_module.as_deref() == Some(module.name.as_str()) {
             continue;
         }
         let source = get_string(
@@ -224,18 +230,48 @@ pub async fn load_current_worker(
     let ai_binding = bindings(&manifest, "ai")
         .find_map(|binding| binding.get("name")?.as_str().map(str::to_string));
     let compat = crate::worker_compat(&manifest.raw_metadata);
-    Ok(WorkerConfigOptions {
-        src,
-        script_name: manifest.script_name,
-        do_classes: manifest.do_classes,
-        bindings: do_bindings,
-        r2_bindings,
-        ai_binding,
-        vars: Vec::new(),
-        node,
-        text,
-        compat,
+    let assets = match &manifest.assets {
+        Some(reference) => Some(
+            crate::assets::AssetResolver::load(
+                client,
+                bucket,
+                &pointer.prefix,
+                reference,
+                manifest.main_module.is_none(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let asset_binding = assets
+        .as_ref()
+        .and_then(crate::assets::AssetResolver::binding_name)
+        .map(str::to_string);
+    let script_name = manifest.script_name.clone();
+    Ok(LoadedDeployment {
+        options: WorkerConfigOptions {
+            src,
+            script_name: script_name.clone(),
+            do_classes: manifest.do_classes,
+            bindings: do_bindings,
+            r2_bindings,
+            ai_binding,
+            vars: Vec::new(),
+            node,
+            text,
+            compat,
+        },
+        script_name,
+        asset_binding,
+        assets,
     })
+}
+
+pub struct LoadedDeployment {
+    pub options: WorkerConfigOptions,
+    pub script_name: String,
+    pub asset_binding: Option<String>,
+    pub assets: Option<crate::assets::AssetResolver>,
 }
 
 fn bindings<'a>(

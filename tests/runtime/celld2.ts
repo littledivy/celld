@@ -426,6 +426,172 @@ Deno.test("celld2 deploys and serves the existing lab Worker through the fleet C
   }
 });
 
+Deno.test("celld2 serves deployed assets, Worker-first routes, and the assets binding", async () => {
+  const s3 = new S3Fixture();
+  const project = await Deno.makeTempDir({ prefix: "celld2-assets-project-" });
+  const cache = await Deno.makeTempDir({ prefix: "celld2-assets-cache-" });
+  await Deno.mkdir(`${project}/src`, { recursive: true });
+  await Deno.mkdir(`${project}/dist/assets`, { recursive: true });
+  const page = "<!doctype html><main>celld2 assets</main>";
+  const script = "document.querySelector('main').dataset.version='a';";
+  await Deno.writeTextFile(`${project}/dist/index.html`, page);
+  await Deno.writeTextFile(`${project}/dist/assets/app.js`, script);
+  await Deno.writeTextFile(
+    `${project}/dist/_headers`,
+    "/*\n  X-Site: celld2\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n",
+  );
+  await Deno.writeTextFile(
+    `${project}/dist/_redirects`,
+    "/old-app /assets/app.js 302\n",
+  );
+  await Deno.writeTextFile(
+    `${project}/src/index.js`,
+    `export default {
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/api/health") return Response.json({ source: "worker" });
+        if (url.pathname === "/bound") return env.STATIC.fetch(new URL("/", request.url));
+        return new Response("worker route not found", { status: 404 });
+      }
+    };`,
+  );
+  await Deno.writeTextFile(
+    `${project}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "celld2-assets",
+      main: "./src/index.js",
+      compatibility_date: "2026-08-02",
+      assets: {
+        directory: "./dist",
+        binding: "STATIC",
+        not_found_handling: "none",
+        run_worker_first: ["/api/*", "/bound"],
+      },
+    }),
+  );
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  const { child, origin } = await start({
+    ...credentials,
+    CELLD2_NODE: "assets-node",
+    CELLD_ASSET_CACHE_DIR: cache,
+  }, args);
+  try {
+    const index = await fetch(`${origin}/`);
+    assertEquals(index.status, 200);
+    assertEquals(await index.text(), page);
+    assertEquals(index.headers.get("x-site"), "celld2");
+    const etag = index.headers.get("etag");
+    assert(etag);
+    assertEquals(
+      (await fetch(`${origin}/`, { headers: { "If-None-Match": etag } })).status,
+      304,
+    );
+
+    const ranged = await fetch(`${origin}/assets/app.js`, {
+      headers: { Range: "bytes=0-7" },
+    });
+    assertEquals(ranged.status, 206);
+    assertEquals(ranged.headers.get("content-range"), `bytes 0-7/${script.length}`);
+    assertEquals(await ranged.text(), script.slice(0, 8));
+    assertEquals(ranged.headers.get("cache-control"), "public, max-age=31536000, immutable");
+
+    const redirected = await fetch(`${origin}/old-app`, { redirect: "manual" });
+    assertEquals(redirected.status, 302);
+    assertEquals(redirected.headers.get("location"), "/assets/app.js");
+    assertEquals(await (await fetch(`${origin}/api/health`)).json(), { source: "worker" });
+    assertEquals(await (await fetch(`${origin}/bound`)).text(), page);
+    assertEquals((await fetch(`${origin}/missing`)).status, 404);
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(project, { recursive: true });
+    await Deno.remove(cache, { recursive: true });
+  }
+});
+
+Deno.test("celld2 serves an asset-only deployment without a user Worker", async () => {
+  const s3 = new S3Fixture();
+  const project = await Deno.makeTempDir({ prefix: "celld2-assets-only-" });
+  const cache = await Deno.makeTempDir({ prefix: "celld2-assets-only-cache-" });
+  const page = "<!doctype html><main>asset-only celld2</main>";
+  await Deno.mkdir(`${project}/dist`, { recursive: true });
+  await Deno.writeTextFile(`${project}/dist/index.html`, page);
+  await Deno.writeTextFile(
+    `${project}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "celld2-asset-only",
+      compatibility_date: "2026-08-02",
+      assets: {
+        directory: "./dist",
+        not_found_handling: "single-page-application",
+      },
+    }),
+  );
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+  const pointer = s3.read("deploy/current.json");
+  const manifest = s3.read(`${pointer.prefix}/manifest.json`);
+  assertEquals(manifest.main_module, null);
+
+  const { child, origin } = await start({
+    ...credentials,
+    CELLD2_NODE: "asset-only-node",
+    CELLD_ASSET_CACHE_DIR: cache,
+  }, args);
+  try {
+    const fallback = await fetch(`${origin}/any/client/route`);
+    assertEquals(fallback.status, 200);
+    assertEquals(await fallback.text(), page);
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(project, { recursive: true });
+    await Deno.remove(cache, { recursive: true });
+  }
+});
+
 Deno.test("celld2 serves a response from the production V8 adapter", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld2/hello.js", import.meta.url).pathname,

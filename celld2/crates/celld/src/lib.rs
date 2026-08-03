@@ -4,6 +4,7 @@
 //! `celld_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+pub mod assets;
 pub mod asyncrt;
 pub mod deploy;
 pub mod fleet;
