@@ -11999,3 +11999,36 @@ SQLite explorer reads both an active epoch and a restored replicated snapshot
 without acquiring ownership or loading Worker code. Both selectors pass the
 exact release and debug binaries on Linux. The selectors now live under the
 named `test:celld2:shared-process` task so the main gate remains legible.
+
+## 2026-08-03 — exact current celld2 returns to the one-node stress lab
+
+The Linux builder produced the celld2 tree at `61a906b` with SHA-256
+`cbda60085414162ed4548fd12c1fdadb211384027c96beafef3b139216d7bad8`.
+The subsequent main commits changed only the private lab harness, so this is
+also the exact celld2 production tree at harness commit `23b9a07`. It was
+staged through the checksum-verifying prebuilt lane with the unchanged pinned
+Litestream companion
+`44f2b3714d864611838fa29d36da35dd0c98358775bd7c9243e8749e1cce0bba`,
+then explicitly restarted on the retained one-node exe.dev lab. Signed fleet
+diagnosis proved a new live node session serving the existing bucket.
+
+The distributed Worker probe itself had assumed public-IP root SSH and a
+Docker-hosted celld. The retained exe.dev node instead exposes a provider SSH
+hostname, lands as an administrative non-root user, and runs the prebuilt
+celld2 binary directly under systemd. Commits `4c045bd`, `3bd1ad5`, and
+`23b9a07` make those boundaries explicit: provider-native targets, narrowly
+elevated setup/Docker operations, and either container or host-process
+resource sampling. The same wrapper still uses root/public-IP operation for
+DigitalOcean and Vultr.
+
+The resulting green c64 run completed 104,486 verified top-level JavaScript
+responses in ten seconds: 10,441 RPS, p50 4.82 ms, p99 15.63 ms, maximum
+38.74 ms, and zero transport, status, or integrity failures. A preceding
+fully verified two-point run measured 9,580 RPS at c16 (p99 5.54 ms) and
+12,118 RPS at c64 (p99 13.25 ms); its only red signal was the now-fixed
+resource sampler. This remains a shared one-vCPU smoke, not the controlled
+50–90k absolute acceptance gate, but it again rules out a pathological
+effect/event scheduling cliff in the combined current binary. The unchanged
+listener-backlog tooth also admitted all 1,500 of 1,500 paused-process TCP
+handshakes within 1.5 seconds, with zero timeouts. The running lab remains on
+the Worker-only benchmark deployment and the current celld2 binary.
