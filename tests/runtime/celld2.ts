@@ -377,6 +377,9 @@ class ControlPlaneFixture {
   constructor(
     private readonly s3: S3Fixture,
     private readonly deploymentSource: string | null = null,
+    private readonly mutateDeployment:
+      | ((deployment: Record<string, unknown>) => void)
+      | null = null,
   ) {
     this.server = Deno.serve(
       { hostname: "127.0.0.1", port: 0, onListen() {} },
@@ -517,23 +520,30 @@ class ControlPlaneFixture {
             name: "COUNTER",
             class_name: "Counter",
           }],
+          migrations: {
+            old_tag: null,
+            new_tag: "v1",
+            steps: [{ new_sqlite_classes: ["Counter"] }],
+          },
         },
       };
+      const deployment: Record<string, unknown> = {
+        script_name: "counter",
+        version,
+        manifest,
+        pointer,
+        modules: [{
+          name: "index.js",
+          sha256,
+          download_url: `${this.origin()}/modules/index.js`,
+        }],
+      };
+      this.mutateDeployment?.(deployment);
       return json({
         command: {
           id: "managed-command",
           type: "deploy",
-          deployment: {
-            script_name: "counter",
-            version,
-            manifest,
-            pointer,
-            modules: [{
-              name: "index.js",
-              sha256,
-              download_url: `${this.origin()}/modules/index.js`,
-            }],
-          },
+          deployment,
         },
       });
     }
@@ -583,6 +593,20 @@ class ControlPlaneFixture {
   stageCredentialRotation(): void {
     this.#credentialRotationPending = true;
   }
+}
+
+async function waitForManagedCommandCompletion(
+  control: ControlPlaneFixture,
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const request = control.requests.find((candidate) =>
+      candidate.path === "/api/agent/commands/managed-command/complete"
+    );
+    if (request) return request.body as Record<string, unknown>;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("celld2 did not report managed command completion");
 }
 
 function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
@@ -898,6 +922,127 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
     });
     assert(diagnosed.success, diagnosed.stderr);
     assert(diagnosed.stdout.includes("ok peer node-managed"));
+  } finally {
+    await stop(managed.child, managed.origin);
+    await control.server.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(configDir, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 accepts a supported managed SQLite migration", async () => {
+  if (Deno.build.os === "windows") return;
+  const s3 = new S3Fixture();
+  s3.requiredSignedAccessKey = "managed-access";
+  s3.requiredSignedSessionToken = "managed-session";
+  await seedWorkerDeployment(
+    s3,
+    `export default { fetch() { return new Response("existing-deployment"); } };`,
+    "managed-existing-v1",
+  );
+  const control = new ControlPlaneFixture(
+    s3,
+    `export class Counter { fetch() { return new Response("supported-migration"); } }
+     export default { fetch(request, env) { return env.COUNTER.get(env.COUNTER.idFromName("x")).fetch(request); } };`,
+  );
+  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-accept-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-accept-data-" });
+  const managed = await start({
+    CELLD_CONTROL_URL: control.origin(),
+    CELLD_CONFIG_DIR: configDir,
+    CELLD2_DATA_DIR: dataDir,
+    CELLD2_NODE: "node-managed-accept",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    LITESTREAM_BIN: fakeLitestream,
+    AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
+    AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
+    AWS_SESSION_TOKEN: "poisoned-ambient-session",
+    AWS_REGION: "poisoned-region",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  }, ["--control-plane"]);
+  try {
+    const completion = await waitForManagedCommandCompletion(control);
+    assertEquals(completion, { success: true, error: null });
+    assertEquals(
+      control.requests.filter((request) => request.path === "/modules/index.js").length,
+      1,
+    );
+    assertEquals(s3.read("deploy/current.json").version, "managed-v1");
+    assert(s3.objects.has("deploy/counter/managed-v1/index.js"));
+    assert(s3.objects.has("deploy/counter/managed-v1/manifest.json"));
+  } finally {
+    await stop(managed.child, managed.origin);
+    await control.server.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(configDir, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 refuses unsupported managed class migrations before publication", async () => {
+  if (Deno.build.os === "windows") return;
+  const s3 = new S3Fixture();
+  s3.requiredSignedAccessKey = "managed-access";
+  s3.requiredSignedSessionToken = "managed-session";
+  await seedWorkerDeployment(
+    s3,
+    `export default { fetch() { return new Response("existing-deployment"); } };`,
+    "managed-existing-v1",
+  );
+  const control = new ControlPlaneFixture(
+    s3,
+    `export class Counter { fetch() { return new Response("bad-migration"); } }
+     export default { fetch(request, env) { return env.COUNTER.get(env.COUNTER.idFromName("x")).fetch(request); } };`,
+    (deployment) => {
+      const manifest = deployment.manifest as Record<string, unknown>;
+      const rawMetadata = manifest.raw_metadata as Record<string, unknown>;
+      rawMetadata.migrations = {
+        old_tag: "v1",
+        new_tag: "v2",
+        steps: [
+          { new_sqlite_classes: ["Counter"] },
+          { renamed_classes: [{ from: "Counter", to: "RenamedCounter" }] },
+        ],
+      };
+    },
+  );
+  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-refusal-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-refusal-data-" });
+  const managed = await start({
+    CELLD_CONTROL_URL: control.origin(),
+    CELLD_CONFIG_DIR: configDir,
+    CELLD2_DATA_DIR: dataDir,
+    CELLD2_NODE: "node-managed-refusal",
+    LITESTREAM_BIN: fakeLitestream,
+    AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
+    AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
+    AWS_SESSION_TOKEN: "poisoned-ambient-session",
+    AWS_REGION: "poisoned-region",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  }, ["--control-plane"]);
+  try {
+    assertEquals(await (await fetch(`${managed.origin}/`)).text(), "existing-deployment");
+    const completion = await waitForManagedCommandCompletion(control);
+    assertEquals(completion.success, false);
+    assert(
+      String(completion.error).includes("renamed_classes"),
+      `unexpected managed migration error: ${JSON.stringify(completion)}`,
+    );
+    assertEquals(
+      control.requests.filter((request) => request.path === "/modules/index.js").length,
+      0,
+      "manifest validation must precede artifact download",
+    );
+    assertEquals(
+      s3.requests.filter((request) => request.method === "PUT" && request.key.startsWith("deploy/"))
+        .length,
+      0,
+      "a refused command must not write an immutable manifest, module, or pointer",
+    );
+    assertEquals(s3.read("deploy/current.json").version, "managed-existing-v1");
   } finally {
     await stop(managed.child, managed.origin);
     await control.server.shutdown();

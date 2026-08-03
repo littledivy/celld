@@ -213,6 +213,11 @@ async function uploadScript(
   const parsed = await parseUpload(request);
   if (parsed instanceof Response) return parsed;
   const { metadata, modules } = parsed;
+  const migrationClasses = sqliteObjectClasses(metadata);
+  if (!migrationClasses.ok) {
+    return cloudflareError(1012, migrationClasses.error, 400);
+  }
+  const sqliteClasses = migrationClasses.classes;
   const preparedAssets = await prepareAssetDeployment(
     metadata,
     env,
@@ -291,7 +296,6 @@ async function uploadScript(
   const deploymentId = crypto.randomUUID();
   const prefix = `deploy/${scriptName}/${version}`;
   const doClasses = durableObjectClasses(metadata);
-  const sqliteClasses = sqliteObjectClasses(metadata);
   const manifest = {
     schema_version: preparedAssets ? 2 : 1,
     version,
@@ -781,18 +785,84 @@ function durableObjectClasses(metadata: Record<string, unknown>): string[] {
   });
 }
 
-function sqliteObjectClasses(metadata: Record<string, unknown>): string[] {
+type SqliteObjectClasses =
+  | { ok: true; classes: string[] }
+  | { ok: false; error: string };
+
+function sqliteObjectClasses(metadata: Record<string, unknown>): SqliteObjectClasses {
   const migrations = metadata.migrations;
-  if (!migrations || typeof migrations !== "object") return [];
-  const steps = (migrations as Record<string, unknown>).steps;
-  if (!Array.isArray(steps)) return [];
-  return steps.flatMap((step) => {
-    if (!step || typeof step !== "object") return [];
-    const classes = (step as Record<string, unknown>).new_sqlite_classes;
-    return Array.isArray(classes)
-      ? classes.filter((value): value is string => typeof value === "string")
-      : [];
-  });
+  if (migrations === undefined) return { ok: true, classes: [] };
+  if (!migrations || typeof migrations !== "object" || Array.isArray(migrations)) {
+    return { ok: false, error: "Deployment migrations must be an object." };
+  }
+  const migration = migrations as Record<string, unknown>;
+  const unsupported = Object.keys(migration).filter((key) =>
+    key !== "old_tag" && key !== "new_tag" && key !== "steps"
+  );
+  if (unsupported.length) return unsupportedMigration(unsupported);
+  for (const tag of ["old_tag", "new_tag"] as const) {
+    const value = migration[tag];
+    if (
+      value !== undefined && value !== null &&
+      (typeof value !== "string" || value.length === 0)
+    ) {
+      return {
+        ok: false,
+        error: `Deployment migrations.${tag} must be null or a non-empty string.`,
+      };
+    }
+  }
+  if (!Array.isArray(migration.steps)) {
+    return { ok: false, error: "Deployment migrations.steps must be an array." };
+  }
+  const classes: string[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < migration.steps.length; index++) {
+    const value = migration.steps[index];
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return {
+        ok: false,
+        error: `Deployment migrations.steps[${index}] must be an object.`,
+      };
+    }
+    const step = value as Record<string, unknown>;
+    const unsupported = Object.keys(step).filter((key) => key !== "new_sqlite_classes");
+    if (unsupported.length) return unsupportedMigration(unsupported);
+    if (!Array.isArray(step.new_sqlite_classes)) {
+      return {
+        ok: false,
+        error: `Deployment migrations.steps[${index}].new_sqlite_classes must be an array.`,
+      };
+    }
+    for (let classIndex = 0; classIndex < step.new_sqlite_classes.length; classIndex++) {
+      const className = step.new_sqlite_classes[classIndex];
+      if (typeof className !== "string" || className.length === 0) {
+        return {
+          ok: false,
+          error:
+            `Deployment migrations.steps[${index}].new_sqlite_classes[${classIndex}] must be a non-empty string.`,
+        };
+      }
+      if (seen.has(className)) {
+        return {
+          ok: false,
+          error: `SQLite class ${JSON.stringify(className)} is introduced more than once.`,
+        };
+      }
+      seen.add(className);
+      classes.push(className);
+    }
+  }
+  return { ok: true, classes };
+}
+
+function unsupportedMigration(keys: string[]): SqliteObjectClasses {
+  return {
+    ok: false,
+    error: `Unsupported migration keys: ${keys.join(", ")}. ` +
+      "Class rename, delete, transfer, and non-SQLite migration semantics need " +
+      "an explicit persisted-state contract before deployment.",
+  };
 }
 
 async function deploymentVersion(

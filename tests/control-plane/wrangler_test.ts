@@ -153,10 +153,41 @@ Deno.test("accepted deployments are recorded once per request", async () => {
     assert.deepEqual(counts, { deployments: 2 });
 
     const third = await handleWranglerRequest(
-      deploymentRequest(token, "third-script"),
+      deploymentRequest(token, "third-script", {
+        main_module: "index.js",
+        bindings: [{
+          type: "durable_object_namespace",
+          name: "COUNTER",
+          class_name: "Counter",
+        }],
+        migrations: {
+          old_tag: null,
+          new_tag: "v1",
+          steps: [{ new_sqlite_classes: ["Counter"] }],
+        },
+      }),
       env,
     );
     assert.equal(third?.status, 200);
+    assert.equal(
+      await db.prepare("SELECT COUNT(*) AS count FROM deployments")
+        .first<{ count: number }>()
+        .then((row: { count: number } | null) => row?.count),
+      3,
+    );
+    const thirdManifest = await db.prepare(
+      "SELECT manifest_json FROM deployments WHERE script_name = 'third-script'",
+    ).first<{ manifest_json: string }>();
+    assert.deepEqual(JSON.parse(thirdManifest!.manifest_json).sqlite_classes, ["Counter"]);
+
+    const artifactCountBeforeRefusal = artifacts.size;
+    const unsupportedMigration = await handleWranglerRequest(
+      unsupportedMigrationRequest(token),
+      env,
+    );
+    assert.equal(unsupportedMigration?.status, 400);
+    assert.match(await unsupportedMigration!.text(), /renamed_classes/);
+    assert.equal(artifacts.size, artifactCountBeforeRefusal);
     assert.equal(
       await db.prepare("SELECT COUNT(*) AS count FROM deployments")
         .first<{ count: number }>()
@@ -831,9 +862,13 @@ Deno.test({
   },
 });
 
-function deploymentRequest(token: string, script = "hello"): Request {
+function deploymentRequest(
+  token: string,
+  script = "hello",
+  metadata: Record<string, unknown> = { main_module: "index.js" },
+): Request {
   const form = new FormData();
-  form.set("metadata", JSON.stringify({ main_module: "index.js" }));
+  form.set("metadata", JSON.stringify(metadata));
   form.set(
     "index.js",
     new File(
@@ -873,6 +908,40 @@ function deploymentWithTextModuleRequest(token: string): Request {
   return new Request(
     "https://celld.dev/client/v4/accounts/environment-wrangler/" +
       "workers/scripts/with-text-module",
+    {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    },
+  );
+}
+
+function unsupportedMigrationRequest(token: string): Request {
+  const form = new FormData();
+  form.set(
+    "metadata",
+    JSON.stringify({
+      main_module: "index.js",
+      migrations: {
+        old_tag: "v1",
+        new_tag: "v2",
+        steps: [{
+          renamed_classes: [{ from: "Counter", to: "RenamedCounter" }],
+        }],
+      },
+    }),
+  );
+  form.set(
+    "index.js",
+    new File(
+      ["export default { fetch() { return new Response('unsupported'); } }"],
+      "index.js",
+      { type: "application/javascript" },
+    ),
+  );
+  return new Request(
+    "https://celld.dev/client/v4/accounts/environment-wrangler/" +
+      "workers/scripts/unsupported-migration",
     {
       method: "PUT",
       headers: { Authorization: `Bearer ${token}` },

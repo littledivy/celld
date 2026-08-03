@@ -1677,6 +1677,7 @@ async fn apply_deployment(
     {
         return Err(anyhow!("control-plane deployment metadata is inconsistent"));
     }
+    validate_managed_class_migrations(&deployment.manifest)?;
     for feature in &deployment.manifest.required_features {
         if feature != "assets-v1" {
             return Err(anyhow!("unsupported deployment feature: {feature}"));
@@ -1860,6 +1861,121 @@ async fn apply_deployment(
         bucket,
         "deployment artifacts written to fleet bucket"
     );
+    Ok(())
+}
+
+fn validate_managed_class_migrations(manifest: &Manifest) -> anyhow::Result<()> {
+    let do_classes = manifest
+        .do_classes
+        .iter()
+        .map(|class| {
+            if class.is_empty() {
+                Err(anyhow!(
+                    "managed manifest has an empty Durable Object class"
+                ))
+            } else {
+                Ok(class.as_str())
+            }
+        })
+        .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
+    let mut declared_sqlite = std::collections::BTreeSet::new();
+    for class in &manifest.sqlite_classes {
+        if class.is_empty() {
+            return Err(anyhow!("managed manifest has an empty SQLite class"));
+        }
+        if !do_classes.contains(class.as_str()) {
+            return Err(anyhow!(
+                "managed manifest SQLite class {class:?} is not a Durable Object class"
+            ));
+        }
+        if !declared_sqlite.insert(class.as_str()) {
+            return Err(anyhow!(
+                "managed manifest declares SQLite class {class:?} more than once"
+            ));
+        }
+    }
+
+    let metadata = manifest
+        .raw_metadata
+        .as_object()
+        .context("managed manifest raw_metadata must be an object")?;
+    let Some(migrations) = metadata.get("migrations") else {
+        if declared_sqlite.is_empty() {
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "managed manifest SQLite classes do not match its migration metadata"
+        ));
+    };
+    let migrations = migrations
+        .as_object()
+        .context("managed manifest migrations must be an object")?;
+    let unsupported = migrations
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "old_tag" | "new_tag" | "steps"))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unsupported.is_empty() {
+        return Err(anyhow!(
+            "unsupported managed migration keys: {}. Class rename, delete, transfer, and non-SQLite migration semantics need an explicit persisted-state contract before deployment",
+            unsupported.join(", ")
+        ));
+    }
+    for tag in ["old_tag", "new_tag"] {
+        if let Some(value) = migrations.get(tag) {
+            if !value.is_null() && !value.as_str().is_some_and(|value| !value.is_empty()) {
+                return Err(anyhow!(
+                    "managed manifest migrations.{tag} must be null or a non-empty string"
+                ));
+            }
+        }
+    }
+    let steps = migrations
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+        .context("managed manifest migrations.steps must be an array")?;
+    let mut migrated_sqlite = std::collections::BTreeSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let step = step.as_object().with_context(|| {
+            format!("managed manifest migrations.steps[{index}] must be an object")
+        })?;
+        let unsupported = step
+            .keys()
+            .filter(|key| key.as_str() != "new_sqlite_classes")
+            .cloned()
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            return Err(anyhow!(
+                "unsupported managed migration keys: {}. Class rename, delete, transfer, and non-SQLite migration semantics need an explicit persisted-state contract before deployment",
+                unsupported.join(", ")
+            ));
+        }
+        let classes = step
+            .get("new_sqlite_classes")
+            .and_then(serde_json::Value::as_array)
+            .with_context(|| {
+                format!(
+                    "managed manifest migrations.steps[{index}].new_sqlite_classes must be an array"
+                )
+            })?;
+        for (class_index, class) in classes.iter().enumerate() {
+            let class = class.as_str().filter(|class| !class.is_empty()).with_context(|| {
+                format!(
+                    "managed manifest migrations.steps[{index}].new_sqlite_classes[{class_index}] must be a non-empty string"
+                )
+            })?;
+            if !migrated_sqlite.insert(class) {
+                return Err(anyhow!(
+                    "managed migration introduces SQLite class {class:?} more than once"
+                ));
+            }
+        }
+    }
+    if migrated_sqlite != declared_sqlite {
+        return Err(anyhow!(
+            "managed manifest SQLite classes do not match its migration metadata"
+        ));
+    }
     Ok(())
 }
 
