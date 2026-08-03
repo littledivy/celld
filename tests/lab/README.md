@@ -1106,6 +1106,19 @@ database through Litestream's `sync -wait`, stops the fleet, preserves and repla
 The explicit sync is load-bearing. This mode proves restore from a known-remotely-durable point; it
 does not disguise Litestream's asynchronous replication window as zero-RPO durability.
 
+To cross a code deployment with live Durable Object state, deploy the private A/B fixture and run
+three gap-free intervals: version A, version B after its deployment restart, and unchanged version B
+after another process restart. The bounded semantic driver uses the spare when one exists and may
+cohost with celld in a one-node development lab:
+
+```sh
+./run-stateful-cutover-remote.sh "stateful-cutover-$stamp" 200 32
+```
+
+The proof requires B to serve B code while retaining A's creation marker, and requires the counter
+intervals to be exactly adjacent across both boundaries. A reset, skipped write, stale code image,
+different actor identity, or vacuous phase fails the run.
+
 Population phases print progress every 100 completed requests. Once any request fails, the driver
 stops scheduling new work, drains only the at-most-concurrency requests already in flight, and
 returns the first red result. A large corpus must not multiply one systemic timeout by every

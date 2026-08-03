@@ -50,6 +50,7 @@ Commands:
   deploy-chat                  deploy the durable chatroom directly to R2
   deploy-actor-bench           deploy the actor-call benchmark directly to R2
   deploy-worker-bench [A|B]    deploy the Worker-only benchmark directly to R2
+  deploy-stateful-cutover A|B  deploy one stateful cutover version directly to R2
   deploy-services              deploy the co-hosted service-binding fixture
   deploy-example NAME          deploy an exact public celld example to R2
   start-loaded                 start the configured loaded nodes
@@ -3003,7 +3004,7 @@ case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
-        deploy-worker-bench | deploy-example | start-loaded | restart-loaded | kill-loaded | sync-loaded | start-spare | start-all | \
+        deploy-worker-bench | deploy-stateful-cutover | deploy-example | start-loaded | restart-loaded | kill-loaded | sync-loaded | start-spare | start-all | \
         wait-ready | listener-backlog | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
@@ -3041,6 +3042,13 @@ case "$command" in
           exit 2
         fi
         deploy_fixture tests/lab/worker-bench "${1:-}"
+        ;;
+      deploy-stateful-cutover)
+        if [[ $# -ne 1 || ! "$1" =~ ^(A|B)$ ]]; then
+          echo "usage: ./fleet.sh deploy-stateful-cutover A|B" >&2
+          exit 2
+        fi
+        deploy_fixture tests/lab/stateful-cutover "$1"
         ;;
       deploy-example)
         if [[ $# -ne 1 || ! "$1" =~ ^(hello|webapi|counter|async|body|router|wsecho|alarm)$ ]]; then

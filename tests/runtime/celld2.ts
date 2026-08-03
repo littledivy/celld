@@ -914,10 +914,23 @@ Deno.test("celld2 reloads a live managed deployment notification", async () => {
   s3.requiredSignedSessionToken = "managed-session";
   const source = (version: string) => `
     export class Counter {
-      fetch() { return new Response("unused"); }
+      constructor(state) { this.storage = state.storage; }
+      async fetch() {
+        const count = (await this.storage.get("count")) ?? 0;
+        const createdBy = (await this.storage.get("created_by")) ?? ${JSON.stringify(version)};
+        await this.storage.put({ count: count + 1, created_by: createdBy });
+        return Response.json({
+          version: ${JSON.stringify(version)},
+          created_by: createdBy,
+          count: count + 1,
+        });
+      }
     }
     export default {
-      fetch() { return new Response(${JSON.stringify(version)}); }
+      fetch(request, env) {
+        const id = env.COUNTER.idFromName("managed-live-state");
+        return env.COUNTER.get(id).fetch(request);
+      }
     };`;
   const control = new ControlPlaneFixture(s3, source("managed-live-v1"));
   const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-reload-config-" });
@@ -938,9 +951,12 @@ Deno.test("celld2 reloads a live managed deployment notification", async () => {
     AWS_MAX_ATTEMPTS: "1",
   }, ["--control-plane"]);
   try {
-    assertEquals(
-      await (await fetch(`${managed.origin}/`)).text(),
-      "managed-live-v1",
+    const initial = await (await fetch(`${managed.origin}/`)).json() as Record<string, unknown>;
+    assertEquals(initial.version, "managed-live-v1");
+    assertEquals(initial.created_by, "managed-live-v1");
+    assert(
+      Number.isSafeInteger(initial.count) && (initial.count as number) >= 1,
+      `v1 did not create a counter: ${JSON.stringify(initial)}`,
     );
     const initialLease = s3.read("nodes/node-managed-reload.json");
     const presenceConnections = control.presenceRequests.length;
@@ -948,20 +964,40 @@ Deno.test("celld2 reloads a live managed deployment notification", async () => {
     control.notifyDeploymentCurrent("managed-v2");
 
     const deadline = Date.now() + 15_000;
-    let observed = "";
+    let observed: Record<string, unknown> | undefined;
     while (Date.now() < deadline) {
       try {
-        observed = await (await fetch(`${managed.origin}/`, {
+        const candidate = await (await fetch(`${managed.origin}/`, {
           signal: AbortSignal.timeout(500),
-        })).text();
-        if (observed === "managed-live-v2") break;
+        })).json() as Record<string, unknown>;
+        if (candidate.version === "managed-live-v2") {
+          observed = candidate;
+          break;
+        }
       } catch {
         // The listener is briefly unavailable while the process image is
         // replaced. The same child PID and installation must come back.
       }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    assertEquals(observed, "managed-live-v2");
+    assert(observed, "the replacement image never served managed-live-v2");
+    assertEquals(observed.version, "managed-live-v2");
+    assertEquals(
+      observed.created_by,
+      "managed-live-v1",
+      "deployment exec must retain Durable Object storage created by v1",
+    );
+    assert(
+      Number.isSafeInteger(observed.count) &&
+        (observed.count as number) > (initial.count as number),
+      `deployment exec reset the counter: ${JSON.stringify(observed)}`,
+    );
+    const continued = await (await fetch(`${managed.origin}/`)).json() as Record<string, unknown>;
+    assertEquals(continued, {
+      version: "managed-live-v2",
+      created_by: "managed-live-v1",
+      count: (observed.count as number) + 1,
+    });
     const presenceDeadline = Date.now() + 5_000;
     while (
       control.presenceRequests.length <= presenceConnections &&
