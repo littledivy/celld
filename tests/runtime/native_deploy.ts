@@ -320,6 +320,57 @@ assert.equal(refused.code, 1);
 assert.match(refused.output, /does not support these config keys/);
 assert.match(refused.output, /routes/);
 
+// Migration history is part of persisted actor identity, not inert Wrangler
+// metadata. Until rename/delete semantics exist, accepting them would publish
+// a deployment that cannot honor the requested state transition.
+const writesBeforeMigrationRefusals = s3.writes.length;
+const invalidMigrations: Array<{
+  label: string;
+  migrations: unknown;
+  error: RegExp;
+}> = [
+  {
+    label: "unsupported rename",
+    migrations: [
+      { tag: "v1", new_sqlite_classes: ["Counter"] },
+      { tag: "v2", renamed_classes: [{ from: "Counter", to: "RenamedCounter" }] },
+    ],
+    error: /does not support these migration keys: renamed_classes/,
+  },
+  {
+    label: "non-array history",
+    migrations: { tag: "v1", new_sqlite_classes: ["Counter"] },
+    error: /config `migrations` must be an array/,
+  },
+  {
+    label: "malformed class name",
+    migrations: [{ tag: "v1", new_sqlite_classes: ["Counter", 7] }],
+    error: /new_sqlite_classes\[1\]` must be a non-empty string/,
+  },
+];
+for (const invalid of invalidMigrations) {
+  await Deno.writeTextFile(
+    `${project}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "counter",
+      main: "./src/index.ts",
+      compatibility_date: "2026-07-27",
+      durable_objects: {
+        bindings: [{ name: "COUNTER", class_name: "Counter" }],
+      },
+      migrations: invalid.migrations,
+    }),
+  );
+  const result = await deploy(project, esbuild, s3.origin());
+  assert.equal(result.code, 1, `${invalid.label} was accepted:\n${result.output}`);
+  assert.match(result.output, invalid.error);
+}
+assert.equal(
+  s3.writes.length,
+  writesBeforeMigrationRefusals,
+  "refused migrations must not publish any bucket object",
+);
+
 // --dry-run bundles and reports without touching the bucket.
 await Deno.writeTextFile(
   `${project}/wrangler.jsonc`,

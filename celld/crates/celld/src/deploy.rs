@@ -17,7 +17,7 @@ use futures_util::{stream, StreamExt, TryStreamExt};
 use serde_json::{json, Map, Value};
 use sha2::Digest;
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -531,23 +531,7 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
         bail!("an asset-only project cannot set `assets.run_worker_first`");
     }
 
-    let sqlite_classes = object
-        .get("migrations")
-        .and_then(Value::as_array)
-        .map(|migrations| {
-            migrations
-                .iter()
-                .filter_map(|migration| {
-                    migration
-                        .get("new_sqlite_classes")
-                        .and_then(Value::as_array)
-                })
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let sqlite_classes = read_sqlite_classes(object)?;
 
     // Wrangler-shaped upload metadata, so a manifest written here and one
     // written by the control plane describe a deployment the same way.
@@ -616,6 +600,63 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
         do_classes,
         sqlite_classes,
     })
+}
+
+fn read_sqlite_classes(project: &Map<String, Value>) -> anyhow::Result<Vec<String>> {
+    let Some(value) = project.get("migrations") else {
+        return Ok(Vec::new());
+    };
+    let migrations = value
+        .as_array()
+        .ok_or_else(|| anyhow!("config `migrations` must be an array"))?;
+    let mut tags = BTreeSet::new();
+    let mut classes = BTreeSet::new();
+    let mut result = Vec::new();
+    for (index, migration) in migrations.iter().enumerate() {
+        let migration = migration
+            .as_object()
+            .ok_or_else(|| anyhow!("config `migrations[{index}]` must be an object"))?;
+        let unsupported = migration
+            .keys()
+            .filter(|key| !matches!(key.as_str(), "tag" | "new_sqlite_classes"))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            bail!(
+                "`celld deploy` does not support these migration keys: {}.\n\
+                 Class rename, delete, transfer, and non-SQLite migration semantics need an explicit persisted-state contract before deployment.",
+                unsupported.join(", ")
+            );
+        }
+        let tag = migration
+            .get("tag")
+            .and_then(Value::as_str)
+            .filter(|tag| !tag.is_empty())
+            .ok_or_else(|| {
+                anyhow!("config `migrations[{index}].tag` must be a non-empty string")
+            })?;
+        if !tags.insert(tag.to_string()) {
+            bail!("config has duplicate migration tag {tag:?}");
+        }
+        let Some(value) = migration.get("new_sqlite_classes") else {
+            continue;
+        };
+        let new_classes = value.as_array().ok_or_else(|| {
+            anyhow!("config `migrations[{index}].new_sqlite_classes` must be an array")
+        })?;
+        for (class_index, class) in new_classes.iter().enumerate() {
+            let class = class.as_str().filter(|class| !class.is_empty()).ok_or_else(|| {
+                anyhow!(
+                    "config `migrations[{index}].new_sqlite_classes[{class_index}]` must be a non-empty string"
+                )
+            })?;
+            if !classes.insert(class.to_string()) {
+                bail!("SQLite class {class:?} is introduced by more than one migration");
+            }
+            result.push(class.to_string());
+        }
+    }
+    Ok(result)
 }
 
 fn read_asset_project(
