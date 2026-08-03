@@ -38,7 +38,8 @@ Commands:
   overlay                      print a login URL for each unauthenticated node
   overlay-status               verify all nodes and print their MagicDNS names
   upload [ARTIFACT_DIR]        install the preregistered gated pair and fixtures
-  upload-celld FILE COMMIT     stage one ungated celld build without restart
+  upload-celld FILE COMMIT [LITESTREAM]
+                               stage one ungated runtime pair without restart
   upload-image FILE IMAGE SHA  stage one ungated OCI image without restart
   pull-image IMAGE REVISION SOURCE_COMMIT
                                pull one immutable gated GHCR image on every node
@@ -1811,7 +1812,8 @@ upload() {
 upload_celld() {
   local file=${1:-}
   local commit=${2:-}
-  local node remote_dir expected actual
+  local litestream=${3:-}
+  local node remote_dir expected actual litestream_expected
   if [[ ! -f "$file" || ! -x "$file" ]]; then
     echo "upload-celld requires an executable celld file" >&2
     exit 2
@@ -1822,6 +1824,15 @@ upload_celld() {
   fi
   file=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
   expected=$(shasum -a 256 "$file" | cut -d' ' -f1)
+  litestream_expected=
+  if [[ -n "$litestream" ]]; then
+    if [[ ! -f "$litestream" || ! -x "$litestream" ]]; then
+      echo "upload-celld Litestream companion must be executable" >&2
+      exit 2
+    fi
+    litestream=$(cd "$(dirname "$litestream")" && pwd)/$(basename "$litestream")
+    litestream_expected=$(shasum -a 256 "$litestream" | cut -d' ' -f1)
+  fi
   for node in "${ALL_NODES[@]}"; do
     echo "uploading fast-loop celld to $node"
     remote_dir="/opt/cells-lab/dev/$commit"
@@ -1835,6 +1846,23 @@ upload_celld() {
       "sha256sum '$remote_dir/celld' | cut -d' ' -f1")
     if [[ "$actual" != "$expected" ]]; then
       echo "$node celld checksum mismatch" >&2
+      exit 1
+    fi
+    if [[ -n "$litestream" ]]; then
+      scp "${SSH_OPTS[@]}" -q "$litestream" "$(target "$node"):/tmp/litestream-$commit"
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sudo install -o root -g root -m 755 '/tmp/litestream-$commit' '$remote_dir/litestream' &&
+         rm -f '/tmp/litestream-$commit' &&
+         sudo ln -sfn '$remote_dir/litestream' /usr/local/bin/litestream"
+      actual=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sha256sum '$remote_dir/litestream' | cut -d' ' -f1")
+      if [[ "$actual" != "$litestream_expected" ]]; then
+        echo "$node litestream checksum mismatch" >&2
+        exit 1
+      fi
+    elif ! ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      'test -x /usr/local/bin/litestream'; then
+      echo "$node has no Litestream companion; pass it as upload-celld's third argument" >&2
       exit 1
     fi
   done

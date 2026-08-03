@@ -265,7 +265,8 @@ loads it on every configured node in parallel, and records the image identity un
 exists; rerunning without it reuses the archive and performs only the upload/install stage.
 
 The clean-sheet `celld2` experiment uses the same fleet, deploy commands, and workloads. Its helper
-only swaps the Linux executable through the existing fast-loop binary lane:
+stages the Linux executable and its pinned Litestream companion through the existing fast-loop
+binary lane:
 
 ```sh
 ./fast-celld2.sh --build-only HEAD

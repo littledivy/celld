@@ -23,6 +23,7 @@ commit=$(git rev-parse "$COMMITISH^{commit}")
 git cat-file -e "$commit:celld2/crates/celld/Cargo.toml"
 artifact_dir="$STATE/celld2-artifacts/$commit"
 binary="$artifact_dir/celld"
+litestream="$artifact_dir/litestream"
 image="celld2-release-lab:$commit"
 mkdir -p "$artifact_dir"
 
@@ -55,11 +56,12 @@ if [[ "$actual_commit" != "$commit" ]]; then
   exit 1
 fi
 
-if [[ ! -x "$binary" ]]; then
+if [[ ! -x "$binary" || ! -x "$litestream" ]]; then
   container=$(docker create --entrypoint /bin/true "$image")
   trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
   docker cp "$container:/usr/local/bin/celld" "$binary"
-  chmod 755 "$binary"
+  docker cp "$container:/usr/local/bin/litestream" "$litestream"
+  chmod 755 "$binary" "$litestream"
   docker rm "$container" >/dev/null
   trap - EXIT
 fi
@@ -70,6 +72,7 @@ jq -n \
   --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg image "$image" \
   --arg binary_sha256 "$(shasum -a 256 "$binary" | cut -d' ' -f1)" \
+  --arg litestream_sha256 "$(shasum -a 256 "$litestream" | cut -d' ' -f1)" \
   '{
     schema: ($schema | tonumber),
     mode: "celld2-ungated-fast-loop",
@@ -77,11 +80,12 @@ jq -n \
     built_at: $built_at,
     target: "x86_64-unknown-linux-gnu",
     image: $image,
-    celld: {binary_sha256: $binary_sha256}
+    celld: {binary_sha256: $binary_sha256},
+    litestream: {binary_sha256: $litestream_sha256}
   }' >"$artifact_dir/inventory.json"
 
 if ((upload)); then
-  "$ROOT/fleet.sh" upload-celld "$binary" "$commit"
+  "$ROOT/fleet.sh" upload-celld "$binary" "$commit" "$litestream"
 else
   echo "built without uploading; rerun without --build-only after provisioning"
 fi
