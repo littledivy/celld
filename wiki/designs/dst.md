@@ -10,10 +10,19 @@
 
 ## Coverage & confidence (what DST does and does not buy)
 
+The detailed production-code audit is
+[`dst-production-audit-2026-08-02.md`](../dst-production-audit-2026-08-02.md).
+It separates tests of a shipping transition from tests that place one shipping
+leaf inside a modeled executor, and from independent executable specifications.
+That distinction is more useful than the raw test count when deciding what a
+green DST run proves.
+
 **High confidence, deliberately narrow.** `tests/dst` drives the coordination
 *brain* — the ownership decision (`cell::acquire`, `lease::decide`), the cell
 lifecycle (`lifecycle::on_event`: phases, run-first alarm, hibernation, wake
-tiers), the lazy-lease-shadow oracle, and the wake/pressure transitions — under
+tiers; production currently delegates acquisition and activation, not every
+lifecycle event), the lazy-lease-shadow oracle, and the wake/pressure
+transitions — under
 a multi-node fault model (skew incl. backward steps, partition, replication lag,
 brownout, crash-restart, wake-entry drop) with anti-vacuity teeth that prove the
 checks bite. In *lines of celld* that is a few thousand out of a much larger

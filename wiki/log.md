@@ -10866,51 +10866,166 @@ cost.
   test-source sweep, so the public tree ships production only — zero test source
   under `celld/crates/logic`.
 
-## 2026-08-02 — stress testing the WebSocket client, and the guarantee that was not one
+## 2026-08-02 — auditing what the DST actually drives
 
-Asked to stress the new outbound WebSocket client from both Durable Objects
-and stateless Workers. The fleet was gone — its reaper's own lease had expired
-and taken the VMs with it — so the load ran locally first, which is where it
-should have run anyway. It found two real defects before any fleet time.
+The answer is better and narrower than the test count suggests. The DST crate
+currently runs 168 tests. Ten are independent executable specifications (the
+timed topology and WebSocket-registration models); the other 158 live in
+modules that invoke some shipping `celld-logic`. But that second number mixes
+full shipping transitions (`WakeCore`, `Dispatcher`, ownership/lifecycle,
+pressure/eviction) with one shipping leaf inside a modeled queue or executor.
+It is not a production-code coverage percentage.
 
-**The lifetime guarantee did not work.** A Worker socket is supposed to be
-closed by its request's region, and `run_loop_then` closed whatever its region
-opened. But a handler runs synchronously up to its first await BEFORE its run
-loop is entered, so a socket constructed at the top of a handler belonged to no
-frame and was never tracked. It leaked until the process exited.
+The sharpest finding is visible in two unused seams. `pressure::admit` proves
+FIFO fairness while production still uses the `Notify` reservation race — the
+measured starvation is therefore green in DST because the fixed policy is not
+wired. And `lifecycle::Cell` is authoritative through acquisition and
+activation, then inserted into `lifecycle_cells` without receiving alarm,
+hibernate, activity, socket, or fence events until eviction removes it. Much of
+the lifecycle simulation tests shipping code that the shipping executor does
+not yet consult for those transitions.
 
-Every existing test passed, because every fixture closed its socket
-explicitly. Nothing exercised the one case the cleanup exists for: a socket the
-application simply abandons. Sockets opened before a region exists are now
-adopted by the loop when it starts.
+The last three days reorder the expansion roadmap. Residency/admission is the
+first effect loop to reify: reservations, versioned peer load, distinct-peer
+traversal, owned activation debt, waiters, shedding completions, deadlines,
+cancellation, and socket/active-event pins in one persistent state. That seam
+produced the reservation race, stale-peer loop, transient-saturation error,
+owned-cell misrouting, waiter-wide pressure, starvation, and outbound pin
+interaction in rapid succession. Next is making the per-cell lifecycle
+persistent and authoritative, followed by operation IDs plus focused adapter
+conformance and only then a shared virtual-time executor topology.
 
-**And the cleanup could not run anyway.** The pump was registered as waitUntil
-work, and the pump ends only when the socket closes, so an abandoned socket
-held its request open forever — the region could not exit to run the cleanup
-that would have closed it. A deadlock where each half waits for the other. The
-pump is no longer waitUntil work; its ops still belong to the region and are
-aborted with it.
+The detailed matrix, including which recent fixes current DST would catch and
+which still depend on process teeth, is
+[`dst-production-audit-2026-08-02.md`](dst-production-audit-2026-08-02.md).
 
-Three attempts at the leak check were vacuous before one bit, and the sequence
-is worth recording because each failure looked like a pass:
+## 2026-08-02 — celld2 starts with the state machine, not the adapters
 
-1. Every fixture closed its own socket, so the region cleanup never had to do
-   anything. Added abandoned sockets.
-2. The counters were read after SIGKILL — and killing the process closes every
-   socket, so the gap was always zero. The measurement was placed where the
-   failure it looks for cannot occur. Moved it before teardown.
-3. Only then did removing the cleanup produce a failure, and the failure was
-   not the leak but the deadlock, which is how the second bug surfaced.
+The clean-sheet alternative is now concrete under `celld2/`. This is not a
+plan to reimplement V8, Litestream, SQLite, bindings, HTTP or WebSockets; those
+implementations can move over. The thing deliberately not copied is the
+imperative coordination container which made their maps, tasks and registries
+independent owners of lifecycle truth.
 
-The diagnosis was also slowed by celld logging to stdout while the suite set
-`stdout: "null"`, so every instrumentation line I added was discarded and the
-code looked unreachable. Worth remembering the next time a `warn!` seems not
-to fire.
+The new zero-dependency `celld-logic` starts with one authoritative vertical
+slice: request coalescing, owner resolution, bounded residency reservation,
+FIFO capacity waiting, acquire → restore → runtime start → publication,
+cleanup, replies and node fencing. Every async effect has an operation ID.
+The first pass found the reason IDs alone are insufficient: a start or publish
+which completes after fencing cannot merely be ignored, because it may have
+created a resource. The core now retains retired runtime operations and emits
+idempotent compensating cleanup on a late successful or ambiguous completion.
 
-The lab plumbing built along the way — a dual-path probe fixture and a driver
-that targets any ingress list — is committed and fleet-ready. Provisioning is
-blocked by design: `preregister.json` is the frozen v0.0.1 release-proof
-intent, and the lab config has since drifted to a different bucket and tuning.
-Unblocking it means either overwriting that record or reverting the config, and
-neither should happen quietly. The reaper provisioned during the attempt was
-destroyed rather than left billing against a fleet that no longer exists.
+The private `tests/celld2-dst` executor drives the shipping state machine over
+seeded delayed, reordered, duplicated, definitely failed and ambiguously
+completed effects. Eight tests cover the activation ordering, capacity queue,
+publication commit, cleanup, fencing, stale completions, late-runtime
+compensation, seeded progress and a reply-before-publication tooth. Both
+workspaces are strict-Clippy clean. The architecture and adapter import order
+are in [`designs/celld2.md`](designs/celld2.md); ownership effects plus a
+runnable scripted-cell process are the go/no-go milestone before copying the
+large adapters.
+
+## 2026-08-02 — celld2 crosses the first process boundary
+
+The opaque `AcquireOwnership` placeholder is gone. Ownership now consists of
+explicit effects for owner GET, foreign node-lease GET, conditional absent or
+etag-matched CAS, CAS rejection and ambiguous completion. The deterministic
+executor owns a modeled CAS store and applies a successful write before
+reporting an ambiguous timeout, forcing the real core to read back whether its
+claim landed. A direct ratchet proves that a landed epoch 1 claim restores epoch
+1 rather than blindly advancing to epoch 2.
+
+celld2 is also a runnable process now, still with no copied adapter complexity.
+Its dependency-free HTTP shell executes the same effects against scripted
+ownership and runtime adapters. Two black-box tests bind the core to the binary:
+publication must happen before a local route is returned, warm requests do not
+republish, eviction cleanup releases residency, and an ambiguously failed
+publication leaks neither route nor resident and retries from owned-dormant
+state. `deno task test:celld2` runs the workspace, ten DST tests, builds the
+binary and runs both process tests.
+
+This clears the scripted-process half of the go/no-go milestone. The next
+question is no longer whether the architecture can drive a process; it is how
+cleanly the current S3/node-lease implementation copies behind `ReadOwner`,
+`ReadNodeLease` and `CasOwner` without importing its orchestration.
+
+## 2026-08-02 — celld2 executes ownership through the real S3 protocol
+
+The clean-sheet process now copies celld's AWS SDK configuration and performs
+owner reads, node-lease reads, and conditional ownership creates/takeovers
+against S3-compatible storage. The adapter classifies HTTP 412 as a definite
+CAS rejection and every other write error as ambiguous, so the decision core
+reads ownership back rather than guessing whether a timed-out write committed.
+Five black-box process tests now include signed conditional requests, live-peer
+routing, expired-owner takeover, and an injected response error after the fake
+S3 has committed the object.
+
+The first real adapter found and corrected an underspecified effect: a boolean
+"node live" completion could not construct a production route. The event now
+carries the verbatim lease record and sampled time; `celld-logic` decides expiry
+and retains the peer address and protocol. The S3 port is therefore favorable,
+but celld2 is deliberately barred from the lab: it does not yet acquire and
+renew its own node lease. The next fail-fast slice is the independent monotonic
+self-fence, which requires clock events to reach the core even while renewal I/O
+is hung.
+
+## 2026-08-02 — celld2 keeps the fence outside the hung effect
+
+The first S3 executor awaited each effect inside its event loop. That preserved
+core safety in small tests but assumed synchronous completion at the process
+boundary: one delayed owner GET blocked unrelated requests, and a black-holed
+node-lease renewal would also block its fence. The executor is now one serial
+core actor which polls its mailbox and owned in-flight effect futures together.
+Completions, concurrent HTTP commands, and timer firings enter the same state
+machine without a Tokio task per effect. Accepted connections are also owned
+futures rather than per-connection tasks; only the long-lived actor is spawned. A
+process tooth delays one ownership GET for 750 ms and proves another activation
+finishes first.
+
+Self-node lease acquisition and renewal now live in `celld-logic`. Time is not
+an implicit `Clock` read or a periodic generic tick: the core emits versioned
+`ScheduleTimer` effects for renewal and monotonic fencing, and the executor
+returns `TimerFired` events with sampled wall and monotonic time. Wall time sets
+the advertised S3 expiry; only monotonic elapsed time can fence. Successful or
+exact-generation ambiguous writes replace the timers; stale timer generations
+and late renewal completions are inert. An ambiguous renewal which did not land
+keeps the prior lease only until its original fence deadline.
+
+Fourteen private DST tests now include the node-authority transition teeth. Two
+more black-box process teeth cover ambiguous self-lease creation and a
+node-lease PUT which never answers. With a 300 ms TTL, celld2 exits with fence
+code 3 in roughly 450 ms while the HTTP request remains unresolved. Eight
+process tests now cover the executor. The riskiest ownership integration
+therefore supports the clean-sheet design. V8/deployment/bindings are the next
+fail-fast adapter import, followed by Litestream restore before a useful lab
+run.
+
+The first JavaScript hello-world response is an explicit performance gate
+before Litestream. On a recorded reference machine, a prewarmed stateless
+Worker in a release build must sustain at least 50k requests/second and targets
+90k or better. The steady-state benchmark uses keep-alive, excludes S3,
+deployment loading and isolate startup, verifies response bodies, and records
+concurrency, core count, CPU, p50/p99 and observable task/allocation behavior.
+Direct warm V8 dispatch and the full HTTP/core/V8 path are measured separately;
+missing 50k blocks further subsystem imports, while 50–90k remains an explicit
+optimization target.
+
+## 2026-08-02 — celld2 serves JavaScript without a V8 feature fork
+
+The production V8, bindings, SQLite, async-runtime, wake implementation, and JS
+assets now compile as part of celld2's only build. A temporary `v8-runtime`
+feature used while resolving the copied module's narrow host seams was removed
+as soon as the adapter compiled: celld2 will never ship a non-V8 product shape.
+The remaining host seam is small (`CellActivityGuard`, the fallback Worker
+queue, and compatibility switches), not the old lifecycle `Ctx`.
+
+A stateless runtime adapter initializes V8 once, compiles a supplied module in
+a shared pool, and publishes its queue only after every isolate reports ready.
+Warm requests go directly to that published handle; the core controls handle
+lifecycle but does not serialize a stateless request when it has no behavioral
+decision to make. A release binary with two isolates returned the private
+hello-world fixture as a real JS `Response`, and the corresponding black-box
+tooth now lives under `tests/`, not in the public celld2 tree. The next commit
+replaces the temporary connection-closing HTTP shell with keep-alive ingress
+and runs the 50k floor / 90k target throughput gate.

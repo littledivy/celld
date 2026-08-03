@@ -1,0 +1,1435 @@
+//! Clean-sheet celld decision core.
+//!
+//! [`on_event`] is the only way behavioral state advances. The production
+//! executor and deterministic simulator both feed it events and perform the
+//! returned effects. No adapter may mutate [`State`] directly.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub mod alarm;
+pub mod schedule;
+pub mod sqlite;
+pub mod wake;
+
+pub type Ms = i64;
+
+/// Opaque object version used by the copied wake-entry reconciler.
+pub type Etag = String;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    Precondition,
+    Transient,
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// Synchronous decision port used only by pure reconciliation helpers. The
+/// celld2 executor still performs actual object-store I/O as explicit effects.
+pub trait ObjectStore {
+    fn get(&mut self, key: &str) -> StoreResult<Option<(Vec<u8>, Etag)>>;
+    fn put_if_absent(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag>;
+    fn put_if_match(&mut self, key: &str, etag: &Etag, body: &[u8]) -> StoreResult<Etag>;
+    fn put(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag>;
+    fn list(&mut self, prefix: &str) -> StoreResult<Vec<(String, Etag)>>;
+    fn delete(&mut self, key: &str) -> StoreResult<()>;
+}
+
+pub type CellId = String;
+pub type NodeId = String;
+pub type RequestId = u64;
+pub type OpId = u64;
+pub type Epoch = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Resident cells plus activation reservations may never exceed this.
+    pub max_resident: usize,
+    /// Production executors require a live self-node lease before serving.
+    /// Deterministic unit slices which do not exercise node authority can
+    /// disable this explicitly.
+    pub require_node_lease: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerRecord {
+    /// `None` is a deliberately released, fenced record. Epochs never reset.
+    pub node: Option<NodeId>,
+    pub epoch: Epoch,
+    pub etag: String,
+}
+
+/// The routing and authority fields read from `nodes/<node>.json`.
+///
+/// The executor samples wall time and returns the verbatim record. The core,
+/// not the storage adapter, decides whether it is live and routable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeLeaseRecord {
+    pub node: NodeId,
+    pub addr: String,
+    pub expires_ms: u64,
+    pub peer_protocol: u16,
+    /// Per-process generation; production stores this in
+    /// `ownership_index_generation`.
+    pub generation: String,
+    /// Object version observed by the read. Empty only in synthetic events.
+    pub etag: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeLeaseSpec {
+    pub addr: String,
+    pub peer_protocol: u16,
+    pub generation: String,
+    pub ttl_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CasGuard {
+    Absent,
+    Match(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CasOutcome {
+    Applied,
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseCasOutcome {
+    Applied { etag: String },
+    Rejected,
+}
+
+/// Deterministic timers are versioned effects, not implicit clock reads. A
+/// stale firing from a replaced lease generation is harmless.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Timer {
+    NodeLeaseRenew { generation: u64 },
+    NodeLeaseFence { generation: u64 },
+}
+
+/// Whether a failed operation definitely did not commit or may have committed
+/// before its caller lost the response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Definite,
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    StartNodeLease {
+        now_ms: u64,
+        spec: NodeLeaseSpec,
+    },
+    SelfNodeLeaseRead {
+        op: OpId,
+        now_ms: u64,
+        now_mono_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+    },
+    NodeLeaseCasCompleted {
+        op: OpId,
+        now_mono_ms: u64,
+        result: Result<LeaseCasOutcome, Failure>,
+    },
+    TimerFired {
+        timer: Timer,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
+    Request {
+        request: RequestId,
+        cell: CellId,
+    },
+    Cancel {
+        request: RequestId,
+    },
+    OwnerRead {
+        op: OpId,
+        result: Result<Option<OwnerRecord>, Failure>,
+    },
+    NodeLeaseRead {
+        op: OpId,
+        now_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+    },
+    OwnerCasCompleted {
+        op: OpId,
+        result: Result<CasOutcome, Failure>,
+    },
+    RestoreCompleted {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
+    RuntimeStarted {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
+    Published {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
+    RuntimeStopped {
+        op: OpId,
+    },
+    /// Policy input for this first slice. Later eviction selection emits this
+    /// from the same core rather than an external caller choosing a victim.
+    Evict {
+        cell: CellId,
+    },
+    NodeFenced,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    Local,
+    Remote {
+        node: NodeId,
+        addr: String,
+        epoch: Epoch,
+        peer_protocol: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestError {
+    NodeUnavailable,
+    ResolveFailed,
+    AcquireFailed,
+    RestoreFailed,
+    RuntimeFailed,
+    PublishFailed,
+    NodeFenced,
+}
+
+/// Work performed outside the core. Every asynchronous effect is versioned;
+/// completion events with an obsolete `op` are ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    ScheduleTimer {
+        timer: Timer,
+        at_mono_ms: u64,
+    },
+    ReadSelfNodeLease {
+        op: OpId,
+    },
+    CasNodeLease {
+        op: OpId,
+        guard: CasGuard,
+        record: NodeLeaseRecord,
+    },
+    ReadOwner {
+        op: OpId,
+        cell: CellId,
+    },
+    ReadNodeLease {
+        op: OpId,
+        cell: CellId,
+        owner: NodeId,
+    },
+    CasOwner {
+        op: OpId,
+        cell: CellId,
+        guard: CasGuard,
+        epoch: Epoch,
+        takeover: bool,
+    },
+    Restore {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+    },
+    StartRuntime {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+    },
+    Publish {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+    },
+    StopRuntime {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+    },
+    Complete {
+        request: RequestId,
+        result: Result<Route, RequestError>,
+    },
+    Halt {
+        code: i32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Activation {
+    Claim(Claim),
+    Restore { epoch: Epoch },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub guard: CasGuard,
+    pub epoch: Epoch,
+    pub takeover: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Dormant,
+    ReadingOwner {
+        op: OpId,
+    },
+    ReadingNodeLease {
+        op: OpId,
+        owner: OwnerRecord,
+    },
+    WaitingCapacity,
+    Acquiring {
+        op: OpId,
+        claim: Claim,
+    },
+    ReconcilingAcquire {
+        op: OpId,
+        claim: Claim,
+    },
+    Restoring {
+        op: OpId,
+        epoch: Epoch,
+    },
+    Starting {
+        op: OpId,
+        epoch: Epoch,
+    },
+    Publishing {
+        op: OpId,
+        epoch: Epoch,
+    },
+    Cleaning {
+        op: OpId,
+        epoch: Epoch,
+    },
+    OwnedDormant {
+        epoch: Epoch,
+    },
+    Resident {
+        epoch: Epoch,
+    },
+    Remote {
+        node: NodeId,
+        addr: String,
+        epoch: Epoch,
+        peer_protocol: u16,
+    },
+    Fenced,
+}
+
+#[derive(Clone, Debug)]
+struct Cell {
+    phase: Phase,
+    requests: BTreeSet<RequestId>,
+    waiting_for: Option<Activation>,
+}
+
+#[derive(Clone, Debug)]
+struct HeldNodeLease {
+    spec: NodeLeaseSpec,
+    record: NodeLeaseRecord,
+    last_ok_mono_ms: u64,
+    last_attempt_mono_ms: u64,
+    timer_generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PendingNodeLease {
+    spec: NodeLeaseSpec,
+    desired: NodeLeaseRecord,
+    prior: Option<HeldNodeLease>,
+}
+
+#[derive(Clone, Debug)]
+enum NodeAuthority {
+    Unstarted,
+    Reading { op: OpId, pending: PendingNodeLease },
+    Writing { op: OpId, pending: PendingNodeLease },
+    Held(HeldNodeLease),
+    Failed,
+    Fenced,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Dormant,
+            requests: BTreeSet::new(),
+            waiting_for: None,
+        }
+    }
+}
+
+/// All authoritative coordination state for the first vertical slice.
+pub struct State {
+    node: NodeId,
+    config: Config,
+    fenced: bool,
+    next_op: OpId,
+    next_timer_generation: u64,
+    cells: BTreeMap<CellId, Cell>,
+    request_cells: BTreeMap<RequestId, CellId>,
+    capacity_waiters: VecDeque<CellId>,
+    /// Start/publish effects invalidated by fencing may still commit. Their
+    /// late completion must trigger compensating cleanup, not be ignored.
+    retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
+    node_authority: NodeAuthority,
+}
+
+impl State {
+    pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
+        Self {
+            node: node.into(),
+            config,
+            fenced: false,
+            next_op: 1,
+            next_timer_generation: 1,
+            cells: BTreeMap::new(),
+            request_cells: BTreeMap::new(),
+            capacity_waiters: VecDeque::new(),
+            retired_runtime_ops: BTreeMap::new(),
+            node_authority: NodeAuthority::Unstarted,
+        }
+    }
+
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub fn is_fenced(&self) -> bool {
+        self.fenced
+    }
+
+    pub fn node_authoritative(&self) -> bool {
+        if !self.config.require_node_lease {
+            return !self.fenced;
+        }
+        match &self.node_authority {
+            NodeAuthority::Held(_) => true,
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
+                pending.prior.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn phase(&self, cell: &str) -> Option<&Phase> {
+        self.cells.get(cell).map(|cell| &cell.phase)
+    }
+
+    pub fn occupied(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| phase_occupies_capacity(&cell.phase))
+            .count()
+    }
+
+    pub fn residents(&self) -> Vec<CellId> {
+        self.cells
+            .iter()
+            .filter(|(_, cell)| matches!(cell.phase, Phase::Resident { .. }))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn waiting(&self) -> Vec<CellId> {
+        self.capacity_waiters.iter().cloned().collect()
+    }
+
+    /// Cheap internal consistency gate run by both executors after every event.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.occupied() > self.config.max_resident {
+            return Err(format!(
+                "occupied {} exceeds ceiling {}",
+                self.occupied(),
+                self.config.max_resident
+            ));
+        }
+
+        let mut queued = BTreeSet::new();
+        for id in &self.capacity_waiters {
+            if !queued.insert(id) {
+                return Err(format!("capacity waiter {id:?} is queued twice"));
+            }
+            let Some(cell) = self.cells.get(id) else {
+                return Err(format!("capacity waiter {id:?} has no cell state"));
+            };
+            if cell.phase != Phase::WaitingCapacity || cell.waiting_for.is_none() {
+                return Err(format!("capacity waiter {id:?} is not waiting"));
+            }
+        }
+        for (id, cell) in &self.cells {
+            let is_queued = queued.contains(id);
+            if (cell.phase == Phase::WaitingCapacity) != is_queued {
+                return Err(format!("cell {id:?} queue and phase disagree"));
+            }
+            for request in &cell.requests {
+                if self.request_cells.get(request) != Some(id) {
+                    return Err(format!(
+                        "request {request} index disagrees with cell {id:?}"
+                    ));
+                }
+            }
+        }
+        for (request, id) in &self.request_cells {
+            if !self
+                .cells
+                .get(id)
+                .is_some_and(|cell| cell.requests.contains(request))
+            {
+                return Err(format!("request index {request} has no matching waiter"));
+            }
+        }
+        Ok(())
+    }
+
+    fn op(&mut self) -> OpId {
+        let op = self.next_op;
+        self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
+        op
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.occupied() < self.config.max_resident
+    }
+
+    fn finish_requests(
+        &mut self,
+        cell: &mut Cell,
+        result: Result<Route, RequestError>,
+        effects: &mut Vec<Effect>,
+    ) {
+        for request in std::mem::take(&mut cell.requests) {
+            self.request_cells.remove(&request);
+            effects.push(Effect::Complete {
+                request,
+                result: result.clone(),
+            });
+        }
+    }
+
+    fn begin_activation(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        activation: Activation,
+        effects: &mut Vec<Effect>,
+    ) {
+        debug_assert!(self.has_capacity());
+        cell.waiting_for = None;
+        let op = self.op();
+        match activation {
+            Activation::Claim(claim) => {
+                cell.phase = Phase::Acquiring {
+                    op,
+                    claim: claim.clone(),
+                };
+                effects.push(Effect::CasOwner {
+                    op,
+                    cell: id.to_string(),
+                    guard: claim.guard,
+                    epoch: claim.epoch,
+                    takeover: claim.takeover,
+                });
+            }
+            Activation::Restore { epoch } => {
+                cell.phase = Phase::Restoring { op, epoch };
+                effects.push(Effect::Restore {
+                    op,
+                    cell: id.to_string(),
+                    epoch,
+                });
+            }
+        }
+    }
+
+    fn activate_or_wait(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        activation: Activation,
+        effects: &mut Vec<Effect>,
+    ) {
+        if cell.requests.is_empty() {
+            cell.phase = match activation {
+                Activation::Claim(_) => Phase::Dormant,
+                Activation::Restore { epoch } => Phase::OwnedDormant { epoch },
+            };
+        } else if self.has_capacity() {
+            self.begin_activation(id, cell, activation, effects);
+        } else {
+            cell.phase = Phase::WaitingCapacity;
+            cell.waiting_for = Some(activation);
+            self.capacity_waiters.push_back(id.to_string());
+        }
+    }
+
+    fn pump_capacity(&mut self, effects: &mut Vec<Effect>) {
+        while self.has_capacity() {
+            let Some(id) = self.capacity_waiters.pop_front() else {
+                break;
+            };
+            let Some(mut cell) = self.cells.remove(&id) else {
+                continue;
+            };
+            if cell.phase != Phase::WaitingCapacity {
+                self.cells.insert(id, cell);
+                continue;
+            }
+            let Some(activation) = cell.waiting_for.take() else {
+                self.cells.insert(id, cell);
+                continue;
+            };
+            if cell.requests.is_empty() {
+                cell.phase = match activation {
+                    Activation::Claim(_) => Phase::Dormant,
+                    Activation::Restore { epoch } => Phase::OwnedDormant { epoch },
+                };
+            } else {
+                self.begin_activation(&id, &mut cell, activation, effects);
+            }
+            self.cells.insert(id, cell);
+        }
+    }
+
+    fn start_node_lease(&mut self, now_ms: u64, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
+        if !matches!(
+            self.node_authority,
+            NodeAuthority::Unstarted | NodeAuthority::Failed
+        ) {
+            return;
+        }
+        let desired = NodeLeaseRecord {
+            node: self.node.clone(),
+            addr: spec.addr.clone(),
+            expires_ms: now_ms.saturating_add(spec.ttl_ms),
+            peer_protocol: spec.peer_protocol,
+            generation: spec.generation.clone(),
+            etag: String::new(),
+        };
+        let pending = PendingNodeLease {
+            spec,
+            desired,
+            prior: None,
+        };
+        let op = self.op();
+        self.node_authority = NodeAuthority::Reading { op, pending };
+        effects.push(Effect::ReadSelfNodeLease { op });
+    }
+
+    fn hold_node_lease(
+        &mut self,
+        spec: NodeLeaseSpec,
+        record: NodeLeaseRecord,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let generation = self.next_timer_generation;
+        self.next_timer_generation = self
+            .next_timer_generation
+            .checked_add(1)
+            .expect("timer generation exhausted");
+        let renew_after = (spec.ttl_ms / 3).max(1);
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::NodeLeaseRenew { generation },
+            at_mono_ms: now_mono_ms.saturating_add(renew_after),
+        });
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::NodeLeaseFence { generation },
+            at_mono_ms: now_mono_ms.saturating_add(spec.ttl_ms).saturating_add(1),
+        });
+        self.node_authority = NodeAuthority::Held(HeldNodeLease {
+            spec,
+            record,
+            last_ok_mono_ms: now_mono_ms,
+            last_attempt_mono_ms: now_mono_ms,
+            timer_generation: generation,
+        });
+    }
+
+    fn resume_node_lease_after_failure(
+        &mut self,
+        prior: HeldNodeLease,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let retry_after = (prior.spec.ttl_ms / 3).max(1);
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::NodeLeaseRenew {
+                generation: prior.timer_generation,
+            },
+            at_mono_ms: now_mono_ms.saturating_add(retry_after),
+        });
+        self.node_authority = NodeAuthority::Held(prior);
+    }
+
+    fn begin_node_lease_write(
+        &mut self,
+        pending: PendingNodeLease,
+        guard: CasGuard,
+        effects: &mut Vec<Effect>,
+    ) {
+        let op = self.op();
+        let record = pending.desired.clone();
+        self.node_authority = NodeAuthority::Writing { op, pending };
+        effects.push(Effect::CasNodeLease { op, guard, record });
+    }
+
+    fn read_self_node_lease(
+        &mut self,
+        op: OpId,
+        now_ms: u64,
+        now_mono_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let authority = std::mem::replace(&mut self.node_authority, NodeAuthority::Failed);
+        let NodeAuthority::Reading {
+            op: current,
+            pending,
+        } = authority
+        else {
+            self.node_authority = authority;
+            return;
+        };
+        if current != op {
+            self.node_authority = NodeAuthority::Reading {
+                op: current,
+                pending,
+            };
+            return;
+        }
+        match result {
+            Err(_) => {
+                if let Some(prior) = pending.prior {
+                    self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
+                } else {
+                    self.node_authority = NodeAuthority::Failed;
+                }
+            }
+            Ok(Some(record)) if same_node_lease(&record, &pending.desired) => {
+                self.hold_node_lease(pending.spec, record, now_mono_ms, effects);
+            }
+            Ok(Some(record))
+                if pending
+                    .prior
+                    .as_ref()
+                    .is_some_and(|prior| same_node_lease(&record, &prior.record)) =>
+            {
+                let mut prior = pending.prior.expect("checked above");
+                prior.record.etag = record.etag;
+                self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
+            }
+            Ok(record) if pending.prior.is_some() => {
+                // A renewal was ambiguous and read-back no longer names our
+                // exact generation, or the record vanished. Authority is lost.
+                let _ = record;
+                self.fence_node(effects);
+            }
+            Ok(Some(record))
+                if record.expires_ms > now_ms
+                    && record.generation != pending.desired.generation =>
+            {
+                // A live process already owns this explicitly configured node
+                // id. Never steal its session merely because we can match the
+                // object's ETag.
+                self.node_authority = NodeAuthority::Failed;
+            }
+            Ok(Some(record)) => {
+                self.begin_node_lease_write(pending, CasGuard::Match(record.etag), effects);
+            }
+            Ok(None) => self.begin_node_lease_write(pending, CasGuard::Absent, effects),
+        }
+    }
+
+    fn node_lease_cas_completed(
+        &mut self,
+        op: OpId,
+        now_mono_ms: u64,
+        result: Result<LeaseCasOutcome, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let authority = std::mem::replace(&mut self.node_authority, NodeAuthority::Failed);
+        let NodeAuthority::Writing {
+            op: current,
+            pending,
+        } = authority
+        else {
+            self.node_authority = authority;
+            return;
+        };
+        if current != op {
+            self.node_authority = NodeAuthority::Writing {
+                op: current,
+                pending,
+            };
+            return;
+        }
+        match result {
+            Ok(LeaseCasOutcome::Applied { etag }) => {
+                let mut record = pending.desired;
+                record.etag = etag;
+                self.hold_node_lease(pending.spec, record, now_mono_ms, effects);
+            }
+            Ok(LeaseCasOutcome::Rejected) if pending.prior.is_some() => {
+                self.fence_node(effects);
+            }
+            Ok(LeaseCasOutcome::Rejected) | Err(Failure::Ambiguous) => {
+                let read = self.op();
+                self.node_authority = NodeAuthority::Reading { op: read, pending };
+                effects.push(Effect::ReadSelfNodeLease { op: read });
+            }
+            Err(Failure::Definite) => {
+                if let Some(prior) = pending.prior {
+                    self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
+                } else {
+                    self.node_authority = NodeAuthority::Failed;
+                }
+            }
+        }
+    }
+
+    fn timer_fired(
+        &mut self,
+        timer: Timer,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let active = match &self.node_authority {
+            NodeAuthority::Held(held) => Some(held.clone()),
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
+                pending.prior.clone()
+            }
+            _ => None,
+        };
+        let Some(held) = active else {
+            return;
+        };
+        match timer {
+            Timer::NodeLeaseFence { generation }
+                if generation == held.timer_generation
+                    && now_mono_ms.saturating_sub(held.last_ok_mono_ms) > held.spec.ttl_ms =>
+            {
+                self.fence_node(effects);
+            }
+            Timer::NodeLeaseRenew { generation }
+                if generation == held.timer_generation
+                    && matches!(self.node_authority, NodeAuthority::Held(_)) =>
+            {
+                let NodeAuthority::Held(mut prior) =
+                    std::mem::replace(&mut self.node_authority, NodeAuthority::Failed)
+                else {
+                    unreachable!("held checked above")
+                };
+                prior.last_attempt_mono_ms = now_mono_ms;
+                let spec = prior.spec.clone();
+                let desired = NodeLeaseRecord {
+                    node: self.node.clone(),
+                    addr: spec.addr.clone(),
+                    expires_ms: now_ms.saturating_add(spec.ttl_ms),
+                    peer_protocol: spec.peer_protocol,
+                    generation: spec.generation.clone(),
+                    etag: String::new(),
+                };
+                let guard = CasGuard::Match(prior.record.etag.clone());
+                self.begin_node_lease_write(
+                    PendingNodeLease {
+                        spec,
+                        desired,
+                        prior: Some(prior),
+                    },
+                    guard,
+                    effects,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn fence_node(&mut self, effects: &mut Vec<Effect>) {
+        self.node_authority = NodeAuthority::Fenced;
+        self.fence(effects);
+        effects.push(Effect::Halt { code: 3 });
+    }
+
+    fn request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
+        if self.request_cells.contains_key(&request) {
+            return;
+        }
+        if self.fenced {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeFenced),
+            });
+            return;
+        }
+        if !self.node_authoritative() {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeUnavailable),
+            });
+            return;
+        }
+
+        let mut cell = self.cells.remove(&id).unwrap_or_default();
+        match &cell.phase {
+            Phase::Resident { .. } => effects.push(Effect::Complete {
+                request,
+                result: Ok(Route::Local),
+            }),
+            Phase::Remote {
+                node,
+                addr,
+                epoch,
+                peer_protocol,
+            } => effects.push(Effect::Complete {
+                request,
+                result: Ok(Route::Remote {
+                    node: node.clone(),
+                    addr: addr.clone(),
+                    epoch: *epoch,
+                    peer_protocol: *peer_protocol,
+                }),
+            }),
+            Phase::Fenced => effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeFenced),
+            }),
+            phase => {
+                cell.requests.insert(request);
+                self.request_cells.insert(request, id.clone());
+                match phase {
+                    Phase::Dormant => {
+                        let op = self.op();
+                        cell.phase = Phase::ReadingOwner { op };
+                        effects.push(Effect::ReadOwner {
+                            op,
+                            cell: id.clone(),
+                        });
+                    }
+                    Phase::OwnedDormant { epoch } => {
+                        let epoch = *epoch;
+                        self.activate_or_wait(
+                            &id,
+                            &mut cell,
+                            Activation::Restore { epoch },
+                            effects,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.cells.insert(id, cell);
+    }
+
+    fn cancel(&mut self, request: RequestId) {
+        let Some(id) = self.request_cells.remove(&request) else {
+            return;
+        };
+        let Some(cell) = self.cells.get_mut(&id) else {
+            return;
+        };
+        cell.requests.remove(&request);
+        if cell.requests.is_empty() && cell.phase == Phase::WaitingCapacity {
+            let activation = cell.waiting_for.take();
+            cell.phase = match activation {
+                Some(Activation::Restore { epoch }) => Phase::OwnedDormant { epoch },
+                _ => Phase::Dormant,
+            };
+            self.capacity_waiters.retain(|queued| queued != &id);
+        }
+    }
+
+    fn owner_read(
+        &mut self,
+        op: OpId,
+        result: Result<Option<OwnerRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.cells.iter().find_map(|(id, cell)| {
+            matches!(
+                cell.phase,
+                Phase::ReadingOwner { op: current }
+                    | Phase::ReconcilingAcquire { op: current, .. }
+                    if current == op
+            )
+            .then(|| id.clone())
+        }) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let reconciling_claim = match &cell.phase {
+            Phase::ReconcilingAcquire { claim, .. } => Some(claim.clone()),
+            _ => None,
+        };
+        match result {
+            Ok(Some(record))
+                if reconciling_claim.as_ref().is_some_and(|claim| {
+                    record.node.as_deref() == Some(self.node.as_str())
+                        && record.epoch == claim.epoch
+                }) =>
+            {
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Restore {
+                        epoch: record.epoch,
+                    },
+                    effects,
+                );
+            }
+            Ok(Some(record)) if record.node.as_deref() == Some(self.node.as_str()) => {
+                let epoch = record.epoch.saturating_add(1);
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Match(record.etag),
+                        epoch,
+                        takeover: false,
+                    }),
+                    effects,
+                );
+            }
+            Ok(Some(record)) if record.node.is_none() => {
+                let epoch = record.epoch.saturating_add(1);
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Match(record.etag),
+                        epoch,
+                        takeover: true,
+                    }),
+                    effects,
+                );
+            }
+            Ok(Some(record)) => {
+                let owner = record.node.clone().expect("foreign owner checked above");
+                let next = self.op();
+                cell.phase = Phase::ReadingNodeLease {
+                    op: next,
+                    owner: record,
+                };
+                effects.push(Effect::ReadNodeLease {
+                    op: next,
+                    cell: id.clone(),
+                    owner,
+                });
+            }
+            Ok(None) => {
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Absent,
+                        epoch: 1,
+                        takeover: false,
+                    }),
+                    effects,
+                );
+            }
+            Err(_) => {
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&mut cell, Err(RequestError::ResolveFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+        if reconciling_claim.is_some() {
+            self.pump_capacity(effects);
+        }
+    }
+
+    fn node_lease_read(
+        &mut self,
+        op: OpId,
+        now_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::ReadingNodeLease { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::ReadingNodeLease { owner: record, .. } = &cell.phase else {
+            unreachable!()
+        };
+        let record = record.clone();
+        match result {
+            Ok(Some(lease))
+                if lease.expires_ms > now_ms
+                    && !lease.addr.is_empty()
+                    && record.node.as_deref() == Some(lease.node.as_str()) =>
+            {
+                let node = lease.node;
+                let addr = lease.addr;
+                let epoch = record.epoch;
+                cell.phase = Phase::Remote {
+                    node: node.clone(),
+                    addr: addr.clone(),
+                    epoch,
+                    peer_protocol: lease.peer_protocol,
+                };
+                self.finish_requests(
+                    &mut cell,
+                    Ok(Route::Remote {
+                        node,
+                        addr,
+                        epoch,
+                        peer_protocol: lease.peer_protocol,
+                    }),
+                    effects,
+                );
+            }
+            Ok(_) => {
+                let epoch = record.epoch.saturating_add(1);
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Match(record.etag),
+                        epoch,
+                        takeover: true,
+                    }),
+                    effects,
+                );
+            }
+            Err(_) => {
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&mut cell, Err(RequestError::ResolveFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+    }
+
+    fn owner_cas_completed(
+        &mut self,
+        op: OpId,
+        result: Result<CasOutcome, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Acquiring { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Acquiring { claim, .. } = &cell.phase else {
+            unreachable!()
+        };
+        let claim = claim.clone();
+        match result {
+            Ok(CasOutcome::Applied) => {
+                let next = self.op();
+                cell.phase = Phase::Restoring {
+                    op: next,
+                    epoch: claim.epoch,
+                };
+                effects.push(Effect::Restore {
+                    op: next,
+                    cell: id.clone(),
+                    epoch: claim.epoch,
+                });
+            }
+            Ok(CasOutcome::Rejected) => {
+                let next = self.op();
+                cell.phase = Phase::ReadingOwner { op: next };
+                effects.push(Effect::ReadOwner {
+                    op: next,
+                    cell: id.clone(),
+                });
+            }
+            Err(Failure::Ambiguous) => {
+                let next = self.op();
+                cell.phase = Phase::ReconcilingAcquire { op: next, claim };
+                effects.push(Effect::ReadOwner {
+                    op: next,
+                    cell: id.clone(),
+                });
+            }
+            Err(Failure::Definite) => {
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&mut cell, Err(RequestError::AcquireFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+        self.pump_capacity(effects);
+    }
+
+    fn restore_completed(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Restoring { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Restoring { epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        match result {
+            Ok(()) => {
+                let next = self.op();
+                cell.phase = Phase::Starting { op: next, epoch };
+                effects.push(Effect::StartRuntime {
+                    op: next,
+                    cell: id.clone(),
+                    epoch,
+                });
+            }
+            Err(_) => {
+                cell.phase = Phase::OwnedDormant { epoch };
+                self.finish_requests(&mut cell, Err(RequestError::RestoreFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+        self.pump_capacity(effects);
+    }
+
+    fn runtime_started(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Starting { op: current, .. } if *current == op),
+        ) else {
+            self.compensate_retired_runtime(op, result, effects);
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Starting { epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        match result {
+            Ok(()) => {
+                let next = self.op();
+                cell.phase = Phase::Publishing { op: next, epoch };
+                effects.push(Effect::Publish {
+                    op: next,
+                    cell: id.clone(),
+                    epoch,
+                });
+            }
+            Err(_) => {
+                cell.phase = Phase::OwnedDormant { epoch };
+                self.finish_requests(&mut cell, Err(RequestError::RuntimeFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+        self.pump_capacity(effects);
+    }
+
+    fn published(&mut self, op: OpId, result: Result<(), Failure>, effects: &mut Vec<Effect>) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Publishing { op: current, .. } if *current == op),
+        ) else {
+            self.compensate_retired_runtime(op, result, effects);
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Publishing { epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        match result {
+            Ok(()) => {
+                cell.phase = Phase::Resident { epoch };
+                self.finish_requests(&mut cell, Ok(Route::Local), effects);
+            }
+            Err(_) => {
+                self.finish_requests(&mut cell, Err(RequestError::PublishFailed), effects);
+                let next = self.op();
+                cell.phase = Phase::Cleaning { op: next, epoch };
+                effects.push(Effect::StopRuntime {
+                    op: next,
+                    cell: id.clone(),
+                    epoch,
+                });
+            }
+        }
+        self.cells.insert(id, cell);
+    }
+
+    fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Cleaning { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let cell = self.cells.get_mut(&id).expect("cell found above");
+        let Phase::Cleaning { epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        cell.phase = Phase::OwnedDormant { epoch };
+        self.pump_capacity(effects);
+    }
+
+    fn evict(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        let Phase::Resident { epoch } = cell.phase else {
+            return;
+        };
+        let op = self.next_op;
+        self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
+        cell.phase = Phase::Cleaning { op, epoch };
+        effects.push(Effect::StopRuntime {
+            op,
+            cell: id.to_string(),
+            epoch,
+        });
+    }
+
+    fn fence(&mut self, effects: &mut Vec<Effect>) {
+        if self.fenced {
+            return;
+        }
+        self.fenced = true;
+        self.capacity_waiters.clear();
+        let ids: Vec<CellId> = self.cells.keys().cloned().collect();
+        for id in ids {
+            let mut cell = self.cells.remove(&id).expect("id came from map");
+            match &cell.phase {
+                Phase::Starting { op, epoch } | Phase::Publishing { op, epoch } => {
+                    self.retired_runtime_ops.insert(*op, (id.clone(), *epoch));
+                }
+                _ => {}
+            }
+            if let Some(epoch) = runtime_epoch(&cell.phase) {
+                let op = self.op();
+                effects.push(Effect::StopRuntime {
+                    op,
+                    cell: id.clone(),
+                    epoch,
+                });
+            }
+            self.finish_requests(&mut cell, Err(RequestError::NodeFenced), effects);
+            cell.phase = Phase::Fenced;
+            cell.waiting_for = None;
+            self.cells.insert(id, cell);
+        }
+    }
+
+    fn find_cell(&self, predicate: impl Fn(&Phase) -> bool) -> Option<CellId> {
+        self.cells
+            .iter()
+            .find_map(|(id, cell)| predicate(&cell.phase).then(|| id.clone()))
+    }
+
+    fn compensate_retired_runtime(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some((cell, epoch)) = self.retired_runtime_ops.remove(&op) else {
+            return;
+        };
+        // Definite failure created nothing. Success or ambiguity may have
+        // created/published a runtime after authority was revoked, so cleanup
+        // is mandatory and idempotent.
+        if result != Err(Failure::Definite) {
+            let cleanup = self.op();
+            effects.push(Effect::StopRuntime {
+                op: cleanup,
+                cell,
+                epoch,
+            });
+        }
+    }
+}
+
+/// The sole state transition entry point.
+pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    match event {
+        Event::StartNodeLease { now_ms, spec } => {
+            state.start_node_lease(now_ms, spec, &mut effects)
+        }
+        Event::SelfNodeLeaseRead {
+            op,
+            now_ms,
+            now_mono_ms,
+            result,
+        } => state.read_self_node_lease(op, now_ms, now_mono_ms, result, &mut effects),
+        Event::NodeLeaseCasCompleted {
+            op,
+            now_mono_ms,
+            result,
+        } => state.node_lease_cas_completed(op, now_mono_ms, result, &mut effects),
+        Event::TimerFired {
+            timer,
+            now_ms,
+            now_mono_ms,
+        } => state.timer_fired(timer, now_ms, now_mono_ms, &mut effects),
+        Event::Request { request, cell } => state.request(request, cell, &mut effects),
+        Event::Cancel { request } => state.cancel(request),
+        Event::OwnerRead { op, result } => state.owner_read(op, result, &mut effects),
+        Event::NodeLeaseRead { op, now_ms, result } => {
+            state.node_lease_read(op, now_ms, result, &mut effects)
+        }
+        Event::OwnerCasCompleted { op, result } => {
+            state.owner_cas_completed(op, result, &mut effects)
+        }
+        Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
+        Event::RuntimeStarted { op, result } => state.runtime_started(op, result, &mut effects),
+        Event::Published { op, result } => state.published(op, result, &mut effects),
+        Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
+        Event::Evict { cell } => state.evict(&cell, &mut effects),
+        Event::NodeFenced => state.fence_node(&mut effects),
+    }
+    debug_assert!(state.validate().is_ok());
+    effects
+}
+
+fn same_node_lease(left: &NodeLeaseRecord, right: &NodeLeaseRecord) -> bool {
+    left.node == right.node
+        && left.addr == right.addr
+        && left.expires_ms == right.expires_ms
+        && left.peer_protocol == right.peer_protocol
+        && left.generation == right.generation
+}
+
+fn phase_occupies_capacity(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Acquiring { .. }
+            | Phase::ReconcilingAcquire { .. }
+            | Phase::Restoring { .. }
+            | Phase::Starting { .. }
+            | Phase::Publishing { .. }
+            | Phase::Cleaning { .. }
+            | Phase::Resident { .. }
+    )
+}
+
+fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
+    match phase {
+        Phase::Publishing { epoch, .. }
+        | Phase::Cleaning { epoch, .. }
+        | Phase::Resident { epoch } => Some(*epoch),
+        _ => None,
+    }
+}

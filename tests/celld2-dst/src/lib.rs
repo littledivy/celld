@@ -1,0 +1,907 @@
+#![allow(dead_code)]
+
+use celld_logic::{
+    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
+    RequestError, Route, State,
+};
+#[cfg(test)]
+use celld_logic::{LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, Phase, Timer};
+use std::collections::{BTreeMap, VecDeque};
+
+fn one(effects: Vec<Effect>) -> Effect {
+    assert_eq!(effects.len(), 1, "expected exactly one effect: {effects:?}");
+    effects.into_iter().next().unwrap()
+}
+
+fn config(max_resident: usize) -> Config {
+    Config {
+        max_resident,
+        require_node_lease: false,
+    }
+}
+
+#[cfg(test)]
+fn node_config(max_resident: usize) -> Config {
+    Config {
+        max_resident,
+        require_node_lease: true,
+    }
+}
+
+#[cfg(test)]
+fn node_spec(ttl_ms: u64) -> NodeLeaseSpec {
+    NodeLeaseSpec {
+        addr: "127.0.0.1:8787".into(),
+        peer_protocol: 2,
+        generation: "generation-1".into(),
+        ttl_ms,
+    }
+}
+
+#[cfg(test)]
+fn establish_node_lease(state: &mut State, ttl_ms: u64) -> Vec<Effect> {
+    let read = one(on_event(
+        state,
+        Event::StartNodeLease {
+            now_ms: 1_000,
+            spec: node_spec(ttl_ms),
+        },
+    ));
+    let write = one(on_event(
+        state,
+        Event::SelfNodeLeaseRead {
+            op: op(&read),
+            now_ms: 1_000,
+            now_mono_ms: 0,
+            result: Ok(None),
+        },
+    ));
+    on_event(
+        state,
+        Event::NodeLeaseCasCompleted {
+            op: op(&write),
+            now_mono_ms: 0,
+            result: Ok(LeaseCasOutcome::Applied {
+                etag: "lease-e1".into(),
+            }),
+        },
+    )
+}
+
+fn op(effect: &Effect) -> OpId {
+    match effect {
+        Effect::ReadSelfNodeLease { op }
+        | Effect::CasNodeLease { op, .. }
+        | Effect::ReadOwner { op, .. }
+        | Effect::ReadNodeLease { op, .. }
+        | Effect::CasOwner { op, .. }
+        | Effect::Restore { op, .. }
+        | Effect::StartRuntime { op, .. }
+        | Effect::Publish { op, .. }
+        | Effect::StopRuntime { op, .. } => *op,
+        Effect::ScheduleTimer { .. } | Effect::Complete { .. } | Effect::Halt { .. } => {
+            panic!("effect has no operation id")
+        }
+    }
+}
+
+fn begin(state: &mut State, request: u64, cell: &str) -> Effect {
+    one(on_event(
+        state,
+        Event::Request {
+            request,
+            cell: cell.into(),
+        },
+    ))
+}
+
+fn drive_to_publish(state: &mut State, request: u64, cell: &str) -> Effect {
+    let resolve = begin(state, request, cell);
+    let acquire = one(on_event(
+        state,
+        Event::OwnerRead {
+            op: op(&resolve),
+            result: Ok(None),
+        },
+    ));
+    let restore = one(on_event(
+        state,
+        Event::OwnerCasCompleted {
+            op: op(&acquire),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    let start = one(on_event(
+        state,
+        Event::RestoreCompleted {
+            op: op(&restore),
+            result: Ok(()),
+        },
+    ));
+    one(on_event(
+        state,
+        Event::RuntimeStarted {
+            op: op(&start),
+            result: Ok(()),
+        },
+    ))
+}
+
+#[test]
+fn only_publication_makes_an_activation_routable() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 7, "a");
+    assert!(matches!(state.phase("a"), Some(Phase::Publishing { .. })));
+
+    let complete = one(on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    ));
+    assert_eq!(
+        complete,
+        Effect::Complete {
+            request: 7,
+            result: Ok(Route::Local)
+        }
+    );
+    assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
+    state.validate().unwrap();
+}
+
+#[test]
+fn a_stale_completion_cannot_skip_an_activation_stage() {
+    let mut state = State::new("n1", config(1));
+    let resolve = begin(&mut state, 1, "a");
+    let stale = op(&resolve);
+    let acquire = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: stale,
+            result: Ok(None),
+        },
+    ));
+    assert!(on_event(
+        &mut state,
+        Event::Published {
+            op: stale,
+            result: Ok(())
+        }
+    )
+    .is_empty());
+    assert!(
+        matches!(state.phase("a"), Some(Phase::Acquiring { op: current, .. }) if *current == op(&acquire))
+    );
+}
+
+#[test]
+fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
+    let record = OwnerRecord {
+        node: Some("n2".into()),
+        epoch: 7,
+        etag: "foreign-etag".into(),
+    };
+
+    let mut live = State::new("n1", config(1));
+    let read = begin(&mut live, 1, "a");
+    let lease = one(on_event(
+        &mut live,
+        Event::OwnerRead {
+            op: op(&read),
+            result: Ok(Some(record.clone())),
+        },
+    ));
+    assert!(matches!(
+        lease,
+        Effect::ReadNodeLease { ref owner, .. } if owner == "n2"
+    ));
+    let routed = one(on_event(
+        &mut live,
+        Event::NodeLeaseRead {
+            op: op(&lease),
+            now_ms: 1_000,
+            result: Ok(Some(NodeLeaseRecord {
+                node: "n2".into(),
+                addr: "10.0.0.2:8787".into(),
+                expires_ms: 2_000,
+                peer_protocol: 2,
+                generation: String::new(),
+                etag: String::new(),
+            })),
+        },
+    ));
+    assert_eq!(
+        routed,
+        Effect::Complete {
+            request: 1,
+            result: Ok(Route::Remote {
+                node: "n2".into(),
+                addr: "10.0.0.2:8787".into(),
+                epoch: 7,
+                peer_protocol: 2,
+            }),
+        }
+    );
+
+    let mut dead = State::new("n1", config(1));
+    let read = begin(&mut dead, 2, "a");
+    let lease = one(on_event(
+        &mut dead,
+        Event::OwnerRead {
+            op: op(&read),
+            result: Ok(Some(record)),
+        },
+    ));
+    let claim = one(on_event(
+        &mut dead,
+        Event::NodeLeaseRead {
+            op: op(&lease),
+            now_ms: 1_000,
+            result: Ok(Some(NodeLeaseRecord {
+                node: "n2".into(),
+                addr: "10.0.0.2:8787".into(),
+                expires_ms: 1_000,
+                peer_protocol: 2,
+                generation: String::new(),
+                etag: String::new(),
+            })),
+        },
+    ));
+    assert!(matches!(
+        claim,
+        Effect::CasOwner {
+            guard: CasGuard::Match(ref etag),
+            epoch: 8,
+            takeover: true,
+            ..
+        } if etag == "foreign-etag"
+    ));
+}
+
+#[test]
+fn ambiguous_cas_is_reconciled_without_advancing_the_epoch_twice() {
+    let mut state = State::new("n1", config(1));
+    let read = begin(&mut state, 1, "a");
+    let claim = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            result: Ok(None),
+        },
+    ));
+    let reconcile = one(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&claim),
+            result: Err(Failure::Ambiguous),
+        },
+    ));
+    assert!(matches!(reconcile, Effect::ReadOwner { .. }));
+
+    let restore = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&reconcile),
+            result: Ok(Some(OwnerRecord {
+                node: Some("n1".into()),
+                epoch: 1,
+                etag: "landed".into(),
+            })),
+        },
+    ));
+    assert!(matches!(restore, Effect::Restore { epoch: 1, .. }));
+}
+
+#[test]
+fn capacity_is_reserved_fifo_and_released_after_cleanup() {
+    let mut state = State::new("n1", config(1));
+    let publish_a = drive_to_publish(&mut state, 1, "a");
+    let completed_a = on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish_a),
+            result: Ok(()),
+        },
+    );
+    assert!(matches!(
+        completed_a.as_slice(),
+        [Effect::Complete { request: 1, .. }]
+    ));
+
+    let resolve_b = begin(&mut state, 2, "b");
+    assert!(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolve_b),
+            result: Ok(None),
+        }
+    )
+    .is_empty());
+    assert_eq!(state.waiting(), vec!["b"]);
+    assert_eq!(state.occupied(), 1);
+
+    let stop_a = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+    let acquire_b = one(on_event(
+        &mut state,
+        Event::RuntimeStopped { op: op(&stop_a) },
+    ));
+    assert!(matches!(acquire_b, Effect::CasOwner { cell, .. } if cell == "b"));
+    assert_eq!(state.occupied(), 1);
+    state.validate().unwrap();
+}
+
+#[test]
+fn publish_failure_is_not_residency_and_cleanup_holds_the_slot() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    let effects = on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Err(Failure::Ambiguous),
+        },
+    );
+    assert!(effects.contains(&Effect::Complete {
+        request: 1,
+        result: Err(RequestError::PublishFailed),
+    }));
+    let stop = effects
+        .iter()
+        .find(|effect| matches!(effect, Effect::StopRuntime { .. }))
+        .unwrap();
+    assert!(matches!(state.phase("a"), Some(Phase::Cleaning { .. })));
+    assert_eq!(state.occupied(), 1);
+    assert!(on_event(&mut state, Event::RuntimeStopped { op: op(stop) }).is_empty());
+    assert_eq!(state.occupied(), 0);
+    assert_eq!(state.phase("a"), Some(&Phase::OwnedDormant { epoch: 1 }));
+}
+
+#[test]
+fn fencing_invalidates_operations_and_stops_residents() {
+    let mut state = State::new("n1", config(2));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    let resolving = begin(&mut state, 2, "b");
+    let fence = on_event(&mut state, Event::NodeFenced);
+    assert!(state.is_fenced());
+    assert!(fence
+        .iter()
+        .any(|effect| matches!(effect, Effect::StopRuntime { cell, .. } if cell == "a")));
+    assert!(fence.contains(&Effect::Complete {
+        request: 2,
+        result: Err(RequestError::NodeFenced),
+    }));
+    assert!(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolving),
+            result: Ok(None)
+        }
+    )
+    .is_empty());
+    assert_eq!(state.phase("a"), Some(&Phase::Fenced));
+    assert_eq!(state.phase("b"), Some(&Phase::Fenced));
+}
+
+#[test]
+fn a_runtime_started_after_fencing_is_compensated() {
+    let mut state = State::new("n1", config(1));
+    let resolve = begin(&mut state, 1, "a");
+    let acquire = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolve),
+            result: Ok(None),
+        },
+    ));
+    let restore = one(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&acquire),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    let start = one(on_event(
+        &mut state,
+        Event::RestoreCompleted {
+            op: op(&restore),
+            result: Ok(()),
+        },
+    ));
+
+    let fenced = on_event(&mut state, Event::NodeFenced);
+    assert!(fenced.contains(&Effect::Complete {
+        request: 1,
+        result: Err(RequestError::NodeFenced),
+    }));
+    let cleanup = one(on_event(
+        &mut state,
+        Event::RuntimeStarted {
+            op: op(&start),
+            result: Ok(()),
+        },
+    ));
+    assert!(matches!(cleanup, Effect::StopRuntime { cell, epoch: 1, .. } if cell == "a"));
+    assert_eq!(state.phase("a"), Some(&Phase::Fenced));
+}
+
+#[test]
+fn node_authority_is_required_and_schedules_explicit_timers() {
+    let mut state = State::new("n1", node_config(1));
+    assert_eq!(
+        one(on_event(
+            &mut state,
+            Event::Request {
+                request: 1,
+                cell: "a".into(),
+            },
+        )),
+        Effect::Complete {
+            request: 1,
+            result: Err(RequestError::NodeUnavailable),
+        }
+    );
+
+    let timers = establish_node_lease(&mut state, 90);
+    assert!(state.node_authoritative());
+    assert_eq!(
+        timers,
+        vec![
+            Effect::ScheduleTimer {
+                timer: Timer::NodeLeaseRenew { generation: 1 },
+                at_mono_ms: 30,
+            },
+            Effect::ScheduleTimer {
+                timer: Timer::NodeLeaseFence { generation: 1 },
+                at_mono_ms: 91,
+            },
+        ]
+    );
+    assert!(matches!(
+        one(on_event(
+            &mut state,
+            Event::Request {
+                request: 2,
+                cell: "a".into(),
+            },
+        )),
+        Effect::ReadOwner { .. }
+    ));
+}
+
+#[test]
+fn hung_renewal_cannot_block_the_monotonic_fence() {
+    let mut state = State::new("n1", node_config(1));
+    establish_node_lease(&mut state, 90);
+
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+
+    let renew = one(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: Timer::NodeLeaseRenew { generation: 1 },
+            now_ms: 500,
+            now_mono_ms: 30,
+        },
+    ));
+    assert!(matches!(renew, Effect::CasNodeLease { .. }));
+
+    // The CAS completion never arrives. A backward wall step cannot suppress
+    // the independent monotonic fence timer.
+    let fenced = on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: Timer::NodeLeaseFence { generation: 1 },
+            now_ms: 1,
+            now_mono_ms: 91,
+        },
+    );
+    assert!(state.is_fenced());
+    assert!(fenced
+        .iter()
+        .any(|effect| matches!(effect, Effect::StopRuntime { cell, .. } if cell == "a")));
+    assert!(fenced.contains(&Effect::Halt { code: 3 }));
+    assert!(on_event(
+        &mut state,
+        Event::NodeLeaseCasCompleted {
+            op: op(&renew),
+            now_mono_ms: 92,
+            result: Ok(LeaseCasOutcome::Applied {
+                etag: "late".into()
+            }),
+        },
+    )
+    .is_empty());
+}
+
+#[test]
+fn ambiguous_node_lease_create_is_reconciled_by_exact_generation() {
+    let mut state = State::new("n1", node_config(1));
+    let read = one(on_event(
+        &mut state,
+        Event::StartNodeLease {
+            now_ms: 1_000,
+            spec: node_spec(90),
+        },
+    ));
+    let write = one(on_event(
+        &mut state,
+        Event::SelfNodeLeaseRead {
+            op: op(&read),
+            now_ms: 1_000,
+            now_mono_ms: 0,
+            result: Ok(None),
+        },
+    ));
+    let Effect::CasNodeLease { record, .. } = &write else {
+        panic!("expected lease CAS")
+    };
+    let mut landed = record.clone();
+    landed.etag = "landed".into();
+    let reconcile = one(on_event(
+        &mut state,
+        Event::NodeLeaseCasCompleted {
+            op: op(&write),
+            now_mono_ms: 5,
+            result: Err(Failure::Ambiguous),
+        },
+    ));
+    let timers = on_event(
+        &mut state,
+        Event::SelfNodeLeaseRead {
+            op: op(&reconcile),
+            now_ms: 1_005,
+            now_mono_ms: 6,
+            result: Ok(Some(landed)),
+        },
+    );
+    assert!(state.node_authoritative());
+    assert!(matches!(
+        timers.as_slice(),
+        [
+            Effect::ScheduleTimer {
+                timer: Timer::NodeLeaseRenew { .. },
+                ..
+            },
+            Effect::ScheduleTimer {
+                timer: Timer::NodeLeaseFence { .. },
+                ..
+            },
+        ]
+    ));
+}
+
+#[test]
+fn ambiguous_renewal_that_did_not_land_keeps_the_original_fence_deadline() {
+    let mut state = State::new("n1", node_config(1));
+    establish_node_lease(&mut state, 90);
+    let renew = one(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: Timer::NodeLeaseRenew { generation: 1 },
+            now_ms: 1_030,
+            now_mono_ms: 30,
+        },
+    ));
+    let reconcile = one(on_event(
+        &mut state,
+        Event::NodeLeaseCasCompleted {
+            op: op(&renew),
+            now_mono_ms: 31,
+            result: Err(Failure::Ambiguous),
+        },
+    ));
+    let retry = one(on_event(
+        &mut state,
+        Event::SelfNodeLeaseRead {
+            op: op(&reconcile),
+            now_ms: 1_031,
+            now_mono_ms: 31,
+            result: Ok(Some(NodeLeaseRecord {
+                node: "n1".into(),
+                addr: "127.0.0.1:8787".into(),
+                expires_ms: 1_090,
+                peer_protocol: 2,
+                generation: "generation-1".into(),
+                etag: "lease-e1".into(),
+            })),
+        },
+    ));
+    assert_eq!(
+        retry,
+        Effect::ScheduleTimer {
+            timer: Timer::NodeLeaseRenew { generation: 1 },
+            at_mono_ms: 61,
+        }
+    );
+    assert!(state.node_authoritative());
+
+    let fenced = on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: Timer::NodeLeaseFence { generation: 1 },
+            now_ms: 1,
+            now_mono_ms: 91,
+        },
+    );
+    assert!(fenced.contains(&Effect::Halt { code: 3 }));
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Bug {
+    None,
+    ReplyAfterRestore,
+}
+
+/// Seeded effect executor. It perturbs completion order, duplicates stale
+/// completions, and fails every activation stage. V8 and storage are scripted
+/// effects; the state machine under test is the shipping celld2 core.
+fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
+    let mut rng = Rng(seed | 1);
+    let mut state = State::new("n1", config(3));
+    let mut scheduled: VecDeque<(u64, Event)> = VecDeque::new();
+    let mut completed: BTreeMap<u64, Result<Route, RequestError>> = BTreeMap::new();
+    let request_cells: BTreeMap<u64, String> = (0..24)
+        .map(|request| (request, format!("cell-{request}")))
+        .collect();
+    let mut published = BTreeMap::<String, bool>::new();
+    let mut owners = BTreeMap::<String, OwnerRecord>::new();
+    let mut next_etag = 1_u64;
+
+    let accept = |effect: Effect,
+                  now: u64,
+                  rng: &mut Rng,
+                  scheduled: &mut VecDeque<(u64, Event)>,
+                  completed: &mut BTreeMap<u64, Result<Route, RequestError>>,
+                  request_cells: &BTreeMap<u64, String>,
+                  published: &mut BTreeMap<String, bool>,
+                  owners: &mut BTreeMap<String, OwnerRecord>,
+                  next_etag: &mut u64|
+     -> Result<(), String> {
+        let delay = 1 + rng.next() % 5;
+        let fail = rng.next().is_multiple_of(17);
+        let event = match effect {
+            Effect::ScheduleTimer { .. }
+            | Effect::ReadSelfNodeLease { .. }
+            | Effect::CasNodeLease { .. }
+            | Effect::Halt { .. } => {
+                return Err("unexpected node-authority effect in lease-disabled simulation".into());
+            }
+            Effect::ReadOwner { op, cell } => Event::OwnerRead {
+                op,
+                result: if fail {
+                    Err(Failure::Definite)
+                } else {
+                    Ok(owners.get(&cell).cloned())
+                },
+            },
+            Effect::ReadNodeLease { op, .. } => Event::NodeLeaseRead {
+                op,
+                now_ms: now,
+                result: if fail {
+                    Err(Failure::Definite)
+                } else {
+                    Ok(None)
+                },
+            },
+            Effect::CasOwner {
+                op,
+                cell,
+                guard,
+                epoch,
+                ..
+            } => {
+                let guard_matches = match &guard {
+                    CasGuard::Absent => !owners.contains_key(&cell),
+                    CasGuard::Match(expected) => owners
+                        .get(&cell)
+                        .is_some_and(|owner| &owner.etag == expected),
+                };
+                let injected_rejection = rng.next().is_multiple_of(29);
+                if !guard_matches || injected_rejection {
+                    Event::OwnerCasCompleted {
+                        op,
+                        result: Ok(CasOutcome::Rejected),
+                    }
+                } else {
+                    let failure = fail.then(|| {
+                        if rng.next() & 1 == 0 {
+                            Failure::Definite
+                        } else {
+                            Failure::Ambiguous
+                        }
+                    });
+                    if failure != Some(Failure::Definite) {
+                        let etag = format!("e{}", *next_etag);
+                        *next_etag += 1;
+                        owners.insert(
+                            cell,
+                            OwnerRecord {
+                                node: Some("n1".into()),
+                                epoch,
+                                etag,
+                            },
+                        );
+                    }
+                    Event::OwnerCasCompleted {
+                        op,
+                        result: failure.map_or(Ok(CasOutcome::Applied), Err),
+                    }
+                }
+            }
+            Effect::Restore { op, cell, .. } => {
+                if matches!(bug, Bug::ReplyAfterRestore) {
+                    published.insert(cell, false);
+                    return Err("INV-PUBLISH: executor replied local after restore".into());
+                }
+                Event::RestoreCompleted {
+                    op,
+                    result: if fail { Err(Failure::Definite) } else { Ok(()) },
+                }
+            }
+            Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
+                op,
+                result: if fail { Err(Failure::Definite) } else { Ok(()) },
+            },
+            Effect::Publish { op, cell, .. } => {
+                if !fail {
+                    published.insert(cell, true);
+                }
+                Event::Published {
+                    op,
+                    result: if fail {
+                        Err(Failure::Ambiguous)
+                    } else {
+                        Ok(())
+                    },
+                }
+            }
+            Effect::StopRuntime { op, cell, .. } => {
+                published.insert(cell, false);
+                Event::RuntimeStopped { op }
+            }
+            Effect::Complete { request, result } => {
+                if result == Ok(Route::Local) {
+                    let cell = request_cells
+                        .get(&request)
+                        .ok_or_else(|| format!("unknown request {request}"))?;
+                    if published.get(cell) != Some(&true) {
+                        return Err(format!(
+                            "INV-PUBLISH: request {request} routed to unpublished cell {cell}"
+                        ));
+                    }
+                }
+                if completed.insert(request, result).is_some() {
+                    return Err(format!("INV-ONCE: request {request} completed twice"));
+                }
+                return Ok(());
+            }
+        };
+        scheduled.push_back((now + delay, event.clone()));
+        if rng.next().is_multiple_of(11) {
+            scheduled.push_back((now + delay + 7, event));
+        }
+        Ok(())
+    };
+
+    for request in 0..24_u64 {
+        for effect in on_event(
+            &mut state,
+            Event::Request {
+                request,
+                cell: format!("cell-{request}"),
+            },
+        ) {
+            accept(
+                effect,
+                0,
+                &mut rng,
+                &mut scheduled,
+                &mut completed,
+                &request_cells,
+                &mut published,
+                &mut owners,
+                &mut next_etag,
+            )?;
+        }
+    }
+
+    for now in 0..2_000_u64 {
+        let mut ready = Vec::new();
+        let mut future = VecDeque::new();
+        while let Some((at, event)) = scheduled.pop_front() {
+            if at <= now {
+                ready.push(event);
+            } else {
+                future.push_back((at, event));
+            }
+        }
+        scheduled = future;
+        if rng.next() & 1 == 0 {
+            ready.reverse();
+        }
+        for event in ready {
+            for effect in on_event(&mut state, event) {
+                accept(
+                    effect,
+                    now,
+                    &mut rng,
+                    &mut scheduled,
+                    &mut completed,
+                    &request_cells,
+                    &mut published,
+                    &mut owners,
+                    &mut next_etag,
+                )?;
+            }
+            state.validate()?;
+        }
+
+        // Churn residents so queued cells must make progress.
+        if now % 19 == 0 {
+            if let Some(cell) = state.residents().into_iter().next() {
+                for effect in on_event(&mut state, Event::Evict { cell }) {
+                    accept(
+                        effect,
+                        now,
+                        &mut rng,
+                        &mut scheduled,
+                        &mut completed,
+                        &request_cells,
+                        &mut published,
+                        &mut owners,
+                        &mut next_etag,
+                    )?;
+                }
+            }
+        }
+        if completed.len() == 24 {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "INV-PROGRESS: only {} of 24 requests completed",
+        completed.len()
+    ))
+}
+
+#[test]
+fn seeded_schedules_drive_the_shipping_state_machine() {
+    for seed in 0..512 {
+        simulate(seed, Bug::None).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+    }
+}
+
+#[test]
+fn replying_before_publication_tooth_is_caught() {
+    assert!((0..16).any(|seed| {
+        simulate(seed, Bug::ReplyAfterRestore).is_err_and(|error| error.contains("INV-PUBLISH"))
+    }));
+}
