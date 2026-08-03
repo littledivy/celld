@@ -608,6 +608,25 @@ impl RuntimeManager {
         result
     }
 
+    /// Tell a cell to abandon a fetch, by name.
+    ///
+    /// `fetch_cell`'s own cancellation needs someone still awaiting it, which
+    /// is exactly what a dropped connection does not leave behind: the future
+    /// carrying the `select!` dies in the same instant as the signal. A caller
+    /// that learns about the hang-up in a destructor has to say so directly.
+    pub fn abort_fetch(&self, cell: &str, request_id: js::RequestId) {
+        let tx = self
+            .cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(cell)
+            .map(|handle| handle.tx.clone());
+        if let Some(tx) = tx {
+            let _ = tx.send(CellJob::AbortFetch { request_id });
+        }
+    }
+
     pub fn published_epoch(&self, cell: &str) -> Option<u64> {
         self.cells
             .lock()

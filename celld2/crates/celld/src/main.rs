@@ -1569,6 +1569,18 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
             let Some(runtime) = &app.runtime else {
                 return response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime");
             };
+            let abort_scope = scope.clone();
+            // The forwarding node hangs up when its own client does, so this
+            // connection going away is the cancellation signal reaching the
+            // owner -- and it arrives as a drop, which is why it is a guard
+            // rather than the channel `fetch_cell` takes. Without it a handler
+            // keeps running on the owner for a client that left the node it
+            // dialled.
+            let mut abort = AbortPeerFetchOnHangUp {
+                runtime: runtime.clone(),
+                scope: abort_scope,
+                request_id,
+            };
             match runtime
                 .fetch_cell(
                     scope,
@@ -1585,6 +1597,7 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                 .await
             {
                 Ok(worker_response) => {
+                    abort.request_id = None;
                     if let Some(target) = &worker_response.ws {
                         let kind = if celld2::js::ws_hibernatable(target.id).unwrap_or(false) {
                             WebSocketKind::Hibernatable
@@ -2660,7 +2673,10 @@ async fn handle(
             let (reply, receive) = oneshot::channel();
             let (cancel_tx, cancel) = oneshot::channel();
             let accepted = celld2::js::submit_do_call(celld2::js::DoCallReq {
-                request_id: None,
+                // Named, and named here: the abort fires only for a call that
+                // carries both an id and a cancel signal, so leaving this None
+                // silently costs the cancellation rather than failing.
+                request_id: Some(celld2::js::next_request_id()),
                 cancel: Some(cancel),
                 scope: cell,
                 name: None,
@@ -3761,6 +3777,23 @@ impl Drop for HangUp {
     fn drop(&mut self) {
         if let Some(tx) = self.0.take() {
             let _ = tx.send(());
+        }
+    }
+}
+
+
+/// Abandons a forwarded fetch on the owner when the peer connection carrying
+/// it goes away. Disarmed by clearing the id once the fetch has answered.
+struct AbortPeerFetchOnHangUp {
+    runtime: RuntimeManager,
+    scope: String,
+    request_id: Option<celld2::js::RequestId>,
+}
+
+impl Drop for AbortPeerFetchOnHangUp {
+    fn drop(&mut self) {
+        if let Some(request_id) = self.request_id {
+            self.runtime.abort_fetch(&self.scope, request_id);
         }
     }
 }
