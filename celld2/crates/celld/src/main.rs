@@ -12,13 +12,19 @@ use celld_logic::{
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, RequestError, Route, State,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 struct MemoryOwnership {
@@ -464,143 +470,116 @@ impl Actor {
     }
 }
 
-async fn response(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
-    stream
-        .write_all(
-            format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .as_bytes(),
-        )
-        .await
+type HttpReply = Response<Full<Bytes>>;
+
+fn response(status: StatusCode, body: impl Into<Bytes>) -> HttpReply {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(body.into()))
+        .expect("static HTTP response")
 }
 
-async fn runtime_response(
-    stream: &mut TcpStream,
-    worker_response: celld2::js::HttpResponse,
-) -> std::io::Result<()> {
+fn runtime_response(worker_response: celld2::js::HttpResponse) -> HttpReply {
     if worker_response.stream.is_some() {
-        return response(stream, "501 Not Implemented", "streaming is not wired").await;
+        return response(StatusCode::NOT_IMPLEMENTED, "streaming is not wired");
     }
-    let reason = match worker_response.status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        500 => "Internal Server Error",
-        _ => "Worker Response",
+    let Ok(status) = StatusCode::from_u16(worker_response.status) else {
+        return response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker status");
     };
-    let mut head = format!(
-        "HTTP/1.1 {} {reason}\r\ncontent-length: {}\r\nconnection: close\r\n",
-        worker_response.status,
-        worker_response.body.len()
-    );
+    let mut builder = Response::builder().status(status);
     for (name, value) in worker_response.headers {
-        head.push_str(&name);
-        head.push_str(": ");
-        head.push_str(&value);
-        head.push_str("\r\n");
+        builder = builder.header(name, value);
     }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&worker_response.body).await
+    builder
+        .body(Full::new(Bytes::from(worker_response.body)))
+        .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker headers"))
 }
 
 async fn handle(
-    mut stream: TcpStream,
+    request: Request<Incoming>,
     app: AppHandle,
     shutdown: mpsc::UnboundedSender<()>,
-) -> std::io::Result<()> {
-    let mut input = [0_u8; 8192];
-    let read = stream.read(&mut input).await?;
-    let request = String::from_utf8_lossy(&input[..read]);
-    let path = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
-
-    match path {
+) -> Result<HttpReply, Infallible> {
+    let path = request.uri().path().to_string();
+    let result = match path.as_str() {
         "/js" if app.runtime.is_some() => {
             let runtime = app.runtime.as_ref().expect("checked runtime");
+            let (parts, body) = request.into_parts();
+            let body = match body.collect().await {
+                Ok(body) => body.to_bytes().to_vec(),
+                Err(error) => {
+                    return Ok(response(
+                        StatusCode::BAD_REQUEST,
+                        format!("request body failed: {error}"),
+                    ));
+                }
+            };
+            let headers = parts
+                .headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.to_string(), value.to_string()))
+                })
+                .collect();
             match runtime
                 .fetch(
-                    "http://celld2.local/js".into(),
-                    "GET".into(),
-                    Vec::new(),
-                    Vec::new(),
+                    format!("http://celld2.local{}", parts.uri),
+                    parts.method.to_string(),
+                    body,
+                    headers,
                 )
                 .await
             {
-                Ok(worker_response) => runtime_response(&mut stream, worker_response).await?,
-                Err(error) => {
-                    response(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        &format!("Worker failed: {error:#}"),
-                    )
-                    .await?;
-                }
+                Ok(worker_response) => runtime_response(worker_response),
+                Err(error) => response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Worker failed: {error:#}"),
+                ),
             }
         }
-        "/health" if app.healthy().await => {
-            response(&mut stream, "200 OK", "{\"ok\":true}").await?;
-        }
-        "/health" => {
-            response(&mut stream, "503 Service Unavailable", "{\"ok\":false}").await?;
-        }
-        "/state" => response(&mut stream, "200 OK", &app.snapshot().await).await?,
+        "/health" if app.healthy().await => response(StatusCode::OK, "{\"ok\":true}"),
+        "/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
+        "/state" => response(StatusCode::OK, app.snapshot().await),
         "/shutdown" => {
-            response(&mut stream, "200 OK", "{\"ok\":true}").await?;
             let _ = shutdown.send(());
+            response(StatusCode::OK, "{\"ok\":true}")
         }
         _ if path.starts_with("/cell/") => {
             let cell = path[6..].to_string();
             match app.request(cell.clone()).await {
-                Ok(Route::Local) => {
-                    response(
-                        &mut stream,
-                        "200 OK",
-                        &format!("{{\"route\":\"local\",\"cell\":{cell:?}}}"),
-                    )
-                    .await?;
-                }
+                Ok(Route::Local) => response(
+                    StatusCode::OK,
+                    format!("{{\"route\":\"local\",\"cell\":{cell:?}}}"),
+                ),
                 Ok(Route::Remote {
                     node,
                     addr,
                     epoch,
                     peer_protocol,
-                }) => {
-                    response(
-                        &mut stream,
-                        "307 Temporary Redirect",
-                        &format!(
-                            "{{\"route\":\"remote\",\"node\":{node:?},\"addr\":{addr:?},\"epoch\":{epoch},\"peer_protocol\":{peer_protocol}}}"
-                        ),
-                    )
-                    .await?;
-                }
-                Err(error) => {
-                    response(
-                        &mut stream,
-                        "503 Service Unavailable",
-                        &format!("{{\"error\":\"{error:?}\"}}"),
-                    )
-                    .await?;
-                }
+                }) => response(
+                    StatusCode::TEMPORARY_REDIRECT,
+                    format!(
+                        "{{\"route\":\"remote\",\"node\":{node:?},\"addr\":{addr:?},\"epoch\":{epoch},\"peer_protocol\":{peer_protocol}}}"
+                    ),
+                ),
+                Err(error) => response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("{{\"error\":\"{error:?}\"}}"),
+                ),
             }
         }
         _ if path.starts_with("/evict/") => {
             app.evict(path[7..].to_string()).await;
-            response(&mut stream, "200 OK", "{\"ok\":true}").await?;
+            response(StatusCode::OK, "{\"ok\":true}")
         }
-        _ => response(&mut stream, "404 Not Found", "{\"error\":\"not_found\"}").await?,
-    }
-    Ok(())
+        _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
+    };
+    Ok(result)
 }
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("CELLD2_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
@@ -650,7 +629,13 @@ async fn main() -> anyhow::Result<()> {
                 let app = app.clone();
                 let shutdown = shutdown_tx.clone();
                 connections.push(Box::pin(async move {
-                    if let Err(error) = handle(stream, app, shutdown).await {
+                    let service = service_fn(move |request| {
+                        handle(request, app.clone(), shutdown.clone())
+                    });
+                    if let Err(error) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                    {
                         eprintln!("celld2 connection failed: {error}");
                     }
                 }));

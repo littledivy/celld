@@ -11029,3 +11029,15 @@ hello-world fixture as a real JS `Response`, and the corresponding black-box
 tooth now lives under `tests/`, not in the public celld2 tree. The next commit
 replaces the temporary connection-closing HTTP shell with keep-alive ingress
 and runs the 50k floor / 90k target throughput gate.
+
+## 2026-08-02 — celld2 clears the coarse stateless performance gate
+
+The temporary connection-closing shell is now Hyper HTTP/1 keep-alive. The
+listener owns connection futures in `FuturesUnordered`; it does not spawn a
+Tokio task per connection or request. On the 12-logical-core Apple M2 Max
+reference machine, 12 prewarmed V8 isolates serving the real JS hello-world
+fixture reached about 109k requests/second at 64 keep-alive connections (p99
+under 1ms). That clears the 50k floor and 90k target. This is intentionally a
+coarse architecture tooth, not a performance-analysis project: the important
+result is that deterministic lifecycle decisions govern publication of the
+runtime handle but are absent from the stateless warm-request data path.
