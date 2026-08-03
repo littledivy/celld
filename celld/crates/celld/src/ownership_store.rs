@@ -8,7 +8,10 @@ use anyhow::Context;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
-use celld_logic::{CasGuard, CasOutcome, LeaseCasOutcome, NodeLeaseRecord, OwnerRecord};
+use celld_logic::{
+    CapacityPeer, CasGuard, CasOutcome, LeaseCasOutcome, NodeLeaseRecord, OwnerRecord,
+};
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -176,6 +179,66 @@ impl S3Ownership {
                 generation: lease.generation,
                 etag,
             }))
+    }
+
+    /// Enumerate the fleet membership records used for advisory placement.
+    /// The adapter owns pagination and bounded I/O concurrency; the core gets
+    /// every decoded observation and owns all filtering and selection policy.
+    pub async fn read_capacity_peers(&self) -> anyhow::Result<Vec<CapacityPeer>> {
+        const READ_CONCURRENCY: usize = 16;
+        let mut nodes = Vec::new();
+        let mut continuation = None;
+        loop {
+            let mut request = self.client.list_objects_v2().bucket(&self.bucket).prefix("nodes/");
+            if let Some(token) = &continuation {
+                request = request.continuation_token(token);
+            }
+            let page = request.send().await?;
+            for object in page.contents() {
+                let Some(node) = object
+                    .key()
+                    .and_then(|key| key.strip_prefix("nodes/"))
+                    .and_then(|key| key.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if !node.is_empty() {
+                    nodes.push(node.to_string());
+                }
+            }
+            match page.next_continuation_token() {
+                Some(token) => continuation = Some(token.to_string()),
+                None => break,
+            }
+        }
+        nodes.sort();
+        nodes.dedup();
+
+        let mut reads = stream::iter(nodes.into_iter().map(|node| async move {
+            let key = format!("nodes/{node}.json");
+            Ok::<_, anyhow::Error>(self
+                .read_json::<NodeLeaseWire>(&key)
+                .await?
+                .map(|(lease, _)| CapacityPeer {
+                    node: lease.node,
+                    addr: lease.addr,
+                    expires_ms: lease.expires_ms,
+                    peer_protocol: lease.peer_protocol,
+                    sampled_ms: lease.load.sampled_ms,
+                    resident_cells: lease.load.resident_cells,
+                    host_websockets: lease.load.host_websockets,
+                    rss_bytes: lease.load.rss_bytes,
+                    pressured: lease.load.pressured,
+                }))
+        }))
+        .buffer_unordered(READ_CONCURRENCY);
+        let mut peers = Vec::new();
+        while let Some(peer) = reads.next().await {
+            if let Some(peer) = peer? {
+                peers.push(peer);
+            }
+        }
+        Ok(peers)
     }
 
     pub async fn cas_owner(

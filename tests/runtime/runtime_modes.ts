@@ -6821,12 +6821,19 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
     export class TestObject {
       constructor(state) { this.state = state; }
       fetch(request) {
+        const name = new URL(request.url).searchParams.get("name") ?? "missing";
         if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
           const pair = new WebSocketPair();
-          this.state.acceptWebSocket(pair[0]);
+          // Seed sockets stay non-hibernatable so their residents are never
+          // shed candidates; the node stays latched at its high watermark.
+          if (name.endsWith("-seed-pin")) {
+            pair[0].accept();
+          } else {
+            this.state.acceptWebSocket(pair[0]);
+          }
           return new Response(null, { status: 101, webSocket: pair[1] });
         }
-        return new Response(new URL(request.url).searchParams.get("name") ?? "missing");
+        return new Response(name);
       }
       webSocketMessage(socket, message) { socket.send("echo:" + message); }
       webSocketClose(socket, code, reason) { socket.close(code, reason); }
@@ -6858,7 +6865,7 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
     cellOwnershipDelayMs: 250,
   });
   const nodes = [
-    { name: "capacity-ingress", max: 1, activations: 8 },
+    { name: "capacity-ingress", max: 4, activations: 8 },
     { name: "capacity-target-a", max: 4, activations: 2 },
     { name: "capacity-target-b", max: 4, activations: 2 },
     { name: "capacity-target-c", max: 4, activations: 2 },
@@ -6908,25 +6915,33 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
     children.push(child);
   };
 
+  const pins: WebSocket[] = [];
+  const pin = async (port: number, name: string) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/?name=${name}`);
+    await new Promise<void>((resolve, reject) => {
+      socket.onopen = () => resolve();
+      socket.onerror = () => reject(new Error(`${name} pin failed`));
+    });
+    pins.push(socket);
+  };
   try {
     // Fill target B before any peer is visible so its own balancing policy
-    // cannot redirect the fourth seed elsewhere.
+    // cannot redirect the fourth seed elsewhere. Seeds hold open regular
+    // websockets: a merely-seeded node sheds back below its high watermark
+    // and the reopened slot would absorb the burst loser locally.
     start(2);
     await waitForBody(ports[2], "ready", "/health");
     for (let index = 0; index < 4; index++) {
-      const name = `target-b-seed-${index}`;
-      assert.equal(
-        await (await fetch(`http://127.0.0.1:${ports[2]}/?name=${name}`)).text(),
-        name,
-      );
+      await pin(ports[2], `target-b-${index}-seed-pin`);
     }
 
+    // Fill the ingress the same way so every unowned burst placement is
+    // forced remote.
     start(0);
     await waitForBody(ports[0], "ready", "/health");
-    assert.equal(
-      await (await fetch(`http://127.0.0.1:${ports[0]}/?name=sentinel`)).text(),
-      "sentinel",
-    );
+    for (let index = 0; index < 4; index++) {
+      await pin(ports[0], `ingress-${index}-seed-pin`);
+    }
 
     start(1);
     await waitForBody(ports[1], "ready", "/health");
@@ -7011,6 +7026,7 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
     );
     await assertWebSocketEcho(ports[0], "capacity-admission-websocket", true);
   } finally {
+    for (const socket of pins) socket.close();
     await stop(children, [bucket.server], runtimes);
   }
 }

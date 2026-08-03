@@ -771,10 +771,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "celld-logic"
-version = "0.0.1"
-
-[[package]]
 name = "celld"
 version = "0.0.1"
 dependencies = [
@@ -824,6 +820,10 @@ dependencies = [
  "urlpattern",
  "v8",
 ]
+
+[[package]]
+name = "celld-logic"
+version = "0.0.1"
 
 [[package]]
 name = "cexpr"

@@ -100,6 +100,18 @@ impl Ownership {
         }
     }
 
+    async fn read_capacity_peers(&self) -> Result<Vec<celld_logic::CapacityPeer>, Failure> {
+        match self {
+            // The in-memory adapter is a single-node development mode. It has
+            // no external membership enumeration to offer.
+            Self::Memory(_) => Ok(Vec::new()),
+            Self::S3(s3) => s3.read_capacity_peers().await.map_err(|error| {
+                eprintln!("celld capacity peer read failed: {error:#}");
+                Failure::Definite
+            }),
+        }
+    }
+
     async fn read_self_node_lease(&self, node: &str) -> Result<Option<NodeLeaseRecord>, Failure> {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.leases.get(node).cloned()),
@@ -199,6 +211,7 @@ enum Message {
     SampleLoad,
     Request {
         cell: String,
+        capacity_handoff: bool,
         reply: oneshot::Sender<Result<Routed, RequestError>>,
     },
     WorkerRequest {
@@ -437,8 +450,28 @@ struct AppHandle {
 
 impl AppHandle {
     async fn request(&self, cell: String) -> Result<Routed, RequestError> {
+        self.request_with_mode(cell, false).await
+    }
+
+    async fn capacity_request(&self, cell: String) -> Result<Routed, RequestError> {
+        self.request_with_mode(cell, true).await
+    }
+
+    async fn request_with_mode(
+        &self,
+        cell: String,
+        capacity_handoff: bool,
+    ) -> Result<Routed, RequestError> {
         let (reply, receive) = oneshot::channel();
-        if self.tx.send(Message::Request { cell, reply }).is_err() {
+        if self
+            .tx
+            .send(Message::Request {
+                cell,
+                capacity_handoff,
+                reply,
+            })
+            .is_err()
+        {
             return Err(RequestError::NodeFenced);
         }
         receive.await.unwrap_or(Err(RequestError::NodeFenced))
@@ -787,7 +820,11 @@ impl Actor {
 
     fn handle_message(&mut self, message: Message, in_flight: &mut FuturesUnordered<EffectFuture>) {
         match message {
-            Message::Request { cell, reply } => {
+            Message::Request {
+                cell,
+                capacity_handoff,
+                reply,
+            } => {
                 let retired_durability = match self.state.phase(&cell) {
                     Some(Phase::EnsuringDurability { op, .. }) => Some(*op),
                     _ => None,
@@ -798,11 +835,20 @@ impl Actor {
                 self.begin_route_if_cold(&cell);
                 self.request_cells.insert(request, cell.clone());
                 self.drive(
-                    Event::RequestAt {
-                        request,
-                        cell,
-                        now_ms: now_ms(),
-                        now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                    if capacity_handoff {
+                        Event::CapacityRequestAt {
+                            request,
+                            cell,
+                            now_ms: now_ms(),
+                            now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                        }
+                    } else {
+                        Event::RequestAt {
+                            request,
+                            cell,
+                            now_ms: now_ms(),
+                            now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                        }
                     },
                     in_flight,
                 );
@@ -1087,6 +1133,18 @@ impl Actor {
                         RouteStage::NodeLeaseLookup,
                         started,
                     )
+                }));
+            }
+            Effect::ReadCapacityPeers { op, cell } => {
+                self.route_effect_started(&cell);
+                let ownership = self.ownership.clone();
+                in_flight.push(Box::pin(async move {
+                    let result = ownership.read_capacity_peers().await;
+                    CompletedEffect::plain(Event::CapacityPeersRead {
+                        op,
+                        now_ms: now_ms(),
+                        result,
+                    })
                 }));
             }
             Effect::CasOwner {
@@ -1428,6 +1486,7 @@ fn request_error_phase(error: RequestError) -> &'static str {
     match error {
         RequestError::NodeUnavailable | RequestError::NodeFenced => "node_authority",
         RequestError::ResolveFailed | RequestError::PeerIncompatible => "ownership_lookup",
+        RequestError::CapacityExhausted => "capacity_wait",
         RequestError::AcquireFailed => "ownership_acquire",
         RequestError::RestoreFailed => "restore",
         RequestError::RuntimeFailed => "isolate_startup",
@@ -1749,6 +1808,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     "bodyBase64": base64::engine::general_purpose::STANDARD.encode(&body),
                     "headers": &headers,
                     "requestId": request_id.map(celld::js::request_id_string),
+                    "capacityHandoff": epoch == 0,
                 });
                 let encoded = serde_json::to_vec(&encoded)?;
                 let path = format!("/__do/{scope}");
@@ -1837,6 +1897,19 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     break Ok(response);
                 }
                 Err(error) => {
+                    // Epoch zero is a candidate, not an owner. A signed peer
+                    // refusal proves this attempt did not execute and should
+                    // not consume the ordinary one-owner stale-route budget;
+                    // the core excludes that exact load sample before the
+                    // next deterministic placement decision.
+                    let capacity_refused = epoch == 0
+                        && error
+                            .chain()
+                            .any(|cause| cause.downcast_ref::<StalePeerRoute>().is_some());
+                    if capacity_refused {
+                        app.invalidate_remote(scope.clone(), node, epoch).await;
+                        continue;
+                    }
                     let attempt = classify_remote_attempt(&error);
                     if matches!(
                         dispatcher.on_failure(attempt),
@@ -2061,7 +2134,16 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
         .get("requestId")
         .and_then(serde_json::Value::as_str)
         .and_then(celld::js::parse_request_id);
-    let result = match app.request(scope.clone()).await {
+    let capacity_handoff = value
+        .get("capacityHandoff")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let routed = if capacity_handoff {
+        app.capacity_request(scope.clone()).await
+    } else {
+        app.request(scope.clone()).await
+    };
+    let result = match routed {
         Ok(Routed {
             request,
             route: Route::Local,
@@ -2128,6 +2210,14 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
             ..
         }) => {
             let mut stale = response(StatusCode::CONFLICT, "stale route");
+            stale.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+            stale
+        }
+        Err(RequestError::CapacityExhausted) => {
+            let mut stale = response(StatusCode::CONFLICT, "capacity exhausted");
             stale.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
                 hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),

@@ -46,6 +46,8 @@ mod timed_request;
 mod websocket_close;
 #[cfg(test)]
 mod worker_routing;
+#[cfg(test)]
+mod capacity;
 
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
@@ -176,6 +178,7 @@ fn op(effect: &Effect) -> OpId {
         | Effect::CasNodeLease { op, .. }
         | Effect::ReadOwner { op, .. }
         | Effect::ReadNodeLease { op, .. }
+        | Effect::ReadCapacityPeers { op, .. }
         | Effect::CasOwner { op, .. }
         | Effect::Restore { op, .. }
         | Effect::StartRuntime { op, .. }
@@ -1563,6 +1566,15 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     Err(Failure::Definite)
                 } else {
                     Ok(None)
+                },
+            },
+            Effect::ReadCapacityPeers { op, .. } => Event::CapacityPeersRead {
+                op,
+                now_ms: now,
+                result: if fail {
+                    Err(Failure::Definite)
+                } else {
+                    Ok(Vec::new())
                 },
             },
             Effect::CasOwner {

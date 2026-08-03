@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "celld-logic"
-version = "0.0.1"
-
-[[package]]
 name = "celld-dst-sim"
 version = "0.0.1"
 dependencies = [
  "celld-logic",
 ]
+
+[[package]]
+name = "celld-logic"
+version = "0.0.1"

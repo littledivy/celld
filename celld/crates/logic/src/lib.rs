@@ -160,6 +160,24 @@ pub struct NodeLeaseRecord {
     pub etag: String,
 }
 
+/// One advisory fleet-capacity observation returned by the storage shell.
+///
+/// Membership and expiry remain authoritative node-lease facts. Load is only
+/// used to choose where an unowned cell should try to land; the chosen peer
+/// must still atomically admit the handoff before it acquires ownership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapacityPeer {
+    pub node: NodeId,
+    pub addr: String,
+    pub expires_ms: u64,
+    pub peer_protocol: u16,
+    pub sampled_ms: u64,
+    pub resident_cells: usize,
+    pub host_websockets: usize,
+    pub rss_bytes: u64,
+    pub pressured: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeLeaseSpec {
     pub addr: String,
@@ -315,6 +333,16 @@ pub enum Event {
         now_ms: u64,
         now_mono_ms: u64,
     },
+    /// A peer selected this node as a possible landing place for an unowned
+    /// cell. Unlike ordinary ingress, this request must refuse immediately if
+    /// its advertised capacity has gone stale; waiting here would strand the
+    /// forwarding node instead of letting it traverse another candidate.
+    CapacityRequestAt {
+        request: RequestId,
+        cell: CellId,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
     /// Reserve an idle resident isolate for a top-level Worker request. The
     /// shell falls back to the stateless pool when no resident is available;
     /// choosing and pinning a resident is lifecycle policy and therefore
@@ -370,6 +398,11 @@ pub enum Event {
         op: OpId,
         now_ms: u64,
         result: Result<Option<NodeLeaseRecord>, Failure>,
+    },
+    CapacityPeersRead {
+        op: OpId,
+        now_ms: u64,
+        result: Result<Vec<CapacityPeer>, Failure>,
     },
     OwnerCasCompleted {
         op: OpId,
@@ -452,6 +485,7 @@ pub enum RequestError {
     PublishFailed,
     NodeFenced,
     PeerIncompatible,
+    CapacityExhausted,
 }
 
 /// Work performed outside the core. Every asynchronous effect is versioned;
@@ -486,6 +520,13 @@ pub enum Effect {
         op: OpId,
         cell: CellId,
         owner: NodeId,
+    },
+    /// Enumerate recent node leases and return their advisory load records.
+    /// Listing and bounded parallel reads are adapter mechanics; selection,
+    /// reservations, and exclusions are deterministic core policy.
+    ReadCapacityPeers {
+        op: OpId,
+        cell: CellId,
     },
     CasOwner {
         op: OpId,
@@ -609,6 +650,10 @@ pub enum Phase {
         op: OpId,
         owner: OwnerRecord,
     },
+    ReadingCapacity {
+        op: OpId,
+        claim: Claim,
+    },
     WaitingCapacity,
     Acquiring {
         op: OpId,
@@ -652,6 +697,9 @@ pub enum Phase {
         addr: String,
         epoch: Epoch,
         peer_protocol: u16,
+        /// Present only for epoch-zero capacity candidates. It identifies the
+        /// exact advisory sample a refusal disproved.
+        capacity_sampled_ms: Option<u64>,
     },
     Fenced,
 }
@@ -774,6 +822,18 @@ pub struct State {
     /// being implied by how many executor tasks happen to exist.
     hibernation_permits: BTreeSet<CellId>,
     capacity_waiters: VecDeque<CellId>,
+    /// Requests received as epoch-zero capacity handoffs. Keeping the mode on
+    /// the request rather than in the HTTP adapter makes the admit/refuse race
+    /// atomic with every other lifecycle transition.
+    capacity_requests: BTreeSet<RequestId>,
+    /// Reservations made against each unchanged advisory sample. Concurrent
+    /// lookups are applied one event at a time, so projected load cannot pick
+    /// the same advertised final slot twice by accident.
+    capacity_reservations: BTreeMap<NodeId, usize>,
+    capacity_samples: BTreeMap<NodeId, u64>,
+    /// A refusal disproves exactly one load sample. The node becomes eligible
+    /// again only after its lease advertises a newer sample.
+    capacity_rejections: BTreeMap<NodeId, u64>,
     /// Live routing authority is shared by every cell owned by the same node.
     /// Keeping that cache here makes expiry and invalidation deterministic,
     /// rather than an invisible executor optimization.
@@ -840,6 +900,10 @@ impl State {
             activation_permits: BTreeSet::new(),
             hibernation_permits: BTreeSet::new(),
             capacity_waiters: VecDeque::new(),
+            capacity_requests: BTreeSet::new(),
+            capacity_reservations: BTreeMap::new(),
+            capacity_samples: BTreeMap::new(),
+            capacity_rejections: BTreeMap::new(),
             node_lease_cache: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
@@ -1236,6 +1300,7 @@ impl State {
         result: Result<Route, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
+        self.capacity_requests.remove(&request);
         match &result {
             Ok(Route::Local) => {
                 self.active_requests.insert(request, id.to_string());
@@ -1769,6 +1834,7 @@ impl State {
                 // not a timer.
                 Effect::ReadOwner { op, .. }
                 | Effect::ReadNodeLease { op, .. }
+                | Effect::ReadCapacityPeers { op, .. }
                 | Effect::CasOwner { op, .. }
                 | Effect::Restore { op, .. }
                 | Effect::StartRuntime { op, .. }
@@ -1815,6 +1881,7 @@ impl State {
         let Some(id) = self.find_cell(|phase| match phase {
             Phase::ReadingOwner { op: current }
             | Phase::ReadingNodeLease { op: current, .. }
+            | Phase::ReadingCapacity { op: current, .. }
             | Phase::Acquiring { op: current, .. }
             | Phase::ReconcilingAcquire { op: current, .. }
             | Phase::Restoring { op: current, .. }
@@ -1834,6 +1901,9 @@ impl State {
             }
             Some(Phase::ReadingNodeLease { .. }) => {
                 self.node_lease_read(op, now_ms, Err(Failure::Definite), effects)
+            }
+            Some(Phase::ReadingCapacity { .. }) => {
+                self.capacity_peers_read(op, now_ms, Err(Failure::Definite), effects)
             }
             Some(Phase::Acquiring { .. }) | Some(Phase::ReconcilingAcquire { .. }) => {
                 self.owner_cas_completed(op, Err(Failure::Ambiguous), effects)
@@ -2192,7 +2262,14 @@ impl State {
         }
     }
 
-    fn request(&mut self, request: RequestId, id: CellId, now_ms: u64, effects: &mut Vec<Effect>) {
+    fn request(
+        &mut self,
+        request: RequestId,
+        id: CellId,
+        now_ms: u64,
+        capacity_handoff: bool,
+        effects: &mut Vec<Effect>,
+    ) {
         if self.request_cells.contains_key(&request)
             || self.node_lease_waiters.contains_key(&request)
         {
@@ -2204,6 +2281,9 @@ impl State {
                 result: Err(RequestError::NodeFenced),
             });
             return;
+        }
+        if capacity_handoff {
+            self.capacity_requests.insert(request);
         }
         if self.node_authoritative() {
             self.request_authorized(request, id, effects);
@@ -2252,6 +2332,7 @@ impl State {
                 addr,
                 epoch,
                 peer_protocol,
+                ..
             } => effects.push(Effect::Complete {
                 request,
                 result: Ok(Route::Remote {
@@ -2336,6 +2417,7 @@ impl State {
     }
 
     fn cancel(&mut self, request: RequestId) {
+        self.capacity_requests.remove(&request);
         if self.node_lease_waiters.remove(&request).is_some() {
             return;
         }
@@ -2363,6 +2445,67 @@ impl State {
                 _ => Phase::Dormant,
             };
             self.capacity_waiters.retain(|queued| queued != &id);
+        }
+    }
+
+    fn begin_capacity_lookup(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        claim: Claim,
+        effects: &mut Vec<Effect>,
+    ) {
+        let op = self.op();
+        cell.phase = Phase::ReadingCapacity {
+            op,
+            claim: claim.clone(),
+        };
+        effects.push(Effect::ReadCapacityPeers {
+            op,
+            cell: id.to_string(),
+        });
+    }
+
+    /// Place a genuinely unowned cell. Ordinary ingress may look for fleet
+    /// capacity before waiting locally; a capacity handoff must either reserve
+    /// a real local slot now or explicitly refuse so its caller can traverse.
+    fn place_unowned(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        claim: Claim,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.has_capacity() {
+            self.activate_or_wait(id, cell, Activation::Claim(claim), effects);
+            return;
+        }
+
+        let handoffs: Vec<RequestId> = cell
+            .requests
+            .iter()
+            .copied()
+            .filter(|request| self.capacity_requests.contains(request))
+            .collect();
+        for request in handoffs {
+            cell.requests.remove(&request);
+            self.request_cells.remove(&request);
+            self.complete_request(
+                id,
+                request,
+                Err(RequestError::CapacityExhausted),
+                effects,
+            );
+        }
+
+        if cell.requests.is_empty() || !self.config.require_node_lease {
+            // Alarm wakes cannot be proxied as an HTTP capacity handoff. They
+            // retain the old local wait semantics until alarm dispatch itself
+            // has a fleet transport effect. Lease-disabled mode likewise has
+            // no authoritative fleet membership to enumerate.
+            self.activate_or_wait(id, cell, Activation::Claim(claim), effects);
+        } else {
+            self.begin_capacity_lookup(id, cell, claim, effects);
         }
     }
 
@@ -2431,15 +2574,15 @@ impl State {
             }
             Ok(Some(record)) if record.node.is_none() => {
                 let epoch = record.epoch.saturating_add(1);
-                self.activate_or_wait(
+                self.place_unowned(
                     &id,
                     &mut cell,
-                    Activation::Claim(Claim {
+                    Claim {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: true,
                         reconciles,
-                    }),
+                    },
                     effects,
                 );
             }
@@ -2474,15 +2617,15 @@ impl State {
                 }
             }
             Ok(None) => {
-                self.activate_or_wait(
+                self.place_unowned(
                     &id,
                     &mut cell,
-                    Activation::Claim(Claim {
+                    Claim {
                         guard: CasGuard::Absent,
                         epoch: 1,
                         takeover: false,
                         reconciles,
-                    }),
+                    },
                     effects,
                 );
             }
@@ -2527,6 +2670,106 @@ impl State {
         self.cells.insert(id, cell);
     }
 
+    fn capacity_peers_read(
+        &mut self,
+        op: OpId,
+        now_ms: u64,
+        result: Result<Vec<CapacityPeer>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::ReadingCapacity { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::ReadingCapacity { claim, .. } = &cell.phase else {
+            unreachable!()
+        };
+        let claim = claim.clone();
+        let peers = match result {
+            Ok(peers) => peers,
+            Err(_) => {
+                self.activate_or_wait(&id, &mut cell, Activation::Claim(claim), effects);
+                self.cells.insert(id, cell);
+                return;
+            }
+        };
+
+        // A newer load sample supersedes both reservations made against and
+        // refusals of the prior sample. Equal samples deliberately retain
+        // both, which is what makes concurrent read completions compose.
+        for peer in &peers {
+            let prior = self.capacity_samples.get(&peer.node).copied().unwrap_or(0);
+            if peer.sampled_ms > prior {
+                self.capacity_samples
+                    .insert(peer.node.clone(), peer.sampled_ms);
+                self.capacity_reservations.remove(&peer.node);
+                self.capacity_rejections.remove(&peer.node);
+            }
+        }
+
+        let selected = peers
+            .into_iter()
+            .filter(|peer| {
+                peer.node != self.node
+                    && peer.expires_ms > now_ms
+                    && !peer.addr.is_empty()
+                    && peer.peer_protocol == self.config.peer_protocol
+                    && peer.sampled_ms != 0
+                    && !peer.pressured
+                    && self
+                        .capacity_rejections
+                        .get(&peer.node)
+                        .is_none_or(|sample| peer.sampled_ms > *sample)
+            })
+            .map(|peer| {
+                let projected = peer.resident_cells.saturating_add(
+                    self.capacity_reservations
+                        .get(&peer.node)
+                        .copied()
+                        .unwrap_or(0),
+                );
+                (peer, projected)
+            })
+            .min_by_key(|(peer, projected)| {
+                (
+                    *projected,
+                    peer.host_websockets,
+                    peer.rss_bytes,
+                    peer.node.clone(),
+                )
+            });
+
+        if let Some((peer, _)) = selected {
+            *self
+                .capacity_reservations
+                .entry(peer.node.clone())
+                .or_default() += 1;
+            cell.phase = Phase::Remote {
+                node: peer.node.clone(),
+                addr: peer.addr.clone(),
+                epoch: 0,
+                peer_protocol: peer.peer_protocol,
+                capacity_sampled_ms: Some(peer.sampled_ms),
+            };
+            self.finish_requests(
+                &id,
+                &mut cell,
+                Ok(Route::Remote {
+                    node: peer.node,
+                    addr: peer.addr,
+                    epoch: 0,
+                    peer_protocol: peer.peer_protocol,
+                }),
+                effects,
+            );
+        } else {
+            self.activate_or_wait(&id, &mut cell, Activation::Claim(claim), effects);
+        }
+        self.cells.insert(id, cell);
+    }
+
     fn apply_node_lease_result(
         &mut self,
         id: &str,
@@ -2560,6 +2803,7 @@ impl State {
                     addr: addr.clone(),
                     epoch,
                     peer_protocol: lease.peer_protocol,
+                    capacity_sampled_ms: None,
                 };
                 self.finish_requests(
                     id,
@@ -3046,6 +3290,19 @@ impl State {
 
     fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
         self.node_lease_cache.remove(node);
+        let rejected_sample = self.cells.get(id).and_then(|cell| match &cell.phase {
+            Phase::Remote {
+                node: current,
+                epoch: current_epoch,
+                capacity_sampled_ms,
+                ..
+            } if current == node && *current_epoch == epoch => *capacity_sampled_ms,
+            _ => None,
+        });
+        if let Some(sample) = rejected_sample {
+            self.capacity_rejections.insert(node.to_string(), sample);
+            self.capacity_reservations.remove(node);
+        }
         let Some(cell) = self.cells.get_mut(id) else {
             return;
         };
@@ -3144,6 +3401,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         Event::SelfNodeLeaseRead { now_mono_ms, .. }
         | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
         | Event::RequestAt { now_mono_ms, .. }
+        | Event::CapacityRequestAt { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
         | Event::AlarmObserved { now_mono_ms, .. }
@@ -3178,13 +3436,19 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             now_ms,
             now_mono_ms,
         } => state.timer_fired(timer, now_ms, now_mono_ms, &mut effects),
-        Event::Request { request, cell } => state.request(request, cell, 0, &mut effects),
+        Event::Request { request, cell } => state.request(request, cell, 0, false, &mut effects),
         Event::RequestAt {
             request,
             cell,
             now_ms,
             ..
-        } => state.request(request, cell, now_ms, &mut effects),
+        } => state.request(request, cell, now_ms, false, &mut effects),
+        Event::CapacityRequestAt {
+            request,
+            cell,
+            now_ms,
+            ..
+        } => state.request(request, cell, now_ms, true, &mut effects),
         Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
@@ -3216,6 +3480,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)
+        }
+        Event::CapacityPeersRead { op, now_ms, result } => {
+            state.capacity_peers_read(op, now_ms, result, &mut effects)
         }
         Event::OwnerCasCompleted { op, result } => {
             state.owner_cas_completed(op, result, &mut effects)
@@ -3270,6 +3537,7 @@ fn phase_holds_activation(phase: &Phase) -> bool {
         phase,
         Phase::ReadingOwner { .. }
             | Phase::ReadingNodeLease { .. }
+            | Phase::ReadingCapacity { .. }
             | Phase::WaitingCapacity
             | Phase::Acquiring { .. }
             | Phase::ReconcilingAcquire { .. }
@@ -3286,6 +3554,7 @@ fn phase_depends_on_node_lease(phase: &Phase) -> bool {
         Phase::WaitingActivation
             | Phase::ReadingOwner { .. }
             | Phase::ReadingNodeLease { .. }
+            | Phase::ReadingCapacity { .. }
             | Phase::WaitingCapacity
             | Phase::Acquiring { .. }
             | Phase::ReconcilingAcquire { .. }
