@@ -11147,3 +11147,32 @@ This is development evidence, not a capacity or multi-node claim: the smoke
 fleet has one node and advertises loopback. It does establish the complete
 deployment → S3 metadata → process boot → lease → ownership → restore/runtime
 → JavaScript → SQLite/replication vertical before spending a larger fleet.
+
+## 2026-08-02 — celld2 reuses the production static-asset boundary
+
+The lab exposed a clean deployment/runtime seam: celld2 could package and
+select a Worker+assets release, but every asset request fell through to the
+Worker's 404. The production `AssetResolver` moved into celld2 essentially
+verbatim. The new host code is limited to loading the immutable index with the
+deployment, routing GET/HEAD before V8 when configured, declaring the binding
+on the Worker config, and polling binding-call futures in the existing central
+executor. It adds no Tokio task per asset request. Asset-only deployments use
+the same resolver with a synthetic fail-closed Worker, so they do not need a
+second startup shape.
+
+Private process tests now cover real deploy writes through fake S3, ingress,
+Worker-first routes, `env.STATIC.fetch()`, ETag/304, range responses, custom
+headers, redirects, and an asset-only SPA. The full celld2 gate passed: 45 DST
+tests and 33 production-adapter process tests.
+
+An exact native Linux build of `6a48c0c` then served the existing lab fixture
+from real R2. The unchanged asset probe accepted every cold and warm response,
+the 304, the 1 MiB object's `bytes=0-1023` response, and the redirect. Three
+seconds per asset at concurrency 16 produced 22,541 successful small-asset
+responses and 1,134 successful 1 MiB responses with zero transport, status, or
+integrity failures. Deploying version B, restarting from PID 7057 to 7343, and
+rerunning the probe produced only B bodies (16,555 small and 729 large), again
+with zero anomalies. These co-hosted one-vCPU Deno-driver numbers are a
+protocol/integrity stress, not an HTTP capacity claim; the important result is
+that immutable body selection and restart cutover survived sustained real-R2
+traffic without mixed versions.
