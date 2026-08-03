@@ -1,95 +1,191 @@
 # celld
 
-celld runs Workers and Durable Objects on your own machines, backed by an
-S3-compatible bucket. A cell is a Durable Object: a JavaScript isolate with a
-private SQLite database, owned by exactly one node at a time, replicated
-continuously to the bucket by Litestream.
+Self-hosted, distributed **Durable Objects**.
 
-## Architecture
+celld is an open-source daemon that runs Cloudflare Workers and Durable Objects
+on your own machines — a distributed system you program like a database. Each
+object is its own SQLite database, addressed by name and replicated to an
+S3-compatible bucket you own; nodes coordinate through that bucket alone, with
+no control plane or consensus. Because every object is its own small database,
+applications shard by construction — the contention and blast-radius failures
+of one shared database are designed out, not managed. Idle cells hibernate to
+nearly nothing. Learn more at [celld.dev](https://celld.dev) or read the
+[documentation](https://celld.dev/docs).
 
-A deterministic core owns every behavioral decision. The contract is:
+## How it works
 
-```text
-State + Event -> State + Effects
-```
+Every `celld` node embeds V8 and executes Wrangler bundles. The fleet shares an
+S3-compatible bucket containing deployments, cell state, and small ownership
+records. Object-storage compare-and-swap ensures that exactly one node owns a
+cell at a time, without a membership protocol, failure detector, or consensus
+service.
 
-`crates/logic` is zero-dependency, synchronous, and deterministic. It owns
-request coalescing, capacity reservations, activation state, routing outcomes,
-cleanup, and fencing. Clocks, randomness, storage, replication, V8, sockets,
-and task completion enter as events. Every asynchronous effect carries an
-operation ID, and a completion advances state only when that ID is current, so
-a delayed reply from a superseded operation cannot resurrect state the core
-has moved past.
+Litestream continuously replicates each cell's SQLite database to the bucket.
+When a cell moves or wakes up, its new owner restores that database and resumes
+execution. The bucket is the durable source of truth; nodes are replaceable.
 
-`crates/celld` is the executor shell. It owns no lifecycle policy: it feeds
-events into the core and submits the resulting effects to production adapters —
-S3 ownership, V8, bindings, SQLite, Litestream, alarms, HTTP/WebSocket ingress
-and egress, static assets, service bindings, deployment loading, and Managed
-Control Plane enrollment. Those adapters do I/O; they do not decide when a cell
-becomes routable, consumes capacity, retries ownership, or stops.
+## Install
 
-The executor is a serial core actor, not a task-per-effect runtime. It owns a
-`FuturesUnordered` set and polls its mailbox, storage futures, accepted HTTP
-connections, and explicit `ScheduleTimer` effects together. Long-lived optional
-agents, such as managed deployment polling, pay for their own low-frequency
-task.
-
-## Ownership
-
-One request against a cold cell walks the whole path:
-
-```text
-acquire and renew the self-node lease
-  -> schedule independent monotonic renewal/fence timers
-  -> resolve owner
-  -> read foreign node lease
-  -> remote reply
-  -> reserve capacity
-  -> conditionally create/take over ownership (when needed)
-  -> restore
-  -> start runtime
-  -> publish
-  -> local reply
-```
-
-Ownership is a conditional write against the bucket, fenced by an epoch. Cells
-compete for a bounded residency budget in FIFO order. A failed activation never
-publishes a route, and a failed publish runs explicit runtime cleanup. Node
-fencing invalidates every in-flight operation and stops serving residents; for
-a black-holed lease renewal the original monotonic fence deadline still fires
-and the process exits with code 3 rather than serving unfenced.
-
-## Configuration
-
-`CELLD_BUCKET` (with `S3_ENDPOINT` for non-AWS buckets) selects the bucket
-holding the fleet's immutable deployment and backs the S3 ownership adapter.
-`celld deploy` writes the same bucket protocol the runtime consumes. Ordinary
-ingress then serves the deployment's Worker, Durable Objects, assets, and
-co-hosted service-binding graph.
-
-`CELLD_WORKER_LOADER` names the `env` binding permitted to create dynamic
-Worker isolates for Code Mode; it is absent by default. `CELLD_AI_URL`
-installs the Workers AI adapter at `env.AI`, and `CELLD_AI_BINDING` renames it.
-A binding declared by deployment metadata takes precedence over both.
-
-`--control-plane` (or `CELLD_CLOUD=on`) enables Managed Control Plane
-enrollment. `connect`, `token`, `credentials refresh`, and `disconnect` share
-one installation record. Issued temporary storage credentials override the
-ambient AWS chain and are passed explicitly to Litestream. A credential refresh
-persists its two-phase handoff and then re-execs the process with the same node
-session and diagnostic signer, rebuilding S3, the lease pool, Litestream,
-deployment polling, presence, and the explorer from one credential version; on
-non-Unix platforms an external supervisor handles the equivalent exit. Presence
-is projected directly from `celld-logic`, so only published runtimes appear,
-with their exact epochs, and fencing withdraws serving status and inventory
-together. The remote SQLite explorer reads through that same projection — it
-copies an active epoch or restores a replicated snapshot, never claims
-ownership, and never loads Worker code. Schema and row previews are read-only
-and bounded, and a stuck inspection is killed without blocking ingress.
-
-## Local checks
+The installer downloads the `celld` binary (provenance is verifiable with
+`gh attestation verify`):
 
 ```sh
+curl -fsSL https://celld.dev/install.sh | sh
+```
+
+Put `~/.local/bin` on your `PATH` if the installer asks you to.
+
+celld follows the Unix convention of using ordinary external tools from
+`PATH`: running a node needs [Litestream](https://litestream.io) (or set
+`LITESTREAM_BIN`), and Worker projects deployed with `celld deploy` need
+[esbuild](https://esbuild.github.io). Asset-only projects do not. The daemon
+verifies Litestream at startup and exits immediately if it is missing.
+
+The installer keeps verified releases under `~/.local/lib/celld/releases` and
+atomically switches one `current` pointer. To remove celld, use the guarded
+uninstaller:
+
+```sh
+curl -fsSL https://celld.dev/uninstall.sh | sh
+```
+
+## Container
+
+The release image includes `celld`, the pinned Litestream binary, and esbuild
+for `celld deploy`. It is published for Linux x86-64 and ARM64:
+
+```sh
+docker pull ghcr.io/denoland/celld:0.0.2
+docker run --rm ghcr.io/denoland/celld:0.0.2 --version
+```
+
+`latest` and the Cargo version are convenient mutable tags. Use
+`sha-<40-character-public-commit>` when the exact image must be immutable.
+Persist the runtime's local state and pass the standard AWS credential
+environment through:
+
+```sh
+docker volume create celld-state
+docker run --rm --network host \
+  -e AWS_ACCESS_KEY_ID \
+  -e AWS_SECRET_ACCESS_KEY \
+  -e AWS_SESSION_TOKEN \
+  -e CELLD_WATCH=/var/lib/celld/state \
+  -v celld-state:/var/lib/celld \
+  ghcr.io/denoland/celld:0.0.2 \
+  --bucket s3://my-cells-bucket \
+  --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
+  --region auto \
+  --listen 0.0.0.0:8080 \
+  --advertise node-a.internal:8080
+```
+
+Drop `--endpoint`/`--region` for real AWS S3. Behind a load balancer,
+give each node a distinct `--advertise` its peers can reach.
+
+## Run it
+
+celld uses the standard AWS credential chain. Deploy to an S3-compatible
+bucket, then start celld against the same bucket:
+
+```sh
+celld deploy . \
+  --bucket s3://my-cells-bucket
+
+celld \
+  --bucket s3://my-cells-bucket \
+  --listen 0.0.0.0:8080 \
+  --advertise 10.0.0.12:8080
+```
+
+Use `--endpoint` for another S3-compatible service and `--region` when it
+cannot be inferred. A fleet runs one application, and every node loads its
+latest successfully committed deployment from `deploy/current.json`. Run
+`celld --help` for the complete command line.
+Deployment objects use the documented types in `crates/celld/protocol.rs`. `celld
+deploy` invokes `esbuild` from `PATH` for Worker code, accepts the supported
+Wrangler config subset—including co-deployed or asset-only static
+assets—and writes those objects directly. Every node discovers owners and
+peers from bucket leases; there is no account or join service.
+
+Peer HTTP does not terminate TLS. Put every advertised address on a trusted
+private network or an encrypted overlay such as WireGuard or Tailscale; do not
+publish the peer port directly. A literal public IP is rejected unless
+`--unsafe-public-advertise` is supplied explicitly. The first current node creates
+`fleet/peer-auth.json` in the bucket. All peer requests are protocol-versioned,
+body-bound, HMAC-authenticated, clock-bounded, and replay-protected with that
+fleet secret. Treat access to the bucket and its credentials as fleet
+administrator access.
+
+## Operate a fleet
+
+`celld diagnose` enumerates every node lease by default, then performs a signed
+direct probe of each live peer:
+
+```sh
+celld diagnose --bucket s3://my-cells-bucket
+```
+
+The report keeps checking after an individual failure and distinguishes
+expired records, malformed or unsafe advertise addresses, unreachable peers,
+and incompatible protocols. It also prints each node's coarse resident-cell,
+WebSocket, RSS, CPU, file-descriptor, pressure, and shedding sample. Pass one
+or more `--peer NODE_ID` options to restrict the check.
+
+Pressure shedding is opt-in while the first release's safe defaults are being
+measured. Set a resident-cell high and low watermark on loaded nodes:
+
+```sh
+CELLD_MAX_RESIDENT_CELLS=1000 \
+CELLD_RESIDENT_LOW_WATER=800 \
+celld --bucket s3://my-cells-bucket --listen 0.0.0.0:8080 \
+  --advertise node-a.internal:8080
+```
+
+On Linux, `CELLD_MAX_RSS_MB` and `CELLD_MAX_CPU_PERCENT` add process-memory and
+CPU triggers; the resident-cell watermark is portable. Under pressure, celld
+durably replicates and fences least-recently used idle cells, publishes them as
+unowned without resetting their epoch, and refuses to reacquire new unowned
+cells until the low watermark is reached. A spare receives no assignment: it
+acquires released cells through the same bucket protocol when normal traffic
+reaches it. Cells with active work or live host WebSockets are not shed.
+
+## Build from source
+
+```sh
+cargo build --locked
 cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 ```
+
+The workspace builds the `celld` runtime. Its versioned object-storage
+protocol lives in `crates/celld/protocol.rs`. Small Wrangler projects under `examples/`
+exercise the supported Worker and Durable Object surface.
+
+The runtime and compatibility surface are still evolving. Public tests cover
+the standalone engine smoke path; conformance against the Workers and Durable
+Objects reference behavior, and a deterministic simulation of the distributed
+protocol under fault injection, run before each release.
+
+## Contributions
+
+Pull requests are disabled. Coding agents make it too easy to send a large,
+low-context change that costs maintainers more time than it saves. Thoughtful
+contributions are welcome; please understand the code, keep the patch focused,
+and respect the review time you are asking for.
+
+Send a `git format-patch` attachment to [ry@deno.com](mailto:ry@deno.com).
+
+By emailing a patch, you certify that you have the right to submit it and assign
+to Deno Land Inc. all rights in the patch that you can assign. Where a right
+cannot be assigned, you grant Deno Land Inc.  a perpetual, irrevocable,
+worldwide, royalty-free, transferable, sublicensable license to use, modify,
+combine, relicense, redistribute, or publish the patch, in whole or in part,
+with or without attribution.
+
+## License
+
+[MIT](LICENSE)
+
+See the [support matrix](docs/support.md), [limitations](docs/limitations.md),
+and [security](docs/security.md) before operating a public fleet.
