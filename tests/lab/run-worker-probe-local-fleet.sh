@@ -64,13 +64,29 @@ ssh_opts=(
   -o ServerAliveCountMax=4
   -o StrictHostKeyChecking=accept-new
 )
-declare -a nodes=() public_ips=()
+node_target() {
+  local node=$1 address
+  case "$LAB_PROVIDER" in
+    exe)
+      printf '%s.exe.xyz' "$node"
+      ;;
+    digitalocean|vultr)
+      address=$(jq -er --arg node "$node" \
+        '.[] | select(.vm_name == $node) | .ipv4' "$STATE/fleet-vms.json")
+      printf 'root@%s' "$address"
+      ;;
+    *)
+      echo "unsupported LAB_PROVIDER: $LAB_PROVIDER" >&2
+      return 1
+      ;;
+  esac
+}
+
+declare -a nodes=() targets=()
 for index in $(seq 1 "$LAB_LOADED_NODE_COUNT"); do
   node="${LAB_PREFIX}-n$index"
-  public_ip=$(jq -er --arg node "$node" \
-    '.[] | select(.vm_name == $node) | .ipv4' "$STATE/fleet-vms.json")
   nodes+=("$node")
-  public_ips+=("$public_ip")
+  targets+=("$(node_target "$node")")
 done
 if [[ -e "$local_output" ]]; then
   echo "local result path already exists: $local_output" >&2
@@ -87,9 +103,8 @@ echo "deploying Worker-only benchmark through native celld deploy"
 declare -a setup_pids=()
 for index in "${!nodes[@]}"; do
   node=${nodes[$index]}
-  public_ip=${public_ips[$index]}
+  target=${targets[$index]}
   (
-    target="root@$public_ip"
     ssh "${ssh_opts[@]}" "$target" \
       "mkdir -p '$remote_source' '$remote_root/$node' '$remote_cache'"
     git -C "$REPO" archive --format=tar "$commit" \
@@ -103,11 +118,11 @@ for pid in "${setup_pids[@]}"; do
   wait "$pid"
 done
 
-declare -a active_containers=() active_ips=() probe_pids=()
+declare -a active_containers=() active_targets=() probe_pids=()
 cleanup() {
   local index
   for index in "${!active_containers[@]}"; do
-    ssh "${ssh_opts[@]}" "root@${active_ips[$index]}" \
+    ssh "${ssh_opts[@]}" "${active_targets[$index]}" \
       "docker rm -f '${active_containers[$index]}' >/dev/null 2>&1 || true" || true
   done
   for pid in "${probe_pids[@]}"; do
@@ -148,11 +163,11 @@ for profile in "${profiles[@]}"; do
     step="$profile-c$concurrency"
     echo "running distributed profile=$profile concurrency_per_node=$concurrency duration_s=$duration"
     active_containers=()
-    active_ips=()
+    active_targets=()
     probe_pids=()
     for index in "${!nodes[@]}"; do
       node=${nodes[$index]}
-      public_ip=${public_ips[$index]}
+      target=${targets[$index]}
       container="celld-worker-local-${label//[^a-zA-Z0-9_.-]/-}-$index"
       container=${container:0:63}
       remote_result="/results/$node/$step.json"
@@ -168,7 +183,7 @@ for profile in "${profiles[@]}"; do
       )
       printf -v command '%q ' "${args[@]}"
       set +e
-      ssh "${ssh_opts[@]}" "root@$public_ip" \
+      ssh "${ssh_opts[@]}" "$target" \
         "docker run --rm --name '$container' --user root --network host \
           --ulimit nofile=1000000:1000000 \
           -e DENO_DIR=/deno-dir \
@@ -178,7 +193,7 @@ for profile in "${profiles[@]}"; do
           -w /workspace '$DENO_IMAGE' $command" >"$local_output/$step-$node.log" 2>&1 &
       probe_pids+=("$!")
       active_containers+=("$container")
-      active_ips+=("$public_ip")
+      active_targets+=("$target")
       set -e
     done
 
@@ -188,10 +203,10 @@ for profile in "${profiles[@]}"; do
     declare -a stats_pids=()
     for index in "${!nodes[@]}"; do
       node=${nodes[$index]}
-      public_ip=${public_ips[$index]}
+      target=${targets[$index]}
       container=${active_containers[$index]}
       (
-        ssh "${ssh_opts[@]}" "root@$public_ip" \
+        ssh "${ssh_opts[@]}" "$target" \
           "docker stats --no-stream --format \
             '{\"container\":\"{{.Name}}\",\"cpu\":\"{{.CPUPerc}}\",\"memory\":\"{{.MemUsage}}\",\"pids\":{{.PIDs}}}' \
             celld '$container'" |
@@ -216,14 +231,13 @@ for profile in "${profiles[@]}"; do
       fi
     done
     active_containers=()
-    active_ips=()
+    active_targets=()
     probe_pids=()
 
     for index in "${!nodes[@]}"; do
       node=${nodes[$index]}
-      public_ip=${public_ips[$index]}
-      scp "${ssh_opts[@]}" \
-        "root@$public_ip:$remote_root/$node/$step.json" \
+      target=${targets[$index]}
+      scp "${ssh_opts[@]}" "$target:$remote_root/$node/$step.json" \
         "$local_output/$step-$node.json"
     done
     aggregate_step "$step"
