@@ -1824,6 +1824,13 @@ upload_celld() {
       exit 1
     fi
   done
+  echo "installing esbuild on ${LOADED_NODES[0]} for fixture deployment"
+  ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
+    "if ! command -v npm >/dev/null 2>&1; then
+       sudo apt-get update -qq &&
+       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm
+     fi &&
+     sudo npm install --global --prefix /opt/cells-lab 'esbuild@$LAB_ESBUILD_VERSION' >/dev/null"
   echo "installed ungated celld $commit ($expected); run the full release gate before publication"
 }
 

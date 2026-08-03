@@ -1173,6 +1173,11 @@ Deno.test("release lab stages runtime candidates without stopping live services"
       );
     }
     assert.match(
+      functionBody("upload_celld"),
+      /npm install --global --prefix \/opt\/cells-lab.*esbuild/,
+      "direct binary upload must make fixture deployment usable on a fresh node",
+    );
+    assert.match(
       functionBody("deploy_fixture"),
       /git -C "\$REPO" archive/,
       "fixture deployment must upload the exact current fixture commit",
