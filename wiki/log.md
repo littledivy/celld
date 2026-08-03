@@ -11265,3 +11265,44 @@ and the existing real-R2 `async` deployment returned health, a 32 ms timer, and
 advanced its SQLite counter to 103. The listener fix therefore changes the
 reconnect failure boundary without disturbing the JavaScript, timer, or
 durable-state path.
+
+## 2026-08-02 — celld2 crosses the managed deployment boundary
+
+The next fail-fast slice was not another JavaScript API; it was whether the
+clean-sheet host could reuse the Managed Control Plane without pulling celld's
+old lifecycle coordinator back in. The enrollment, credential rotation,
+disconnect/token commands, and deployment agent moved over from production.
+The presence and SQLite-explorer block deliberately did not: it depends on
+celld's old ownership manager and must be adapted to observe celld2's core
+state explicitly.
+
+`--control-plane` now reserves ingress before enrollment, runs the device
+claim, persists the installation record at mode 0600, acknowledges temporary
+credential delivery, waits for an initial deployment, and starts the
+low-frequency deployment agent after the runtime is ready. Managed
+credentials override the ambient AWS chain in the SDK and are also passed to
+the node Litestream process and restore commands. BYO installations retain the
+standard AWS chain. `connect`, `token`, `credentials refresh`, `disconnect`,
+and managed `diagnose` use the same installation record as celld.
+
+The private vertical starts with an empty fake bucket and intentionally
+poisoned ambient AWS credentials. A fake control plane approves enrollment,
+issues a session credential, supplies a deployment command plus module, and
+records its completion. celld2 writes the immutable deployment through the
+issued credential, loads it, starts Litestream with the same access key and
+session token, serves a real SQLite Durable Object from JavaScript, and then
+diagnoses the live managed node using a second process. Removing either SDK or
+Litestream credential injection breaks the tooth. The complete gate passed
+with 45 DST tests and 36 process tests, plus strict Clippy for celld2 and the
+fake replication companion.
+
+The exact commit `cda5ab1dc240a6d0bcc89831940cb12051306691` also
+passed the focused managed-enrollment process test natively on x86_64 Linux.
+That path spawns Litestream directly rather than through the macOS supervisor.
+The child captured `managed-access`, `managed-secret`, `managed-session`, and
+region `auto`, replacing deliberately poisoned ambient values; the result was
+one passed test with 35 filtered out.
+
+This establishes managed deployment/storage compatibility, not full managed
+parity. Presence, remote exploration, credential-propagation retry/reporting,
+and live deployment restart behavior remain explicit frontier items.

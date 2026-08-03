@@ -14,12 +14,11 @@ capacity reservations, activation state, routing outcomes, cleanup, and fencing.
 storage, replication, V8, sockets, and task completion enter as events. Every asynchronous effect
 carries an operation ID, and a completion advances state only when that ID is current.
 
-`crates/celld` is the executor shell. It owns no policy: it feeds events into the core and submits
-the resulting effects to adapters. It can now execute ownership effects through the same AWS S3 SDK
-and conditional object protocol as celld. The production V8, bindings, SQLite, async-runtime, and
-wake implementations are copied and compile as part of the normal build. Litestream, deployment
-loading, and the remaining HTTP/WebSocket surface can move without preserving the current
-coordination shape.
+`crates/celld` is the executor shell. It owns no lifecycle policy: it feeds events into the core and
+submits the resulting effects to production adapters. AWS S3 ownership, V8, bindings, SQLite,
+Litestream, alarms, HTTP/WebSocket ingress and egress, static assets, service bindings, deployment
+loading, and Managed Control Plane enrollment are now real. The copied adapters do I/O; they do not
+decide when a cell becomes routable, consumes capacity, retries ownership, or stops.
 
 Private deterministic coverage lives in `../tests/celld2-dst`; nothing under this directory depends
 on the private monorepo.
@@ -47,43 +46,49 @@ local route. Publish failure performs explicit runtime cleanup. Node fencing inv
 in-flight operation and stops serving residents. Delayed completions are ignored when harmless and
 compensated when they may have created a runtime.
 
-Set `CELLD2_BUCKET` (and optionally `CELLD2_S3_ENDPOINT`) to select the real S3-compatible ownership
-adapter instead of the in-memory one. `CELLD2_NODE`, AWS credentials and region use the same shape
-as celld. The process tests drive signed GETs, conditional creates/takeovers, live remote routing,
-ambiguous-write reconciliation, concurrent in-flight effects, and a hung node-lease renewal against
-a fake S3 server.
+Use `CELLD_BUCKET` (and optionally `S3_ENDPOINT`) to load the fleet's current immutable deployment
+and select the real S3-compatible ownership adapter. `celld2 deploy` writes the same bucket protocol
+as celld. The `CELLD2_*` spellings remain development overrides for private process fixtures;
+ordinary standalone operation uses celld's public environment shape. The process tests drive
+signed GETs, conditional creates/takeovers, live remote routing, ambiguous-write reconciliation,
+concurrent in-flight effects, and a hung node-lease renewal against a fake S3 server.
 
-Set `CELLD2_SCRIPT_PATH` to load a JavaScript module into the stateless V8 pool; optionally set
-`CELLD2_WORKERS`. `GET /js` currently exercises the real copied Worker loader and response surface.
-This is the first adapter tooth, not the final ingress API.
+Set `CELLD2_SCRIPT_PATH` to load a JavaScript module directly for a private process fixture;
+optionally set `CELLD2_WORKERS`. Normal ingress loads the current deployment from the bucket and
+serves its Worker, Durable Objects, assets, and co-hosted service-binding graph.
 
 Set `CELLD2_DO_CLASSES` to a comma-separated list of exported Durable Object classes and
-`CELLD2_DATA_DIR` for cell databases. With exactly one class configured, `/do/<id>` expands to the
-full `Class:id` scope. Restore creates the epoch directory, `StartRuntime` opens SQLite and loads a
-cell-owned isolate, `Publish` exposes its handle, and `StopRuntime` removes that exact epoch and
-shuts it down. `CELLD2_DO_BINDINGS` accepts comma-separated `NAME=Class` bindings while deployment
-metadata loading is still being connected.
+`CELLD2_DATA_DIR` for direct-fixture cell databases. With exactly one class configured, `/do/<id>`
+expands to the full `Class:id` scope. Restore selects replicated or same-host crash state,
+`StartRuntime` opens SQLite and loads a cell-owned isolate, `Publish` exposes its handle, and
+`StopRuntime` removes that exact epoch from the live registry.
+
+`--control-plane` (or `CELLD_CLOUD=on`) runs the copied managed enrollment flow. `connect`, `token`,
+`credentials refresh`, and `disconnect` share celld's installation record. Issued temporary storage
+credentials override the ambient AWS chain for the SDK and are passed explicitly to Litestream;
+the deploy agent writes the same immutable bucket artifacts before the runtime loads them. Managed
+presence and the remote SQLite explorer are the next control-plane slice and are not yet advertised
+as available.
 
 The executor is a serial core actor, not a synchronous effect loop. It owns a
 `FuturesUnordered` set and polls its mailbox, storage futures, and explicit
 `ScheduleTimer` effects together. Accepted HTTP connections are polled the same way. There is no
-Tokio task per effect, timer, connection, or request; the only executor task is the long-lived core
-actor. For a black-holed renewal, the original monotonic fence deadline still fires and exits with
-code 3.
+Tokio task per effect, timer, connection, or request; the core actor is long-lived, and optional
+process agents such as managed deployment polling pay for their own low-frequency task. For a
+black-holed renewal, the original monotonic fence deadline still fires and exits with code 3.
 
-This is deliberately not feature-complete. Per-cell V8/SQLite activation and eviction are real, but
-restore does not yet consult Litestream and configuration still comes from environment variables
-rather than the deployment bucket. Admission across peers, eviction selection, alarms, replication,
-cross-cell host routing and the remaining resource lifetimes are subsequent state/effect slices,
-not imperative code to add to the shell.
+This remains deliberately incomplete. The highest-risk remaining parity boundaries are managed
+presence/explorer, multi-node capacity admission and pressure behavior, the rest of the production
+job surface, and a systematic silent-degradation audit. Those are state/effect or explicit shell
+outcome slices, not reasons to move lifecycle decisions back out of `celld-logic`.
 
-Serving JavaScript hello world is a performance gate. Before importing Litestream, benchmark both
-direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at several
-concurrency levels, with cold activation measured separately. Compare throughput, p50/p99 latency,
-CPU per request, and task/allocation behavior with celld so orchestration pathologies are fixed while
-the architecture is still small. A prewarmed stateless hello-world Worker in a release build has a
-hard floor of 50k requests/second and a design target of at least 90k requests/second on the recorded
-reference machine. Missing the floor blocks further subsystem imports.
+Serving JavaScript hello world remains a performance gate after every high-risk adapter import.
+Benchmark both direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at
+several concurrency levels, with cold activation measured separately. Compare throughput, p50/p99
+latency, CPU per request, and task/allocation behavior with celld. A prewarmed stateless hello-world
+Worker in a release build has a hard floor of 50k requests/second and a design target of at least 90k
+requests/second on the recorded reference machine. Missing the floor blocks further subsystem
+imports.
 
 ## Local checks
 
