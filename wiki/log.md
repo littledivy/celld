@@ -11621,3 +11621,32 @@ production-process diagnostic tests, and `deno task check`. The unchanged
 origins corpus now accepts the exact `signed direct probe` result in managed
 mode and completes the six Workerd compatibility runs. It next stops at the
 independent watchdog-log assertion in the timed-liveness lane.
+
+## 2026-08-03 — current celld2 candidate returns to the live lab
+
+The Linux builder produced exact code commit `03e2ec2b` with SHA-256
+`daa6535b27c7c2172c66684b1727c0350420156490d07bf5559136afd54cfe4e`.
+It was staged through the existing checksum-verifying binary lane beside the
+already pinned Litestream v0.5.15 companion (SHA-256
+`44f2b3714d864611838fa29d36da35dd0c98358775bd7c9243e8749e1cce0bba`),
+avoiding another emulated Rust build on the operator laptop. Hashing
+`/proc/$pid/exe` before and after the explicit one-node restart proved the
+running process changed from the prior `98e10fbe` candidate to this build.
+
+Internal health came up immediately. The first fleet-wide signed diagnosis
+failed closed for exactly the useful reason: the replaced process's node lease
+was still live for the remainder of its ten-second TTL but predated signed
+probe keys. After that TTL elapsed, the same unmodified command enumerated 31
+historical leases, skipped all 30 expired sessions, and verified the one live
+node with a signed direct probe. Its fresh sample reported 44.6 MB RSS, 23 of
+1,048,576 descriptors, no pressure, no WebSockets, and no resident cells.
+
+The already-deployed Worker-only fixture then ran the existing integrity-
+checking probe in a same-host Deno container for ten seconds per point. At
+concurrency 16 it completed 100,435 responses (10,043 RPS, p99 5.23 ms); at
+concurrency 64 it completed 124,541 (12,450 RPS, p99 13.17 ms). Both runs had
+zero transport, status, or integrity failures. The earlier comparable c64 run
+was 13,023 RPS, so the current result is within 4.4% on this shared one-vCPU
+smoke shape. It is not the absolute 50–90k acceptance measurement—the separate
+controlled-machine result remains 99.5k stateless RPS—but it rules out a new
+order-of-magnitude effect/event regression in the current integrated binary.
