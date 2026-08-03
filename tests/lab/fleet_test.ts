@@ -148,6 +148,18 @@ Deno.test("release lab faults loaded processes serially and waits for new author
   assert.match(fleet, /kill-loaded\) kill_loaded ;;/);
 });
 
+Deno.test("release lab proves every loaded database reached remote replication", async () => {
+  const fleet = await Deno.readTextFile(
+    new URL("./fleet.sh", import.meta.url),
+  );
+  assert.match(fleet, /sync-loaded\s+force remote sync of every loaded database/);
+  assert.match(
+    fleet,
+    /sync_loaded\(\) \{[\s\S]*litestream list -json -socket "\$socket"[\s\S]*status == "replicating"[\s\S]*litestream sync[\s\\]+-wait -timeout 120 -socket "\$socket" "\$database"/,
+  );
+  assert.match(fleet, /sync-loaded\) sync_loaded ;;/);
+});
+
 Deno.test("release lab restores the OS resolver before enabling it", async () => {
   const fleet = await Deno.readTextFile(
     new URL("./fleet.sh", import.meta.url),

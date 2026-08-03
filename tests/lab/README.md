@@ -1095,6 +1095,17 @@ new authoritative process before moving to the next node, and then runs the adja
 ./run-counter-restart-remote.sh --kill "counter-kill-$stamp" 200 32
 ```
 
+To prove remote restore rather than same-host recovery, `--host-loss` first forces every registered
+database through Litestream's `sync -wait`, stops the fleet, preserves and replaces
+`/var/lib/celld`, then starts from empty local state before running the second interval:
+
+```sh
+./run-counter-restart-remote.sh --host-loss "counter-host-loss-$stamp" 200 32
+```
+
+The explicit sync is load-bearing. This mode proves restore from a known-remotely-durable point; it
+does not disguise Litestream's asynchronous replication window as zero-RPO durability.
+
 Population phases print progress every 100 completed requests. Once any request fails, the driver
 stops scheduling new work, drains only the at-most-concurrency requests already in flight, and
 returns the first red result. A large corpus must not multiply one systemic timeout by every

@@ -55,6 +55,7 @@ Commands:
   start-loaded                 start the configured loaded nodes
   restart-loaded               restart loaded nodes serially and wait ready
   kill-loaded                  SIGKILL loaded nodes serially and wait ready
+  sync-loaded                  force remote sync of every loaded database
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
   wait-ready [SECONDS] [PEERS] wait for fresh load metrics from the active fleet
@@ -2385,6 +2386,44 @@ REMOTE
   done
 }
 
+sync_loaded() {
+  local node
+  for node in "${LOADED_NODES[@]}"; do
+    echo "syncing $node"
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' <<'REMOTE'
+set -euo pipefail
+main=$(systemctl show -p MainPID --value celld)
+child=$(pgrep -P "$main" -x litestream | head -1)
+if [[ ! "$child" =~ ^[1-9][0-9]*$ ]]; then
+  echo "celld has no Litestream child" >&2
+  exit 1
+fi
+config=$(tr '\0' '\n' <"/proc/$child/cmdline" |
+  awk 'previous == "-config" { print; exit } { previous = $0 }')
+if [[ -z "$config" ]]; then
+  echo "Litestream child has no config argument" >&2
+  exit 1
+fi
+socket=$(sudo awk '$1 == "path:" { print $2; exit }' "$config")
+if [[ -z "$socket" ]]; then
+  echo "Litestream config has no control socket" >&2
+  exit 1
+fi
+listing=$(sudo -u celld /usr/local/bin/litestream list -json -socket "$socket")
+mapfile -t databases < <(jq -r '.databases[] | select(.status == "replicating") | .path' <<<"$listing")
+if ((${#databases[@]} == 0)); then
+  echo "Litestream has no replicating databases" >&2
+  exit 1
+fi
+for database in "${databases[@]}"; do
+  sudo -u celld /usr/local/bin/litestream sync \
+    -wait -timeout 120 -socket "$socket" "$database"
+done
+echo "synced_databases=${#databases[@]}"
+REMOTE
+  done
+}
+
 wait_ready() {
   local timeout=${1:-120}
   local expected=${2:-${#LOADED_NODES[@]}}
@@ -2964,7 +3003,7 @@ case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
-        deploy-worker-bench | deploy-example | start-loaded | restart-loaded | kill-loaded | start-spare | start-all | \
+        deploy-worker-bench | deploy-example | start-loaded | restart-loaded | kill-loaded | sync-loaded | start-spare | start-all | \
         wait-ready | listener-backlog | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
@@ -3020,6 +3059,7 @@ case "$command" in
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       restart-loaded) restart_loaded ;;
       kill-loaded) kill_loaded ;;
+      sync-loaded) sync_loaded ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
           echo "no spare nodes are provisioned" >&2

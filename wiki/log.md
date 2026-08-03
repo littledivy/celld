@@ -12344,3 +12344,19 @@ authoritative state; `run-counter-restart-remote.sh --kill` binds it to the
 counter oracle. This proves same-host SIGKILL recovery, not host loss. The
 exact crash evidence is under
 `.state/results/20260803T115637Z-celld2-e4-counter-sigkill-green`.
+
+Finally, the lab stopped celld2, preserved the complete 48 MiB
+`/var/lib/celld` tree, created an empty replacement, and started a fresh
+process generation. The first counter request restored from R2 in 2.71
+seconds, observed baseline 2629 immediately after the previous final value
+2628, and the concurrent interval remained gap-free through 2729. The exact
+remote-restore evidence is under
+`.state/results/20260803T120134Z-celld2-e4-counter-host-loss-green`.
+
+The reusable `--host-loss` mode makes the replication precondition stronger
+than that manual run: `fleet.sh sync-loaded` discovers the running
+Litestream control socket and every registered database, then requires
+`sync -wait` to report remote completion before removing local state. The live
+control path reported matching local and replica transaction IDs. This proves
+restore from a known-remotely-durable boundary; it deliberately does not claim
+that asynchronous Litestream has zero replication lag.
