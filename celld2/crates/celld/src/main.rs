@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -2375,6 +2376,7 @@ async fn handle(
 }
 
 struct Settings {
+    control_plane: bool,
     bucket: Option<String>,
     load_deployment: bool,
     endpoint: Option<String>,
@@ -2388,15 +2390,26 @@ enum Action {
     Run(Settings),
     Diagnose(Settings),
     Deploy(Vec<String>),
+    Connect(Vec<String>),
+    Credentials(Vec<String>),
+    Token(Vec<String>),
+    Disconnect(Vec<String>),
     Help,
     Version,
 }
 
 fn action_from_process() -> anyhow::Result<Action> {
     let mut arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    if arguments.first().is_some_and(|value| value == "deploy") {
-        arguments.remove(0);
-        return Ok(Action::Deploy(arguments));
+    if let Some(action) = arguments.first().map(String::as_str) {
+        let arguments = arguments[1..].to_vec();
+        match action {
+            "deploy" => return Ok(Action::Deploy(arguments)),
+            "connect" => return Ok(Action::Connect(arguments)),
+            "credentials" => return Ok(Action::Credentials(arguments)),
+            "token" => return Ok(Action::Token(arguments)),
+            "disconnect" => return Ok(Action::Disconnect(arguments)),
+            _ => {}
+        }
     }
     let diagnose = arguments.first().is_some_and(|value| value == "diagnose");
     if diagnose {
@@ -2420,7 +2433,14 @@ fn action_from_process() -> anyhow::Result<Action> {
             .filter(|value| !value.trim().is_empty())
     };
     let celld_bucket = env("CELLD_BUCKET");
+    let control_plane = match env("CELLD_CLOUD").as_deref() {
+        Some(value) if value.eq_ignore_ascii_case("on") => true,
+        Some(value) if value.eq_ignore_ascii_case("off") => false,
+        Some(value) => anyhow::bail!("CELLD_CLOUD must be `on` or `off`, not {value:?}"),
+        None => false,
+    };
     let mut settings = Settings {
+        control_plane,
         bucket: env("CELLD2_BUCKET")
             .or_else(|| celld_bucket.clone())
             .map(|value| value.trim_start_matches("s3://").to_string()),
@@ -2450,6 +2470,7 @@ fn action_from_process() -> anyhow::Result<Action> {
     let mut args = arguments.into_iter();
     while let Some(argument) = args.next() {
         match argument.as_str() {
+            "--control-plane" => settings.control_plane = true,
             "--bucket" => {
                 let bucket = args
                     .next()
@@ -2481,7 +2502,7 @@ fn action_from_process() -> anyhow::Result<Action> {
                 );
             }
             "--unsafe-public-advertise" => settings.unsafe_public_advertise = true,
-            "--no-control-plane" => {}
+            "--no-control-plane" => settings.control_plane = false,
             other => {
                 anyhow::bail!("unknown command or option: {other}; run `celld2 --help` for usage")
             }
@@ -2497,8 +2518,8 @@ fn action_from_process() -> anyhow::Result<Action> {
 fn print_help() {
     println!(
         "celld2 — deterministic decision core experiment\n\n\
-USAGE:\n  celld2 --bucket s3://NAME [OPTIONS]\n  celld2 deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n\n\
-OPTIONS:\n  --bucket s3://NAME\n  --endpoint URL\n  --region REGION\n  --listen IP:PORT\n  --advertise ADDR:PORT\n  --unsafe-public-advertise\n  -h, --help\n  -V, --version"
+USAGE:\n  celld2 --bucket s3://NAME [OPTIONS]\n  celld2 --control-plane [OPTIONS]\n  celld2 connect [OPTIONS]\n  celld2 deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n\n\
+OPTIONS:\n  --control-plane\n  --bucket s3://NAME\n  --endpoint URL\n  --region REGION\n  --listen IP:PORT\n  --advertise ADDR:PORT\n  --unsafe-public-advertise\n  -h, --help\n  -V, --version"
     );
 }
 
@@ -2508,8 +2529,20 @@ async fn main() -> anyhow::Result<()> {
     if celld2::replication::is_litestream_supervisor_invocation() {
         return celld2::replication::run_litestream_supervisor();
     }
-    let settings = match action_from_process()? {
+    let mut settings = match action_from_process()? {
         Action::Deploy(arguments) => return fleet::run_deploy(arguments).await,
+        Action::Connect(arguments) => {
+            return celld2::control_plane::handle_connect_command(arguments).await
+        }
+        Action::Credentials(arguments) => {
+            return celld2::control_plane::handle_credentials_command(arguments).await
+        }
+        Action::Token(arguments) => {
+            return celld2::control_plane::handle_token_command(arguments).await
+        }
+        Action::Disconnect(arguments) => {
+            return celld2::control_plane::handle_disconnect_command(arguments).await
+        }
         Action::Help => {
             print_help();
             return Ok(());
@@ -2518,7 +2551,7 @@ async fn main() -> anyhow::Result<()> {
             println!("celld2 {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Action::Diagnose(settings) => {
+        Action::Diagnose(mut settings) => {
             let bound = celld2::startup::bind_listener(&celld2::startup::RuntimeSettings {
                 listen: settings.listen.clone(),
                 advertise: settings.advertise.clone(),
@@ -2531,10 +2564,35 @@ async fn main() -> anyhow::Result<()> {
                 bound.advertise,
                 bound.advertise.scope()
             );
+            let managed_storage = if settings.control_plane {
+                match celld2::control_plane::installation_storage().context(
+                    "managed diagnostics require an existing enrollment; run `celld2 --control-plane` first",
+                )? {
+                    celld2::control_plane::InstallationStorageConfig::Managed(storage) => {
+                        settings.bucket = Some(storage.bucket.clone());
+                        settings.endpoint = Some(storage.endpoint.clone());
+                        settings.region = storage.region.clone();
+                        Some(storage)
+                    }
+                    celld2::control_plane::InstallationStorageConfig::Byo(storage) => {
+                        settings.bucket = Some(storage.bucket);
+                        settings.endpoint = storage.endpoint;
+                        settings.region = storage.region;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let bucket = settings
                 .bucket
                 .ok_or_else(|| anyhow::anyhow!("celld2 diagnose requires --bucket"))?;
-            let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
+            let client = fleet::s3_client_with_credentials(
+                settings.endpoint.as_deref(),
+                &settings.region,
+                managed_storage.as_ref(),
+            )
+            .await;
             return fleet::diagnose(&client, &bucket).await;
         }
         Action::Run(settings) => settings,
@@ -2554,6 +2612,43 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     let advertise = bound.advertise.to_string();
     let listener = bound.listener;
+    let managed_storage = if settings.control_plane {
+        let requested_byo =
+            settings
+                .bucket
+                .as_ref()
+                .map(|bucket| celld2::control_plane::ByoStorageConfig {
+                    bucket: bucket.clone(),
+                    endpoint: settings.endpoint.clone(),
+                    region: settings.region.clone(),
+                });
+        celld2::control_plane::connect_on_startup_with_storage(requested_byo).await?;
+        settings.load_deployment = true;
+        match celld2::control_plane::installation_storage()? {
+            celld2::control_plane::InstallationStorageConfig::Managed(storage) => {
+                settings.bucket = Some(storage.bucket.clone());
+                settings.endpoint = Some(storage.endpoint.clone());
+                settings.region = storage.region.clone();
+                Some(storage)
+            }
+            celld2::control_plane::InstallationStorageConfig::Byo(storage) => {
+                settings.bucket = Some(storage.bucket);
+                settings.endpoint = storage.endpoint;
+                settings.region = storage.region;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let storage_credentials =
+        managed_storage
+            .as_ref()
+            .map(|storage| celld2::replication::StorageCredentials {
+                access_key_id: storage.access_key_id.clone(),
+                secret_access_key: storage.secret_access_key.clone(),
+                session_token: storage.session_token.clone(),
+            });
     let (tx, rx) = mpsc::unbounded_channel();
     let alarm_tx = tx.clone();
     let alarm_observer: celld2::runtime::AlarmObserver = Arc::new(move |cell, at_ms| {
@@ -2581,196 +2676,216 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld2-{}", std::process::id())));
-    let (runtime, ownership, peer_key, wake_scan, assets, asset_script) = if let Some(bucket) =
-        settings.bucket.clone().filter(|_| settings.load_deployment)
-    {
-        let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
-        fleet::validate_bucket(&client, &bucket).await?;
-        let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
-        let mut deployment = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
-        let primary_script = deployment.script_name.clone();
-        let mut asset_resolvers = HashMap::new();
-        if let Some(resolver) = deployment.assets.take() {
-            asset_resolvers.insert(primary_script.clone(), resolver);
-        }
-        let max_cohosted = std::env::var("CELLD2_MAX_COHOSTED")
-            .ok()
-            .or_else(|| std::env::var("CELLD_MAX_COHOSTED").ok())
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(8);
-        let mut visited = BTreeSet::from([primary_script.clone()]);
-        let mut queue = deployment
-            .services
-            .iter()
-            .map(|(_, script, _)| script.clone())
-            .collect::<VecDeque<_>>();
-        let mut cohosted = Vec::new();
-        let mut has_durable_objects = !deployment.options.do_classes.is_empty();
-        while let Some(target) = queue.pop_front() {
-            if target == primary_script || !visited.insert(target.clone()) {
-                continue;
+    let mut deploy_agent = None;
+    let (runtime, ownership, peer_key, wake_scan, assets, asset_script) =
+        if let Some(bucket) = settings.bucket.clone().filter(|_| settings.load_deployment) {
+            let client = fleet::s3_client_with_credentials(
+                settings.endpoint.as_deref(),
+                &settings.region,
+                managed_storage.as_ref(),
+            )
+            .await;
+            fleet::validate_bucket(&client, &bucket).await?;
+            if settings.control_plane {
+                celld2::control_plane::wait_for_initial_deployment(&client, &bucket).await?;
+                deploy_agent = Some((client.clone(), bucket.clone()));
             }
-            if cohosted.len() >= max_cohosted {
-                anyhow::bail!(
+            let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+            let mut deployment = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
+            let primary_script = deployment.script_name.clone();
+            let mut asset_resolvers = HashMap::new();
+            if let Some(resolver) = deployment.assets.take() {
+                asset_resolvers.insert(primary_script.clone(), resolver);
+            }
+            let max_cohosted = std::env::var("CELLD2_MAX_COHOSTED")
+                .ok()
+                .or_else(|| std::env::var("CELLD_MAX_COHOSTED").ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(8);
+            let mut visited = BTreeSet::from([primary_script.clone()]);
+            let mut queue = deployment
+                .services
+                .iter()
+                .map(|(_, script, _)| script.clone())
+                .collect::<VecDeque<_>>();
+            let mut cohosted = Vec::new();
+            let mut has_durable_objects = !deployment.options.do_classes.is_empty();
+            while let Some(target) = queue.pop_front() {
+                if target == primary_script || !visited.insert(target.clone()) {
+                    continue;
+                }
+                if cohosted.len() >= max_cohosted {
+                    anyhow::bail!(
                     "service binding graph exceeds CELLD2_MAX_COHOSTED={max_cohosted} at {target}"
                 );
-            }
-            let mut loaded = fleet::load_named_worker(&client, &bucket, &target, node.clone())
-                .await
-                .with_context(|| format!("load service binding target {target}"))?;
-            if loaded.script_name != target {
-                anyhow::bail!(
-                    "service pointer {target} resolved script {}",
-                    loaded.script_name
-                );
-            }
-            queue.extend(loaded.services.iter().map(|(_, script, _)| script.clone()));
-            has_durable_objects |= !loaded.options.do_classes.is_empty();
-            if let Some(resolver) = loaded.assets.take() {
-                asset_resolvers.insert(target, resolver);
-            }
-            cohosted.push(CohostedWorker {
-                options: loaded.options,
-                services: loaded.services,
-                asset_binding: loaded.asset_binding,
-                workers: 2,
-            });
-        }
-        let wake = Arc::new(celld2::wake::WakeFlusher::new());
-        celld2::js::set_arm_gate(ArmGate {
-            c: client.clone(),
-            bucket: bucket.clone(),
-            flusher: wake.clone(),
-        });
-        let replication = if !has_durable_objects {
-            None
-        } else {
-            Some(Replication::start(
-                client.clone(),
-                &data_dir,
-                bucket.clone(),
-                settings.endpoint.clone(),
-                settings.region.clone(),
-            )?)
-        };
-        let asset_script = Some(Arc::<str>::from(primary_script));
-        let assets = Arc::new(asset_resolvers);
-        let runtime = RuntimeManager::start(RuntimeOptions {
-            worker: deployment.options,
-            services: deployment.services,
-            asset_binding: deployment.asset_binding,
-            cohosted,
-            workers,
-            data_dir,
-            replication,
-            wake: Some(wake.clone()),
-            alarm_observer: alarm_observer.clone(),
-        })?;
-        let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
-        let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
-        (
-            Some(runtime),
-            Some(ownership),
-            peer_key,
-            wake_scan,
-            assets,
-            asset_script,
-        )
-    } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
-        let source = std::fs::read_to_string(&script_path)?;
-        let do_classes = std::env::var("CELLD2_DO_CLASSES")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .collect();
-        let bindings = std::env::var("CELLD2_DO_BINDINGS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|value| value.split_once('='))
-            .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
-            .filter(|(name, class)| !name.is_empty() && !class.is_empty())
-            .collect();
-        let options = WorkerConfigOptions {
-            src: source,
-            script_name: "celld2-local".to_string(),
-            do_classes,
-            bindings,
-            r2_bindings: Vec::new(),
-            ai_binding: None,
-            vars: Vec::new(),
-            node: node.clone(),
-            text: Vec::new(),
-            compat: Compat::default(),
-        };
-        let (ownership, peer_key, wake, wake_scan) = match settings.bucket.clone() {
-            Some(bucket) => {
-                let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
-                let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
-                let wake = Arc::new(celld2::wake::WakeFlusher::new());
-                celld2::js::set_arm_gate(ArmGate {
-                    c: client.clone(),
-                    bucket: bucket.clone(),
-                    flusher: wake.clone(),
+                }
+                let mut loaded = fleet::load_named_worker(&client, &bucket, &target, node.clone())
+                    .await
+                    .with_context(|| format!("load service binding target {target}"))?;
+                if loaded.script_name != target {
+                    anyhow::bail!(
+                        "service pointer {target} resolved script {}",
+                        loaded.script_name
+                    );
+                }
+                queue.extend(loaded.services.iter().map(|(_, script, _)| script.clone()));
+                has_durable_objects |= !loaded.options.do_classes.is_empty();
+                if let Some(resolver) = loaded.assets.take() {
+                    asset_resolvers.insert(target, resolver);
+                }
+                cohosted.push(CohostedWorker {
+                    options: loaded.options,
+                    services: loaded.services,
+                    asset_binding: loaded.asset_binding,
+                    workers: 2,
                 });
-                let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
-                (
-                    Some(Ownership::S3(Arc::new(S3Ownership::new(
-                        client,
-                        bucket,
-                        node.clone(),
-                    )))),
-                    peer_key,
-                    Some(wake),
-                    wake_scan,
-                )
             }
-            None => (None, random_peer_key(), None, None),
-        };
-        (
-            Some(RuntimeManager::start(RuntimeOptions {
-                worker: options,
-                services: Vec::new(),
-                asset_binding: None,
-                cohosted: Vec::new(),
+            let wake = Arc::new(celld2::wake::WakeFlusher::new());
+            celld2::js::set_arm_gate(ArmGate {
+                c: client.clone(),
+                bucket: bucket.clone(),
+                flusher: wake.clone(),
+            });
+            let replication = if !has_durable_objects {
+                None
+            } else {
+                Some(Replication::start(
+                    client.clone(),
+                    &data_dir,
+                    bucket.clone(),
+                    settings.endpoint.clone(),
+                    settings.region.clone(),
+                    storage_credentials.clone(),
+                )?)
+            };
+            let asset_script = Some(Arc::<str>::from(primary_script));
+            let assets = Arc::new(asset_resolvers);
+            let runtime = RuntimeManager::start(RuntimeOptions {
+                worker: deployment.options,
+                services: deployment.services,
+                asset_binding: deployment.asset_binding,
+                cohosted,
                 workers,
                 data_dir,
-                replication: None,
-                wake: wake.clone(),
+                replication,
+                wake: Some(wake.clone()),
                 alarm_observer: alarm_observer.clone(),
-            })?),
-            ownership,
-            peer_key,
-            wake_scan,
-            Arc::new(HashMap::new()),
-            None,
-        )
-    } else {
-        let (ownership, peer_key) = match settings.bucket.clone() {
-            Some(bucket) => {
-                let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
-                let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
-                (
-                    Some(Ownership::S3(Arc::new(S3Ownership::new(
-                        client,
-                        bucket,
-                        node.clone(),
-                    )))),
-                    peer_key,
-                )
-            }
-            None => (None, random_peer_key()),
+            })?;
+            let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
+            let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
+            (
+                Some(runtime),
+                Some(ownership),
+                peer_key,
+                wake_scan,
+                assets,
+                asset_script,
+            )
+        } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
+            let source = std::fs::read_to_string(&script_path)?;
+            let do_classes = std::env::var("CELLD2_DO_CLASSES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect();
+            let bindings = std::env::var("CELLD2_DO_BINDINGS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|value| value.split_once('='))
+                .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
+                .filter(|(name, class)| !name.is_empty() && !class.is_empty())
+                .collect();
+            let options = WorkerConfigOptions {
+                src: source,
+                script_name: "celld2-local".to_string(),
+                do_classes,
+                bindings,
+                r2_bindings: Vec::new(),
+                ai_binding: None,
+                vars: Vec::new(),
+                node: node.clone(),
+                text: Vec::new(),
+                compat: Compat::default(),
+            };
+            let (ownership, peer_key, wake, wake_scan) = match settings.bucket.clone() {
+                Some(bucket) => {
+                    let client = fleet::s3_client_with_credentials(
+                        settings.endpoint.as_deref(),
+                        &settings.region,
+                        managed_storage.as_ref(),
+                    )
+                    .await;
+                    let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+                    let wake = Arc::new(celld2::wake::WakeFlusher::new());
+                    celld2::js::set_arm_gate(ArmGate {
+                        c: client.clone(),
+                        bucket: bucket.clone(),
+                        flusher: wake.clone(),
+                    });
+                    let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
+                    (
+                        Some(Ownership::S3(Arc::new(S3Ownership::new(
+                            client,
+                            bucket,
+                            node.clone(),
+                        )))),
+                        peer_key,
+                        Some(wake),
+                        wake_scan,
+                    )
+                }
+                None => (None, random_peer_key(), None, None),
+            };
+            (
+                Some(RuntimeManager::start(RuntimeOptions {
+                    worker: options,
+                    services: Vec::new(),
+                    asset_binding: None,
+                    cohosted: Vec::new(),
+                    workers,
+                    data_dir,
+                    replication: None,
+                    wake: wake.clone(),
+                    alarm_observer: alarm_observer.clone(),
+                })?),
+                ownership,
+                peer_key,
+                wake_scan,
+                Arc::new(HashMap::new()),
+                None,
+            )
+        } else {
+            let (ownership, peer_key) = match settings.bucket.clone() {
+                Some(bucket) => {
+                    let client = fleet::s3_client_with_credentials(
+                        settings.endpoint.as_deref(),
+                        &settings.region,
+                        managed_storage.as_ref(),
+                    )
+                    .await;
+                    let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+                    (
+                        Some(Ownership::S3(Arc::new(S3Ownership::new(
+                            client,
+                            bucket,
+                            node.clone(),
+                        )))),
+                        peer_key,
+                    )
+                }
+                None => (None, random_peer_key()),
+            };
+            (
+                None,
+                ownership,
+                peer_key,
+                None,
+                Arc::new(HashMap::new()),
+                None,
+            )
         };
-        (
-            None,
-            ownership,
-            peer_key,
-            None,
-            Arc::new(HashMap::new()),
-            None,
-        )
-    };
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     let actor = Actor::from_environment(
         max_resident,
@@ -2819,6 +2934,10 @@ async fn main() -> anyhow::Result<()> {
             wake.adopt(&cell, due_ms);
             let _ = app.tx.send(Message::WakeHint { cell });
         }
+    }
+
+    if let Some((client, bucket)) = deploy_agent {
+        celld2::control_plane::start_deploy_agent(client, bucket, Arc::new(AtomicBool::new(true)));
     }
 
     println!(

@@ -6,6 +6,7 @@
 
 pub mod assets;
 pub mod asyncrt;
+pub mod control_plane;
 pub mod deploy;
 pub mod fleet;
 pub mod js;

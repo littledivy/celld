@@ -1,8 +1,8 @@
 use rusqlite::{backup::Backup, Connection, OpenFlags};
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -43,6 +43,18 @@ fn replicate(config_path: &Path) -> Result<(), String> {
         ));
     }
     let config = fs::read_to_string(config_path).map_err(|error| error.to_string())?;
+    if let Some(path) = std::env::var_os("CELLD_FAKE_LITESTREAM_ENV_FILE") {
+        let value = [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_REGION",
+        ]
+        .into_iter()
+        .map(|name| format!("{name}={}\n", std::env::var(name).unwrap_or_default()))
+        .collect::<String>();
+        fs::write(path, value).map_err(|error| error.to_string())?;
+    }
     if let Some(path) = std::env::var_os("CELLD_FAKE_LITESTREAM_CONFIG_FILE") {
         fs::write(path, &config).map_err(|error| error.to_string())?;
     }

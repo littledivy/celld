@@ -163,6 +163,8 @@ class S3Fixture {
   failAfterCommitKey: string | null = null;
   delayedGet: { key: string; milliseconds: number } | null = null;
   stallNodeLeaseWrites = false;
+  requiredSignedAccessKey: string | null = null;
+  requiredSignedSessionToken: string | null = null;
   readonly stalledNodeLeaseWrites: Array<() => void> = [];
   #etag = 1;
 
@@ -203,6 +205,25 @@ class S3Fixture {
   }
 
   async fetch(request: Request): Promise<Response> {
+    const authorization = request.headers.get("authorization");
+    if (
+      authorization && this.requiredSignedAccessKey &&
+      !authorization.includes(`Credential=${this.requiredSignedAccessKey}/`)
+    ) {
+      return new Response("<Error><Code>InvalidAccessKeyId</Code></Error>", {
+        status: 403,
+        headers: { "Content-Type": "application/xml" },
+      });
+    }
+    if (
+      authorization && this.requiredSignedSessionToken &&
+      request.headers.get("x-amz-security-token") !== this.requiredSignedSessionToken
+    ) {
+      return new Response("<Error><Code>InvalidToken</Code></Error>", {
+        status: 403,
+        headers: { "Content-Type": "application/xml" },
+      });
+    }
     const url = new URL(request.url);
     const prefix = "/managed-test/";
     if (!url.pathname.startsWith(prefix)) return new Response(null, { status: 404 });
@@ -306,6 +327,132 @@ class S3Fixture {
   }
 }
 
+class ControlPlaneFixture {
+  readonly requests: Array<{
+    path: string;
+    authorization: string | null;
+    body: unknown;
+  }> = [];
+  readonly server: Deno.HttpServer;
+  #deploymentSent = false;
+
+  constructor(
+    private readonly s3: S3Fixture,
+    private readonly deploymentSource: string | null = null,
+  ) {
+    this.server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => this.fetch(request),
+    );
+  }
+
+  origin(): string {
+    const address = this.server.addr as Deno.NetAddr;
+    return `http://${address.hostname}:${address.port}`;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const text = await request.text();
+    this.requests.push({
+      path: url.pathname,
+      authorization: request.headers.get("authorization"),
+      body: text ? JSON.parse(text) : null,
+    });
+    const json = (value: unknown) => Response.json(value);
+    if (url.pathname === "/api/instances/claims") {
+      return json({
+        device_code: "managed-device",
+        verification_uri_complete: `${this.origin()}/approve/managed-device`,
+        expires_in: 30,
+        interval: 1,
+      });
+    }
+    if (url.pathname === "/api/instances/claims/token") {
+      return json({
+        status: "connected",
+        storage_origin: "managed_r2",
+        credential_handoff_id: "managed-handoff",
+        credential_version: 1,
+        instance_token: "managed-installation-token",
+        fleet_id: "fleet-managed",
+        environment_id: "environment-managed",
+        bucket: "managed-test",
+        endpoint: this.s3.origin(),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+        session_token: "managed-session",
+      });
+    }
+    if (url.pathname.startsWith("/api/agent/")) {
+      if (request.headers.get("authorization") !== "Bearer managed-installation-token") {
+        return new Response(null, { status: 401 });
+      }
+    }
+    if (url.pathname === "/api/agent/credentials/ack") {
+      return json({ ok: true });
+    }
+    if (url.pathname === "/api/agent/commands/next") {
+      if (!this.deploymentSource || this.#deploymentSent) {
+        return new Response(null, { status: 204 });
+      }
+      this.#deploymentSent = true;
+      const module = new TextEncoder().encode(this.deploymentSource);
+      const sha256 = [...new Uint8Array(await crypto.subtle.digest("SHA-256", module))]
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+      const version = "managed-v1";
+      const pointer = {
+        script_name: "counter",
+        version,
+        prefix: `deploy/counter/${version}`,
+        rollout: { percent: 100 },
+      };
+      const manifest = {
+        schema_version: 1,
+        version,
+        script_name: "counter",
+        main_module: "index.js",
+        do_classes: ["Counter"],
+        sqlite_classes: ["Counter"],
+        modules: [{ name: "index.js", bytes: module.length, sha256 }],
+        raw_metadata: {
+          bindings: [{
+            type: "durable_object_namespace",
+            name: "COUNTER",
+            class_name: "Counter",
+          }],
+        },
+      };
+      return json({
+        command: {
+          id: "managed-command",
+          type: "deploy",
+          deployment: {
+            script_name: "counter",
+            version,
+            manifest,
+            pointer,
+            modules: [{
+              name: "index.js",
+              sha256,
+              download_url: `${this.origin()}/modules/index.js`,
+            }],
+          },
+        },
+      });
+    }
+    if (url.pathname === "/modules/index.js" && this.deploymentSource) {
+      return new Response(this.deploymentSource);
+    }
+    if (url.pathname === "/api/agent/commands/managed-command/complete") {
+      return json({ ok: true });
+    }
+    return new Response(null, { status: 404 });
+  }
+}
+
 function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
   return {
     CELLD2_BUCKET: "managed-test",
@@ -359,6 +506,100 @@ async function waitForReplica(s3: S3Fixture): Promise<void> {
   }
   throw new Error("fake Litestream did not publish a replica");
 }
+
+Deno.test("celld2 enrolls and serves with managed storage credentials", async () => {
+  const s3 = new S3Fixture();
+  s3.requiredSignedAccessKey = "managed-access";
+  s3.requiredSignedSessionToken = "managed-session";
+  const source = await Deno.readTextFile(
+    decodeURIComponent(new URL("../fixtures/celld2/counter.js", import.meta.url).pathname),
+  );
+  const control = new ControlPlaneFixture(s3, source);
+  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-data-" });
+  const litestreamEnv = `${dataDir}/litestream.env`;
+  const managed = await start({
+    CELLD_CONTROL_URL: control.origin(),
+    CELLD_CONFIG_DIR: configDir,
+    CELLD2_DATA_DIR: dataDir,
+    CELLD2_NODE: "node-managed",
+    LITESTREAM_BIN: fakeLitestream,
+    CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
+    AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
+    AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
+    AWS_SESSION_TOKEN: "poisoned-ambient-session",
+    AWS_REGION: "poisoned-region",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  }, ["--control-plane"]);
+  try {
+    assertEquals(
+      await (await fetch(`${managed.origin}/counter?name=managed`)).text(),
+      "1",
+    );
+    const deadline = Date.now() + 5_000;
+    while (true) {
+      try {
+        const inherited = await Deno.readTextFile(litestreamEnv);
+        assert(inherited.includes("AWS_ACCESS_KEY_ID=managed-access"));
+        assert(inherited.includes("AWS_SECRET_ACCESS_KEY=managed-secret"));
+        assert(inherited.includes("AWS_SESSION_TOKEN=managed-session"));
+        assert(inherited.includes("AWS_REGION=auto"));
+        break;
+      } catch (error) {
+        if (Date.now() >= deadline) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+    const installation = JSON.parse(
+      await Deno.readTextFile(`${configDir}/cloud.json`),
+    );
+    if (Deno.build.os !== "windows") {
+      const mode = (await Deno.stat(`${configDir}/cloud.json`)).mode;
+      assertEquals((mode ?? 0) & 0o777, 0o600);
+    }
+    assertEquals(installation.installation_token, "managed-installation-token");
+    assertEquals(installation.credential_handoff_id, null);
+    assertEquals(installation.storage.access_key_id, "managed-access");
+    assert(s3.objects.has("deploy/current.json"));
+    assertEquals(
+      control.requests.find((request) =>
+        request.path === "/api/agent/commands/managed-command/complete"
+      )?.body,
+      { success: true, error: null },
+    );
+    assertEquals(
+      control.requests.map((request) => request.path).slice(0, 3),
+      [
+        "/api/instances/claims",
+        "/api/instances/claims/token",
+        "/api/agent/credentials/ack",
+      ],
+    );
+    const diagnosed = await runCli([
+      "diagnose",
+      "--control-plane",
+      "--listen",
+      "127.0.0.1:0",
+    ], {
+      CELLD_CONFIG_DIR: configDir,
+      AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
+      AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
+      AWS_SESSION_TOKEN: "poisoned-ambient-session",
+      AWS_REGION: "poisoned-region",
+      AWS_EC2_METADATA_DISABLED: "true",
+      AWS_MAX_ATTEMPTS: "1",
+    });
+    assert(diagnosed.success, diagnosed.stderr);
+    assert(diagnosed.stdout.includes("ok peer node-managed"));
+  } finally {
+    await stop(managed.child, managed.origin);
+    await control.server.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(configDir, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
 
 Deno.test("celld2 restores a taken-over cell through the production Litestream adapter", async () => {
   const s3 = new S3Fixture();

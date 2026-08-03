@@ -8,7 +8,7 @@ use crate::asyncrt;
 use crate::js::{
     self, CellJob, FetchRequest, HttpResponse, Worker, WorkerConfig, WorkerConfigOptions,
 };
-use crate::replication::{ActivationOptions, NodeRepl, SyncWait};
+use crate::replication::{ActivationOptions, NodeRepl, StorageCredentials, SyncWait};
 use crate::storage;
 use crate::wake::WakeFlusher;
 use anyhow::{anyhow, Context};
@@ -96,6 +96,7 @@ pub struct Replication {
     bucket: Arc<str>,
     endpoint: Option<Arc<str>>,
     region: Arc<str>,
+    credentials: Option<StorageCredentials>,
 }
 
 impl Replication {
@@ -105,6 +106,7 @@ impl Replication {
         bucket: String,
         endpoint: Option<String>,
         region: String,
+        credentials: Option<StorageCredentials>,
     ) -> anyhow::Result<Self> {
         let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
         let version = std::process::Command::new(&litestream)
@@ -121,7 +123,7 @@ impl Replication {
             &bucket,
             endpoint.as_deref(),
             &region,
-            None,
+            credentials.as_ref(),
         )?);
         Ok(Self {
             node,
@@ -130,6 +132,7 @@ impl Replication {
             bucket: Arc::from(bucket),
             endpoint: endpoint.map(Arc::from),
             region: Arc::from(region),
+            credentials,
         })
     }
 
@@ -150,7 +153,7 @@ impl Replication {
                 took_over: spec.took_over,
                 endpoint: self.endpoint.as_deref(),
                 region: &self.region,
-                credentials: None,
+                credentials: self.credentials.as_ref(),
             })
             .await?
             .path)

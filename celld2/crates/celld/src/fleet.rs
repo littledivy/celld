@@ -10,6 +10,14 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub async fn s3_client(endpoint: Option<&str>, region: &str) -> Client {
+    s3_client_with_credentials(endpoint, region, None).await
+}
+
+pub async fn s3_client_with_credentials(
+    endpoint: Option<&str>,
+    region: &str,
+    managed: Option<&crate::control_plane::ManagedStorageConfig>,
+) -> Client {
     let timeouts = aws_config::timeout::TimeoutConfig::builder()
         .connect_timeout(Duration::from_secs(3))
         .read_timeout(Duration::from_secs(10))
@@ -21,6 +29,15 @@ pub async fn s3_client(endpoint: Option<&str>, region: &str) -> Client {
         .region(aws_config::Region::new(region.to_string()));
     if let Some(endpoint) = endpoint {
         loader = loader.endpoint_url(endpoint);
+    }
+    if let Some(managed) = managed {
+        loader = loader.credentials_provider(aws_credential_types::Credentials::new(
+            managed.access_key_id.clone(),
+            managed.secret_access_key.clone(),
+            managed.session_token.clone(),
+            None,
+            "managed-installation",
+        ));
     }
     let shared = loader.load().await;
     let config = aws_sdk_s3::config::Builder::from(&shared)
