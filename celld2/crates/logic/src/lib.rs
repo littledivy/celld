@@ -162,6 +162,7 @@ pub enum Event {
     AlarmObserved {
         cell: CellId,
         at_ms: Option<i64>,
+        covered: bool,
         now_ms: u64,
         now_mono_ms: u64,
     },
@@ -169,7 +170,7 @@ pub enum Event {
         op: OpId,
         now_ms: u64,
         now_mono_ms: u64,
-        result: Result<Option<i64>, Failure>,
+        result: Result<(Option<i64>, bool), Failure>,
     },
     OwnerRead {
         op: OpId,
@@ -413,6 +414,7 @@ struct Cell {
     requests: BTreeSet<RequestId>,
     waiting_for: Option<Activation>,
     alarm: Option<AlarmState>,
+    alarm_wake: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,11 +422,13 @@ enum AlarmState {
     Armed {
         at_ms: i64,
         generation: u64,
+        covered: bool,
     },
     Firing {
         op: OpId,
         at_ms: i64,
         generation: u64,
+        covered: bool,
     },
 }
 
@@ -461,6 +465,7 @@ impl Default for Cell {
             requests: BTreeSet::new(),
             waiting_for: None,
             alarm: None,
+            alarm_wake: false,
         }
     }
 }
@@ -704,7 +709,7 @@ impl State {
         activation: Activation,
         effects: &mut Vec<Effect>,
     ) {
-        if cell.requests.is_empty() {
+        if cell.requests.is_empty() && !cell.alarm_wake {
             cell.phase = match activation {
                 Activation::Claim(_) => Phase::Dormant,
                 Activation::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
@@ -735,7 +740,7 @@ impl State {
                 self.cells.insert(id, cell);
                 continue;
             };
-            if cell.requests.is_empty() {
+            if cell.requests.is_empty() && !cell.alarm_wake {
                 cell.phase = match activation {
                     Activation::Claim(_) => Phase::Dormant,
                     Activation::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
@@ -1034,6 +1039,7 @@ impl State {
         &mut self,
         id: &str,
         at_ms: Option<i64>,
+        covered: bool,
         now_ms: u64,
         now_mono_ms: u64,
         effects: &mut Vec<Effect>,
@@ -1055,8 +1061,15 @@ impl State {
                 .checked_add(1)
                 .expect("timer generation exhausted");
             self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
-            AlarmState::Armed { at_ms, generation }
+            AlarmState::Armed {
+                at_ms,
+                generation,
+                covered,
+            }
         });
+        if cell.alarm.is_none() {
+            cell.alarm_wake = false;
+        }
         self.cells.insert(id.to_string(), cell);
     }
 
@@ -1074,6 +1087,7 @@ impl State {
         let Some(AlarmState::Armed {
             at_ms,
             generation: current,
+            covered,
         }) = cell.alarm
         else {
             self.cells.insert(id.to_string(), cell);
@@ -1099,6 +1113,46 @@ impl State {
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
+            Phase::OwnedDormant { epoch } => {
+                cell.alarm_wake = true;
+                self.activate_or_wait(
+                    id,
+                    &mut cell,
+                    Activation::Restore(RestoreSpec {
+                        epoch,
+                        fresh: false,
+                        took_over: false,
+                    }),
+                    effects,
+                );
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+            Phase::Dormant => {
+                cell.alarm_wake = true;
+                let op = self.op();
+                cell.phase = Phase::ReadingOwner { op };
+                effects.push(Effect::ReadOwner {
+                    op,
+                    cell: id.to_string(),
+                });
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
             _ => {
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
@@ -1116,7 +1170,9 @@ impl State {
             op,
             at_ms,
             generation,
+            covered,
         });
+        cell.alarm_wake = false;
         self.cells.insert(id.to_string(), cell);
         effects.push(Effect::FireAlarm {
             op,
@@ -1131,7 +1187,7 @@ impl State {
         op: OpId,
         now_ms: u64,
         now_mono_ms: u64,
-        result: Result<Option<i64>, Failure>,
+        result: Result<(Option<i64>, bool), Failure>,
         effects: &mut Vec<Effect>,
     ) {
         let Some(id) = self.cells.iter().find_map(|(id, cell)| {
@@ -1144,20 +1200,27 @@ impl State {
             return;
         };
         let Some(AlarmState::Firing {
-            at_ms, generation, ..
+            at_ms,
+            generation,
+            covered,
+            ..
         }) = cell.alarm
         else {
             self.cells.insert(id, cell);
             return;
         };
         match result {
-            Ok(at_ms) => {
+            Ok((at_ms, covered)) => {
                 cell.alarm = None;
                 self.cells.insert(id.clone(), cell);
-                self.alarm_observed(&id, at_ms, now_ms, now_mono_ms, effects);
+                self.alarm_observed(&id, at_ms, covered, now_ms, now_mono_ms, effects);
             }
             Err(_) => {
-                cell.alarm = Some(AlarmState::Armed { at_ms, generation });
+                cell.alarm = Some(AlarmState::Armed {
+                    at_ms,
+                    generation,
+                    covered,
+                });
                 self.cells.insert(id.clone(), cell);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
@@ -1695,7 +1758,12 @@ impl State {
     }
 
     fn begin_eviction(&mut self, id: &str, effects: &mut Vec<Effect>) -> bool {
-        if self.is_active(id) || self.cells.get(id).is_some_and(|cell| cell.alarm.is_some()) {
+        let alarm_is_safe = self.cells.get(id).is_some_and(|cell| {
+            cell.alarm
+                .as_ref()
+                .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
+        });
+        if self.is_active(id) || !alarm_is_safe {
             return false;
         }
         let Some(Phase::Resident { epoch }) = self.cells.get(id).map(|cell| &cell.phase) else {
@@ -1732,7 +1800,10 @@ impl State {
         }
         let victim = self.cells.iter().find_map(|(id, cell)| {
             (matches!(cell.phase, Phase::Resident { .. })
-                && cell.alarm.is_none()
+                && cell
+                    .alarm
+                    .as_ref()
+                    .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
                 && !self.is_active(id))
             .then(|| id.clone())
         });
@@ -1791,6 +1862,7 @@ impl State {
             cell.phase = Phase::Fenced;
             cell.waiting_for = None;
             cell.alarm = None;
+            cell.alarm_wake = false;
             self.cells.insert(id, cell);
         }
     }
@@ -1854,9 +1926,10 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::AlarmObserved {
             cell,
             at_ms,
+            covered,
             now_ms,
             now_mono_ms,
-        } => state.alarm_observed(&cell, at_ms, now_ms, now_mono_ms, &mut effects),
+        } => state.alarm_observed(&cell, at_ms, covered, now_ms, now_mono_ms, &mut effects),
         Event::AlarmFinished {
             op,
             now_ms,

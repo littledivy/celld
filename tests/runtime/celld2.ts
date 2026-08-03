@@ -540,6 +540,84 @@ Deno.test("celld2 drives the existing chatroom alarm through a core timer", asyn
   }
 });
 
+Deno.test("celld2 hibernates a covered alarm and wakes it without a request", async () => {
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(
+    new URL("../lab/chatroom", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-hibernated-alarm-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  const { child, origin } = await start({
+    ...credentials,
+    CELLD2_NODE: "node-a",
+    CELLD2_DATA_DIR: dataDir,
+  }, args);
+  try {
+    const scheduledAt = Date.now() + 750;
+    const armed = await fetch(`${origin}/rooms/sleeper/alarm`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        message_id: "wake-without-request",
+        body: "fired",
+        scheduled_at_ms: scheduledAt,
+      }),
+    });
+    assertEquals(armed.status, 202);
+    assert([...s3.objects.keys()].some((key) => key.startsWith("wake/")));
+
+    const resident = (await json(origin, "/state")).body.residents[0];
+    assert((await fetch(`${origin}/evict/${resident}`)).ok);
+    assertEquals((await json(origin, "/state")).body.occupied, 0);
+
+    const deadline = Date.now() + 4_000;
+    let state: Record<string, unknown> = {};
+    while (Date.now() < deadline) {
+      state = (await json(origin, "/state")).body;
+      if ((state.publishes as number) >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert((state.publishes as number) >= 2, "alarm timer did not reactivate the cell");
+    let fired = false;
+    while (Date.now() < deadline) {
+      const history = await (await fetch(`${origin}/rooms/sleeper/messages`)).json();
+      fired = history.messages.some((message: { message_id: string }) =>
+        message.message_id === "wake-without-request"
+      );
+      if (fired) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(fired);
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,

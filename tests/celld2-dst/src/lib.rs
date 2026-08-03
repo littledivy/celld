@@ -570,6 +570,7 @@ fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
         Event::AlarmObserved {
             cell: "a".into(),
             at_ms: Some(1_500),
+            covered: false,
             now_ms: 1_000,
             now_mono_ms: 50,
         },
@@ -628,7 +629,7 @@ fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
                 op: op(&fire),
                 now_ms: 1_510,
                 now_mono_ms: 561,
-                result: Ok(Some(2_000)),
+                result: Ok((Some(2_000), false)),
             },
         )),
         Effect::ScheduleTimer {
@@ -658,6 +659,7 @@ fn observing_an_alarm_retires_a_racing_eviction() {
             Event::AlarmObserved {
                 cell: "a".into(),
                 at_ms: Some(2_000),
+                covered: false,
                 now_ms: 1_000,
                 now_mono_ms: 0,
             },
@@ -673,6 +675,101 @@ fn observing_an_alarm_retires_a_racing_eviction() {
         },
     )
     .is_empty());
+}
+
+#[test]
+fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    let alarm_timer = one(on_event(
+        &mut state,
+        Event::AlarmObserved {
+            cell: "a".into(),
+            at_ms: Some(1_500),
+            covered: true,
+            now_ms: 1_000,
+            now_mono_ms: 0,
+        },
+    ));
+    let Effect::ScheduleTimer { timer, .. } = alarm_timer else {
+        panic!("expected alarm timer")
+    };
+
+    let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+    let stop = one(on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: op(&durable),
+            result: Ok(()),
+        },
+    ));
+    assert!(on_event(
+        &mut state,
+        Event::RuntimeStopped { op: op(&stop) },
+    )
+    .is_empty());
+    assert_eq!(state.phase("a"), Some(&Phase::OwnedDormant { epoch: 1 }));
+
+    let wake = on_event(
+        &mut state,
+        Event::TimerFired {
+            timer,
+            now_ms: 1_500,
+            now_mono_ms: 500,
+        },
+    );
+    let restore = wake
+        .iter()
+        .find(|effect| matches!(effect, Effect::Restore { .. }))
+        .expect("alarm wake restores the runtime");
+    let retry_timer = wake
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ScheduleTimer { timer, .. } => Some(timer.clone()),
+            _ => None,
+        })
+        .expect("alarm wake keeps checking until publication");
+    let start = one(on_event(
+        &mut state,
+        Event::RestoreCompleted {
+            op: op(restore),
+            result: Ok(()),
+        },
+    ));
+    let republish = one(on_event(
+        &mut state,
+        Event::RuntimeStarted {
+            op: op(&start),
+            result: Ok(()),
+        },
+    ));
+    assert!(on_event(
+        &mut state,
+        Event::Published {
+            op: op(&republish),
+            result: Ok(()),
+        },
+    )
+    .is_empty());
+    assert!(matches!(
+        one(on_event(
+            &mut state,
+            Event::TimerFired {
+                timer: retry_timer,
+                now_ms: 1_600,
+                now_mono_ms: 600,
+            },
+        )),
+        Effect::FireAlarm { cell, .. } if cell == "a"
+    ));
 }
 
 #[test]
@@ -1308,7 +1405,7 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                 op,
                 now_ms: now,
                 now_mono_ms: now,
-                result: Ok(None),
+                result: Ok((None, true)),
             },
             Effect::Complete { request, result } => {
                 if result == Ok(Route::Local) {

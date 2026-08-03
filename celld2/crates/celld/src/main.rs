@@ -8,7 +8,7 @@
 use anyhow::Context as _;
 use base64::Engine as _;
 use celld2::fleet;
-use celld2::js::{Compat, DoCallReq, HttpResponse, WorkerConfigOptions};
+use celld2::js::{ArmGate, Compat, DoCallReq, HttpResponse, WorkerConfigOptions};
 use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::peer_auth::{self, PeerAuth};
 use celld2::runtime::{Replication, RuntimeManager};
@@ -162,6 +162,7 @@ enum Message {
     AlarmObserved {
         cell: String,
         at_ms: Option<i64>,
+        covered: bool,
     },
     Evict {
         cell: String,
@@ -199,9 +200,14 @@ impl Drop for ActivityGuard {
             .runtime
             .as_ref()
             .and_then(|runtime| runtime.alarm(&self.cell));
+        let covered = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.alarm_covered(&self.cell, at_ms));
         let _ = self.tx.send(Message::AlarmObserved {
             cell: self.cell.clone(),
             at_ms,
+            covered,
         });
         let _ = self.tx.send(Message::ActivityFinished {
             request: self.request,
@@ -406,7 +412,11 @@ impl Actor {
             Message::ActivityFinished { request } => {
                 self.drive(Event::ActivityFinished { request }, in_flight);
             }
-            Message::AlarmObserved { cell, at_ms } => {
+            Message::AlarmObserved {
+                cell,
+                at_ms,
+                covered,
+            } => {
                 let retired_durability = match self.state.phase(&cell) {
                     Some(Phase::EnsuringDurability { op, .. }) => Some(*op),
                     _ => None,
@@ -415,6 +425,7 @@ impl Actor {
                     Event::AlarmObserved {
                         cell,
                         at_ms,
+                        covered,
                         now_ms: now_ms(),
                         now_mono_ms: self.started_at.elapsed().as_millis() as u64,
                     },
@@ -713,7 +724,7 @@ impl Actor {
                         op,
                         now_ms: now_ms(),
                         now_mono_ms: started_at.elapsed().as_millis() as u64,
-                        result: Ok(None),
+                        result: Ok((None, true)),
                     });
                 }
             }
@@ -1397,13 +1408,19 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld2-{}", std::process::id())));
-    let (runtime, ownership, peer_key) = if let Some(bucket) =
+    let (runtime, ownership, peer_key, _wake) = if let Some(bucket) =
         settings.bucket.clone().filter(|_| settings.load_deployment)
     {
         let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
         fleet::validate_bucket(&client, &bucket).await?;
         let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
         let options = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
+        let wake = Arc::new(celld2::wake::WakeFlusher::new());
+        celld2::js::set_arm_gate(ArmGate {
+            c: client.clone(),
+            bucket: bucket.clone(),
+            flusher: wake.clone(),
+        });
         let replication = if options.do_classes.is_empty() {
             None
         } else {
@@ -1415,9 +1432,10 @@ async fn main() -> anyhow::Result<()> {
                 settings.region.clone(),
             )?)
         };
-        let runtime = RuntimeManager::start(options, workers, data_dir, replication)?;
+        let runtime =
+            RuntimeManager::start(options, workers, data_dir, replication, Some(wake.clone()))?;
         let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
-        (Some(runtime), Some(ownership), peer_key)
+        (Some(runtime), Some(ownership), peer_key, Some(wake))
     } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
         let source = std::fs::read_to_string(&script_path)?;
         let do_classes = std::env::var("CELLD2_DO_CLASSES")
@@ -1446,10 +1464,16 @@ async fn main() -> anyhow::Result<()> {
             text: Vec::new(),
             compat: Compat::default(),
         };
-        let (ownership, peer_key) = match settings.bucket.clone() {
+        let (ownership, peer_key, wake) = match settings.bucket.clone() {
             Some(bucket) => {
                 let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
                 let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+                let wake = Arc::new(celld2::wake::WakeFlusher::new());
+                celld2::js::set_arm_gate(ArmGate {
+                    c: client.clone(),
+                    bucket: bucket.clone(),
+                    flusher: wake.clone(),
+                });
                 (
                     Some(Ownership::S3(Arc::new(S3Ownership::new(
                         client,
@@ -1457,14 +1481,22 @@ async fn main() -> anyhow::Result<()> {
                         node.clone(),
                     )))),
                     peer_key,
+                    Some(wake),
                 )
             }
-            None => (None, random_peer_key()),
+            None => (None, random_peer_key(), None),
         };
         (
-            Some(RuntimeManager::start(options, workers, data_dir, None)?),
+            Some(RuntimeManager::start(
+                options,
+                workers,
+                data_dir,
+                None,
+                wake.clone(),
+            )?),
             ownership,
             peer_key,
+            wake,
         )
     } else {
         let (ownership, peer_key) = match settings.bucket.clone() {
@@ -1482,7 +1514,7 @@ async fn main() -> anyhow::Result<()> {
             }
             None => (None, random_peer_key()),
         };
-        (None, ownership, peer_key)
+        (None, ownership, peer_key, None)
     };
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     let actor = Actor::from_environment(

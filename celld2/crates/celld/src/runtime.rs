@@ -10,6 +10,7 @@ use crate::js::{
 };
 use crate::replication::{ActivationOptions, NodeRepl, SyncWait};
 use crate::storage;
+use crate::wake::WakeFlusher;
 use anyhow::{anyhow, Context};
 use aws_sdk_s3::Client;
 use std::collections::HashMap;
@@ -52,6 +53,7 @@ pub struct RuntimeManager {
     data_dir: Arc<PathBuf>,
     default_do_class: Option<Arc<str>>,
     replication: Option<Replication>,
+    wake: Option<Arc<WakeFlusher>>,
 }
 
 #[derive(Clone)]
@@ -150,6 +152,7 @@ impl RuntimeManager {
         workers: usize,
         data_dir: PathBuf,
         replication: Option<Replication>,
+        wake: Option<Arc<WakeFlusher>>,
     ) -> anyhow::Result<Self> {
         if workers == 0 {
             return Err(anyhow!("stateless runtime requires at least one worker"));
@@ -168,6 +171,7 @@ impl RuntimeManager {
             data_dir: Arc::new(data_dir),
             default_do_class,
             replication,
+            wake,
         })
     }
 
@@ -352,6 +356,7 @@ impl RuntimeManager {
             .map(|handle| handle.tx.clone())
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
         let (reply, receive) = tokio::sync::oneshot::channel();
+        let scope = cell.clone();
         tx.send(CellJob::Fetch {
             request_id: None,
             scope: cell,
@@ -363,7 +368,11 @@ impl RuntimeManager {
             reply,
         })
         .map_err(|_| anyhow!("cell isolate stopped"))?;
-        receive.await.context("cell isolate dropped response")?
+        let result = receive.await.context("cell isolate dropped response")?;
+        js::drain_arm_gates(&scope)
+            .await
+            .map_err(|error| anyhow!(error))?;
+        result
     }
 
     pub fn alarm(&self, cell: &str) -> Option<i64> {
@@ -377,7 +386,20 @@ impl RuntimeManager {
         (at_ms >= 0).then_some(at_ms)
     }
 
-    pub async fn fire_alarm(&self, cell: String, scheduled_ms: i64) -> anyhow::Result<Option<i64>> {
+    pub fn alarm_covered(&self, cell: &str, at_ms: Option<i64>) -> bool {
+        match (at_ms, &self.wake) {
+            (None, _) => true,
+            (Some(at_ms), Some(wake)) if self.replication.is_some() => wake.covered(cell, at_ms),
+            (Some(_), None) => false,
+            (Some(_), Some(_)) => false,
+        }
+    }
+
+    pub async fn fire_alarm(
+        &self,
+        cell: String,
+        scheduled_ms: i64,
+    ) -> anyhow::Result<(Option<i64>, bool)> {
         let tx = self
             .cells
             .lock()
@@ -388,12 +410,18 @@ impl RuntimeManager {
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         tx.send(CellJob::Alarm {
-            scope: cell,
+            scope: cell.clone(),
             scheduled_ms,
             reply,
         })
         .map_err(|_| anyhow!("cell isolate stopped"))?;
-        receive.await.context("cell isolate dropped alarm result")?
+        let at_ms = receive
+            .await
+            .context("cell isolate dropped alarm result")??;
+        js::drain_arm_gates(&cell)
+            .await
+            .map_err(|error| anyhow!(error))?;
+        Ok((at_ms, self.alarm_covered(&cell, at_ms)))
     }
 
     fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
