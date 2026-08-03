@@ -1,6 +1,26 @@
 #![allow(dead_code)]
 
 #[cfg(test)]
+mod actor_call;
+#[cfg(test)]
+mod admission;
+#[cfg(test)]
+mod wake_liveness;
+#[cfg(test)]
+mod websocket_registration;
+#[cfg(test)]
+mod alarm_units;
+#[cfg(test)]
+mod cache_units;
+#[cfg(test)]
+mod routing_units;
+#[cfg(test)]
+mod wake_units;
+#[cfg(test)]
+mod dead_node_reconciliation_units;
+#[cfg(test)]
+mod logic_predicates;
+#[cfg(test)]
 mod presence;
 #[cfg(test)]
 mod routing;
@@ -1413,6 +1433,11 @@ impl Rng {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         self.0
+    }
+
+    /// A value in `0..n`, as the ported sims expect.
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
     }
 }
 
