@@ -15,7 +15,7 @@ use celld2::js::{
 };
 use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::peer_auth::{self, PeerAuth};
-use celld2::runtime::{CohostedWorker, Replication, RuntimeManager};
+use celld2::runtime::{CohostedWorker, Replication, RuntimeManager, RuntimeOptions};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
@@ -36,7 +36,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 struct MemoryOwnership {
@@ -2380,8 +2379,9 @@ struct Settings {
     load_deployment: bool,
     endpoint: Option<String>,
     region: String,
-    listen: String,
+    listen: celld2::startup::Listen,
     advertise: Option<String>,
+    unsafe_public_advertise: bool,
 }
 
 enum Action {
@@ -2429,10 +2429,23 @@ fn action_from_process() -> anyhow::Result<Action> {
         region: env("AWS_REGION")
             .or_else(|| env("AWS_DEFAULT_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string()),
-        listen: env("CELLD2_ADDR")
-            .or_else(|| env("CELLD_ADDR"))
-            .unwrap_or_else(|| "127.0.0.1:8787".to_string()),
+        listen: celld2::startup::Listen::Explicit(
+            env("CELLD2_ADDR")
+                .or_else(|| env("CELLD_ADDR"))
+                .unwrap_or_else(|| "127.0.0.1:8787".to_string()),
+        ),
         advertise: env("CELLD2_ADVERTISE").or_else(|| env("CELLD_ADVERTISE")),
+        unsafe_public_advertise: match env("CELLD2_UNSAFE_PUBLIC_ADVERTISE")
+            .or_else(|| env("CELLD_UNSAFE_PUBLIC_ADVERTISE"))
+            .as_deref()
+        {
+            Some(value) if value.eq_ignore_ascii_case("on") => true,
+            Some(value) if value.eq_ignore_ascii_case("off") => false,
+            Some(value) => {
+                anyhow::bail!("CELLD2_UNSAFE_PUBLIC_ADVERTISE must be `on` or `off`, not {value:?}")
+            }
+            None => false,
+        },
     };
     let mut args = arguments.into_iter();
     while let Some(argument) = args.next() {
@@ -2456,9 +2469,10 @@ fn action_from_process() -> anyhow::Result<Action> {
                     .ok_or_else(|| anyhow::anyhow!("--region requires a value"))?;
             }
             "--listen" => {
-                settings.listen = args
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--listen requires a value"))?;
+                settings.listen = celld2::startup::Listen::Explicit(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--listen requires a value"))?,
+                );
             }
             "--advertise" => {
                 settings.advertise = Some(
@@ -2466,6 +2480,7 @@ fn action_from_process() -> anyhow::Result<Action> {
                         .ok_or_else(|| anyhow::anyhow!("--advertise requires a value"))?,
                 );
             }
+            "--unsafe-public-advertise" => settings.unsafe_public_advertise = true,
             "--no-control-plane" => {}
             other => {
                 anyhow::bail!("unknown command or option: {other}; run `celld2 --help` for usage")
@@ -2483,7 +2498,7 @@ fn print_help() {
     println!(
         "celld2 — deterministic decision core experiment\n\n\
 USAGE:\n  celld2 --bucket s3://NAME [OPTIONS]\n  celld2 deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n\n\
-OPTIONS:\n  --bucket s3://NAME\n  --endpoint URL\n  --region REGION\n  --listen IP:PORT\n  --advertise ADDR:PORT\n  -h, --help\n  -V, --version"
+OPTIONS:\n  --bucket s3://NAME\n  --endpoint URL\n  --region REGION\n  --listen IP:PORT\n  --advertise ADDR:PORT\n  --unsafe-public-advertise\n  -h, --help\n  -V, --version"
     );
 }
 
@@ -2504,6 +2519,18 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Action::Diagnose(settings) => {
+            let bound = celld2::startup::bind_listener(&celld2::startup::RuntimeSettings {
+                listen: settings.listen.clone(),
+                advertise: settings.advertise.clone(),
+                unsafe_public_advertise: settings.unsafe_public_advertise,
+            })
+            .await?;
+            println!("ok listen {}", bound.listen);
+            println!(
+                "ok advertise {} ({}; direct reachability is not inferred)",
+                bound.advertise,
+                bound.advertise.scope()
+            );
             let bucket = settings
                 .bucket
                 .ok_or_else(|| anyhow::anyhow!("celld2 diagnose requires --bucket"))?;
@@ -2512,17 +2539,21 @@ async fn main() -> anyhow::Result<()> {
         }
         Action::Run(settings) => settings,
     };
+    celld2::startup::raise_file_limit();
     let max_resident = std::env::var("CELLD2_MAX_RESIDENT")
         .ok()
         .or_else(|| std::env::var("CELLD_MAX_RESIDENT_CELLS").ok())
         .and_then(|value| value.parse().ok())
         .unwrap_or(8);
     let fail_publish_once = std::env::var_os("CELLD2_FAIL_PUBLISH_ONCE").is_some();
-    let listener = TcpListener::bind(&settings.listen).await?;
-    let advertise = settings
-        .advertise
-        .clone()
-        .unwrap_or_else(|| listener.local_addr().expect("bound listener").to_string());
+    let bound = celld2::startup::bind_listener(&celld2::startup::RuntimeSettings {
+        listen: settings.listen.clone(),
+        advertise: settings.advertise.clone(),
+        unsafe_public_advertise: settings.unsafe_public_advertise,
+    })
+    .await?;
+    let advertise = bound.advertise.to_string();
+    let listener = bound.listener;
     let (tx, rx) = mpsc::unbounded_channel();
     let alarm_tx = tx.clone();
     let alarm_observer: celld2::runtime::AlarmObserver = Arc::new(move |cell, at_ms| {
@@ -2624,17 +2655,17 @@ async fn main() -> anyhow::Result<()> {
         };
         let asset_script = Some(Arc::<str>::from(primary_script));
         let assets = Arc::new(asset_resolvers);
-        let runtime = RuntimeManager::start(
-            deployment.options,
-            deployment.services,
-            deployment.asset_binding,
+        let runtime = RuntimeManager::start(RuntimeOptions {
+            worker: deployment.options,
+            services: deployment.services,
+            asset_binding: deployment.asset_binding,
             cohosted,
             workers,
             data_dir,
             replication,
-            Some(wake.clone()),
-            alarm_observer.clone(),
-        )?;
+            wake: Some(wake.clone()),
+            alarm_observer: alarm_observer.clone(),
+        })?;
         let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
         let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
         (
@@ -2698,17 +2729,17 @@ async fn main() -> anyhow::Result<()> {
             None => (None, random_peer_key(), None, None),
         };
         (
-            Some(RuntimeManager::start(
-                options,
-                Vec::new(),
-                None,
-                Vec::new(),
+            Some(RuntimeManager::start(RuntimeOptions {
+                worker: options,
+                services: Vec::new(),
+                asset_binding: None,
+                cohosted: Vec::new(),
                 workers,
                 data_dir,
-                None,
-                wake.clone(),
-                alarm_observer.clone(),
-            )?),
+                replication: None,
+                wake: wake.clone(),
+                alarm_observer: alarm_observer.clone(),
+            })?),
             ownership,
             peer_key,
             wake_scan,

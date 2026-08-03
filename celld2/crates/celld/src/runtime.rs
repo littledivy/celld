@@ -76,6 +76,18 @@ pub struct CohostedWorker {
     pub workers: usize,
 }
 
+pub struct RuntimeOptions {
+    pub worker: WorkerConfigOptions,
+    pub services: Vec<(String, String, Option<String>)>,
+    pub asset_binding: Option<String>,
+    pub cohosted: Vec<CohostedWorker>,
+    pub workers: usize,
+    pub data_dir: PathBuf,
+    pub replication: Option<Replication>,
+    pub wake: Option<Arc<WakeFlusher>>,
+    pub alarm_observer: AlarmObserver,
+}
+
 #[derive(Clone)]
 pub struct Replication {
     node: Arc<NodeRepl>,
@@ -167,29 +179,30 @@ impl Replication {
 }
 
 impl RuntimeManager {
-    pub fn start(
-        options: WorkerConfigOptions,
-        services: Vec<(String, String, Option<String>)>,
-        asset_binding: Option<String>,
-        cohosted: Vec<CohostedWorker>,
-        workers: usize,
-        data_dir: PathBuf,
-        replication: Option<Replication>,
-        wake: Option<Arc<WakeFlusher>>,
-        alarm_observer: AlarmObserver,
-    ) -> anyhow::Result<Self> {
+    pub fn start(options: RuntimeOptions) -> anyhow::Result<Self> {
+        let RuntimeOptions {
+            worker,
+            services,
+            asset_binding,
+            cohosted,
+            workers,
+            data_dir,
+            replication,
+            wake,
+            alarm_observer,
+        } = options;
         if workers == 0 {
             return Err(anyhow!("stateless runtime requires at least one worker"));
         }
         static V8_INIT: Once = Once::new();
         V8_INIT.call_once(js::Engine::init);
 
-        let primary_script = options.script_name.clone();
-        let primary_classes = options.do_classes.clone();
+        let primary_script = worker.script_name.clone();
+        let primary_classes = worker.do_classes.clone();
         let default_do_class =
-            (options.do_classes.len() == 1).then(|| Arc::from(options.do_classes[0].as_str()));
+            (worker.do_classes.len() == 1).then(|| Arc::from(worker.do_classes[0].as_str()));
         let config = Arc::new(
-            WorkerConfig::new(options)
+            WorkerConfig::new(worker)
                 .with_services(services)
                 .with_asset_binding(asset_binding),
         );

@@ -58,6 +58,23 @@ async function stop(child: Deno.ChildProcess, origin: string) {
   }
 }
 
+async function runCli(
+  args: string[],
+  env: Record<string, string> = {},
+): Promise<{ success: boolean; stdout: string; stderr: string }> {
+  const output = await new Deno.Command(binary, {
+    args,
+    env: { ...Deno.env.toObject(), ...env },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  return {
+    success: output.success,
+    stdout: new TextDecoder().decode(output.stdout),
+    stderr: new TextDecoder().decode(output.stderr),
+  };
+}
+
 async function json(origin: string, path: string) {
   const response = await fetch(`${origin}${path}`, { redirect: "manual" });
   return { response, body: await response.json() };
@@ -88,6 +105,46 @@ function socketEvent(
     socket.addEventListener("error", onError, { once: true });
   });
 }
+
+Deno.test("celld2 reserves and validates the production listener boundary", async () => {
+  const unspecified = await runCli(["--listen", "0.0.0.0:0"]);
+  assertEquals(unspecified.success, false);
+  assert(unspecified.stderr.includes("--advertise is required"));
+
+  const invalidAdvertise = await runCli([
+    "--listen",
+    "127.0.0.1:0",
+    "--advertise",
+    "bad_name:8080",
+  ]);
+  assertEquals(invalidAdvertise.success, false);
+  assert(invalidAdvertise.stderr.includes("not a valid hostname"));
+
+  const unsafePublic = await runCli([
+    "--listen",
+    "127.0.0.1:0",
+    "--advertise",
+    "203.0.113.1:8080",
+  ]);
+  assertEquals(unsafePublic.success, false);
+  assert(unsafePublic.stderr.includes("--unsafe-public-advertise"));
+
+  const occupied = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  try {
+    const address = occupied.addr as Deno.NetAddr;
+    const conflict = await runCli([
+      "--listen",
+      `${address.hostname}:${address.port}`,
+    ]);
+    assertEquals(conflict.success, false);
+    assert(conflict.stderr.includes("bind --listen"));
+  } finally {
+    occupied.close();
+  }
+
+  const hostname = await start({}, ["--advertise", "node1.example.com:8080"]);
+  await stop(hostname.child, hostname.origin);
+});
 
 interface StoredObject {
   body: Uint8Array;

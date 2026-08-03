@@ -14,6 +14,7 @@ pub mod peer_auth;
 pub mod protocol;
 pub mod replication;
 pub mod runtime;
+pub mod startup;
 pub mod storage;
 pub mod wake;
 
