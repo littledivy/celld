@@ -45,28 +45,28 @@ async function run(
   if (!status.success) Deno.exit(status.code);
 }
 
+// One corpus case is built on celld's own cross-node proxy internals, so it
+// compiles only where they exist. Everything else in the corpus is shared.
+const celldConformanceBuildEnv = {
+  ...conformanceBuildEnv,
+  RUSTFLAGS: `${conformanceBuildEnv.RUSTFLAGS} --cfg celld_proxy_internals`,
+};
+
 async function conformance() {
   await run(
     "cargo",
     ["test", "-p", "celld", "--locked"],
-    { cwd: celldRepo, env: conformanceBuildEnv },
+    { cwd: celldRepo, env: celldConformanceBuildEnv },
   );
   // The same Web-platform corpus, unchanged, against celld2. Its JavaScript
   // layer is a fork of celld's, so a suite that passes there and fails here is
   // naming a real divergence rather than a difference in how each engine was
-  // asked. celld2 substitutes its own test-route dispatcher: the rest of the
-  // actor-SQLite fixture is written against celld internals that the rewrite
-  // deliberately moved into the deterministic core.
+  // asked. One case is the exception -- it drives celld's own cross-node proxy
+  // -- and it compiles only under the cfg celld alone is built with.
   await run(
     "cargo",
     ["test", "-p", "celld2", "--locked"],
-    {
-      cwd: celld2Repo,
-      env: {
-        ...conformanceBuildEnv,
-        CELLD_CONFORMANCE_JS_RUNTIME_TESTS: `${runtimeRoot}/workerd/js/celld2_test_routes.rs`,
-      },
-    },
+    { cwd: celld2Repo, env: conformanceBuildEnv },
   );
   // The DST harness drives the real sans-IO core (`celld-logic`) as an ordinary
   // crate dependency — no corpus cfg, private to tests/.

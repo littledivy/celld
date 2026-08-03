@@ -2354,3 +2354,24 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
     });
     publish_alarm(scope);
 }
+
+/// The Workerd-derived storage corpus, injected by `tests/run.ts`.
+///
+/// These drive this module's own functions, so unlike the Web-platform
+/// suites they say nothing about the shell around them -- which is exactly
+/// why they should transfer: `storage.rs` came over from celld, and a case
+/// that passes there and fails here is naming a real edit.
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_actor_cache_tests {
+    include!(env!("CELLD_CONFORMANCE_ACTOR_CACHE_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_actor_sqlite_tests {
+    include!(env!("CELLD_CONFORMANCE_ACTOR_SQLITE_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_sqlite_kv_tests {
+    include!(env!("CELLD_CONFORMANCE_SQLITE_KV_TESTS"));
+}
