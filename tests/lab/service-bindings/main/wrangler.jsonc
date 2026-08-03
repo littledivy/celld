@@ -1,0 +1,13 @@
+{
+  "name": "release-lab-service-main",
+  "main": "./index.js",
+  "compatibility_date": "2026-08-02",
+  "services": [
+    { "binding": "TARGET", "service": "release-lab-service-target" },
+    {
+      "binding": "CALCULATOR",
+      "service": "release-lab-service-target",
+      "entrypoint": "Calculator"
+    }
+  ]
+}

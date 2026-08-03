@@ -50,6 +50,7 @@ Commands:
   deploy-chat                  deploy the durable chatroom directly to R2
   deploy-actor-bench           deploy the actor-call benchmark directly to R2
   deploy-worker-bench [A|B]    deploy the Worker-only benchmark directly to R2
+  deploy-services              deploy the co-hosted service-binding fixture
   deploy-example NAME          deploy an exact public celld example to R2
   start-loaded                 start the configured loaded nodes
   start-spare                  start any configured spare nodes
@@ -2887,7 +2888,7 @@ case "$command" in
     case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
-        deploy-stream-probe | \
+        deploy-stream-probe | deploy-services | \
         deploy-worker-bench | deploy-example | start-loaded | start-spare | start-all | \
         wait-ready | stop-all | \
         fresh-local-state | status | diagnose | collect)
@@ -2916,6 +2917,10 @@ case "$command" in
       deploy-chat) deploy_fixture tests/lab/chatroom ;;
       deploy-actor-bench) deploy_fixture tests/lab/actor-bench ;;
       deploy-stream-probe) deploy_fixture tests/lab/stream-probe ;;
+      deploy-services)
+        deploy_fixture tests/lab/service-bindings/target
+        deploy_fixture tests/lab/service-bindings/main
+        ;;
       deploy-worker-bench)
         if [[ $# -gt 1 || ($# -eq 1 && ! "$1" =~ ^(A|B)$) ]]; then
           echo "usage: ./fleet.sh deploy-worker-bench [A|B]" >&2

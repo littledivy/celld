@@ -19,12 +19,21 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
 
-struct WorkerJob {
-    url: String,
-    method: String,
-    body: Vec<u8>,
-    headers: Vec<(String, String)>,
-    reply: tokio::sync::oneshot::Sender<anyhow::Result<HttpResponse>>,
+enum WorkerJob {
+    Fetch {
+        url: String,
+        method: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+        request_id: Option<js::RequestId>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<HttpResponse>>,
+    },
+    Rpc {
+        entrypoint: String,
+        method: String,
+        args: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
+    },
 }
 
 #[derive(Clone)]
@@ -49,14 +58,22 @@ struct CellRegistry {
 
 #[derive(Clone)]
 pub struct RuntimeManager {
-    config: Arc<WorkerConfig>,
     stateless: StatelessRuntime,
+    services: Arc<HashMap<String, StatelessRuntime>>,
+    cell_configs: Arc<HashMap<String, Arc<WorkerConfig>>>,
     cells: Arc<Mutex<CellRegistry>>,
     data_dir: Arc<PathBuf>,
     default_do_class: Option<Arc<str>>,
     replication: Option<Replication>,
     wake: Option<Arc<WakeFlusher>>,
     alarm_observer: AlarmObserver,
+}
+
+pub struct CohostedWorker {
+    pub options: WorkerConfigOptions,
+    pub services: Vec<(String, String, Option<String>)>,
+    pub asset_binding: Option<String>,
+    pub workers: usize,
 }
 
 #[derive(Clone)]
@@ -152,7 +169,9 @@ impl Replication {
 impl RuntimeManager {
     pub fn start(
         options: WorkerConfigOptions,
+        services: Vec<(String, String, Option<String>)>,
         asset_binding: Option<String>,
+        cohosted: Vec<CohostedWorker>,
         workers: usize,
         data_dir: PathBuf,
         replication: Option<Replication>,
@@ -165,13 +184,47 @@ impl RuntimeManager {
         static V8_INIT: Once = Once::new();
         V8_INIT.call_once(js::Engine::init);
 
+        let primary_script = options.script_name.clone();
+        let primary_classes = options.do_classes.clone();
         let default_do_class =
             (options.do_classes.len() == 1).then(|| Arc::from(options.do_classes[0].as_str()));
-        let config = Arc::new(WorkerConfig::new(options).with_asset_binding(asset_binding));
+        let config = Arc::new(
+            WorkerConfig::new(options)
+                .with_services(services)
+                .with_asset_binding(asset_binding),
+        );
         let stateless = StatelessRuntime::start(config.clone(), workers)?;
+        let mut service_pools = HashMap::from([(primary_script, stateless.clone())]);
+        let mut cell_configs = HashMap::new();
+        for class in primary_classes {
+            if cell_configs.insert(class.clone(), config.clone()).is_some() {
+                return Err(anyhow!("duplicate Durable Object class {class}"));
+            }
+        }
+        for target in cohosted {
+            let script = target.options.script_name.clone();
+            let target_classes = target.options.do_classes.clone();
+            let config = Arc::new(
+                WorkerConfig::new(target.options)
+                    .with_services(target.services)
+                    .with_asset_binding(target.asset_binding),
+            );
+            let pool = StatelessRuntime::start(config.clone(), target.workers)?;
+            if service_pools.insert(script.clone(), pool).is_some() {
+                return Err(anyhow!("duplicate co-hosted Worker script {script}"));
+            }
+            for class in target_classes {
+                if cell_configs.insert(class.clone(), config.clone()).is_some() {
+                    return Err(anyhow!(
+                        "Durable Object class {class} is exported by more than one co-hosted script"
+                    ));
+                }
+            }
+        }
         Ok(Self {
-            config,
             stateless,
+            services: Arc::new(service_pools),
+            cell_configs: Arc::new(cell_configs),
             cells: Arc::new(Mutex::new(CellRegistry::default())),
             data_dir: Arc::new(data_dir),
             default_do_class,
@@ -198,7 +251,50 @@ impl RuntimeManager {
         body: Vec<u8>,
         headers: Vec<(String, String)>,
     ) -> anyhow::Result<HttpResponse> {
-        self.stateless.fetch(url, method, body, headers).await
+        self.stateless.fetch(url, method, body, headers, None).await
+    }
+
+    pub async fn fetch_service(
+        &self,
+        script: &str,
+        url: String,
+        method: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> anyhow::Result<HttpResponse> {
+        let pool = self
+            .services
+            .get(script)
+            .cloned()
+            .ok_or_else(|| anyhow!("no service Worker for script {script}"))?;
+        let request_id = js::next_request_id();
+        let response = pool.fetch(url, method, body, headers, Some(request_id));
+        match cancel {
+            Some(mut cancel) => tokio::select! {
+                response = response => response,
+                _ = &mut cancel => {
+                    js::abort_request(request_id);
+                    Err(anyhow!("service-binding caller disconnected"))
+                }
+            },
+            None => response.await,
+        }
+    }
+
+    pub async fn rpc_service(
+        &self,
+        script: &str,
+        entrypoint: String,
+        method: String,
+        args: Vec<u8>,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.services
+            .get(script)
+            .cloned()
+            .ok_or_else(|| anyhow!("no service Worker for script {script}"))?
+            .rpc(entrypoint, method, args)
+            .await
     }
 
     pub async fn restore_cell(
@@ -244,7 +340,15 @@ impl RuntimeManager {
         let (tx, rx) = mpsc::channel::<CellJob>();
         let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
         let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
-        let config = self.config.clone();
+        let class = cell
+            .split_once(':')
+            .map(|(class, _)| class)
+            .ok_or_else(|| anyhow!("cell scope has no class: {cell}"))?;
+        let config = self
+            .cell_configs
+            .get(class)
+            .cloned()
+            .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
         let thread_cell = cell.clone();
         let thread_tx = tx.clone();
         let next_alarm_ms = Arc::new(AtomicI64::new(-1));
@@ -591,15 +695,36 @@ impl StatelessRuntime {
                         let Ok(job) = job else {
                             break;
                         };
-                        if let Err(error) = worker.fetch_and_reply_id(
-                            &job.url,
-                            &job.method,
-                            &job.body,
-                            &job.headers,
-                            None,
-                            job.reply,
-                        ) {
-                            tracing::warn!(%error, worker_index, "stateless Worker reload failed");
+                        match job {
+                            WorkerJob::Fetch {
+                                url,
+                                method,
+                                body,
+                                headers,
+                                request_id,
+                                reply,
+                            } => {
+                                if let Err(error) = worker.fetch_and_reply_id(
+                                    &url,
+                                    &method,
+                                    &body,
+                                    &headers,
+                                    request_id,
+                                    reply,
+                                ) {
+                                    tracing::warn!(%error, worker_index, "stateless Worker reload failed");
+                                }
+                            }
+                            WorkerJob::Rpc {
+                                entrypoint,
+                                method,
+                                args,
+                                reply,
+                            } => {
+                                let _ = reply.send(
+                                    worker.dispatch_entrypoint_rpc(&entrypoint, &method, args),
+                                );
+                            }
                         }
                     }
                 })
@@ -624,18 +749,40 @@ impl StatelessRuntime {
         method: String,
         body: Vec<u8>,
         headers: Vec<(String, String)>,
+        request_id: Option<js::RequestId>,
     ) -> anyhow::Result<HttpResponse> {
         let (reply, receive) = tokio::sync::oneshot::channel();
         self.tx
-            .send(WorkerJob {
+            .send(WorkerJob::Fetch {
                 url,
                 method,
                 body,
                 headers,
+                request_id,
                 reply,
             })
             .map_err(|_| anyhow!("stateless Worker pool stopped"))?;
         receive.await.context("stateless Worker dropped response")?
+    }
+
+    async fn rpc(
+        &self,
+        entrypoint: String,
+        method: String,
+        args: Vec<u8>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(WorkerJob::Rpc {
+                entrypoint,
+                method,
+                args,
+                reply,
+            })
+            .map_err(|_| anyhow!("stateless Worker pool stopped"))?;
+        receive
+            .await
+            .context("stateless Worker dropped RPC result")?
     }
 }
 

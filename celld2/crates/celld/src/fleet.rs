@@ -6,6 +6,7 @@ use crate::protocol::{DeployPointer, Manifest};
 use anyhow::{bail, Context};
 use aws_sdk_s3::Client;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub async fn s3_client(endpoint: Option<&str>, region: &str) -> Client {
@@ -185,9 +186,33 @@ pub async fn load_current_worker(
     bucket: &str,
     node: String,
 ) -> anyhow::Result<LoadedDeployment> {
+    load_worker_from_pointer(client, bucket, "deploy/current.json", node).await
+}
+
+pub async fn load_named_worker(
+    client: &Client,
+    bucket: &str,
+    script: &str,
+    node: String,
+) -> anyhow::Result<LoadedDeployment> {
+    load_worker_from_pointer(
+        client,
+        bucket,
+        &format!("deploy/{script}/current.json"),
+        node,
+    )
+    .await
+}
+
+async fn load_worker_from_pointer(
+    client: &Client,
+    bucket: &str,
+    pointer_key: &str,
+    node: String,
+) -> anyhow::Result<LoadedDeployment> {
     let pointer: DeployPointer =
-        serde_json::from_str(&get_string(client, bucket, "deploy/current.json").await?)
-            .context("decode deploy/current.json")?;
+        serde_json::from_str(&get_string(client, bucket, pointer_key).await?)
+            .with_context(|| format!("decode {pointer_key}"))?;
     let manifest: Manifest = serde_json::from_str(
         &get_string(client, bucket, &format!("{}/manifest.json", pointer.prefix)).await?,
     )
@@ -229,6 +254,8 @@ pub async fn load_current_worker(
         .collect();
     let ai_binding = bindings(&manifest, "ai")
         .find_map(|binding| binding.get("name")?.as_str().map(str::to_string));
+    let services = service_bindings(&manifest);
+    let vars = worker_vars(&manifest)?;
     let compat = crate::worker_compat(&manifest.raw_metadata);
     let assets = match &manifest.assets {
         Some(reference) => Some(
@@ -256,7 +283,7 @@ pub async fn load_current_worker(
             bindings: do_bindings,
             r2_bindings,
             ai_binding,
-            vars: Vec::new(),
+            vars,
             node,
             text,
             compat,
@@ -264,6 +291,7 @@ pub async fn load_current_worker(
         script_name,
         asset_binding,
         assets,
+        services,
     })
 }
 
@@ -272,6 +300,7 @@ pub struct LoadedDeployment {
     pub script_name: String,
     pub asset_binding: Option<String>,
     pub assets: Option<crate::assets::AssetResolver>,
+    pub services: Vec<(String, String, Option<String>)>,
 }
 
 fn bindings<'a>(
@@ -287,4 +316,66 @@ fn bindings<'a>(
         .filter(move |binding| {
             binding.get("type").and_then(serde_json::Value::as_str) == Some(kind)
         })
+}
+
+fn service_bindings(manifest: &Manifest) -> Vec<(String, String, Option<String>)> {
+    bindings(manifest, "service")
+        .filter_map(|binding| {
+            Some((
+                binding.get("name")?.as_str()?.to_string(),
+                binding.get("service")?.as_str()?.to_string(),
+                binding
+                    .get("entrypoint")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            ))
+        })
+        .collect()
+}
+
+fn worker_vars(manifest: &Manifest) -> anyhow::Result<Vec<(String, String)>> {
+    let mut vars = BTreeMap::new();
+    for binding in bindings(manifest, "plain_text") {
+        if let (Some(name), Some(value)) = (
+            binding.get("name").and_then(serde_json::Value::as_str),
+            binding.get("text").and_then(serde_json::Value::as_str),
+        ) {
+            vars.insert(name.to_string(), value.to_string());
+        }
+    }
+    if let Ok(path) = std::env::var("CELLD_VARS_FILE") {
+        let contents = std::fs::read_to_string(&path)
+            .with_context(|| format!("read Worker vars file {path}"))?;
+        for line in contents.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((name, raw)) = line.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let raw = raw.trim();
+            let value = raw
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .or_else(|| {
+                    raw.strip_prefix('\'')
+                        .and_then(|value| value.strip_suffix('\''))
+                })
+                .unwrap_or(raw);
+            vars.insert(name.to_string(), value.to_string());
+        }
+    }
+    for (name, value) in std::env::vars() {
+        if let Some(name) = name
+            .strip_prefix("CELLD_VAR_")
+            .filter(|name| !name.is_empty())
+        {
+            vars.insert(name.to_string(), value);
+        }
+    }
+    Ok(vars.into_iter().collect())
 }

@@ -39,9 +39,14 @@ async function start(
     }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  child.kill("SIGKILL");
+  try {
+    child.kill("SIGKILL");
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  }
+  const status = await child.status;
   const stderr = await new Response(child.stderr).text();
-  throw new Error(`celld2 did not become ready: ${stderr}`);
+  throw new Error(`celld2 did not become ready (exit ${status.code}): ${stderr}`);
 }
 
 async function stop(child: Deno.ChildProcess, origin: string) {
@@ -589,6 +594,125 @@ Deno.test("celld2 serves an asset-only deployment without a user Worker", async 
     await s3.server.shutdown();
     await Deno.remove(project, { recursive: true });
     await Deno.remove(cache, { recursive: true });
+  }
+});
+
+Deno.test("celld2 co-hosts deployed service fetch, RPC, vars, and Durable Objects", async () => {
+  const s3 = new S3Fixture();
+  const root = await Deno.makeTempDir({ prefix: "celld2-services-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-services-data-" });
+  const target = `${root}/target`;
+  const main = `${root}/main`;
+  await Deno.mkdir(`${target}/src`, { recursive: true });
+  await Deno.mkdir(`${main}/src`, { recursive: true });
+  await Deno.writeTextFile(
+    `${target}/src/index.js`,
+    `import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+    export class TargetCell extends DurableObject {
+      constructor(state, env) { super(state, env); this.state = state; }
+      async fetch() {
+        const count = (await this.state.storage.get("count") ?? 0) + 1;
+        await this.state.storage.put("count", count);
+        return Response.json({ count });
+      }
+    }
+    export class Calculator extends WorkerEntrypoint {
+      add(left, right) { return { sum: left + right }; }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/do") {
+          return env.TARGET_CELL.getByName("service-cell").fetch(request);
+        }
+        return Response.json({ source: "target", label: env.LABEL });
+      }
+    };`,
+  );
+  await Deno.writeTextFile(
+    `${target}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "service-target",
+      main: "./src/index.js",
+      compatibility_date: "2026-08-02",
+      vars: { LABEL: "cohosted" },
+      durable_objects: {
+        bindings: [{ name: "TARGET_CELL", class_name: "TargetCell" }],
+      },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["TargetCell"] }],
+    }),
+  );
+  await Deno.writeTextFile(
+    `${main}/src/index.js`,
+    `export default {
+      async fetch(request, env) {
+        const path = new URL(request.url).pathname;
+        if (path === "/rpc") return Response.json(await env.CALC.add(20, 22));
+        if (path === "/do") return env.TARGET.fetch("http://service/do");
+        return env.TARGET.fetch("http://service/hello");
+      }
+    };`,
+  );
+  await Deno.writeTextFile(
+    `${main}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "service-main",
+      main: "./src/index.js",
+      compatibility_date: "2026-08-02",
+      services: [
+        { binding: "TARGET", service: "service-target" },
+        { binding: "CALC", service: "service-target", entrypoint: "Calculator" },
+      ],
+    }),
+  );
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  for (const project of [target, main]) {
+    const deployed = await new Deno.Command(binary, {
+      args: ["deploy", project, ...args],
+      env: { ...Deno.env.toObject(), ...credentials },
+      stdout: "null",
+      stderr: "piped",
+    }).output();
+    assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+  }
+
+  const { child, origin } = await start({
+    ...credentials,
+    CELLD2_NODE: "service-node",
+    CELLD2_DATA_DIR: dataDir,
+  }, args);
+  try {
+    assertEquals(await (await fetch(`${origin}/fetch`)).json(), {
+      source: "target",
+      label: "cohosted",
+    });
+    assertEquals(await (await fetch(`${origin}/rpc`)).json(), { sum: 42 });
+    assertEquals(await (await fetch(`${origin}/do`)).json(), { count: 1 });
+    assertEquals(await (await fetch(`${origin}/do`)).json(), { count: 2 });
+    const state = (await json(origin, "/state")).body;
+    assertEquals(state.occupied, 1);
+    assertEquals(state.residents.length, 1);
+    assert(String(state.residents[0]).startsWith("TargetCell:"));
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(root, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
   }
 });
 

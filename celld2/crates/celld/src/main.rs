@@ -10,11 +10,12 @@ use base64::Engine as _;
 use celld2::assets::AssetResolver;
 use celld2::fleet;
 use celld2::js::{
-    ArmGate, AssetCallReq, Compat, DoCallReq, HttpResponse, RpcCallReq, WorkerConfigOptions,
+    ArmGate, AssetCallReq, Compat, DoCallReq, HttpResponse, RpcCallReq, SvcCallReq, SvcRpcReq,
+    WorkerConfigOptions,
 };
 use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::peer_auth::{self, PeerAuth};
-use celld2::runtime::{Replication, RuntimeManager};
+use celld2::runtime::{CohostedWorker, Replication, RuntimeManager};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
@@ -29,7 +30,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rand::RngCore;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -242,7 +243,7 @@ type WebSocketFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 struct AppHandle {
     tx: mpsc::UnboundedSender<Message>,
     runtime: Option<RuntimeManager>,
-    assets: Option<AssetResolver>,
+    assets: Arc<HashMap<String, AssetResolver>>,
     asset_script: Option<Arc<str>>,
     peer_http: reqwest::Client,
     peer_auth: Arc<PeerAuth>,
@@ -2151,7 +2152,11 @@ async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> Htt
 
 async fn handle_ingress(request: Request<Incoming>, app: AppHandle) -> HttpReply {
     if matches!(*request.method(), hyper::Method::GET | hyper::Method::HEAD) {
-        if let Some(resolver) = &app.assets {
+        if let Some(resolver) = app
+            .asset_script
+            .as_deref()
+            .and_then(|script| app.assets.get(script))
+        {
             let path = request.uri().path();
             if !resolver.should_run_worker_first(path) {
                 let head = request.method() == hyper::Method::HEAD;
@@ -2191,16 +2196,47 @@ async fn handle_ingress(request: Request<Incoming>, app: AppHandle) -> HttpReply
 }
 
 async fn dispatch_asset_call(app: AppHandle, call: AssetCallReq) {
-    let response = match (&app.assets, &app.asset_script) {
-        (Some(resolver), Some(script)) if script.as_ref() == call.script => {
+    let response = match app.assets.get(&call.script) {
+        Some(resolver) => {
             resolver
                 .binding_response(&call.url, &call.method, &call.headers)
                 .await
         }
-        _ => Err(anyhow::anyhow!(
+        None => Err(anyhow::anyhow!(
             "no asset resolver for script {}",
             call.script
         )),
+    };
+    let _ = call.reply.send(response);
+}
+
+async fn dispatch_service_call(app: AppHandle, call: SvcCallReq) {
+    let response = match &app.runtime {
+        Some(runtime) => {
+            runtime
+                .fetch_service(
+                    &call.script,
+                    call.url,
+                    call.method,
+                    call.body,
+                    call.headers,
+                    call.cancel,
+                )
+                .await
+        }
+        None => Err(anyhow::anyhow!("no Worker runtime")),
+    };
+    let _ = call.reply.send(response);
+}
+
+async fn dispatch_service_rpc(app: AppHandle, call: SvcRpcReq) {
+    let response = match &app.runtime {
+        Some(runtime) => {
+            runtime
+                .rpc_service(&call.script, call.entrypoint, call.method, call.args)
+                .await
+        }
+        None => Err(anyhow::anyhow!("no Worker runtime")),
     };
     let _ = call.reply.send(response);
 }
@@ -2520,14 +2556,62 @@ async fn main() -> anyhow::Result<()> {
         let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
         fleet::validate_bucket(&client, &bucket).await?;
         let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
-        let deployment = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
+        let mut deployment = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
+        let primary_script = deployment.script_name.clone();
+        let mut asset_resolvers = HashMap::new();
+        if let Some(resolver) = deployment.assets.take() {
+            asset_resolvers.insert(primary_script.clone(), resolver);
+        }
+        let max_cohosted = std::env::var("CELLD2_MAX_COHOSTED")
+            .ok()
+            .or_else(|| std::env::var("CELLD_MAX_COHOSTED").ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(8);
+        let mut visited = BTreeSet::from([primary_script.clone()]);
+        let mut queue = deployment
+            .services
+            .iter()
+            .map(|(_, script, _)| script.clone())
+            .collect::<VecDeque<_>>();
+        let mut cohosted = Vec::new();
+        let mut has_durable_objects = !deployment.options.do_classes.is_empty();
+        while let Some(target) = queue.pop_front() {
+            if target == primary_script || !visited.insert(target.clone()) {
+                continue;
+            }
+            if cohosted.len() >= max_cohosted {
+                anyhow::bail!(
+                    "service binding graph exceeds CELLD2_MAX_COHOSTED={max_cohosted} at {target}"
+                );
+            }
+            let mut loaded = fleet::load_named_worker(&client, &bucket, &target, node.clone())
+                .await
+                .with_context(|| format!("load service binding target {target}"))?;
+            if loaded.script_name != target {
+                anyhow::bail!(
+                    "service pointer {target} resolved script {}",
+                    loaded.script_name
+                );
+            }
+            queue.extend(loaded.services.iter().map(|(_, script, _)| script.clone()));
+            has_durable_objects |= !loaded.options.do_classes.is_empty();
+            if let Some(resolver) = loaded.assets.take() {
+                asset_resolvers.insert(target, resolver);
+            }
+            cohosted.push(CohostedWorker {
+                options: loaded.options,
+                services: loaded.services,
+                asset_binding: loaded.asset_binding,
+                workers: 2,
+            });
+        }
         let wake = Arc::new(celld2::wake::WakeFlusher::new());
         celld2::js::set_arm_gate(ArmGate {
             c: client.clone(),
             bucket: bucket.clone(),
             flusher: wake.clone(),
         });
-        let replication = if deployment.options.do_classes.is_empty() {
+        let replication = if !has_durable_objects {
             None
         } else {
             Some(Replication::start(
@@ -2538,11 +2622,13 @@ async fn main() -> anyhow::Result<()> {
                 settings.region.clone(),
             )?)
         };
-        let asset_script = Some(Arc::<str>::from(deployment.script_name));
-        let assets = deployment.assets;
+        let asset_script = Some(Arc::<str>::from(primary_script));
+        let assets = Arc::new(asset_resolvers);
         let runtime = RuntimeManager::start(
             deployment.options,
+            deployment.services,
             deployment.asset_binding,
+            cohosted,
             workers,
             data_dir,
             replication,
@@ -2614,7 +2700,9 @@ async fn main() -> anyhow::Result<()> {
         (
             Some(RuntimeManager::start(
                 options,
+                Vec::new(),
                 None,
+                Vec::new(),
                 workers,
                 data_dir,
                 None,
@@ -2624,7 +2712,7 @@ async fn main() -> anyhow::Result<()> {
             ownership,
             peer_key,
             wake_scan,
-            None,
+            Arc::new(HashMap::new()),
             None,
         )
     } else {
@@ -2643,7 +2731,14 @@ async fn main() -> anyhow::Result<()> {
             }
             None => (None, random_peer_key()),
         };
-        (None, ownership, peer_key, None, None, None)
+        (
+            None,
+            ownership,
+            peer_key,
+            None,
+            Arc::new(HashMap::new()),
+            None,
+        )
     };
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     let actor = Actor::from_environment(
@@ -2671,6 +2766,10 @@ async fn main() -> anyhow::Result<()> {
     celld2::js::set_do_call_tx(do_call_tx);
     let (rpc_call_tx, mut rpc_call_rx) = mpsc::unbounded_channel();
     celld2::js::set_rpc_call_tx(rpc_call_tx);
+    let (service_call_tx, mut service_call_rx) = mpsc::unbounded_channel();
+    celld2::js::set_svc_call_tx(service_call_tx);
+    let (service_rpc_tx, mut service_rpc_rx) = mpsc::unbounded_channel();
+    celld2::js::set_svc_rpc_tx(service_rpc_tx);
     let (asset_call_tx, mut asset_call_rx) = mpsc::unbounded_channel();
     celld2::js::set_asset_call_tx(asset_call_tx);
     let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
@@ -2698,6 +2797,7 @@ async fn main() -> anyhow::Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
+    let mut service_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut asset_calls: FuturesUnordered<AssetCallFuture> = FuturesUnordered::new();
     let mut websockets: FuturesUnordered<WebSocketFuture> = FuturesUnordered::new();
     let mut replication_health = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -2728,6 +2828,19 @@ async fn main() -> anyhow::Result<()> {
                 do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
             }
             Some(()) = do_calls.next(), if !do_calls.is_empty() => {}
+            call = service_call_rx.recv() => {
+                let Some(call) = call else {
+                    anyhow::bail!("service call channel closed");
+                };
+                service_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
+            }
+            call = service_rpc_rx.recv() => {
+                let Some(call) = call else {
+                    anyhow::bail!("service RPC channel closed");
+                };
+                service_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
+            }
+            Some(()) = service_calls.next(), if !service_calls.is_empty() => {}
             call = rpc_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("Durable Object RPC channel closed");

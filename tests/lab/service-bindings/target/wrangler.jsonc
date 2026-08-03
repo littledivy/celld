@@ -1,0 +1,12 @@
+{
+  "name": "release-lab-service-target",
+  "main": "./index.js",
+  "compatibility_date": "2026-08-02",
+  "vars": {
+    "RELEASE_LABEL": "cohosted-target"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "SERVICE_CELL", "class_name": "ServiceCell" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ServiceCell"] }]
+}
