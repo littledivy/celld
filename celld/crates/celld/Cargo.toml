@@ -1,6 +1,6 @@
 [package]
 name = "celld"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 rust-version = "1.94.1"
 license = "MIT"
@@ -8,6 +8,13 @@ license = "MIT"
 [package.metadata.release]
 litestream-version = "v0.5.15"
 litestream-commit = "5a2624418478f358cf85ed7d4606eb55029194ec"
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "celld"
+path = "main.rs"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

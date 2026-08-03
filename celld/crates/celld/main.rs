@@ -637,7 +637,7 @@ struct Actor {
     /// residency: roughly 800us per event at ten thousand resident cells,
     /// which would cap a busy node at about a thousand events a second in
     /// assertion code alone. It is a model-checking assertion, and the place
-    /// it earns its keep is the deterministic suite, which runs it after
+    /// it earns its keep is simulation, which can afford to run it after
     /// every event over far more schedules than production will ever see.
     /// Debug builds keep it; release builds opt in with CELLD_VALIDATE=1.
     validate_invariants: bool,

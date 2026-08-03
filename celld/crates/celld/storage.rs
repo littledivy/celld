@@ -2355,7 +2355,7 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
     publish_alarm(scope);
 }
 
-/// An externally injected storage conformance corpus.
+/// Externally injected storage tests.
 ///
 /// These cases drive this module's own functions, so unlike the Web-platform
 /// suites they say nothing about the shell around them.

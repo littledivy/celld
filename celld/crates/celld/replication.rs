@@ -37,9 +37,9 @@ pub struct NodeRepl {
     /// created it — `sync_wait` then reports `SyncWait::Unsupported`.
     socket: PathBuf,
     /// Replica addressing for explicit `POST /register` repair: the directory
-    /// watcher is the primary registration path, but it misses databases
-    /// (observed 65-78% coverage at fleet density), and an unregistered cell
-    /// neither replicates nor passes the durability gate.
+    /// watcher is the primary registration path, but it misses databases at
+    /// density, and an unregistered cell neither replicates nor passes the
+    /// durability gate.
     bucket: String,
     endpoint: Option<String>,
     region: String,

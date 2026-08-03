@@ -1,10 +1,10 @@
 //! Local hibernation-cache eviction, sans-IO.
 //!
 //! Idle hibernation preserves each cell's SQLite file so a same-node wake is
-//! a rename instead of a remote restore — measured 2026-08-02 at 46 serial
-//! storage round trips saved per wake. The cost is that a node accumulates
-//! one file per cell it has ever hosted, which is unbounded while the
-//! durable population is unbounded.
+//! a rename instead of a remote restore, which saves tens of serial storage
+//! round trips per wake. The cost is that a node accumulates one file per
+//! cell it has ever hosted, which is unbounded while the durable population
+//! is unbounded.
 //!
 //! The bound can be crude because the cache is PURE OPTIMIZATION: every
 //! entry is a copy of state the bucket already holds, so deleting any entry

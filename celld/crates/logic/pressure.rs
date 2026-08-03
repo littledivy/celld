@@ -113,11 +113,10 @@ impl PressureConfig {
 /// Admission order for cells waiting on resident capacity.
 ///
 /// A hibernated cell whose node is at its resident ceiling must wait for a
-/// slot. celld's executor waits on a `Notify`: every waiter wakes on each
-/// release and races to reserve. That is unfair by construction, and the
-/// 2026-08-02 working-set pilot measured the consequence — 13 requests
-/// timed out after 20 s while roughly 2,336 slots were freed around them,
-/// at 117 evictions/s. They never ran out of capacity; they lost every race.
+/// slot. Waking every waiter on each release and letting them race to reserve
+/// is unfair by construction: under sustained eviction a waiter can time out
+/// while thousands of slots are freed around it. Such a request never ran out
+/// of capacity — it lost every race.
 ///
 /// Admission is therefore a QUEUE decision, and a pure one: given the
 /// waiters in arrival order and the slots available, who is admitted?
@@ -141,8 +140,8 @@ pub fn admit(waiters: &[Waiter], slots: usize) -> Vec<u64> {
 
 /// May one more cell be admitted to residency right now?
 ///
-/// Two independent facts gate admission, and conflating them is what turned
-/// the 2,000-ring lab workload into a cliff rather than a plateau.
+/// Two independent facts gate admission. Conflating them turns graceful
+/// degradation under load into a cliff.
 ///
 /// `sampled_pressure` is the hysteresis latch from [`PressureConfig::state`]:
 /// a periodic view of RSS, CPU, and residency, and the only thing entitled to

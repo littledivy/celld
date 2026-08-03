@@ -7633,7 +7633,7 @@ fn init_engine_for_tests() {
     });
 }
 
-/// An externally injected Web-platform conformance corpus.
+/// Externally injected Web-platform tests.
 #[cfg(all(test, celld_internal_tests))]
 mod conformance_runtime_tests {
     include!(env!("CELLD_CONFORMANCE_JS_RUNTIME_TESTS"));

@@ -1,28 +1,42 @@
 # celld
 
-A decision-core-first celld architecture which makes the deterministic core the only owner of
-behavioral state while retaining the production adapters required by the runtime.
+celld runs Workers and Durable Objects on your own machines, backed by an
+S3-compatible bucket. A cell is a Durable Object: a JavaScript isolate with a
+private SQLite database, owned by exactly one node at a time, replicated
+continuously to the bucket by Litestream.
 
-The contract is:
+## Architecture
+
+A deterministic core owns every behavioral decision. The contract is:
 
 ```text
 State + Event -> State + Effects
 ```
 
-`crates/logic` is zero-dependency, synchronous, and deterministic. It owns request coalescing,
-capacity reservations, activation state, routing outcomes, cleanup, and fencing. Clocks, randomness,
-storage, replication, V8, sockets, and task completion enter as events. Every asynchronous effect
-carries an operation ID, and a completion advances state only when that ID is current.
+`crates/logic` is zero-dependency, synchronous, and deterministic. It owns
+request coalescing, capacity reservations, activation state, routing outcomes,
+cleanup, and fencing. Clocks, randomness, storage, replication, V8, sockets,
+and task completion enter as events. Every asynchronous effect carries an
+operation ID, and a completion advances state only when that ID is current, so
+a delayed reply from a superseded operation cannot resurrect state the core
+has moved past.
 
-`crates/celld` is the executor shell. It owns no lifecycle policy: it feeds events into the core and
-submits the resulting effects to production adapters. AWS S3 ownership, V8, bindings, SQLite,
-Litestream, alarms, HTTP/WebSocket ingress and egress, static assets, service bindings, deployment
-loading, and Managed Control Plane enrollment are now real. The copied adapters do I/O; they do not
-decide when a cell becomes routable, consumes capacity, retries ownership, or stops.
+`crates/celld` is the executor shell. It owns no lifecycle policy: it feeds
+events into the core and submits the resulting effects to production adapters —
+S3 ownership, V8, bindings, SQLite, Litestream, alarms, HTTP/WebSocket ingress
+and egress, static assets, service bindings, deployment loading, and Managed
+Control Plane enrollment. Those adapters do I/O; they do not decide when a cell
+becomes routable, consumes capacity, retries ownership, or stops.
 
-## First vertical slice
+The executor is a serial core actor, not a task-per-effect runtime. It owns a
+`FuturesUnordered` set and polls its mailbox, storage futures, accepted HTTP
+connections, and explicit `ScheduleTimer` effects together. Long-lived optional
+agents, such as managed deployment polling, pay for their own low-frequency
+task.
 
-The initial state machine covers one request from routing through activation:
+## Ownership
+
+One request against a cold cell walks the whole path:
 
 ```text
 acquire and renew the self-node lease
@@ -38,61 +52,40 @@ acquire and renew the self-node lease
   -> local reply
 ```
 
-Cells compete for a bounded residency budget in FIFO order. Failed activation never publishes a
-local route. Publish failure performs explicit runtime cleanup. Node fencing invalidates every
-in-flight operation and stops serving residents. Delayed completions are ignored when harmless and
-compensated when they may have created a runtime.
+Ownership is a conditional write against the bucket, fenced by an epoch. Cells
+compete for a bounded residency budget in FIFO order. A failed activation never
+publishes a route, and a failed publish runs explicit runtime cleanup. Node
+fencing invalidates every in-flight operation and stops serving residents; for
+a black-holed lease renewal the original monotonic fence deadline still fires
+and the process exits with code 3 rather than serving unfenced.
 
-Use `CELLD_BUCKET` (and optionally `S3_ENDPOINT`) to load the fleet's current immutable deployment
-and select the real S3-compatible ownership adapter. `celld deploy` writes the same bucket protocol
-that the runtime consumes. Normal ingress serves its Worker, Durable Objects, assets, and co-hosted
-service-binding graph.
+## Configuration
 
-Set `CELLD_WORKER_LOADER` to the `env` binding name which may create dynamic Worker isolates for
-Code Mode. The binding is absent by default. Loaded workers retain celld's copied size, environment,
-compatibility, egress, lifetime, and named-entrypoint behavior.
+`CELLD_BUCKET` (with `S3_ENDPOINT` for non-AWS buckets) selects the bucket
+holding the fleet's immutable deployment and backs the S3 ownership adapter.
+`celld deploy` writes the same bucket protocol the runtime consumes. Ordinary
+ingress then serves the deployment's Worker, Durable Objects, assets, and
+co-hosted service-binding graph.
 
-`CELLD_AI_URL` installs the copied Workers AI adapter at `env.AI`; set `CELLD_AI_BINDING` to choose
-a different name. A binding declared by deployment metadata takes precedence over both environment
-fallbacks, matching celld.
+`CELLD_WORKER_LOADER` names the `env` binding permitted to create dynamic
+Worker isolates for Code Mode; it is absent by default. `CELLD_AI_URL`
+installs the Workers AI adapter at `env.AI`, and `CELLD_AI_BINDING` renames it.
+A binding declared by deployment metadata takes precedence over both.
 
-`--control-plane` (or `CELLD_CLOUD=on`) runs the copied managed enrollment flow. `connect`, `token`,
-`credentials refresh`, and `disconnect` share celld's installation record. Issued temporary storage
-credentials override the ambient AWS chain for the SDK and are passed explicitly to Litestream;
-the deploy agent writes the same immutable bucket artifacts before the runtime loads them. Managed
-credential refreshes persist their two-phase handoff, then the running Unix process re-execs with
-the same node-session and diagnostic signer. The new image rebuilds ordinary S3, the isolated lease
-pool, Litestream, deployment polling, presence, and explorer from one credential version; an
-external supervisor handles the equivalent exit on non-Unix platforms.
-presence is projected directly from `celld-logic`: only published runtimes appear, with their exact
-epochs, and fencing atomically withdraws both serving status and inventory. The remote SQLite
-explorer uses that same projection to copy an active epoch or restore a private replicated snapshot;
-it never claims ownership or loads Worker code. Schema and row previews are read-only and bounded,
-and a stuck Litestream inspection is killed without blocking ordinary ingress.
-
-The executor is a serial core actor, not a synchronous effect loop. It owns a
-`FuturesUnordered` set and polls its mailbox, storage futures, and explicit
-`ScheduleTimer` effects together. Accepted HTTP connections are polled the same way. There is no
-Tokio task per effect, timer, connection, or request; the core actor is long-lived, and optional
-process agents such as managed deployment polling pay for their own low-frequency task. For a
-black-holed renewal, the original monotonic fence deadline still fires and exits with code 3.
-
-The runtime surface includes the complete cell-job vocabulary, real Litestream restore/fencing,
-peer routing and cancellation, native deployment, managed
-enrollment and live deployment reload, alarms, assets, service bindings, Worker Loader/Code Mode,
-AI, and HTTP/WebSocket paths all run through celld. The highest-risk remaining boundaries are the
-separately owned multi-node capacity/pressure work, lazy node-lease/owner-release lifecycle, the
-deterministic cold-activation budget behind `CELLD_ACTIVATIONS`, and a systematic
-silent-degradation audit. Those are state/effect or explicit shell-outcome slices, not reasons to
-move lifecycle decisions back out of `celld-logic`.
-
-Serving JavaScript hello world remains a performance gate after every high-risk adapter import.
-Benchmark both direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at
-several concurrency levels, with cold activation measured separately. Compare throughput, p50/p99
-latency, CPU per request, and task/allocation behavior against the recorded baseline. A prewarmed stateless hello-world
-Worker in a release build has a hard floor of 50k requests/second and a design target of at least 90k
-requests/second on the recorded reference machine. Missing the floor blocks further subsystem
-imports.
+`--control-plane` (or `CELLD_CLOUD=on`) enables Managed Control Plane
+enrollment. `connect`, `token`, `credentials refresh`, and `disconnect` share
+one installation record. Issued temporary storage credentials override the
+ambient AWS chain and are passed explicitly to Litestream. A credential refresh
+persists its two-phase handoff and then re-execs the process with the same node
+session and diagnostic signer, rebuilding S3, the lease pool, Litestream,
+deployment polling, presence, and the explorer from one credential version; on
+non-Unix platforms an external supervisor handles the equivalent exit. Presence
+is projected directly from `celld-logic`, so only published runtimes appear,
+with their exact epochs, and fencing withdraws serving status and inventory
+together. The remote SQLite explorer reads through that same projection — it
+copies an active epoch or restores a replicated snapshot, never claims
+ownership, and never loads Worker code. Schema and row previews are read-only
+and bounded, and a stuck inspection is killed without blocking ingress.
 
 ## Local checks
 

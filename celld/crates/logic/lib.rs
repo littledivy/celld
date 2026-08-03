@@ -899,7 +899,7 @@ pub struct State {
     shed_floor: usize,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
-    /// deterministic suite could not reach. It is carried here so a sample
+    /// simulation could not reach. It is carried here so a sample
     /// sequence is replayable.
     shedding: bool,
     /// Which resource is holding the latch, for the effect the shell logs.

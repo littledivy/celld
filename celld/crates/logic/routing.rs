@@ -10,10 +10,10 @@
 //! outcome ambiguous: the owner may have run it and lost the reply. Re-sending
 //! those would break at-most-once execution.
 //!
-//! The lab found the case this exists for: under a burst of cold activations,
-//! 57 forwards died with `connect=true timeout=true` — TCP handshakes stalling
-//! past the client's 3s connect timeout. Those never reached the owner, and
-//! surfacing them to the caller was a self-inflicted error.
+//! The case this exists for is a burst of cold activations, where TCP
+//! handshakes stall past the client's connect timeout. Those forwards never
+//! reached the owner, so surfacing them to the caller is a self-inflicted
+//! error.
 
 /// How far a dispatch attempt got before it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
