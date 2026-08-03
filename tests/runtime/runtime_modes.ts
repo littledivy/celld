@@ -82,25 +82,6 @@ function skipFlakyUnderLoad(name: string): boolean {
   return false;
 }
 
-// transientCapacityWaitsForPressureShedding asserts a remote request is still
-// pending 250ms after it reaches a full owner. It is not flaky: it fails every
-// run, on the released v0.0.1 binary as well as on HEAD, with the test body
-// unchanged between them. An alarm does not hold a cell against the idle
-// timer, so the eight pinned residents hibernate on CELLD_TTL_MS while the
-// last of them are still being pinned; the owner has room, the request is
-// served with capacity_wait_us=0, and the assertion measures nothing. Pinning
-// them in one burst does saturate the owner -- and then the refill itself
-// times out at 30s, which is worth understanding before this test is trusted
-// again. Fixing it means restructuring the phases, not adjusting the window.
-const SKIP_VACUOUS_CAPACITY_WAIT = true;
-function skipVacuousCapacityWait(name: string): boolean {
-  if (SKIP_VACUOUS_CAPACITY_WAIT) {
-    console.log(`skip ${name}: idle hibernation makes the wait vacuous`);
-    return true;
-  }
-  return false;
-}
-
 type ManagedStorageOrigin = "managed_r2" | "byo";
 
 function installationStorageConfig(
@@ -7690,6 +7671,14 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
           await this.state.storage.deleteAlarm();
         }
         await this.state.storage.put("value", name);
+        // An in-flight request is the only thing that holds a cell resident
+        // unconditionally: shed_candidate skips any active cell, whatever the
+        // node's pressure state.
+        if (url.searchParams.has("hold")) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, Number(url.searchParams.get("hold")))
+          );
+        }
         return new Response(name);
       }
     }
@@ -7822,18 +7811,11 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
       "evictable transient saturation must wait for shedding rather than become HTTP 500",
     );
 
-    // Refill the owner with pinned residents, then synthesize activation debt:
-    // a live local ownership record whose cell is not resident. A remote
-    // foreground caller must wait on that real owner. Treating the cell as a
-    // new admission would capacity-forward it to the ingress, return two stale
-    // routes, and surface "owner unreachable" even though both nodes are live.
-    for (const name of residentNames) {
-      const response = await fetch(
-        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&pin=1`,
-        { signal: AbortSignal.timeout(30_000) },
-      );
-      assert.equal(response.status, 200, await response.text());
-    }
+    // Synthesize activation debt: a live local ownership record whose cell is
+    // not resident. A remote foreground caller must wait on that real owner.
+    // Treating the cell as a new admission would capacity-forward it to the
+    // ingress, return two stale routes, and surface "owner unreachable" even
+    // though both nodes are live.
     const debtName = "remote-owned-waiting";
     const debtScope = await (await fetch(
       `http://127.0.0.1:${port}/scope?name=${debtName}`,
@@ -7874,6 +7856,25 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
     children.push(ingress);
     await waitForBody(ingressPort, "ready", "/health");
 
+    // Fill the owner to its ceiling and keep it there. An alarm will not do
+    // it: reaching resident_high latches pressure, a latched node walks down
+    // to resident_low, and shed_candidate takes any resident cell whose alarm
+    // is already covered -- so filling the node is what frees the room the
+    // next request was supposed to have to wait for. A cell with a request in
+    // flight is never a candidate, whatever the pressure state, so these
+    // eight hold every slot until they answer.
+    const heldFor = 3_000;
+    const held = residentNames.map(async (name) => {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&hold=${heldFor}`,
+        { signal: AbortSignal.timeout(30_000) },
+      );
+      assert.equal(response.status, 200, await response.text());
+    });
+    // Let all eight reach the owner and become resident before asking for a
+    // ninth; until they do, the node has room for honest reasons.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+
     let remoteCompleted = false;
     const remotePending = (async () => {
       try {
@@ -7892,12 +7893,9 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
       false,
       "a remote request must remain pending while its real owner sheds capacity",
     );
-    await Promise.all(residentNames.map(async (name) => {
-      const response = await fetch(
-        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&unpin=1`,
-      );
-      assert.equal(response.status, 200, await response.text());
-    }));
+    // The holds answer, the cells go idle, and only then can the owner shed
+    // one to make room. Nothing else releases the request.
+    await Promise.all(held);
     assert.deepEqual(
       await remotePending,
       { status: 200, body: debtName },
@@ -10672,9 +10670,7 @@ if (selectedSuite === "replication") {
   await pressureHysteresisDoesNotOvershootLowWatermark();
 } else if (selectedSuite === "capacity") {
   await concurrentCapacityHandoffsReserveBeforeActivation();
-  if (!skipVacuousCapacityWait("transientCapacityWaitsForPressureShedding")) {
-    await transientCapacityWaitsForPressureShedding();
-  }
+  await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
@@ -10682,9 +10678,7 @@ if (selectedSuite === "replication") {
   await pressureHysteresisDoesNotOvershootLowWatermark();
 } else if (selectedSuite === "capacity-admission") {
   await concurrentCapacityHandoffsReserveBeforeActivation();
-  if (!skipVacuousCapacityWait("transientCapacityWaitsForPressureShedding")) {
-    await transientCapacityWaitsForPressureShedding();
-  }
+  await transientCapacityWaitsForPressureShedding();
 } else if (selectedSuite === "sampling") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
@@ -10807,9 +10801,7 @@ if (selectedSuite === "all") {
   await liveOwnerRoutingDoesNotCauseTakeover();
   await actorFetchCyclesRemainReentrant();
   await concurrentCapacityHandoffsReserveBeforeActivation();
-  if (!skipVacuousCapacityWait("transientCapacityWaitsForPressureShedding")) {
-    await transientCapacityWaitsForPressureShedding();
-  }
+  await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await pressureSheddingMovesCellsToSpare();
