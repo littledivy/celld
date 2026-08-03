@@ -11803,3 +11803,32 @@ both focused production cases, the previously failing response assertions now
 pass and execution reaches unrelated stale `/state` snapshots introduced by
 the concurrent pressure lane. The 81-test deterministic suite and
 `deno task check` also pass.
+
+## 2026-08-03 — current celld2 returns to the lab without a hot-path cliff
+
+Exact code commit `8c20e761209cf1aee7af7317bc59cac3ed1199b9` was built on
+the Linux builder and staged through the lab's checksum-verifying binary lane
+with SHA-256
+`7495efea833803d94f5e06f939393ea9f0f4d0a402fa5583dc6142a7894bb45f`.
+Its companion remained pinned Litestream v0.5.15 with SHA-256
+`44f2b3714d864611838fa29d36da35dd0c98358775bd7c9243e8749e1cce0bba`.
+The one-node exe.dev lab was explicitly rolled from `03e2ec2b` to that pair;
+the installed symlink, running process start time, internal health, and signed
+fleet diagnosis all identified the new process. Native `celld deploy` then
+published the existing Worker-only fixture as version A, and the restarted
+node loaded and served it from the shared R2 bucket.
+
+The existing integrity-checking same-host Deno probe ran two ten-second
+windows. Concurrency 16 completed 98,438 verified responses (9,843 RPS, p99
+5.34 ms); concurrency 64 completed 120,670 (12,062 RPS, p99 12.96 ms). Both
+had zero transport, status, or response-integrity failures. The comparable
+`03e2ec2b` c64 result was 12,450 RPS, so the combined routing, pressure, cache,
+GC, and ingress changes are within 3.1% on this shared one-vCPU smoke shape.
+This is not the absolute 50–90k acceptance measurement; the controlled
+multi-core result remains the stronger throughput evidence. It does rule out
+an order-of-magnitude effect/event regression in the exact current candidate.
+
+Finally, the unchanged listener-backlog tooth paused a disposable bucketless
+instance of the same binary and admitted all 1,500 of 1,500 simultaneous TCP
+handshakes within the 1.5-second bound, with zero timeouts. The running lab
+service was not signaled or restarted by that probe.
