@@ -11229,3 +11229,39 @@ new V8, request-body, async-op, deployment, or storage adapter failure was
 found. The remaining highest-risk parity work is therefore weighted toward
 managed startup/control-plane and distributed fleet behavior rather than the
 copied single-node JavaScript surface.
+
+## 2026-08-02 — celld2 inherits the production listener boundary
+
+celld2 still bound ingress with Tokio's convenience API. That silently used
+the historical socket backlog of 128, even though celld had already fixed the
+same fleet bug after a 1,200-client reconnect cohort filled the accept queue
+and received resets. The production startup slice now reserves a validated
+listener before storage or V8 work, requests backlog 4,096, raises the
+descriptor soft limit to its hard ceiling, accepts peer-reachable hostnames,
+requires an explicit advertised address for wildcard listeners, and refuses a
+literal public peer address unless the operator acknowledges that peer HTTP
+has no built-in TLS. This adds no request task or executor hop. A named
+`RuntimeOptions` struct also replaced the nine positional arguments accumulated
+by the V8 runtime adapter.
+
+The private process tooth covers wildcard, malformed, public, and occupied
+addresses plus a valid hostname. The full celld2 gate passed with 45 DST tests
+and 35 process tests; repository formatting, lint, type-checking, and strict
+celld2 Clippy also passed.
+
+The old native `65b6d6f` binary and exact `216b200` candidate were then compared
+on the same one-node exe.dev host. Each launched a disposable bucketless
+process on a spare loopback port; after health, only that process was stopped
+and 1,500 simultaneous TCP handshakes were attempted with a 1.5-second bound.
+The old binary admitted 129 and timed out 1,371. The candidate admitted all
+1,500 and timed out none. Commit `e2ff875` preserves that experiment as
+`fleet.sh listener-backlog`, using a pinned Deno container and leaving the real
+lab service untouched.
+
+The exact Linux/amd64 candidate SHA-256 was
+`c642bd04984dd5ab64fa74241f58e2d47df7bb3e6f07c2da666eefdf0d430924`.
+After restart, `/proc/$pid/exe` matched it, fleet diagnosis reported fresh load,
+and the existing real-R2 `async` deployment returned health, a 32 ms timer, and
+advanced its SQLite counter to 103. The listener fix therefore changes the
+reconnect failure boundary without disturbing the JavaScript, timer, or
+durable-state path.
