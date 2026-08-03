@@ -240,7 +240,7 @@ pub enum Effect {
     Restore {
         op: OpId,
         cell: CellId,
-        epoch: Epoch,
+        spec: RestoreSpec,
     },
     StartRuntime {
         op: OpId,
@@ -269,7 +269,20 @@ pub enum Effect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Activation {
     Claim(Claim),
-    Restore { epoch: Epoch },
+    Restore(RestoreSpec),
+}
+
+/// Facts already decided by ownership resolution that select a safe restore
+/// source. The effect adapter must not rediscover or guess these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreSpec {
+    pub epoch: Epoch,
+    /// This activation conditionally created epoch one, so no replica can
+    /// precede it.
+    pub fresh: bool,
+    /// Ownership was seized from a different node (or a released record), so
+    /// a previous local hibernation cache is not authoritative.
+    pub took_over: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,7 +313,7 @@ pub enum Phase {
     },
     Restoring {
         op: OpId,
-        epoch: Epoch,
+        spec: RestoreSpec,
     },
     Starting {
         op: OpId,
@@ -544,12 +557,15 @@ impl State {
                     takeover: claim.takeover,
                 });
             }
-            Activation::Restore { epoch } => {
-                cell.phase = Phase::Restoring { op, epoch };
+            Activation::Restore(spec) => {
+                cell.phase = Phase::Restoring {
+                    op,
+                    spec: spec.clone(),
+                };
                 effects.push(Effect::Restore {
                     op,
                     cell: id.to_string(),
-                    epoch,
+                    spec,
                 });
             }
         }
@@ -565,7 +581,7 @@ impl State {
         if cell.requests.is_empty() {
             cell.phase = match activation {
                 Activation::Claim(_) => Phase::Dormant,
-                Activation::Restore { epoch } => Phase::OwnedDormant { epoch },
+                Activation::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
             };
         } else if self.has_capacity() {
             self.begin_activation(id, cell, activation, effects);
@@ -595,7 +611,7 @@ impl State {
             if cell.requests.is_empty() {
                 cell.phase = match activation {
                     Activation::Claim(_) => Phase::Dormant,
-                    Activation::Restore { epoch } => Phase::OwnedDormant { epoch },
+                    Activation::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
                 };
             } else {
                 self.begin_activation(&id, &mut cell, activation, effects);
@@ -925,7 +941,11 @@ impl State {
                         self.activate_or_wait(
                             &id,
                             &mut cell,
-                            Activation::Restore { epoch },
+                            Activation::Restore(RestoreSpec {
+                                epoch,
+                                fresh: false,
+                                took_over: false,
+                            }),
                             effects,
                         );
                     }
@@ -947,7 +967,7 @@ impl State {
         if cell.requests.is_empty() && cell.phase == Phase::WaitingCapacity {
             let activation = cell.waiting_for.take();
             cell.phase = match activation {
-                Some(Activation::Restore { epoch }) => Phase::OwnedDormant { epoch },
+                Some(Activation::Restore(spec)) => Phase::OwnedDormant { epoch: spec.epoch },
                 _ => Phase::Dormant,
             };
             self.capacity_waiters.retain(|queued| queued != &id);
@@ -986,9 +1006,16 @@ impl State {
                 self.activate_or_wait(
                     &id,
                     &mut cell,
-                    Activation::Restore {
+                    Activation::Restore(RestoreSpec {
                         epoch: record.epoch,
-                    },
+                        fresh: matches!(
+                            reconciling_claim.as_ref().map(|claim| &claim.guard),
+                            Some(CasGuard::Absent)
+                        ),
+                        took_over: reconciling_claim
+                            .as_ref()
+                            .is_some_and(|claim| claim.takeover),
+                    }),
                     effects,
                 );
             }
@@ -1137,14 +1164,19 @@ impl State {
         match result {
             Ok(CasOutcome::Applied) => {
                 let next = self.op();
+                let spec = RestoreSpec {
+                    epoch: claim.epoch,
+                    fresh: matches!(claim.guard, CasGuard::Absent),
+                    took_over: claim.takeover,
+                };
                 cell.phase = Phase::Restoring {
                     op: next,
-                    epoch: claim.epoch,
+                    spec: spec.clone(),
                 };
                 effects.push(Effect::Restore {
                     op: next,
                     cell: id.clone(),
-                    epoch: claim.epoch,
+                    spec,
                 });
             }
             Ok(CasOutcome::Rejected) => {
@@ -1184,9 +1216,10 @@ impl State {
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
-        let Phase::Restoring { epoch, .. } = cell.phase else {
+        let Phase::Restoring { spec, .. } = cell.phase else {
             unreachable!()
         };
+        let epoch = spec.epoch;
         match result {
             Ok(()) => {
                 let next = self.op();

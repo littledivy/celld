@@ -414,13 +414,17 @@ impl Actor {
                     Event::OwnerCasCompleted { op, result }
                 }));
             }
-            Effect::Restore { op, cell, epoch } => {
+            Effect::Restore { op, cell, spec } => {
                 if let Some(runtime) = self.runtime.clone() {
                     in_flight.push(Box::pin(async move {
-                        let result = runtime.restore_cell(&cell, epoch).await.map_err(|error| {
-                            eprintln!("celld2 restore failed for {cell}: {error:#}");
-                            Failure::Definite
-                        });
+                        let result =
+                            runtime
+                                .restore_cell(&cell, spec.epoch)
+                                .await
+                                .map_err(|error| {
+                                    eprintln!("celld2 restore failed for {cell}: {error:#}");
+                                    Failure::Definite
+                                });
                         Event::RestoreCompleted { op, result }
                     }));
                 } else {

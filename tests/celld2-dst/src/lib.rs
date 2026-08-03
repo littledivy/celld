@@ -258,6 +258,24 @@ fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
             ..
         } if etag == "foreign-etag"
     ));
+    let restore = one(on_event(
+        &mut dead,
+        Event::OwnerCasCompleted {
+            op: op(&claim),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    assert!(matches!(
+        restore,
+        Effect::Restore {
+            spec: celld_logic::RestoreSpec {
+                epoch: 8,
+                fresh: false,
+                took_over: true,
+            },
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -291,7 +309,17 @@ fn ambiguous_cas_is_reconciled_without_advancing_the_epoch_twice() {
             })),
         },
     ));
-    assert!(matches!(restore, Effect::Restore { epoch: 1, .. }));
+    assert!(matches!(
+        restore,
+        Effect::Restore {
+            spec: celld_logic::RestoreSpec {
+                epoch: 1,
+                fresh: true,
+                took_over: false,
+            },
+            ..
+        }
+    ));
 }
 
 #[test]
