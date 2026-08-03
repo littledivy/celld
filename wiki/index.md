@@ -60,6 +60,8 @@ and the peer secret.
   boundaries.
 - [`designs/dst.md`](designs/dst.md) — deterministic-test coverage and
   wishlist.
+- [`designs/rpo-zero.md`](designs/rpo-zero.md) — the RPO=0 durability goal and
+  the two-track plan (output gate + in-process replicator).
 - [`http-performance.md`](http-performance.md) — request-path measurement
   method.
 - [`log.md`](log.md) — latest changes and exact evidence.

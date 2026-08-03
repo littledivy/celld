@@ -68,7 +68,7 @@ activation phases rather than folding them into “connection latency.”
 | two of ten nodes halted | all 10,000 cells retained; p50/p95/p99/max availability restoration 4.9/10.9/11.2/11.2 s | MEASURED with 20% post-failure headroom and exact ledgers |
 | same failure at zero reserve | 2,409 rooms unavailable at deadline; p99 121.9 s | MEASURED RED; hard-cap occupancy is not safe policy |
 | bucket partition | self-fence at 4.80 s with 5-s TTL in earlier process test | MEASURED |
-| hard-kill sustained writes | zero rows lost at tested 747 rows/s | MEASURED; short pre-replication bursts remain within declared RPO |
+| hard-kill sustained writes | zero rows lost single-DB at 747 rows/s; at fleet density a killed node loses several seconds of acknowledged writes across its cells | MEASURED; RPO>0 today. **Goal is RPO=0 for all cell writes ([[designs/rpo-zero]])**, matching Durable Objects via an output gate |
 | restore curve | 0.06 s at 8 KB to 0.72 s at 62 MB | MEASURED with local object store; R2 adds network/object latency |
 | rolling compatible deploy | static A→B cutover with no content/status mixing | MEASURED |
 | incompatible class history | restore fails validation and markers remain/retry with backoff | known LIMIT; migration/quarantine unbuilt |
@@ -88,8 +88,10 @@ reserve policy.
 No early, missing, duplicate, pending, room, message, or ledger error was found
 in the clean hibernated run. The roughly 19-second p99 is the measured
 restore/admission cost; resident scheduler precision follows the 500-ms poll.
-Alarm durability inherits the fleet's Litestream RPO rather than Cloudflare's
-output-gate contract.
+Alarm durability, like all cell writes, inherits the current asynchronous
+replication RPO. Closing that to zero — a Durable-Objects-equivalent output
+gate on every write — is the adopted durability goal; see
+[[designs/rpo-zero]].
 
 ## Cost model
 

@@ -1,0 +1,183 @@
+# Durability goal: RPO=0 for every cell write
+
+**celld's durability target is a Recovery Point Objective of zero for all cell
+writes — the same contract Cloudflare Durable Objects provide.** A write that
+celld has acknowledged to a client must never be lost, even if the owning node
+dies the instant after the acknowledgment. This page is the standing statement
+of that goal and the plan to reach it. Everything else about celld's
+durability is subordinate to it.
+
+## Why this is the goal
+
+Durable Objects give applications a simple, load-bearing promise: once your
+write returns, it is durable. Applications are written against that promise.
+celld positions itself as a self-hosted engine you program like Durable
+Objects, so it must honor the same promise or it is not a substitute — it is a
+weaker thing that looks similar until a node dies.
+
+Durable Objects achieve this with an **output gate**: when a handler writes to
+storage, the runtime holds all outgoing messages — the HTTP response, WebSocket
+frames — until that write is confirmed durable. The client never receives an
+acknowledgment for a write that could still be lost. The durability latency is
+paid *before* the response is released, not *risked* after it.
+
+## The gap we are closing
+
+celld today acknowledges a write the moment the local SQLite `INSERT` commits,
+*before* it is replicated to the fleet bucket. Replication to the bucket is
+continuous but asynchronous, so there is a window — bounded by replication lag
+— in which an acknowledged write exists only on one node's disk. Lose that node
+and the write is gone.
+
+Measured on the ten-node lab fleet (2026-08-03), a node killed mid-write-stream
+lost roughly 91% of an eight-second burst of acknowledged writes across its
+cells. The loss scaled exactly with write rate, i.e. it is a fixed *time*
+window of unreplicated history, not a fixed number of writes. Under
+concurrent write fan-out across many cells, that window stretched to several
+seconds because one Litestream process time-shares replication across ~1,000
+databases with a one-second polling producer and per-database fsync/upload
+fan-out (see [[replication-density]] and log 2026-08-03). This is not a
+regression from the earlier engine; that engine's "RPO≈0" durability result was
+measured on a *single* database, where Litestream drains one WAL continuously.
+The density case was never exercised. The wording there was already careful:
+never claim RPO=0 unqualified.
+
+RPO=0 is not achieved by replicating faster. It is achieved by not
+acknowledging until durable. Faster replication only lowers the *latency* of
+that acknowledgment.
+
+## Two tracks
+
+### Track 1 — the output gate, in celld, now
+
+Extend celld's existing durability primitive (`ensure_durable`, today used only
+before hibernation) to the request path: when a request wrote to its owned
+local cell, hold the response until that cell's write is replicated to the
+bucket. This makes RPO=0 *correct* immediately — a write that outruns
+replication blocks rather than being lost. The cost is latency: a durable write
+takes about one object-store round-trip. That is the same trade Durable Objects
+make.
+
+The gate must be modeled deterministically in `celld-logic` (a new
+await-durable Phase/Effect/Event), not bolted onto the shell, so that its
+interaction with fencing, epoch advance, and at-most-once dispatch is covered
+by the deterministic simulator. See [[dst]]; the gate lands with new DST
+scenarios that assert a response is never released before durability is proven,
+that a fence or epoch advance during the wait fails the request rather than
+falsely acknowledging it, and that read-only requests pay no durability
+latency.
+
+Track 1 depends on an efficient "wait until replicated position ≥ N" primitive.
+Litestream's `POST /sync {wait:true}` forces an upload per call, which is
+uneconomical per-write; the efficient form is the blocking positional wait
+proposed upstream (benbjohnson/litestream#1420), paired with a replication
+event stream (#1421) for observability. Until those exist upstream, Track 1
+ships with a patched Litestream in a container image rather than the
+`curl | sh` binary path.
+
+### Track 2 — own the replication write path in-process
+
+The throughput limit that makes the gate slow under fan-out is structural to
+Litestream being a *separate, general-purpose process that does not own the
+writer*: it must poll, guess at checkpoint races, and fan out fsyncs and TLS
+connections per database. celld is the sole writer of every one of these
+databases. That single fact lets an in-process replicator do what Litestream
+structurally cannot:
+
+- replicate **on commit** (event-driven, zero polling) because celld knows the
+  exact instant each cell commits;
+- share one object-store client and one bounded worker pool across all cells
+  instead of ~1,000 goroutines and ~1,000 TLS pools;
+- make the durability gate an in-process `await` with no per-write IPC;
+- reclaim the separate process's per-database resident memory.
+
+This is [[replication-density]]'s long-standing "own the LTX write path"
+recommendation. It is Track 2, and it is the real answer: RPO=0 that is also
+*fast* and *dense*. It supersedes both Litestream and the Track-1 patch when it
+lands, and it restores the `curl | sh` install path because there is no longer
+an external binary.
+
+## The replication crate: `celld/crates/ltx`
+
+Track 2 is a new crate, `celld-ltx`, an in-process port of the write and
+restore halves of Litestream, built against the LTX file format
+(github.com/superfly/ltx, Apache-2.0) and Litestream's replication logic
+(benbjohnson/litestream, Apache-2.0). Both are ported with attribution; see the
+crate's `NOTICE`. We lean heavily on porting the upstream test suites — the
+LTX format tests especially — so correctness is checked byte-for-byte against
+the reference implementation.
+
+### Interface
+
+The crate presents a small, cross-database interface. It owns replication for a
+whole node's worth of cells, not one database, so cross-cell scheduling and
+resource sharing live inside it rather than being the caller's problem:
+
+```
+Replicator::open(bucket, node_id) -> Replicator     // one per node
+  .register(cell, db_path, epoch)                   // begin replicating a cell
+  .committed(cell, position)                         // celld signals a commit
+  .await_durable(cell, position) -> Durable          // the output-gate wait
+  .snapshot(cell)                                     // force a full snapshot
+  .unregister(cell)                                   // stop; release resources
+Restore::latest(bucket, cell) -> SqliteFile           // rebuild from the bucket
+```
+
+The defining property is that `committed` and `await_durable` are the whole
+contract celld's request path needs: celld tells the replicator a cell
+committed to position N, and later awaits position N being durable. Everything
+about how that becomes object-store writes — batching, snapshotting, retention,
+concurrency, back-pressure — is the crate's responsibility, hidden behind that
+line. Cross-database concerns (fair scheduling of many hot cells, bounded total
+fsync and upload concurrency per node, memory ceilings) are solved once, inside
+the crate, because it sees the whole node.
+
+### Design goals
+
+These are targets the crate is measured against, not yet-achieved results.
+
+**Durability latency.** A durable write's gate wait should approach one
+object-store round-trip. Target: on R2-class storage, durable-commit
+acknowledgment p50 ≤ ~50 ms and p99 ≤ a few hundred ms under realistic
+per-cell write rates, and — critically — those numbers must hold under
+concurrent write fan-out across ≥1,000 cells on one node, not just for a single
+hot cell. The failure we are fixing is precisely that the current design's gate
+would stretch to seconds under fan-out.
+
+**Throughput and density.** A single hot cell must replicate at its own commit
+rate (never fall behind under sustained writes) while ≥1,000 cells are resident
+on the node. Per-node aggregate durable-commit throughput must scale with
+object-store concurrency, not collapse under per-database fan-out.
+
+**Memory.** The separate Litestream process costs on the order of 0.5 MB
+resident per registered database (~450 MB at 1,000 cells, measured
+2026-08-03). The in-process replicator must do materially better by sharing
+celld's already-open SQLite connections and page state and holding only compact
+per-cell replication metadata. Target: replication metadata well under
+~50 KB/cell, so a 1,000-cell node spends tens of megabytes on replication, not
+hundreds.
+
+**Correctness first.** None of the above is worth a single lost or corrupted
+write. The crate ports Litestream's WAL-read and checkpoint-coordination logic
+faithfully — the committed-frame boundary, checkpoint/salt-reset detection, WAL
+truncation handling, and TXID monotonicity — rather than simplifying it, and is
+validated against the reference implementation and through the fleet fault
+suite before it replaces Litestream anywhere.
+
+### Why owning the writer makes this tractable
+
+Most of Litestream's subtlety exists because it does not control the databases
+it replicates and must defend against another writer overwriting the WAL. celld
+is the sole writer and controls every SQLite connection, so it can enforce
+`autocheckpoint(0)`, own checkpointing, and eliminate the worst
+"another-process-raced-me" branches. Combined with an L0-plus-snapshot layout
+(deferring multi-level compaction) and the no-checksum L0 flag Litestream
+itself uses, the mandatory correctness surface is a few thousand lines
+concentrated in one WAL-read-and-verify state machine — large but bounded, and
+directly testable against the reference.
+
+## Status
+
+Goal adopted 2026-08-03. Track 1 (output gate + DST) and Track 2 (`celld-ltx`)
+proceed in parallel; Track 2 has no fixed deadline and is being proven
+format-first. Progress is recorded in [[log]].

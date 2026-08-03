@@ -34,6 +34,15 @@ for the entire Cloudflare Workers platform.
   across node migration, so applications needing failover must persist
   connection intent and reconnect after activation. A node bounds how much of
   its residency outbound sockets may pin.
+- Durability is asynchronous in this release. A write is acknowledged when it
+  commits to the cell's local SQLite, then replicated to the fleet bucket
+  continuously. Sudden loss of a node can therefore lose recently-acknowledged
+  writes for that node's cells — a recovery point bounded by replication lag,
+  which grows with per-cell write rate and the number of cells per node. celld's
+  durability goal is RPO=0 for every cell write, matching Durable Objects: a
+  synchronous output gate that holds a write's response until it is replicated.
+  That gate is in progress and not yet the default; treat current durability as
+  asynchronous with a non-zero recovery point.
 - R2 Worker bindings are not implemented. The S3-compatible fleet bucket is
   celld infrastructure, not an application R2 binding.
 - Linux is the production target. See [support](support.md) for the macOS

@@ -12790,3 +12790,39 @@ population into ten-second wakes until re-warmed. Worth its own design
 pass: the bucket check that already gates hibernation could equally
 prove a local snapshot is still the newest epoch and skip the remote
 restore.
+
+## 2026-08-03 — RPO=0 adopted as the durability goal; two-track plan
+
+The fleet RPO experiment (above) established that celld's asynchronous
+replication loses acknowledged writes when a node dies under load — ~91% of an
+eight-second burst at fleet density, a fixed time window that widens under
+write fan-out because one Litestream process time-shares ~1,000 databases with
+a one-second polling producer and per-database fsync/upload fan-out. Two
+Litestream-internals investigations confirmed the bottleneck is shared host
+resources (fsync/TLS-pool/goroutine fan-out), not a shared lock, and that the
+throughput fix is a rearchitecture of Litestream's scheduling.
+
+Decision: adopt **RPO=0 for all cell writes** as the standing durability goal,
+matching Durable Objects' output-gate contract. Recorded in
+[[designs/rpo-zero]], the spec-sheet, and public `celld/docs/limitations.md`.
+Two tracks proceed in parallel:
+
+- **Track 1** puts an output gate on the request path in celld now — hold a
+  write's response until its cell is replicated — modeled deterministically in
+  `celld-logic` (new await-durable Phase/Effect/Event) with DST covering its
+  interaction with fencing, epoch advance, and at-most-once dispatch. Correct
+  RPO=0 immediately, at one object-store round-trip of latency, on a patched
+  Litestream (upstream benbjohnson/litestream#1420 blocking positional wait and
+  #1421 event stream) shipped as a container image until upstreamed.
+
+- **Track 2** is `celld/crates/ltx` (`celld-ltx`), an in-process port of the
+  write and restore halves of Litestream against the LTX format
+  (superfly/ltx, Apache-2.0) and Litestream (Apache-2.0), both attributed. Owning
+  the writer lets it replicate on commit (event-driven, no polling), share one
+  object-store client and worker pool across all cells, make the gate an
+  in-process await, and reclaim the separate process's ~450 MB/node. Proven
+  format-first by porting the upstream LTX test vectors byte-for-byte. Design
+  goals (durable-commit p50 ≤ ~50 ms under ≥1,000-cell fan-out; replication
+  metadata well under ~50 KB/cell) are in [[designs/rpo-zero]]. No fixed
+  deadline; it supersedes Litestream and restores the `curl | sh` path when it
+  lands.
