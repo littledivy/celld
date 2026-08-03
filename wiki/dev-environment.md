@@ -131,6 +131,7 @@ or tests.
 
 Record exact commits and measured results in `log.md`. Keep chronological run
 detail there or in collected lab evidence; update canonical pages with only the
-surviving contract, known-green envelope, and honest frontier. Rebase on the
-latest `origin/main` before landing because other agents regularly contribute
-to the monorepo.
+surviving contract, known-green envelope, and honest frontier. The `log.md`
+entry belongs in the same commit as the change it describes — do not split it
+into a separate `docs(wiki)` commit. Rebase on the latest `origin/main` before
+landing because other agents regularly contribute to the monorepo.
