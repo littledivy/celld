@@ -12138,3 +12138,33 @@ assertion belongs to the separately owned invariant-teeth audit and is not
 weakened here; maintenance instead runs as its own later sub-gate. The
 `local-reuse` selector is now actually focused and no longer reruns the full
 six-mode Workerd matrix, which the shared gate already executes once.
+
+## 2026-08-03 — node authority gets an isolated storage transport
+
+The unchanged ownership-routing corpus showed that celld2 sent self-node lease
+reads and writes through the same AWS HTTP client as deployment, ownership,
+and replica traffic. Under the cold burst in the tooth, all authority writes
+lacked celld's `app/celld-lease` marker: the clean-sheet actor had independent
+fence timers but had rejoined its safety-critical I/O to the bulk connection
+pool.
+
+Celld2 now builds a second AWS client with the same endpoint, timeout, region,
+and ambient or managed credential source, but an explicitly separate HTTP
+pool and the `celld-lease` application identity. Only self-authority reads and
+conditional writes use it; foreign-node lookup and every cell request remain
+on the ordinary client. This adds no task and no lifecycle policy. The lease
+record's ownership-index generation now defaults to the process's 32-byte
+probe public key, matching celld's fresh per-process identity, while the
+existing explicit fixture override remains available.
+
+The focused `lease-authority` selector is now part of the shared celld2 gate.
+It proves acquisition and renewal both use the isolated lane, cell traffic
+never does, and the stored generation is 64 lowercase hex characters. The
+Linux workspace tests, strict Clippy, focused authority case, and BYO cold
+startup pass. A managed explorer run reached replicated inspection before
+the separately recorded final-upload counting race, proving managed
+credentials also reach the lease client. Continuing the broader owner-routing
+selector proves unavailable-node negative caching, then stops at celld2's
+missing authenticated `/__abort` endpoint; that peer-cancellation frontier is
+left with the separately owned peer-dispatch work rather than partially
+implemented here.

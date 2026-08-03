@@ -17,6 +17,8 @@ if (
     "origins",
     "explorer",
     "activation-startup",
+    "lease-authority",
+    "owner-routing",
     "routing",
     "reentrant",
     "sampling",
@@ -40,7 +42,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|origins|explorer|activation-startup|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|origins|explorer|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 
@@ -2997,6 +2999,14 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
     assert.ok(
       authorityWrites.every((request) => request.leaseLane),
       "every node-lease authority write must use the isolated storage lane",
+    );
+    const authorityRecord = JSON.parse(
+      bucket.readText("nodes/dedicated-lease-transport.json") ?? "null",
+    ) as { ownership_index_generation?: string } | null;
+    assert.match(
+      authorityRecord?.ownership_index_generation ?? "",
+      /^[0-9a-f]{64}$/,
+      "the authority lease must identify this exact process generation",
     );
     assert.ok(
       cellRequests.length > 0,
@@ -10609,6 +10619,11 @@ if (selectedSuite === "replication") {
 } else if (selectedSuite === "activation-startup") {
   await activationWaitsForIsolateStartup();
   await failedIsolateStartupDoesNotPoisonIngress();
+} else if (selectedSuite === "lease-authority") {
+  await nodeLeaseUsesDedicatedStorageTransport();
+} else if (selectedSuite === "owner-routing") {
+  await unavailableNodeLookupIsNegativeCached();
+  await liveOwnerRoutingDoesNotCauseTakeover();
 } else if (selectedSuite === "waker-gc") {
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await markerGcRetiresOverlappingGenerationsWithoutOwnershipReads();
@@ -10667,6 +10682,8 @@ if (
   selectedSuite !== "credentials" &&
   selectedSuite !== "explorer" &&
   selectedSuite !== "activation-startup" &&
+  selectedSuite !== "lease-authority" &&
+  selectedSuite !== "owner-routing" &&
   selectedSuite !== "routing" &&
   selectedSuite !== "reentrant" &&
   selectedSuite !== "sampling" &&

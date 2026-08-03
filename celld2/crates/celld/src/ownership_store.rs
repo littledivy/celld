@@ -65,6 +65,7 @@ pub fn now_ms() -> u64 {
 /// S3 definitively returned HTTP 412.
 pub struct S3Ownership {
     client: Client,
+    lease_client: Client,
     bucket: String,
     node: String,
     probe_public_key: String,
@@ -73,6 +74,7 @@ pub struct S3Ownership {
 impl S3Ownership {
     pub fn new(client: Client, bucket: String, node: String) -> Self {
         Self {
+            lease_client: client.clone(),
             client,
             bucket,
             node,
@@ -85,12 +87,14 @@ impl S3Ownership {
     /// and cannot accidentally publish a lease.
     pub fn with_probe_public_key(
         client: Client,
+        lease_client: Client,
         bucket: String,
         node: String,
         probe_public_key: String,
     ) -> Self {
         Self {
             client,
+            lease_client,
             bucket,
             node,
             probe_public_key,
@@ -128,6 +132,11 @@ impl S3Ownership {
         Ok(Self::new(Client::from_conf(config), bucket, node))
     }
 
+    /// Stable identity for this exact lease-writing process.
+    pub fn process_generation(&self) -> Option<&str> {
+        (!self.probe_public_key.is_empty()).then_some(self.probe_public_key.as_str())
+    }
+
     pub async fn read_owner(&self, cell: &str) -> anyhow::Result<Option<OwnerRecord>> {
         let key = format!("cells/{cell}/own.json");
         let Some((owner, etag)) = self.read_json::<OwnerWireOwned>(&key).await? else {
@@ -141,9 +150,25 @@ impl S3Ownership {
     }
 
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {
+        self.read_node_lease_with(&self.client, owner).await
+    }
+
+    /// Read this process's authority record through the isolated lease pool.
+    pub async fn read_self_node_lease(
+        &self,
+        owner: &str,
+    ) -> anyhow::Result<Option<NodeLeaseRecord>> {
+        self.read_node_lease_with(&self.lease_client, owner).await
+    }
+
+    async fn read_node_lease_with(
+        &self,
+        client: &Client,
+        owner: &str,
+    ) -> anyhow::Result<Option<NodeLeaseRecord>> {
         let key = format!("nodes/{owner}.json");
         Ok(self
-            .read_json::<NodeLeaseWire>(&key)
+            .read_json_with::<NodeLeaseWire>(client, &key)
             .await?
             .map(|(lease, etag)| NodeLeaseRecord {
                 node: lease.node,
@@ -209,7 +234,7 @@ impl S3Ownership {
             load: process_load(),
         })?);
         let request = self
-            .client
+            .lease_client
             .put_object()
             .bucket(&self.bucket)
             .key(&key)
@@ -236,8 +261,15 @@ impl S3Ownership {
         &self,
         key: &str,
     ) -> anyhow::Result<Option<(T, String)>> {
-        match self
-            .client
+        self.read_json_with(&self.client, key).await
+    }
+
+    async fn read_json_with<T: for<'de> Deserialize<'de>>(
+        &self,
+        client: &Client,
+        key: &str,
+    ) -> anyhow::Result<Option<(T, String)>> {
+        match client
             .get_object()
             .bucket(&self.bucket)
             .key(key)

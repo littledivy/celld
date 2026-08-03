@@ -100,6 +100,16 @@ impl Ownership {
         }
     }
 
+    async fn read_self_node_lease(&self, node: &str) -> Result<Option<NodeLeaseRecord>, Failure> {
+        match self {
+            Self::Memory(memory) => Ok(memory.lock().await.leases.get(node).cloned()),
+            Self::S3(s3) => s3.read_self_node_lease(node).await.map_err(|error| {
+                eprintln!("celld2 self node lease read failed: {error:#}");
+                Failure::Definite
+            }),
+        }
+    }
+
     async fn cas_owner(
         &self,
         cell: &str,
@@ -516,6 +526,13 @@ impl Actor {
                 next_etag: 1,
             })))
         };
+        let process_generation = match &ownership {
+            Ownership::S3(s3) => s3
+                .process_generation()
+                .map(str::to_owned)
+                .unwrap_or_else(random_process_generation),
+            Ownership::Memory(_) => random_process_generation(),
+        };
         let ttl_ms = std::env::var("CELLD2_TTL_MS")
             .ok()
             .or_else(|| std::env::var("CELLD_TTL_MS").ok())
@@ -527,8 +544,7 @@ impl Actor {
                 .or_else(|| std::env::var("CELLD_ADVERTISE").ok())
                 .unwrap_or(advertise),
             peer_protocol: peer_auth::PROTOCOL_VERSION,
-            generation: std::env::var("CELLD2_GENERATION")
-                .unwrap_or_else(|_| format!("{node}-generation")),
+            generation: std::env::var("CELLD2_GENERATION").unwrap_or(process_generation),
             ttl_ms,
         };
         Ok(Self {
@@ -836,7 +852,7 @@ impl Actor {
                 let node = self.state.node().to_string();
                 let started_at = self.started_at;
                 in_flight.push(Box::pin(async move {
-                    let result = ownership.read_node_lease(&node).await;
+                    let result = ownership.read_self_node_lease(&node).await;
                     Event::SelfNodeLeaseRead {
                         op,
                         now_ms: now_ms(),
@@ -3231,6 +3247,12 @@ async fn async_main() -> anyhow::Result<()> {
             )
             .await;
             fleet::validate_bucket(&client, &bucket).await?;
+            let lease_client = fleet::s3_lease_client_with_credentials(
+                settings.endpoint.as_deref(),
+                &settings.region,
+                managed_storage.as_ref(),
+            )
+            .await;
             if settings.control_plane {
                 celld2::control_plane::wait_for_initial_deployment(&client, &bucket).await?;
                 deploy_agent = Some((client.clone(), bucket.clone()));
@@ -3321,6 +3343,7 @@ async fn async_main() -> anyhow::Result<()> {
             let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
             let ownership = Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
                 client,
+                lease_client,
                 bucket,
                 node.clone(),
                 probe_public_key.clone(),
@@ -3369,6 +3392,12 @@ async fn async_main() -> anyhow::Result<()> {
                         managed_storage.as_ref(),
                     )
                     .await;
+                    let lease_client = fleet::s3_lease_client_with_credentials(
+                        settings.endpoint.as_deref(),
+                        &settings.region,
+                        managed_storage.as_ref(),
+                    )
+                    .await;
                     let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
                     let wake = Arc::new(celld2::wake::WakeFlusher::new());
                     celld2::js::set_arm_gate(ArmGate {
@@ -3380,6 +3409,7 @@ async fn async_main() -> anyhow::Result<()> {
                     (
                         Some(Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
                             client,
+                            lease_client,
                             bucket,
                             node.clone(),
                             probe_public_key.clone(),
@@ -3421,10 +3451,17 @@ async fn async_main() -> anyhow::Result<()> {
                         managed_storage.as_ref(),
                     )
                     .await;
+                    let lease_client = fleet::s3_lease_client_with_credentials(
+                        settings.endpoint.as_deref(),
+                        &settings.region,
+                        managed_storage.as_ref(),
+                    )
+                    .await;
                     let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
                     (
                         Some(Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
                             client,
+                            lease_client,
                             bucket,
                             node.clone(),
                             probe_public_key.clone(),
@@ -3736,6 +3773,13 @@ fn random_peer_key() -> [u8; 32] {
     let mut key = [0_u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut key);
     key
+}
+
+fn random_process_generation() -> String {
+    random_peer_key()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Host resource sampling, ported from celld unchanged.

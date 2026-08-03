@@ -13,10 +13,32 @@ pub async fn s3_client(endpoint: Option<&str>, region: &str) -> Client {
     s3_client_with_credentials(endpoint, region, None).await
 }
 
+/// Build the authority-heartbeat client on its own HTTP connection pool.
+///
+/// Node lease traffic must not queue behind ordinary ownership, deployment,
+/// or replica requests. The distinct application name also makes the safety
+/// lane observable in black-box storage traces.
+pub async fn s3_lease_client_with_credentials(
+    endpoint: Option<&str>,
+    region: &str,
+    managed: Option<&crate::control_plane::ManagedStorageConfig>,
+) -> Client {
+    s3_client_with_transport(endpoint, region, managed, true).await
+}
+
 pub async fn s3_client_with_credentials(
     endpoint: Option<&str>,
     region: &str,
     managed: Option<&crate::control_plane::ManagedStorageConfig>,
+) -> Client {
+    s3_client_with_transport(endpoint, region, managed, false).await
+}
+
+async fn s3_client_with_transport(
+    endpoint: Option<&str>,
+    region: &str,
+    managed: Option<&crate::control_plane::ManagedStorageConfig>,
+    isolated_transport: bool,
 ) -> Client {
     let timeouts = aws_config::timeout::TimeoutConfig::builder()
         .connect_timeout(Duration::from_secs(3))
@@ -27,6 +49,16 @@ pub async fn s3_client_with_credentials(
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .timeout_config(timeouts)
         .region(aws_config::Region::new(region.to_string()));
+    if isolated_transport {
+        let http_client = aws_smithy_http_client::Builder::new()
+            .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
+                aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
+            ))
+            .build_https();
+        loader = loader
+            .http_client(http_client)
+            .app_name(aws_config::AppName::new("celld-lease").expect("valid lease app name"));
+    }
     if let Some(endpoint) = endpoint {
         loader = loader.endpoint_url(endpoint);
     }
