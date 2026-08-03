@@ -40,6 +40,8 @@ fn config(max_resident: usize) -> Config {
         // Untimed slices drive completions by hand, so a deadline would only
         // add timers they never fire. The timed modules opt in.
         operation_deadline_ms: None,
+        // A cell stays until something needs the room.
+        idle_evict_ms: None,
         // No watermarks: capacity slices reason about the hard cap alone.
         // The pressure module opts in.
         pressure: celld_logic::pressure::PressureConfig::default(),
@@ -63,6 +65,7 @@ fn node_config(max_resident: usize) -> Config {
         require_node_lease: true,
         peer_protocol: 2,
         operation_deadline_ms: None,
+        idle_evict_ms: None,
         pressure: celld_logic::pressure::PressureConfig::default(),
     }
 }

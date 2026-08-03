@@ -11,6 +11,7 @@ fn main() {
                 require_node_lease: false,
                 peer_protocol: 2,
                 operation_deadline_ms: None,
+                idle_evict_ms: None,
                 pressure: Default::default(),
             },
         );

@@ -22,6 +22,14 @@ use celld_logic::{on_event, Config, Effect, Event, Phase, State, Timer};
 
 use crate::{begin, config, drive_to_publish, one, op};
 
+/// A node with no watermarks at all that releases cells after `idle_ms`.
+fn idle_config(max_resident: usize, idle_ms: u64) -> Config {
+    Config {
+        idle_evict_ms: Some(idle_ms),
+        ..config(max_resident)
+    }
+}
+
 /// A node whose ceiling is `high` cells and whose latch releases at `low`.
 fn shedding_config(high: usize, low: usize) -> Config {
     Config {
@@ -84,7 +92,7 @@ mod tests {
     fn a_quiet_sample_sheds_nothing() {
         let mut state = State::new("n1", shedding_config(4, 2));
         resident_and_idle(&mut state, 1, "a");
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(1) });
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(1), now_mono_ms: 0 });
         assert!(
             !effects
                 .iter()
@@ -104,7 +112,7 @@ mod tests {
         resident_and_idle(&mut state, 1, "a");
         assert!(state.waiting().is_empty(), "nothing is queued for capacity");
 
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(2) });
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(2), now_mono_ms: 0 });
         assert!(
             effects
                 .iter()
@@ -121,7 +129,7 @@ mod tests {
     fn a_shedding_node_refuses_new_residency() {
         let mut state = State::new("n1", shedding_config(4, 2));
         resident_and_idle(&mut state, 1, "a");
-        on_event(&mut state, Event::LoadSampled { load: load(4) });
+        on_event(&mut state, Event::LoadSampled { load: load(4), now_mono_ms: 0 });
 
         let resolve = begin(&mut state, 2, "b");
         let effects = on_event(
@@ -150,10 +158,10 @@ mod tests {
     fn dropping_below_the_ceiling_is_not_yet_relief() {
         let mut state = State::new("n1", shedding_config(10, 5));
         resident_and_idle(&mut state, 1, "a");
-        on_event(&mut state, Event::LoadSampled { load: load(10) });
+        on_event(&mut state, Event::LoadSampled { load: load(10), now_mono_ms: 0 });
 
         // Inside the hysteresis band: under the high mark, above the low one.
-        on_event(&mut state, Event::LoadSampled { load: load(9) });
+        on_event(&mut state, Event::LoadSampled { load: load(9), now_mono_ms: 0 });
         let resolve = begin(&mut state, 2, "b");
         assert!(
             on_event(
@@ -168,7 +176,7 @@ mod tests {
         );
 
         // At the low watermark the latch releases and the waiter proceeds.
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(5) });
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(5), now_mono_ms: 0 });
         assert!(
             effects
                 .iter()
@@ -192,7 +200,7 @@ mod tests {
             },
         ));
         // Request 1 is still active: no ActivityFinished.
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(2) });
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(2), now_mono_ms: 0 });
         assert!(
             !effects
                 .iter()
@@ -215,7 +223,7 @@ mod tests {
         let mut state = State::new("n1", shedding_config(10, 5));
         resident_and_idle(&mut state, 1, "a");
         resident_and_idle(&mut state, 2, "b");
-        let shed = on_event(&mut state, Event::LoadSampled { load: load(10) });
+        let shed = on_event(&mut state, Event::LoadSampled { load: load(10), now_mono_ms: 0 });
         assert!(
             shed.iter()
                 .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
@@ -225,7 +233,7 @@ mod tests {
         // Now report the node as down to its target. One cell is still
         // resident and idle, so a candidate exists -- the only thing that can
         // stop another eviction is the target itself.
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(5) });
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(5), now_mono_ms: 0 });
         assert!(
             !effects
                 .iter()
@@ -257,7 +265,7 @@ mod tests {
         );
         on_event(&mut state, Event::ActivityFinished { request: 3 });
 
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(4) });
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(4), now_mono_ms: 0 });
         let evicted = effects.iter().find_map(|effect| match effect {
             Effect::EnsureDurable { cell, .. } => Some(cell.clone()),
             _ => None,
@@ -266,6 +274,76 @@ mod tests {
             evicted.as_deref(),
             Some("b"),
             "the idle cell must go, not the one that sorts first"
+        );
+    }
+
+    /// A cell nobody has touched is given back, with no pressure anywhere and
+    /// nothing waiting for the slot. Without this a quiet node holds every
+    /// cell it ever served until it hits a watermark, paying to keep runtimes
+    /// alive for traffic that stopped hours ago.
+    #[test]
+    fn a_cold_cell_is_released_without_any_pressure() {
+        let mut state = State::new("n1", idle_config(10, 30_000));
+        resident_and_idle(&mut state, 1, "a");
+
+        let early = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: load(1),
+                now_mono_ms: 29_000,
+            },
+        );
+        assert!(
+            !early
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "not yet cold: {early:?}"
+        );
+
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: load(1),
+                now_mono_ms: 31_000,
+            },
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "past the idle window the cell must be released: {effects:?}"
+        );
+    }
+
+    /// And a cell still being used is not, however long the node has been up.
+    /// The clock that matters is time since the cell was last touched, not
+    /// time since it was activated.
+    #[test]
+    fn a_busy_cell_is_never_released_for_being_old() {
+        let mut state = State::new("n1", idle_config(10, 30_000));
+        resident_and_idle(&mut state, 1, "a");
+        tick(&mut state, 100_000);
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 2,
+                cell: "a".into(),
+            },
+        );
+        on_event(&mut state, Event::ActivityFinished { request: 2 });
+
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: load(1),
+                now_mono_ms: 110_000,
+            },
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "a cell used ten seconds ago is not cold: {effects:?}"
         );
     }
 }

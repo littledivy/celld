@@ -451,6 +451,9 @@ impl Actor {
                             .and_then(|value| value.parse().ok())
                             .unwrap_or(DEFAULT_OPERATION_DEADLINE_MS),
                     ),
+                    // celld's CELLD_IDLE_EVICT_S, in the same units.
+                    idle_evict_ms: positive_environment::<u64>("CELLD2_IDLE_EVICT_S")?
+                        .map(|seconds| seconds.saturating_mul(1_000)),
                     pressure: pressure_config_from_environment()?,
                 },
             ),
@@ -555,7 +558,8 @@ impl Actor {
                     rss_bytes: resident_memory_bytes(),
                     cpu_percent_x100: self.load_sampler.sample_cpu_percent_x100(),
                 };
-                self.drive(Event::LoadSampled { load }, in_flight);
+                let now_mono_ms = self.started_at.elapsed().as_millis() as u64;
+                self.drive(Event::LoadSampled { load, now_mono_ms }, in_flight);
             }
             Message::ActivityFinished { request } => {
                 self.drive(Event::ActivityFinished { request }, in_flight);

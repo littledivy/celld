@@ -92,6 +92,10 @@ pub struct Config {
     /// requests past ninety seconds. `None` restores the old behaviour, which
     /// only a test that wants to observe an indefinite wait should ask for.
     pub operation_deadline_ms: Option<u64>,
+    /// How long a cell may sit unused before the node gives it back, with no
+    /// pressure involved. `None` keeps every cell resident until something
+    /// needs the room.
+    pub idle_evict_ms: Option<u64>,
     /// Ceilings and low watermarks for load shedding.
     ///
     /// `max_resident` is a hard cap on reservations; this is the softer,
@@ -281,6 +285,7 @@ pub enum Event {
     /// happens here where a schedule can replay it.
     LoadSampled {
         load: pressure::Load,
+        now_mono_ms: u64,
     },
     /// Retire an exact cached remote route after a dispatch failure which is
     /// known not to have executed the request. Newer route generations are
@@ -2171,6 +2176,30 @@ impl State {
             .map(|(id, _)| id.clone())
     }
 
+    /// Release one cell that has gone cold, with nothing asking for the room.
+    ///
+    /// Shedding answers "this node is in trouble"; this answers the ordinary
+    /// question of a cell nobody has touched in a long time. Without it a node
+    /// only ever gives a cell back under pressure or when another cell wants
+    /// the slot, so a quiet node holds every cell it ever served until it
+    /// reaches a watermark -- paying to keep runtimes alive for traffic that
+    /// stopped hours ago.
+    fn evict_idle(&mut self, now_mono_ms: u64, effects: &mut Vec<Effect>) {
+        let Some(idle_ms) = self.config.idle_evict_ms else {
+            return;
+        };
+        let Some(candidate) = self.shed_candidate() else {
+            return;
+        };
+        let cold = self
+            .cells
+            .get(&candidate)
+            .is_some_and(|cell| now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms);
+        if cold {
+            self.begin_eviction(&candidate, effects);
+        }
+    }
+
     /// Fold a resource sample into the shedding latch, then act on it.
     ///
     /// The latch is the whole point. Shedding on the instantaneous crossing
@@ -2178,7 +2207,12 @@ impl State {
     /// ceiling is crossed again. `PressureConfig` holds the node in shedding
     /// until every configured low watermark clears, so the node walks down to
     /// its target instead of oscillating around its ceiling.
-    fn load_sampled(&mut self, load: pressure::Load, effects: &mut Vec<Effect>) {
+    fn load_sampled(
+        &mut self,
+        load: pressure::Load,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
         let state = self.config.pressure.state(load, self.shedding);
         self.shedding = state.shedding;
         self.shed_reason = self
@@ -2189,6 +2223,7 @@ impl State {
         if !state.shedding {
             // Relieved. Whatever was queued for capacity may proceed.
             self.pump_capacity(effects);
+            self.evict_idle(now_mono_ms, effects);
             return;
         }
         // One cell per sample, and the latch alone decides when to stop.
@@ -2323,7 +2358,8 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
         | Event::AlarmObserved { now_mono_ms, .. }
-        | Event::AlarmFinished { now_mono_ms, .. } => Some(*now_mono_ms),
+        | Event::AlarmFinished { now_mono_ms, .. }
+        | Event::LoadSampled { now_mono_ms, .. } => Some(*now_mono_ms),
         _ => None,
     }
 }
@@ -2393,7 +2429,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
-        Event::LoadSampled { load } => state.load_sampled(load, &mut effects),
+        Event::LoadSampled { load, now_mono_ms } => {
+            state.load_sampled(load, now_mono_ms, &mut effects)
+        }
         Event::InvalidateRemote { cell, node, epoch } => {
             state.invalidate_remote(&cell, &node, epoch)
         }
