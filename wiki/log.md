@@ -11832,3 +11832,28 @@ Finally, the unchanged listener-backlog tooth paused a disposable bucketless
 instance of the same binary and admitted all 1,500 of 1,500 simultaneous TCP
 handshakes within the 1.5-second bound, with zero timeouts. The running lab
 service was not signaled or restarted by that probe.
+
+## 2026-08-03 — live managed deployment reload is production-tested
+
+The managed adapter had strong coverage for enrollment, initial command
+application, scoped storage credentials, presence, and exploration, but no
+test crossed the live rollout edge. A new private black-box tooth now starts a
+real enrolled celld2 process on deployment v1, simulates another fleet node
+durably publishing v2 to the shared bucket, and sends the same
+`deployment_current` message the Managed Control Plane broadcasts after a
+successful command completion.
+
+On Unix the running process re-execs its exact image, retains its listener and
+installation arguments, reloads the durable pointer, reconnects advisory
+presence, and serves v2. The test does not invoke a helper reload endpoint or
+mutate runtime internals. It passed in about one second against the Linux
+release binary. The existing initial managed-enrollment/credential test and
+the production Litestream takeover test also remain green after sharing the
+deployment seeding helper, and `deno task check` passes.
+
+The adapter inventory also corrected stale design status: celld2 has the full
+cell-job vocabulary (plus its core-driven alarm event), byte-identical JS shim
+modules, native and managed deployment, and the already recorded Workerd,
+Litestream, peer, asset, alarm, and WebSocket production proofs. Running-fleet
+credential rotation remains explicit future work; like celld today, the
+supported refresh command requires the installation to be stopped.

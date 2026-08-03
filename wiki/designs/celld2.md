@@ -1,10 +1,12 @@
 # celld2: clean-sheet core, reused adapters
 
-> **Status: real S3 ownership and self-node authority landed, 2026-08-02.**
-> The activation/residency/ownership state machine is driven by the private
-> `tests/celld2-dst` executor and an actor-based HTTP process using celld's AWS
-> SDK conditional-object protocol. Runtime and restore remain scripted, so it
-> is not a production candidate yet.
+> **Status: integrated lab candidate, 2026-08-03.**
+> The deterministic activation/residency/ownership core now drives the real V8,
+> SQLite, Litestream, S3, peer, deployment, managed-control-plane, alarm, asset,
+> HTTP, and WebSocket adapters. Private deterministic and production-process
+> corpora plus the existing release lab exercise the same binary. Pressure and
+> a few fault/lifetime audits remain active work; this is not yet a release
+> candidate.
 
 ## Hypothesis
 

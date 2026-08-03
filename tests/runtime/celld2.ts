@@ -506,6 +506,18 @@ class ControlPlaneFixture {
     }
     throw new Error(`managed explorer request ${requestId} timed out`);
   }
+
+  notifyDeploymentCurrent(deploymentId: string): void {
+    const socket = this.#presenceSocket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error("managed presence socket is not connected");
+    }
+    socket.send(JSON.stringify({
+      type: "deployment_current",
+      deployment_id: deploymentId,
+      environment_id: "environment-managed",
+    }));
+  }
 }
 
 function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
@@ -521,24 +533,30 @@ function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
   };
 }
 
-async function seedCounterDeployment(s3: S3Fixture): Promise<void> {
-  const source = await Deno.readTextFile(
-    decodeURIComponent(new URL("../fixtures/celld2/counter.js", import.meta.url).pathname),
-  );
+async function seedWorkerDeployment(
+  s3: S3Fixture,
+  source: string,
+  version: string,
+): Promise<void> {
+  const sha256 = [
+    ...new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)),
+    ),
+  ].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   s3.seed("deploy/current.json", {
     script_name: "counter",
-    version: "v1",
-    prefix: "deploy/counter/v1",
+    version,
+    prefix: `deploy/counter/${version}`,
     rollout: { percent: 100 },
   });
-  s3.seed("deploy/counter/v1/manifest.json", {
+  s3.seed(`deploy/counter/${version}/manifest.json`, {
     schema_version: 1,
-    version: "v1",
+    version,
     script_name: "counter",
     main_module: "index.js",
     do_classes: ["Counter"],
     sqlite_classes: ["Counter"],
-    modules: [{ name: "index.js", bytes: source.length, sha256: "fixture" }],
+    modules: [{ name: "index.js", bytes: source.length, sha256 }],
     raw_metadata: {
       bindings: [{
         type: "durable_object_namespace",
@@ -547,7 +565,14 @@ async function seedCounterDeployment(s3: S3Fixture): Promise<void> {
       }],
     },
   });
-  s3.putText("deploy/counter/v1/index.js", source);
+  s3.putText(`deploy/counter/${version}/index.js`, source);
+}
+
+async function seedCounterDeployment(s3: S3Fixture): Promise<void> {
+  const source = await Deno.readTextFile(
+    decodeURIComponent(new URL("../fixtures/celld2/counter.js", import.meta.url).pathname),
+  );
+  await seedWorkerDeployment(s3, source, "v1");
 }
 
 async function waitForReplica(s3: S3Fixture): Promise<void> {
@@ -808,6 +833,74 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
     });
     assert(diagnosed.success, diagnosed.stderr);
     assert(diagnosed.stdout.includes("ok peer node-managed"));
+  } finally {
+    await stop(managed.child, managed.origin);
+    await control.server.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(configDir, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 reloads a live managed deployment notification", async () => {
+  if (Deno.build.os === "windows") return;
+  const s3 = new S3Fixture();
+  s3.requiredSignedAccessKey = "managed-access";
+  s3.requiredSignedSessionToken = "managed-session";
+  const source = (version: string) => `
+    export class Counter {
+      fetch() { return new Response("unused"); }
+    }
+    export default {
+      fetch() { return new Response(${JSON.stringify(version)}); }
+    };`;
+  const control = new ControlPlaneFixture(s3, source("managed-live-v1"));
+  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-reload-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-reload-data-" });
+  const managed = await start({
+    CELLD_CONTROL_URL: control.origin(),
+    CELLD_CONFIG_DIR: configDir,
+    CELLD2_DATA_DIR: dataDir,
+    CELLD2_NODE: "node-managed-reload",
+    CELLD_TTL_MS: "500",
+    LITESTREAM_BIN: fakeLitestream,
+    CELLD_PRESENCE_HEARTBEAT_MS: "50",
+    AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
+    AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
+    AWS_SESSION_TOKEN: "poisoned-ambient-session",
+    AWS_REGION: "poisoned-region",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  }, ["--control-plane"]);
+  try {
+    assertEquals(
+      await (await fetch(`${managed.origin}/`)).text(),
+      "managed-live-v1",
+    );
+    const presenceConnections = control.presenceRequests.length;
+    await seedWorkerDeployment(s3, source("managed-live-v2"), "managed-v2");
+    control.notifyDeploymentCurrent("managed-v2");
+
+    const deadline = Date.now() + 15_000;
+    let observed = "";
+    while (Date.now() < deadline) {
+      try {
+        observed = await (await fetch(`${managed.origin}/`, {
+          signal: AbortSignal.timeout(500),
+        })).text();
+        if (observed === "managed-live-v2") break;
+      } catch {
+        // The listener is briefly unavailable while the process image is
+        // replaced. The same child PID and installation must come back.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assertEquals(observed, "managed-live-v2");
+    assert(
+      control.presenceRequests.length > presenceConnections,
+      "the re-exec must reconnect managed presence",
+    );
+    assertEquals(s3.read("deploy/current.json").version, "managed-v2");
   } finally {
     await stop(managed.child, managed.origin);
     await control.server.shutdown();
