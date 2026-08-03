@@ -17,9 +17,10 @@ Tests are grouped by the system they exercise:
 - `workerd/` contains the Workerd-derived Durable Object conformance corpus.
 - `fixtures/` contains data shared by the private test suites.
 
-`run.ts` orchestrates the private engine corpus. `install_test.sh` verifies the public installer.
-The wiki contains the design, coverage, and results writing; `raw/` contains its immutable source
-material.
+`run.ts` orchestrates the private engine corpus. Its separate `real-litestream` mode drives the same
+pinned-replicator fault matrix against both celld and celld2. `install_test.sh` verifies the public
+installer. The wiki contains the design, coverage, and results writing; `raw/` contains its
+immutable source material.
 
 The Cells engine remains independently buildable and testable. Its `celld_internal_tests` cfg
 (enabled by this repository's runner via `RUSTFLAGS="--cfg celld_internal_tests"`, never by a public

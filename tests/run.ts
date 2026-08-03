@@ -183,6 +183,10 @@ async function realLitestream() {
     cwd: celldRepo,
     env: privateTestEnv,
   });
+  await run("cargo", ["build", "-p", "celld2", "--locked"], {
+    cwd: celld2Repo,
+    env: privateTestEnv,
+  });
   await run(
     "deno",
     [
@@ -193,6 +197,20 @@ async function realLitestream() {
       bin,
     ],
     { cwd: celldRepo, env: privateTestEnv },
+  );
+  // The replication subprocess and fake S3 corpus are engine-neutral. Running
+  // it unchanged against both binaries makes stale-epoch rejection and
+  // corrupt-LTX failure part of parity rather than historical celld2 evidence.
+  await run(
+    "deno",
+    [
+      "run",
+      "-A",
+      `${runtimeRoot}/runtime/real_litestream.ts`,
+      `${celld2Repo}/target/debug/celld2`,
+      bin,
+    ],
+    { cwd: celld2Repo, env: privateTestEnv },
   );
 }
 

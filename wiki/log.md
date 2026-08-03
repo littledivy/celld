@@ -12049,3 +12049,19 @@ sessions and CMCP deployment commands before starting celld2, then proves both
 Worker-plus-assets and asset-only SPA operation. Both exact Linux debug
 commands pass. This promotes two copied adapter boundaries from historical
 evidence to blocking regression coverage without adding a celld2-only model.
+
+## 2026-08-03 — the real-Litestream lane becomes dual-engine
+
+The timing-sensitive `tests/run.ts real-litestream` lane previously built and
+tested only celld even though its fake-S3 and replication-process corpus is
+engine-neutral. It now builds both binaries and drives the same pinned
+Litestream v0.5.15 executable through celld and celld2 sequentially.
+
+The celld2 half passes on Linux with the exact pinned companion. It restores
+committed SQLite state onto a fresh node, proves a delayed upload from an
+obsolete epoch cannot override its successor, and rejects a fixture-truncated
+non-empty LTX object instead of activating empty state. The reported decode
+EOF is the asserted corruption tooth. This remains the deliberately separate,
+reported timing-sensitive lane; deterministic coordination stays blocking in
+the DST gate, while real subprocess compatibility is now a parity requirement
+rather than one manual result.
