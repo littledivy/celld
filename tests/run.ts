@@ -2,6 +2,9 @@ const runtimeRoot = decodeURIComponent(new URL(".", import.meta.url).pathname).r
 const celldRepo = Deno.env.get("CELLD_REPO") ??
   decodeURIComponent(new URL("../celld/", import.meta.url).pathname).replace(/\/$/, "");
 
+const celld2Repo = decodeURIComponent(new URL("../celld2/", import.meta.url).pathname)
+  .replace(/\/$/, "");
+
 const privateTestEnv = {
   ...Deno.env.toObject(),
   CELLD_CONFORMANCE_ACTOR_CACHE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_cache.rs`,
@@ -47,6 +50,23 @@ async function conformance() {
     "cargo",
     ["test", "-p", "celld", "--locked"],
     { cwd: celldRepo, env: conformanceBuildEnv },
+  );
+  // The same Web-platform corpus, unchanged, against celld2. Its JavaScript
+  // layer is a fork of celld's, so a suite that passes there and fails here is
+  // naming a real divergence rather than a difference in how each engine was
+  // asked. celld2 substitutes its own test-route dispatcher: the rest of the
+  // actor-SQLite fixture is written against celld internals that the rewrite
+  // deliberately moved into the deterministic core.
+  await run(
+    "cargo",
+    ["test", "-p", "celld2", "--locked"],
+    {
+      cwd: celld2Repo,
+      env: {
+        ...conformanceBuildEnv,
+        CELLD_CONFORMANCE_JS_RUNTIME_TESTS: `${runtimeRoot}/workerd/js/celld2_test_routes.rs`,
+      },
+    },
   );
   // The DST harness drives the real sans-IO core (`celld-logic`) as an ordinary
   // crate dependency — no corpus cfg, private to tests/.

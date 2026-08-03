@@ -7542,3 +7542,29 @@ fn read_response(
         ws,
     })
 }
+
+#[cfg(all(test, celld_internal_tests))]
+fn init_engine_for_tests() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        v8::V8::set_flags_from_string("--expose-gc");
+        Engine::init();
+    });
+}
+
+/// The private Workerd-derived conformance corpus, injected by `tests/run.ts`
+/// rather than vendored here: it drives celld2 but it does not ship with it.
+///
+/// The suites are the same files celld runs, used verbatim. That is the whole
+/// point of the exercise -- the JavaScript layer is a fork of celld's, so a
+/// suite that passes there and fails here is naming a real divergence rather
+/// than a difference in how the two were asked the question.
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_runtime_tests {
+    include!(env!("CELLD_CONFORMANCE_JS_RUNTIME_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_web_platform_tests {
+    include!(env!("CELLD_CONFORMANCE_WEB_PLATFORM_TESTS"));
+}

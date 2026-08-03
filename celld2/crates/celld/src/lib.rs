@@ -4,6 +4,14 @@
 //! `celld_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+/// Test-only SQLite fault injection, ported from celld unchanged.
+///
+/// Gated to the private corpus build rather than merely `#[cfg(test)]`:
+/// celld2 reaches it only from `open_with_fault_vfs_for_test`, which carries
+/// the same gate, so an ordinary build compiles none of it and offers no seam
+/// for it.
+#[cfg(all(test, celld_internal_tests))]
+mod fault;
 pub mod assets;
 pub mod asyncrt;
 pub mod control_plane;
