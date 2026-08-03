@@ -1302,6 +1302,8 @@ Deno.test("release lab stages runtime candidates without stopping live services"
       await Deno.readTextFile(loadedUnit),
       new RegExp(`celld-release-lab:${"a".repeat(40)}`),
     );
+    assert.match(await Deno.readTextFile(loadedUnit), /--advertise 100\.64\.0\.1:8080/);
+    assert.doesNotMatch(await Deno.readTextFile(loadedUnit), /example\.test/);
     assert.match(await Deno.readTextFile(spareUnit), /celld-release-lab:/);
     assert.match(await Deno.readTextFile(loadedEnv), /AWS_ACCESS_KEY_ID=test-access/);
     assert.match(await Deno.readTextFile(loadedEnv), /CELLD_ALARM_RESIDENT_MS=0/);
@@ -1345,6 +1347,11 @@ Deno.test("release lab stages runtime candidates without stopping live services"
       functionBody("deploy_fixture"),
       /runtime-image\.env|LAB_RUNTIME_CANDIDATE_COMMIT/,
       "fixture iteration must not be pinned to the installed runtime commit",
+    );
+    assert.match(
+      functionBody("overlay"),
+      /--accept-dns=false/,
+      "the overlay must not create a systemd-resolved and MagicDNS upstream loop",
     );
   } finally {
     await Deno.remove(state, { recursive: true });

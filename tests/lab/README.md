@@ -829,6 +829,10 @@ nonzero resident-set turnover; no ordinary idle eviction; every snapshot within 
 bounds; and at least 80% retention among the most recently touched resident-sized window. Preserve
 the first red result before changing that threshold or any one workload axis.
 
+The fleet advertises the recorded Tailscale IPs directly and leaves Tailscale DNS override disabled.
+This keeps peer routing private without making MagicDNS and systemd-resolved each other's external
+DNS upstream, a loop that otherwise makes R2 resolution hang while direct DNS probes remain healthy.
+
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 
 ```sh

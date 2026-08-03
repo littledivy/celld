@@ -12575,3 +12575,12 @@ headroom for observable cycling. The pilot and full-run examples require that
 floor explicitly. A private test constructs a real 10,000-identity snapshot,
 proves turnover, and then makes the same evidence red with one duplicated
 identity. Repository checks and all 20 release-lab workload tests pass.
+
+The first fresh Vultr bring-up exposed an overlay bootstrap failure before the
+runtime started. Tailscale's DNS override made systemd-resolved use MagicDNS,
+while Tailscale detected systemd-resolved's loopback stub as its system
+upstream. Direct queries to both the provider resolver and MagicDNS succeeded,
+but ordinary R2 resolution timed out. The lab now leaves overlay DNS override
+disabled and advertises the recorded Tailscale IP directly. This retains a
+private peer plane without coupling celld or R2 availability to MagicDNS. The
+fleet harness test asserts both sides of the correction.

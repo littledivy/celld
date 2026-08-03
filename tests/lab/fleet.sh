@@ -1686,7 +1686,7 @@ overlay() {
   for node in "${ALL_NODES[@]}"; do
     echo "=== $node ==="
     up_output=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      "sudo tailscale up --reset --hostname '$node' --accept-dns=true --timeout=2s" \
+      "sudo tailscale up --reset --hostname '$node' --accept-dns=false --timeout=2s" \
       2>&1 || true)
     auth_url=""
     for _ in 1 2 3 4 5; do
@@ -2181,7 +2181,7 @@ configure() {
     source "$STATE/runtime-image.env"
     runtime_image=${LAB_RUNTIME_IMAGE:-}
   fi
-  local node dns pressure exec_start exec_start_pre exec_stop service_user container_uid container_gid
+  local node advertise pressure exec_start exec_start_pre exec_stop service_user container_uid container_gid
   local loaded loaded_node
   for node in "${ALL_NODES[@]}"; do
     loaded=0
@@ -2191,9 +2191,9 @@ configure() {
         break
       fi
     done
-    dns=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .dns' \
+    advertise=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .ip' \
       "$STATE/overlay.json")
-    echo "configuring $node ($dns)"
+    echo "configuring $node ($advertise)"
     {
       if ((loaded)); then (
         set -a
@@ -2252,12 +2252,12 @@ configure() {
       container_gid=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'id -g celld')
       service_user=root
       exec_start_pre="ExecStartPre=-/usr/bin/docker rm -f celld"
-      exec_start="ExecStart=/usr/bin/docker run --rm --name celld --network host --user $container_uid:$container_gid --env-file /etc/cells-release-lab.env --volume /var/lib/celld:/var/lib/celld $runtime_image --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $dns:$LAB_PORT"
+      exec_start="ExecStart=/usr/bin/docker run --rm --name celld --network host --user $container_uid:$container_gid --env-file /etc/cells-release-lab.env --volume /var/lib/celld:/var/lib/celld $runtime_image --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $advertise:$LAB_PORT"
       exec_stop="ExecStop=-/usr/bin/docker stop --time 30 celld"
     else
       service_user=celld
       exec_start_pre=
-      exec_start="ExecStart=/usr/local/bin/celld --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $dns:$LAB_PORT"
+      exec_start="ExecStart=/usr/local/bin/celld --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $advertise:$LAB_PORT"
       exec_stop=
     fi
 
