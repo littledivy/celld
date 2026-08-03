@@ -12115,3 +12115,26 @@ still allowing sixteen lifecycle attempts to interleave, so celld2 will model
 the activation budget and its queue in `celld-logic`. That work is left for
 the explicit coordination slice after the concurrently edited timed-capacity
 core lands; the shell does not gain a hidden backpressure policy meanwhile.
+
+## 2026-08-03 — local reuse and dead-generation GC become celld2 gates
+
+Two previously manual production-adapter results now run under the named
+`test:celld2:maintenance-process` task, which the main celld2 gate invokes
+after the shared runtime matrix. The unchanged local-reuse corpus proves a
+same-node wake performs no replica fetch, then exceeds a 4 KiB cache budget
+and proves a pruned cell restores its value from the bucket. The unchanged GC
+corpus proves overlapping process generations are retired without reading
+cell ownership and that failed deletes back off, remain retryable across a
+replacement generation, and eventually retire both marker generations plus
+the exact expired node record. Its globally skipped death-sweep stress case
+remains unclaimed.
+
+The focused selectors pass against the current Linux debug binary. Running
+them ahead of the existing explorer also reproduced that explorer test's
+known timing weakness: after hibernation it snapshots the count of cell PUTs,
+but a final asynchronous replica upload can land during read-only inspection
+and be blamed on the inspector. The explorer passes in isolation. That
+assertion belongs to the separately owned invariant-teeth audit and is not
+weakened here; maintenance instead runs as its own later sub-gate. The
+`local-reuse` selector is now actually focused and no longer reruns the full
+six-mode Workerd matrix, which the shared gate already executes once.

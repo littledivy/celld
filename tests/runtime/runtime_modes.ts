@@ -10674,7 +10674,8 @@ if (
   selectedSuite !== "capacity-admission" &&
   selectedSuite !== "pressure-sticky" &&
   selectedSuite !== "replication" &&
-  selectedSuite !== "waker-gc"
+  selectedSuite !== "waker-gc" &&
+  selectedSuite !== "local-reuse"
 ) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
   await workerdCompatibilityRunsAcrossRuntimeModes("byo");
