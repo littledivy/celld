@@ -9891,8 +9891,7 @@ async function replicationGateHoldsConsumeDelete(
     );
     // Hibernation runs the same durability proof (sync_wait + the bucket
     // check); reaching it proves the repair produced a real registration and
-    // a real upload. The wake-entry consume-delete is deliberately not
-    // asserted here: it is red on main for every sync mode.
+    // a real upload.
     assert.ok(
       /hibernated \(replication released\)/.test(logText),
       "a repaired registration must let the cell prove durability and hibernate",
@@ -10716,8 +10715,6 @@ if (selectedSuite === "replication") {
   await truncatedPeerBodyIsNotReportedAsSuccess("buffered");
   await truncatedPeerBodyIsNotReportedAsSuccess("streamed");
 } else if (selectedSuite === "replication-gate") {
-  // The known-red "ok" case last: its consume-delete has been red since the
-  // engine promotion, and it must not mask the two cases that can pass.
   await replicationGateHoldsConsumeDelete("unregistered");
   await replicationGateHoldsConsumeDelete("reject");
   await replicationGateHoldsConsumeDelete("ok");

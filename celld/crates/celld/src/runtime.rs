@@ -485,6 +485,19 @@ impl RuntimeManager {
         self.replication.clone()
     }
 
+    /// Did the replicator refuse to prove this commit durable? Distinct from
+    /// `ensure_durable`: an absent control socket is not a refusal here, it is
+    /// the historical ungated behaviour.
+    pub async fn sync_refused(&self, cell: &str, epoch: u64) -> bool {
+        match &self.replication {
+            Some(replication) => matches!(
+                replication.node.sync_wait(cell, epoch, Duration::from_secs(10)).await,
+                SyncWait::Failed
+            ),
+            None => false,
+        }
+    }
+
     pub async fn ensure_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         match &self.replication {
             Some(replication) => replication.ensure_durable(cell, epoch).await,

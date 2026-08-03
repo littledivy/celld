@@ -121,6 +121,30 @@ pub fn set_arm_gate(gate: ArmGate) {
     let _ = ARM_GATE.set(gate);
 }
 
+/// Whether this node still holds a wake entry for `cell`.
+pub fn wake_entry_tracked(cell: &str) -> bool {
+    ARM_GATE
+        .get()
+        .is_some_and(|gate| gate.flusher.tracks(cell))
+}
+
+/// Bring the bucket's wake entry for `cell` into line with its alarm.
+///
+/// Arming writes an entry; something has to take it away again once the alarm
+/// has been consumed, or the entry outlives its alarm and every later due scan
+/// finds it and wakes a cell with nothing to do. `consume_durable` gates that
+/// final delete on the consuming commit being replicated -- removing the hint
+/// while the commit that consumed the alarm is still only local would lose
+/// both the alarm and the record that could have revived it.
+pub async fn reconcile_wake_entry(cell: &str, next_alarm_ms: i64, consume_durable: bool) {
+    let Some(gate) = ARM_GATE.get() else {
+        return;
+    };
+    gate.flusher
+        .reconcile(&gate.c, &gate.bucket, cell, next_alarm_ms, consume_durable)
+        .await;
+}
+
 type ArmGateRx = tokio::sync::oneshot::Receiver<Result<(), String>>;
 static PENDING_ARM_GATES: OnceLock<Mutex<HashMap<String, Vec<ArmGateRx>>>> = OnceLock::new();
 fn pending_arm_gates() -> &'static Mutex<HashMap<String, Vec<ArmGateRx>>> {
