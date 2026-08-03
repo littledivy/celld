@@ -10,8 +10,9 @@ Tests are grouped by the system they exercise:
 - `dst/` drives the real coordination core under deterministic faults.
 - `celld2-dst/` drives the experimental clean-sheet core. Its scripted process conformance lives in
   `runtime/celld2.ts`; both remain behind the separate `deno task test:celld2` gate. That gate also
-  runs the shared Litestream-supervisor, Workerd process, managed-credential, BYO cold-restart, and
-  read-only SQLite-explorer cases unchanged against celld2.
+  runs the shared Litestream-supervisor, Workerd process, managed-credential, BYO cold-restart,
+  read-only SQLite-explorer, native-deploy, and Wrangler/CMCP asset workflows unchanged against
+  celld2.
 - `p0/` contains deterministic falsification and performance fixtures.
 - `workerd/` contains the Workerd-derived Durable Object conformance corpus.
 - `fixtures/` contains data shared by the private test suites.

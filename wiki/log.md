@@ -12032,3 +12032,20 @@ effect/event scheduling cliff in the combined current binary. The unchanged
 listener-backlog tooth also admitted all 1,500 of 1,500 paused-process TCP
 handshakes within 1.5 seconds, with zero timeouts. The running lab remains on
 the Worker-only benchmark deployment and the current celld2 binary.
+
+## 2026-08-03 — deploy and asset workflows become blocking celld2 gates
+
+The full native-deploy and Wrangler/CMCP asset corpora had passed celld2
+manually but were not part of `deno task test:celld2`. They now run as the
+named `test:celld2:deploy-process` sub-gate against the same debug binary and
+fake Litestream companion built by the parent task.
+
+The unchanged native workflow proves missing-esbuild failure ordering, JSONC,
+content-addressed identity, dry runs, compare-and-swap pointer publication,
+asset-only and Worker-plus-assets manifests, blob reuse, corrupt metadata
+repair, and actual serving of immutable assets, an assets binding, and a
+SQLite Durable Object. The unchanged Wrangler workflow crosses real upload
+sessions and CMCP deployment commands before starting celld2, then proves both
+Worker-plus-assets and asset-only SPA operation. Both exact Linux debug
+commands pass. This promotes two copied adapter boundaries from historical
+evidence to blocking regression coverage without adding a celld2-only model.
