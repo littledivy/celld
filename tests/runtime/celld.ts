@@ -79,9 +79,13 @@ async function runCli(
   };
 }
 
+// Response bodies are asserted structurally by the tests themselves.
+// deno-lint-ignore no-explicit-any
+type Json = any;
+
 async function json(origin: string, path: string) {
   const response = await fetch(`${origin}${path}`, { redirect: "manual" });
-  return { response, body: await response.json() };
+  return { response, body: await response.json() as Json };
 }
 
 function socketEvent(
@@ -2013,7 +2017,7 @@ Deno.test("celld runs the existing actor lab self and cycle paths", async () => 
         throw new Error(`${path}: ${error}`);
       });
       assert(result.ok, `${path} returned ${result.status}`);
-      const body = await result.json();
+      const body: Json = await result.json();
       assertEquals(body.ok, true);
       assertEquals(body.hops, hops);
       assertEquals(body.final_index, finalIndex);
@@ -2194,7 +2198,7 @@ Deno.test("celld runs both outbound WebSocket paths from the existing lab", asyn
     CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
-    const worker = await (await fetch(
+    const worker: Json = await (await fetch(
       `${origin}/worker?target=${encodeURIComponent(target)}&messages=3`,
       { signal: AbortSignal.timeout(5_000) },
     )).json();
@@ -2202,7 +2206,7 @@ Deno.test("celld runs both outbound WebSocket paths from the existing lab", asyn
     assertEquals(worker.path, "worker");
     assertEquals(worker.seen, 3);
 
-    const durable = await (await fetch(
+    const durable: Json = await (await fetch(
       `${origin}/do?target=${encodeURIComponent(target)}&messages=3&cell=outbound-lab`,
       { signal: AbortSignal.timeout(5_000) },
     )).json();
@@ -2244,7 +2248,7 @@ Deno.test("celld drives the existing chatroom alarm through a core timer", async
     const deadline = Date.now() + 3_000;
     let messages: Array<{ message_id: string }> = [];
     while (Date.now() < deadline) {
-      const history = await (await fetch(`${origin}/rooms/timer/messages`)).json();
+      const history: Json = await (await fetch(`${origin}/rooms/timer/messages`)).json();
       messages = history.messages;
       if (messages.some((message) => message.message_id === "core-timer")) break;
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -2323,7 +2327,7 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
     assert((state.publishes as number) >= 2, "alarm timer did not reactivate the cell");
     let fired = false;
     while (Date.now() < deadline) {
-      const history = await (await fetch(`${origin}/rooms/sleeper/messages`)).json();
+      const history: Json = await (await fetch(`${origin}/rooms/sleeper/messages`)).json();
       fired = history.messages.some((message: { message_id: string }) =>
         message.message_id === "wake-without-request"
       );
@@ -2402,7 +2406,7 @@ Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
     while (Date.now() < deadline) {
       const state = (await json(second.origin, "/state")).body;
       if (state.publishes > 0) {
-        const history = await (await fetch(`${second.origin}/rooms/restart/messages`)).json();
+        const history: Json = await (await fetch(`${second.origin}/rooms/restart/messages`)).json();
         fired = history.messages.some((message: { message_id: string }) =>
           message.message_id === "boot-wake"
         );
@@ -2539,7 +2543,7 @@ Deno.test("celld preserves structured-clone RPC across peer routing", async () =
   });
   let ingress: Awaited<ReturnType<typeof start>> | undefined;
   try {
-    assertEquals((await (await fetch(`${owner.origin}/`)).json()).calls, 1);
+    assertEquals(((await (await fetch(`${owner.origin}/`)).json()) as Json).calls, 1);
     ingress = await start({
       ...s3Environment(s3, "rpc-ingress"),
       ...common,
