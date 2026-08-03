@@ -17,6 +17,8 @@ mod timed_release;
 #[cfg(test)]
 mod timed_request;
 #[cfg(test)]
+mod websocket_close;
+#[cfg(test)]
 mod worker_routing;
 
 use celld_logic::{

@@ -7,6 +7,10 @@
 //! production run loop hold the isolate channels and the pool; this is the pure
 //! routing they consult, and the DST drives it directly (`tests/dst`,
 //! `actor_call`). See `wiki/designs/dst-actor-call.md`.
+//!
+//! Small protocol sequencing choices also live here when the executor owns
+//! the bytes but not the decision. That keeps the shell mechanical and lets
+//! the deterministic suite exercise the same branch production calls.
 
 /// Where a top-level Worker fetch runs when it reaches a cell isolate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,5 +31,26 @@ pub fn route_worker_fetch(isolate_active: bool) -> Route {
         Route::RescheduleToPool
     } else {
         Route::OnIsolate
+    }
+}
+
+/// Select the protocol close code the shell must echo after the application
+/// close handler has run and all of its output has been written.
+///
+/// An application-selected close wins. Otherwise RFC 6455 requires a clean
+/// peer close to receive a close response; 1005 is the local sentinel for a
+/// frame with no status and cannot itself appear on the wire, so it becomes
+/// the normal close code 1000. An abnormal transport end receives no frame.
+pub fn websocket_echo_close(
+    peer_code: u16,
+    peer_was_clean: bool,
+    handler_sent_close: bool,
+) -> Option<u16> {
+    if !peer_was_clean || handler_sent_close {
+        None
+    } else if peer_code == 1005 {
+        Some(1000)
+    } else {
+        Some(peer_code)
     }
 }

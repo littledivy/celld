@@ -2136,7 +2136,47 @@ async fn websocket_task<S>(
             }
         }
     }
-    finish_websocket(&app, &target, close.0, close.1, close.2).await;
+    if let Err(error) = dispatch_ws_closed(
+        &app,
+        &target.scope,
+        target.id,
+        close.0,
+        close.1.clone(),
+        close.2,
+    )
+    .await
+    {
+        tracing::warn!(
+            %error,
+            scope = %target.scope,
+            websocket = target.id,
+            "WebSocket close dispatch failed"
+        );
+    }
+
+    // The close handler is allowed to choose the response code and reason.
+    // Its output is queued while dispatch_ws_closed drives V8, so flush it
+    // before unregistering the socket or considering a protocol-level echo.
+    let mut handler_sent_close = false;
+    while let Ok(output) = outputs.try_recv() {
+        handler_sent_close |= matches!(output, celld2::js::WsOut::Close(_, _));
+        if !write_ws_out(&mut socket, output).await {
+            break;
+        }
+    }
+    if let Some(code) = celld_logic::schedule::websocket_echo_close(
+        close.0,
+        close.2,
+        handler_sent_close,
+    ) {
+        let _ = write_ws_out(
+            &mut socket,
+            celld2::js::WsOut::Close(code, close.1),
+        )
+        .await;
+    }
+    app.websocket_closed(target.scope.clone(), target.id);
+    celld2::js::ws_unregister(target.id);
 }
 
 async fn remote_websocket_task<S>(
