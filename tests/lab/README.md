@@ -255,7 +255,14 @@ release gate:
 ./fast-candidate.sh HEAD
 ./fleet.sh configure
 ./fleet.sh start-loaded
+./fleet.sh listener-backlog
 ```
+
+`listener-backlog` launches a disposable bucketless process beside n1's real service, pauses it
+after readiness, and attempts 1,500 simultaneous TCP handshakes from a pinned Deno container. All
+handshakes must enter the kernel accept queue within 1.5 seconds. The production regression admitted
+only 129 (the historical backlog of 128 plus one); the probe never pauses or signals the running lab
+service.
 
 The script archives an exact commit rather than the dirty worktree, uses the public
 `celld/Dockerfile` to build a `linux/amd64` OCI image with pinned Litestream and esbuild, and reuses

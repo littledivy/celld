@@ -56,6 +56,7 @@ Commands:
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
   wait-ready [SECONDS] [PEERS] wait for fresh load metrics from the active fleet
+  listener-backlog             verify 1,500 paused-listener handshakes on n1
   stop-all                     stop celld on all nodes
   fresh-local-state LABEL      preserve and replace stopped fleet state
   status                       show service and load state on every node
@@ -2455,6 +2456,35 @@ diagnose() {
     --region "$LAB_R2_REGION"
 }
 
+listener_backlog() {
+  local commit node remote_source image
+  if (($# != 0)); then
+    echo "usage: ./fleet.sh listener-backlog" >&2
+    exit 2
+  fi
+  if [[ -n "$(git -C "$REPO" status --short --untracked-files=no)" ]]; then
+    echo "tracked files are dirty; commit the exact probe before remote execution" >&2
+    exit 2
+  fi
+  commit=$(git -C "$REPO" rev-parse HEAD^{commit})
+  node=${LOADED_NODES[0]}
+  remote_source="/opt/cells-lab/listener-backlog/$commit"
+  image=${DENO_IMAGE:-denoland/deno:2.9.4}
+  ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+    "sudo install -d -o root -g root -m 755 '$remote_source'"
+  git -C "$REPO" archive --format=tar "$commit" \
+    deno.json tests/lab/listener-backlog-probe.ts |
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+      "sudo tar -xf - -C '$remote_source'"
+  ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+    "sudo docker pull '$image' >/dev/null &&
+     printf 'binary_sha256=' && sudo sha256sum /usr/local/bin/celld | cut -d' ' -f1 &&
+     sudo docker run --rm --network host --ulimit nofile=8192:8192 \
+       -v \"\$(readlink -f /usr/local/bin/celld):/candidate/celld:ro\" \
+       -v '$remote_source:/source:ro' -w /source '$image' \
+       run -A tests/lab/listener-backlog-probe.ts --binary /candidate/celld"
+}
+
 collect() {
   local label=${1:-snapshot}
   local workload_manifest=${2:-}
@@ -2890,7 +2920,7 @@ case "$command" in
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
         deploy-worker-bench | deploy-example | start-loaded | start-spare | start-all | \
-        wait-ready | stop-all | \
+        wait-ready | listener-backlog | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
         ;;
@@ -2952,6 +2982,7 @@ case "$command" in
         ;;
       start-all) start_nodes "${ALL_NODES[@]}" ;;
       wait-ready) wait_ready "$@" ;;
+      listener-backlog) listener_backlog "$@" ;;
       stop-all) stop_all ;;
       fresh-local-state) fresh_local_state "$@" ;;
       status) status ;;
