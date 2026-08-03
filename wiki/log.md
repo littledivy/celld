@@ -11699,3 +11699,42 @@ the release workspace build and tests, all 81 private celld2 deterministic
 tests, and `deno task check`. The unchanged `local-reuse` selector passes both
 load-bearing halves: an unpruned same-node wake fetches no replica objects, and
 after pruning an evicted cell restores its value from the bucket.
+
+## 2026-08-03 — celld2 retires dead celld generation debris
+
+The unchanged `waker-gc` selector contradicted a clean-sheet assumption in the
+celld2 DST. Its commentary said `node-cells/` GC need not move because celld2
+never writes those markers. That is true of a fresh celld2-only bucket and
+false of the system being replaced: celld2 must share existing fleet buckets
+with celld and with overlapping historical process generations. The first
+unchanged run left all three compatibility markers and both expired node
+records behind.
+
+Commit `26e8fee` ports that cleanup boundary without putting storage I/O into
+the lifecycle core. A new sans-I/O helper parses marker identity, deliberately
+discarding generation so an old generation cannot become unreachable after a
+same-node restart, classifies exact expired node records, and computes
+saturating retry backoff. The S3 adapter paginates node and marker namespaces,
+deletes markers independently with bounded concurrency, never reads cell
+ownership, and conditionally retires only the expired node-record version it
+re-read. The existing periodic wake task runs the pass, so there is no new
+process task; while a slow LIST is in flight the same future renews the
+advisory waker role and cancels work if that role is lost. The public
+`CELLD_WAKER_TICK_MS` now reaches this cadence, with the prototype name taking
+precedence when explicitly set.
+
+The overlapping-generation production test now passes with a 600 ms marker
+LIST under a 300 ms waker-role TTL and proves that no cell ownership object was
+read. The exact current debug-asserting binary also passes the fault tooth:
+failed deletes preserve markers and the node record, retries back off instead
+of scanning every 100 ms, a replacement generation bypasses old backoff, and
+clearing the fault eventually retires both generations. celld2 now marks debug
+builds in `--version`, matching celld, so this corpus gate is no longer
+vacuously skipped. The separate death-sweep stress case remains globally
+skipped as the corpus already records; it is not claimed here.
+
+Strict release all-target/all-feature Clippy, the release workspace build, all
+84 private celld2 deterministic tests, `deno task check`, and the unchanged
+release `waker-gc` selector pass. The temporary 1.7 GiB symbol-free debug target
+and the earlier symbol-heavy debug target were removed after verification;
+only regenerable builder artifacts were deleted.
