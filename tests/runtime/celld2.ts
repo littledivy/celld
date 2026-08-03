@@ -671,6 +671,51 @@ Deno.test("celld2 tunnels a chatroom WebSocket to its authenticated peer owner",
   }
 });
 
+Deno.test("celld2 runs both outbound WebSocket paths from the existing lab", async () => {
+  const echo = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      socket.addEventListener("message", (event) => socket.send(event.data));
+      return response;
+    },
+  );
+  const echoAddress = echo.addr as Deno.NetAddr;
+  const target = `ws://127.0.0.1:${echoAddress.port}`;
+  const scriptPath = decodeURIComponent(
+    new URL("../lab/ws-client-probe/index.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-outbound-websocket-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "WsClient",
+    CELLD2_DO_BINDINGS: "WS_CLIENT=WsClient",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  try {
+    const worker = await (await fetch(
+      `${origin}/worker?target=${encodeURIComponent(target)}&messages=3`,
+      { signal: AbortSignal.timeout(5_000) },
+    )).json();
+    assertEquals(worker.ok, true);
+    assertEquals(worker.path, "worker");
+    assertEquals(worker.seen, 3);
+
+    const durable = await (await fetch(
+      `${origin}/do?target=${encodeURIComponent(target)}&messages=3&cell=outbound-lab`,
+      { signal: AbortSignal.timeout(5_000) },
+    )).json();
+    assertEquals(durable.ok, true);
+    assertEquals(durable.path, "do");
+    assertEquals(durable.seen, 3);
+    assertEquals(durable.runs, 1);
+  } finally {
+    await stop(child, origin);
+    await echo.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld2 drives the existing chatroom alarm through a core timer", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,

@@ -1306,6 +1306,272 @@ async fn finish_websocket(
     celld2::js::ws_unregister(target.id);
 }
 
+enum OutboundWebSocketSink {
+    Cell { app: Box<AppHandle>, scope: String },
+    Isolate(celld2::js::WsPullSender),
+}
+
+impl OutboundWebSocketSink {
+    async fn open(&self, websocket: u64, protocol: String) -> anyhow::Result<()> {
+        match self {
+            Self::Cell { app, scope } => {
+                let Routed { request, route } = app
+                    .request(scope.clone())
+                    .await
+                    .map_err(|error| anyhow::anyhow!("route outbound WebSocket: {error:?}"))?;
+                anyhow::ensure!(
+                    route == Route::Local,
+                    "outbound WebSocket cell moved off node"
+                );
+                let _activity = app.activity(request, scope.clone());
+                app.websocket_opened(scope.clone(), websocket, WebSocketKind::Regular)
+                    .await?;
+                let result = app
+                    .runtime
+                    .as_ref()
+                    .context("no cell runtime")?
+                    .ws_open(scope.clone(), websocket, protocol)
+                    .await;
+                if result.is_err() {
+                    app.websocket_closed(scope.clone(), websocket);
+                }
+                result
+            }
+            Self::Isolate(tx) => tx
+                .send(celld2::js::WsPull::Open(protocol))
+                .map_err(|_| anyhow::anyhow!("isolate stopped reading WebSocket")),
+        }
+    }
+
+    async fn message(&self, websocket: u64, data: celld2::js::WsIn) -> anyhow::Result<()> {
+        match self {
+            Self::Cell { app, scope } => dispatch_ws_message(app, scope, websocket, data).await,
+            Self::Isolate(tx) => tx
+                .send(match data {
+                    celld2::js::WsIn::Text(text) => celld2::js::WsPull::Text(text),
+                    celld2::js::WsIn::Binary(bytes) => celld2::js::WsPull::Binary(bytes),
+                })
+                .map_err(|_| anyhow::anyhow!("isolate stopped reading WebSocket")),
+        }
+    }
+
+    async fn closed(
+        &self,
+        websocket: u64,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Cell { app, scope } => {
+                let result =
+                    dispatch_ws_closed(app, scope, websocket, code, reason, was_clean).await;
+                app.websocket_closed(scope.clone(), websocket);
+                result
+            }
+            Self::Isolate(tx) => tx
+                .send(celld2::js::WsPull::Close(code, reason, was_clean))
+                .map_err(|_| anyhow::anyhow!("isolate stopped reading WebSocket")),
+        }
+    }
+
+    fn scope(&self) -> &str {
+        match self {
+            Self::Cell { scope, .. } => scope,
+            Self::Isolate(_) => "",
+        }
+    }
+}
+
+async fn outbound_websocket_task(
+    app: AppHandle,
+    request: celld2::js::OutboundWsReq,
+) -> anyhow::Result<()> {
+    use futures_util::{SinkExt, StreamExt as _};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let celld2::js::OutboundWsReq {
+        scope,
+        id,
+        url,
+        protocols,
+        pull,
+        headers,
+        want_response,
+        reply,
+    } = request;
+    let sink = match pull {
+        Some(pull) => OutboundWebSocketSink::Isolate(pull),
+        None => OutboundWebSocketSink::Cell {
+            app: Box::new(app),
+            scope: scope.clone(),
+        },
+    };
+    let mut handshake = url
+        .into_client_request()
+        .context("build outbound WebSocket request")?;
+    for (name, value) in &headers {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "upgrade"
+                | "connection"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "sec-websocket-protocol"
+                | "host"
+        ) {
+            continue;
+        }
+        let (Ok(name), Ok(value)) = (
+            tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) else {
+            continue;
+        };
+        handshake.headers_mut().insert(name, value);
+    }
+    if !protocols.is_empty() {
+        handshake.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_str(&protocols.join(", "))
+                .context("invalid WebSocket subprotocol")?,
+        );
+    }
+    let timeout = std::time::Duration::from_secs(10);
+    let connected =
+        tokio::time::timeout(timeout, tokio_tungstenite::connect_async(handshake)).await;
+    let (mut socket, response) = match connected {
+        Ok(Ok(value)) => value,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(http))) if want_response => {
+            let declined = celld2::js::DeclinedUpgrade {
+                status: http.status().as_u16(),
+                headers: http
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_string(),
+                            value.to_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect(),
+                body: http.body().clone().unwrap_or_default(),
+            };
+            let _ = reply.send(Ok(celld2::js::OutboundWsOpen {
+                protocol: None,
+                declined: Some(declined),
+            }));
+            return Ok(());
+        }
+        Ok(Err(error)) => {
+            let _ = reply.send(Err(anyhow::anyhow!(error)));
+            return Ok(());
+        }
+        Err(_) => {
+            let _ = reply.send(Err(anyhow::anyhow!(
+                "outbound WebSocket handshake timed out after {}ms",
+                timeout.as_millis()
+            )));
+            return Ok(());
+        }
+    };
+    let protocol = response
+        .headers()
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    if protocol
+        .as_ref()
+        .is_some_and(|selected| !protocols.iter().any(|offered| offered == selected))
+    {
+        let _ = reply.send(Err(anyhow::anyhow!(
+            "server selected an unrequested WebSocket subprotocol"
+        )));
+        return Ok(());
+    }
+
+    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    if matches!(sink, OutboundWebSocketSink::Cell { .. }) {
+        celld2::js::ws_register_outbound(id, sink.scope());
+    }
+    celld2::js::ws_register(id, outbound);
+    if let Err(error) = sink
+        .open(id, protocol.as_deref().unwrap_or_default().to_string())
+        .await
+    {
+        celld2::js::ws_unregister(id);
+        let _ = reply.send(Err(error));
+        return Ok(());
+    }
+    if reply
+        .send(Ok(celld2::js::OutboundWsOpen {
+            protocol,
+            declined: None,
+        }))
+        .is_err()
+    {
+        let _ = sink
+            .closed(id, 1006, "opening event was cancelled".into(), false)
+            .await;
+        celld2::js::ws_unregister(id);
+        return Ok(());
+    }
+
+    let mut close = (1006, String::new(), false);
+    loop {
+        tokio::select! {
+            incoming = socket.next() => match incoming {
+                Some(Ok(WsMessage::Text(text))) => {
+                    if sink.message(id, celld2::js::WsIn::Text(text.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(WsMessage::Binary(bytes))) => {
+                    if sink.message(id, celld2::js::WsIn::Binary(bytes.to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(WsMessage::Ping(payload))) => {
+                    if socket.send(WsMessage::Pong(payload)).await.is_err() { break; }
+                }
+                Some(Ok(WsMessage::Close(frame))) => {
+                    close = frame
+                        .map(|frame| (u16::from(frame.code), frame.reason.to_string(), true))
+                        .unwrap_or((1005, String::new(), true));
+                    break;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            },
+            output = outputs.recv() => match output {
+                Some(celld2::js::WsOut::Text(text)) => {
+                    if socket.send(WsMessage::Text(text.into())).await.is_err() { break; }
+                }
+                Some(celld2::js::WsOut::Binary(bytes)) => {
+                    if socket.send(WsMessage::Binary(bytes.into())).await.is_err() { break; }
+                }
+                Some(celld2::js::WsOut::Close(code, reason)) => {
+                    let frame = CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: reason.clone().into(),
+                    };
+                    let _ = socket.send(WsMessage::Close(Some(frame))).await;
+                    close = (code, reason, true);
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    let _ = sink.closed(id, close.0, close.1, close.2).await;
+    celld2::js::ws_unregister(id);
+    Ok(())
+}
+
 fn websocket_close_details(payload: &[u8]) -> (u16, String, bool) {
     match payload {
         [] => (1005, String::new(), true),
@@ -2109,6 +2375,8 @@ async fn main() -> anyhow::Result<()> {
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld2::js::set_do_call_tx(do_call_tx);
+    let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
+    celld2::js::set_outbound_ws_tx(outbound_ws_tx);
     tokio::spawn(actor.run(rx));
 
     if let Some((client, bucket, wake)) = wake_scan {
@@ -2168,6 +2436,17 @@ async fn main() -> anyhow::Result<()> {
                 websockets.push(socket);
             }
             Some(()) = websockets.next(), if !websockets.is_empty() => {}
+            outbound = outbound_ws_rx.recv() => {
+                let Some(outbound) = outbound else {
+                    anyhow::bail!("outbound WebSocket channel closed");
+                };
+                let app = app.clone();
+                websockets.push(Box::pin(async move {
+                    if let Err(error) = outbound_websocket_task(app, outbound).await {
+                        eprintln!("celld2 outbound WebSocket failed: {error:#}");
+                    }
+                }));
+            }
             _ = shutdown_rx.recv() => break,
             code = fence_rx.recv() => {
                 std::process::exit(code.unwrap_or(3));
