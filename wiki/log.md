@@ -11887,3 +11887,21 @@ and 7.1% below the older `03e2ec2b` anchor on this shared one-vCPU shape—not a
 order-of-magnitude scheduling regression. The unchanged listener-backlog tooth
 again admitted 1,500 of 1,500 handshakes with zero timeouts. A controlled
 multi-core comparison remains the authoritative 50–90k throughput gate.
+
+## 2026-08-03 — co-hosted service graphs pass in the live celld2 lab
+
+The exact `4dfcbb2` lab process also exercised the existing multi-script
+service-binding fixture through native deployment rather than handcrafted
+manifests. `celld deploy` first published the target Worker with a text var, a
+named `WorkerEntrypoint`, and a SQLite Durable Object, then published the main
+Worker with fetch and RPC service bindings to that target. After the explicit
+one-node restart, the unchanged same-host Deno probe completed 1,000 verified
+service fetches, 1,000 structured-clone RPCs, and 200 serialized Durable Object
+calls at concurrency 16 in 1.51 seconds.
+
+Every response matched its expected source and payload; the 200 cell results
+were unique and contiguous. The counter advanced from 204 through 403, proving
+the newly deployed co-hosted graph restored and continued the prior replicated
+SQLite state instead of substituting a synthetic test actor. The lab was then
+returned to Worker benchmark version A, and the installed symlink and running
+service remain on `4dfcbb2`.
