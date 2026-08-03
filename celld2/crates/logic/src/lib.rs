@@ -116,6 +116,7 @@ pub enum LeaseCasOutcome {
 pub enum Timer {
     NodeLeaseRenew { generation: u64 },
     NodeLeaseFence { generation: u64 },
+    CellAlarm { cell: CellId, generation: u64 },
 }
 
 /// Whether a failed operation definitely did not commit or may have committed
@@ -157,6 +158,18 @@ pub enum Event {
     },
     ActivityFinished {
         request: RequestId,
+    },
+    AlarmObserved {
+        cell: CellId,
+        at_ms: Option<i64>,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
+    AlarmFinished {
+        op: OpId,
+        now_ms: u64,
+        now_mono_ms: u64,
+        result: Result<Option<i64>, Failure>,
     },
     OwnerRead {
         op: OpId,
@@ -289,6 +302,12 @@ pub enum Effect {
         epoch: Epoch,
         cause: StopCause,
     },
+    FireAlarm {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+        scheduled_ms: i64,
+    },
     Complete {
         request: RequestId,
         result: Result<Route, RequestError>,
@@ -393,6 +412,20 @@ struct Cell {
     phase: Phase,
     requests: BTreeSet<RequestId>,
     waiting_for: Option<Activation>,
+    alarm: Option<AlarmState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AlarmState {
+    Armed {
+        at_ms: i64,
+        generation: u64,
+    },
+    Firing {
+        op: OpId,
+        at_ms: i64,
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -427,6 +460,7 @@ impl Default for Cell {
             phase: Phase::Dormant,
             requests: BTreeSet::new(),
             waiting_for: None,
+            alarm: None,
         }
     }
 }
@@ -573,6 +607,13 @@ impl State {
                 return Err(format!(
                     "active request {request} has no resident cell {id:?}"
                 ));
+            }
+        }
+        for (id, cell) in &self.cells {
+            if matches!(cell.alarm, Some(AlarmState::Firing { .. }))
+                && !matches!(cell.phase, Phase::Resident { .. })
+            {
+                return Err(format!("cell {id:?} is firing an alarm while not resident"));
             }
         }
         Ok(())
@@ -911,6 +952,13 @@ impl State {
         now_mono_ms: u64,
         effects: &mut Vec<Effect>,
     ) {
+        let timer = match timer {
+            Timer::CellAlarm { cell, generation } => {
+                self.cell_alarm_timer(&cell, generation, now_ms, now_mono_ms, effects);
+                return;
+            }
+            timer => timer,
+        };
         let active = match &self.node_authority {
             NodeAuthority::Held(held) => Some(held.clone()),
             NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
@@ -958,7 +1006,167 @@ impl State {
                     effects,
                 );
             }
+            Timer::CellAlarm { .. } => unreachable!("cell timers returned above"),
             _ => {}
+        }
+    }
+
+    fn schedule_alarm_timer(
+        &self,
+        cell: &str,
+        generation: u64,
+        at_ms: i64,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let at_ms = u64::try_from(at_ms).unwrap_or(0);
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::CellAlarm {
+                cell: cell.to_string(),
+                generation,
+            },
+            at_mono_ms: now_mono_ms.saturating_add(at_ms.saturating_sub(now_ms)),
+        });
+    }
+
+    fn alarm_observed(
+        &mut self,
+        id: &str,
+        at_ms: Option<i64>,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(mut cell) = self.cells.remove(id) else {
+            return;
+        };
+        if matches!(cell.phase, Phase::Fenced) {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        if let Phase::EnsuringDurability { epoch, .. } = cell.phase {
+            cell.phase = Phase::Resident { epoch };
+        }
+        cell.alarm = at_ms.filter(|at_ms| *at_ms >= 0).map(|at_ms| {
+            let generation = self.next_timer_generation;
+            self.next_timer_generation = self
+                .next_timer_generation
+                .checked_add(1)
+                .expect("timer generation exhausted");
+            self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
+            AlarmState::Armed { at_ms, generation }
+        });
+        self.cells.insert(id.to_string(), cell);
+    }
+
+    fn cell_alarm_timer(
+        &mut self,
+        id: &str,
+        generation: u64,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(mut cell) = self.cells.remove(id) else {
+            return;
+        };
+        let Some(AlarmState::Armed {
+            at_ms,
+            generation: current,
+        }) = cell.alarm
+        else {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        };
+        if current != generation {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        if i64::try_from(now_ms).unwrap_or(i64::MAX) < at_ms {
+            self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        let epoch = match cell.phase {
+            Phase::Resident { epoch } => epoch,
+            Phase::EnsuringDurability { epoch, .. } => {
+                cell.phase = Phase::Resident { epoch };
+                epoch
+            }
+            Phase::Fenced => {
+                cell.alarm = None;
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+            _ => {
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+        };
+        let op = self.op();
+        cell.alarm = Some(AlarmState::Firing {
+            op,
+            at_ms,
+            generation,
+        });
+        self.cells.insert(id.to_string(), cell);
+        effects.push(Effect::FireAlarm {
+            op,
+            cell: id.to_string(),
+            epoch,
+            scheduled_ms: at_ms,
+        });
+    }
+
+    fn alarm_finished(
+        &mut self,
+        op: OpId,
+        now_ms: u64,
+        now_mono_ms: u64,
+        result: Result<Option<i64>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.cells.iter().find_map(|(id, cell)| {
+            matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op)
+                .then(|| id.clone())
+        }) else {
+            return;
+        };
+        let Some(mut cell) = self.cells.remove(&id) else {
+            return;
+        };
+        let Some(AlarmState::Firing {
+            at_ms, generation, ..
+        }) = cell.alarm
+        else {
+            self.cells.insert(id, cell);
+            return;
+        };
+        match result {
+            Ok(at_ms) => {
+                cell.alarm = None;
+                self.cells.insert(id.clone(), cell);
+                self.alarm_observed(&id, at_ms, now_ms, now_mono_ms, effects);
+            }
+            Err(_) => {
+                cell.alarm = Some(AlarmState::Armed { at_ms, generation });
+                self.cells.insert(id.clone(), cell);
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id,
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(500),
+                });
+            }
         }
     }
 
@@ -1487,7 +1695,7 @@ impl State {
     }
 
     fn begin_eviction(&mut self, id: &str, effects: &mut Vec<Effect>) -> bool {
-        if self.is_active(id) {
+        if self.is_active(id) || self.cells.get(id).is_some_and(|cell| cell.alarm.is_some()) {
             return false;
         }
         let Some(Phase::Resident { epoch }) = self.cells.get(id).map(|cell| &cell.phase) else {
@@ -1523,8 +1731,10 @@ impl State {
             return;
         }
         let victim = self.cells.iter().find_map(|(id, cell)| {
-            (matches!(cell.phase, Phase::Resident { .. }) && !self.is_active(id))
-                .then(|| id.clone())
+            (matches!(cell.phase, Phase::Resident { .. })
+                && cell.alarm.is_none()
+                && !self.is_active(id))
+            .then(|| id.clone())
         });
         if let Some(victim) = victim {
             self.begin_eviction(&victim, effects);
@@ -1580,6 +1790,7 @@ impl State {
             self.finish_requests(&id, &mut cell, Err(RequestError::NodeFenced), effects);
             cell.phase = Phase::Fenced;
             cell.waiting_for = None;
+            cell.alarm = None;
             self.cells.insert(id, cell);
         }
     }
@@ -1640,6 +1851,18 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::Request { request, cell } => state.request(request, cell, &mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
+        Event::AlarmObserved {
+            cell,
+            at_ms,
+            now_ms,
+            now_mono_ms,
+        } => state.alarm_observed(&cell, at_ms, now_ms, now_mono_ms, &mut effects),
+        Event::AlarmFinished {
+            op,
+            now_ms,
+            now_mono_ms,
+            result,
+        } => state.alarm_finished(op, now_ms, now_mono_ms, result, &mut effects),
         Event::OwnerRead { op, result } => state.owner_read(op, result, &mut effects),
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)

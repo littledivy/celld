@@ -497,6 +497,49 @@ Deno.test("celld2 runs the existing actor lab self and cycle paths", async () =>
   }
 });
 
+Deno.test("celld2 drives the existing chatroom alarm through a core timer", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../lab/chatroom/index.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-alarm-lab-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "ChatRoom",
+    CELLD2_DO_BINDINGS: "CHATROOM=ChatRoom",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  try {
+    const scheduledAt = Date.now() + 100;
+    const armed = await fetch(`${origin}/rooms/timer/alarm`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        message_id: "core-timer",
+        body: "fired",
+        scheduled_at_ms: scheduledAt,
+      }),
+    });
+    assertEquals(armed.status, 202);
+
+    const deadline = Date.now() + 3_000;
+    let messages: Array<{ message_id: string }> = [];
+    while (Date.now() < deadline) {
+      const history = await (await fetch(`${origin}/rooms/timer/messages`)).json();
+      messages = history.messages;
+      if (messages.some((message) => message.message_id === "core-timer")) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(messages.some((message) => message.message_id === "core-timer"));
+
+    const resident = (await json(origin, "/state")).body.residents[0];
+    assert((await fetch(`${origin}/evict/${resident}`)).ok);
+    assertEquals((await json(origin, "/state")).body.occupied, 0);
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,

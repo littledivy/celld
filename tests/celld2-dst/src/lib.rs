@@ -108,7 +108,8 @@ fn op(effect: &Effect) -> OpId {
         | Effect::StartRuntime { op, .. }
         | Effect::Publish { op, .. }
         | Effect::EnsureDurable { op, .. }
-        | Effect::StopRuntime { op, .. } => *op,
+        | Effect::StopRuntime { op, .. }
+        | Effect::FireAlarm { op, .. } => *op,
         Effect::ScheduleTimer { .. } | Effect::Complete { .. } | Effect::Halt { .. } => {
             panic!("effect has no operation id")
         }
@@ -540,16 +541,8 @@ fn every_local_activity_pins_the_resident_until_it_finishes() {
         },
     )
     .is_empty());
-    assert!(on_event(
-        &mut state,
-        Event::ActivityFinished { request: 1 },
-    )
-    .is_empty());
-    assert!(on_event(
-        &mut state,
-        Event::Evict { cell: "a".into() },
-    )
-    .is_empty());
+    assert!(on_event(&mut state, Event::ActivityFinished { request: 1 },).is_empty());
+    assert!(on_event(&mut state, Event::Evict { cell: "a".into() },).is_empty());
     assert!(matches!(
         one(on_event(
             &mut state,
@@ -557,6 +550,129 @@ fn every_local_activity_pins_the_resident_until_it_finishes() {
         )),
         Effect::EnsureDurable { cell, .. } if cell == "a"
     ));
+}
+
+#[test]
+fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+
+    let scheduled = one(on_event(
+        &mut state,
+        Event::AlarmObserved {
+            cell: "a".into(),
+            at_ms: Some(1_500),
+            now_ms: 1_000,
+            now_mono_ms: 50,
+        },
+    ));
+    let Effect::ScheduleTimer { timer, at_mono_ms } = scheduled else {
+        panic!("expected alarm timer")
+    };
+    assert_eq!(at_mono_ms, 550);
+    assert!(on_event(&mut state, Event::Evict { cell: "a".into() },).is_empty());
+
+    let corrected = one(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: timer.clone(),
+            now_ms: 1_499,
+            now_mono_ms: 550,
+        },
+    ));
+    assert!(matches!(
+        corrected,
+        Effect::ScheduleTimer {
+            at_mono_ms: 551,
+            ..
+        }
+    ));
+    let fire = one(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: timer.clone(),
+            now_ms: 1_500,
+            now_mono_ms: 551,
+        },
+    ));
+    assert!(matches!(
+        fire,
+        Effect::FireAlarm {
+            ref cell,
+            scheduled_ms: 1_500,
+            ..
+        } if cell == "a"
+    ));
+    assert!(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer,
+            now_ms: 1_500,
+            now_mono_ms: 551,
+        },
+    )
+    .is_empty());
+
+    assert!(matches!(
+        one(on_event(
+            &mut state,
+            Event::AlarmFinished {
+                op: op(&fire),
+                now_ms: 1_510,
+                now_mono_ms: 561,
+                result: Ok(Some(2_000)),
+            },
+        )),
+        Effect::ScheduleTimer {
+            at_mono_ms: 1_051,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn observing_an_alarm_retires_a_racing_eviction() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    let durability = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+
+    assert!(matches!(
+        one(on_event(
+            &mut state,
+            Event::AlarmObserved {
+                cell: "a".into(),
+                at_ms: Some(2_000),
+                now_ms: 1_000,
+                now_mono_ms: 0,
+            },
+        )),
+        Effect::ScheduleTimer { .. }
+    ));
+    assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
+    assert!(on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: op(&durability),
+            result: Ok(()),
+        },
+    )
+    .is_empty());
 }
 
 #[test]
@@ -1188,6 +1304,12 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                 published.insert(cell, false);
                 Event::RuntimeStopped { op }
             }
+            Effect::FireAlarm { op, .. } => Event::AlarmFinished {
+                op,
+                now_ms: now,
+                now_mono_ms: now,
+                result: Ok(None),
+            },
             Effect::Complete { request, result } => {
                 if result == Ok(Route::Local) {
                     let cell = request_cells

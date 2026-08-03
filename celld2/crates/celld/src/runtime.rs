@@ -14,6 +14,7 @@ use anyhow::{anyhow, Context};
 use aws_sdk_s3::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ struct CellHandle {
     epoch: u64,
     tx: mpsc::Sender<CellJob>,
     stopped: tokio::sync::oneshot::Receiver<()>,
+    next_alarm_ms: Arc<AtomicI64>,
 }
 
 #[derive(Default)]
@@ -235,10 +237,12 @@ impl RuntimeManager {
         let config = self.config.clone();
         let thread_cell = cell.clone();
         let thread_tx = tx.clone();
+        let next_alarm_ms = Arc::new(AtomicI64::new(-1));
+        let thread_alarm = next_alarm_ms.clone();
         std::thread::Builder::new()
             .name(format!("celld2-cell-{cell}"))
             .spawn(move || {
-                run_cell(thread_cell, db_path, config, rx, startup_tx);
+                run_cell(thread_cell, db_path, config, rx, startup_tx, thread_alarm);
                 let _ = stopped_tx.send(());
             })
             .with_context(|| format!("spawn cell isolate {cell}"))?;
@@ -255,6 +259,7 @@ impl RuntimeManager {
                     epoch,
                     tx: thread_tx,
                     stopped: stopped_rx,
+                    next_alarm_ms,
                 },
             );
         }
@@ -359,6 +364,36 @@ impl RuntimeManager {
         })
         .map_err(|_| anyhow!("cell isolate stopped"))?;
         receive.await.context("cell isolate dropped response")?
+    }
+
+    pub fn alarm(&self, cell: &str) -> Option<i64> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let at_ms = cells
+            .published
+            .get(cell)
+            .or_else(|| cells.starting.get(cell))?
+            .next_alarm_ms
+            .load(Ordering::Acquire);
+        (at_ms >= 0).then_some(at_ms)
+    }
+
+    pub async fn fire_alarm(&self, cell: String, scheduled_ms: i64) -> anyhow::Result<Option<i64>> {
+        let tx = self
+            .cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(&cell)
+            .map(|handle| handle.tx.clone())
+            .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tx.send(CellJob::Alarm {
+            scope: cell,
+            scheduled_ms,
+            reply,
+        })
+        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        receive.await.context("cell isolate dropped alarm result")?
     }
 
     fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
@@ -474,6 +509,7 @@ fn run_cell(
     config: Arc<WorkerConfig>,
     rx: mpsc::Receiver<CellJob>,
     startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    next_alarm_ms: Arc<AtomicI64>,
 ) {
     asyncrt::init();
     let opened = storage::open(&cell, path_text(&db_path));
@@ -481,6 +517,7 @@ fn run_cell(
         let _ = startup.send(Err(error.context("cell storage open failed")));
         return;
     }
+    storage::watch_alarm(&cell, next_alarm_ms);
     js::touch(&cell);
     let mut worker = match Worker::load_config(config, std::slice::from_ref(&cell)) {
         Ok(worker) => worker,
@@ -541,6 +578,34 @@ fn run_cell(
                     reply,
                 );
             }
+            CellJob::Alarm {
+                scope,
+                scheduled_ms,
+                reply,
+            } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let result = if now < scheduled_ms {
+                    Err(anyhow!("alarm dispatched before its deadline"))
+                } else {
+                    if let Some((scheduled_at, retry)) = storage::due_alarm_entry(&scope, now) {
+                        storage::begin_alarm_handler(&scope, scheduled_at);
+                        match worker.fire_alarm(&scope, retry, &rx) {
+                            Ok(()) => storage::finish_alarm_handler(&scope, true, now),
+                            Err(error) => storage::finish_alarm_handler_with_retry_policy(
+                                &scope,
+                                false,
+                                now,
+                                error.counts_against_limit(),
+                            ),
+                        }
+                    }
+                    Ok(storage::get_alarm(&scope))
+                };
+                let _ = reply.send(result);
+            }
             CellJob::Shutdown => break,
             unsupported => {
                 tracing::warn!(
@@ -564,6 +629,7 @@ fn cell_job_kind(job: &CellJob) -> &'static str {
         CellJob::Fetch { .. } => "fetch",
         CellJob::WorkerFetch { .. } => "worker_fetch",
         CellJob::AbortFetch { .. } => "abort_fetch",
+        CellJob::Alarm { .. } => "alarm",
         CellJob::Rpc { .. } => "rpc",
         CellJob::WsOpen { .. } => "ws_open",
         CellJob::WsMessage { .. } => "ws_message",

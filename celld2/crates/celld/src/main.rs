@@ -159,6 +159,10 @@ enum Message {
     ActivityFinished {
         request: u64,
     },
+    AlarmObserved {
+        cell: String,
+        at_ms: Option<i64>,
+    },
     Evict {
         cell: String,
         reply: oneshot::Sender<()>,
@@ -185,10 +189,20 @@ struct Routed {
 struct ActivityGuard {
     tx: mpsc::UnboundedSender<Message>,
     request: u64,
+    runtime: Option<RuntimeManager>,
+    cell: String,
 }
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
+        let at_ms = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.alarm(&self.cell));
+        let _ = self.tx.send(Message::AlarmObserved {
+            cell: self.cell.clone(),
+            at_ms,
+        });
         let _ = self.tx.send(Message::ActivityFinished {
             request: self.request,
         });
@@ -216,10 +230,12 @@ impl AppHandle {
         receive.await.unwrap_or(Err(RequestError::NodeFenced))
     }
 
-    fn activity(&self, request: u64) -> ActivityGuard {
+    fn activity(&self, request: u64, cell: String) -> ActivityGuard {
         ActivityGuard {
             tx: self.tx.clone(),
             request,
+            runtime: self.runtime.clone(),
+            cell,
         }
     }
 
@@ -389,6 +405,28 @@ impl Actor {
             }
             Message::ActivityFinished { request } => {
                 self.drive(Event::ActivityFinished { request }, in_flight);
+            }
+            Message::AlarmObserved { cell, at_ms } => {
+                let retired_durability = match self.state.phase(&cell) {
+                    Some(Phase::EnsuringDurability { op, .. }) => Some(*op),
+                    _ => None,
+                };
+                self.drive(
+                    Event::AlarmObserved {
+                        cell,
+                        at_ms,
+                        now_ms: now_ms(),
+                        now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                    },
+                    in_flight,
+                );
+                if let Some(op) = retired_durability {
+                    if let Some((_, waiters)) = self.durability_waiters.remove(&op) {
+                        for waiter in waiters {
+                            let _ = waiter.send(());
+                        }
+                    }
+                }
             }
             Message::Evict { cell, reply } if self.state.is_active(&cell) => {
                 let _ = reply.send(());
@@ -646,6 +684,39 @@ impl Actor {
                     immediate.push_back(Event::RuntimeStopped { op });
                 }
             }
+            Effect::FireAlarm {
+                op,
+                cell,
+                scheduled_ms,
+                ..
+            } => {
+                let started_at = self.started_at;
+                if let Some(runtime) = self.runtime.clone() {
+                    in_flight.push(Box::pin(async move {
+                        let result =
+                            runtime
+                                .fire_alarm(cell, scheduled_ms)
+                                .await
+                                .map_err(|error| {
+                                    eprintln!("celld2 alarm dispatch failed: {error:#}");
+                                    Failure::Definite
+                                });
+                        Event::AlarmFinished {
+                            op,
+                            now_ms: now_ms(),
+                            now_mono_ms: started_at.elapsed().as_millis() as u64,
+                            result,
+                        }
+                    }));
+                } else {
+                    immediate.push_back(Event::AlarmFinished {
+                        op,
+                        now_ms: now_ms(),
+                        now_mono_ms: started_at.elapsed().as_millis() as u64,
+                        result: Ok(None),
+                    });
+                }
+            }
             Effect::Complete { request, result } => {
                 if let Some(reply) = self.pending.remove(&request) {
                     let local = result == Ok(Route::Local);
@@ -795,7 +866,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             let Routed { request, route } = routed;
             let (node, addr, epoch, peer_protocol) = match route {
                 Route::Local => {
-                    let _activity = app.activity(request);
+                    let _activity = app.activity(request, scope.clone());
                     let runtime = app.runtime.as_ref().context("no cell runtime")?;
                     break runtime
                         .fetch_cell(scope, name, url, method, body, headers)
@@ -987,7 +1058,7 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
             request,
             route: Route::Local,
         }) => {
-            let _activity = app.activity(request);
+            let _activity = app.activity(request, scope.clone());
             let Some(runtime) = &app.runtime else {
                 return response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime");
             };
@@ -1069,7 +1140,7 @@ async fn handle(
                     request,
                     route: Route::Local,
                 }) => {
-                    let _activity = app.activity(request);
+                    let _activity = app.activity(request, cell.clone());
                     match runtime
                         .fetch_cell(cell, None, url, method, body, headers)
                         .await
@@ -1109,7 +1180,7 @@ async fn handle(
                     request,
                     route: Route::Local,
                 }) => {
-                    let _activity = app.activity(request);
+                    let _activity = app.activity(request, cell.clone());
                     response(
                         StatusCode::OK,
                         format!("{{\"route\":\"local\",\"cell\":{cell:?}}}"),
@@ -1273,6 +1344,7 @@ OPTIONS:\n  --bucket s3://NAME\n  --endpoint URL\n  --region REGION\n  --listen 
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    celld2::asyncrt::set_host_handle(tokio::runtime::Handle::current());
     if celld2::replication::is_litestream_supervisor_invocation() {
         return celld2::replication::run_litestream_supervisor();
     }

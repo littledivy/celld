@@ -445,6 +445,11 @@ pub enum CellJob {
     AbortFetch {
         request_id: RequestId,
     },
+    Alarm {
+        scope: String,
+        scheduled_ms: i64,
+        reply: tokio::sync::oneshot::Sender<Result<Option<i64>>>,
+    },
     Shutdown,
 }
 
@@ -1311,6 +1316,19 @@ fn handle_reentrant_job(
                 tracing::warn!(%error, request_id, "incoming request abort listener failed");
             }
         },
+        CellJob::Alarm {
+            scope,
+            scheduled_ms,
+            reply,
+        } => {
+            let now = unix_now_ms();
+            let result = if now < scheduled_ms {
+                Err(anyhow!("alarm dispatched before its deadline"))
+            } else {
+                service_due_alarm(tc, &scope, rx).map(|()| storage::get_alarm(&scope))
+            };
+            let _ = reply.send(result);
+        }
         CellJob::Shutdown => return Ok(false),
     }
     Ok(true)
