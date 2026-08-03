@@ -11136,6 +11136,13 @@ the deploy tool, accepts and checksum-verifies the pinned replication
 companion, and celld2's Docker image builds and carries that same pinned
 Litestream revision.
 
+The existing density driver then activated eight cells and completed 280
+subsequent requests with zero errors. A separate restore tooth wrote one
+idempotence marker, restarted celld2 into a different PID and session
+directory, waited for the old lease to expire, and requested the same cell.
+The forced R2 restore completed in 0.816 seconds and returned `writes: 1` for
+the same marker; a new Litestream child was attached to the new session.
+
 This is development evidence, not a capacity or multi-node claim: the smoke
 fleet has one node and advertises loopback. It does establish the complete
 deployment → S3 metadata → process boot → lease → ownership → restore/runtime
