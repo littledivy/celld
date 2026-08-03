@@ -11857,3 +11857,33 @@ modules, native and managed deployment, and the already recorded Workerd,
 Litestream, peer, asset, alarm, and WebSocket production proofs. Running-fleet
 credential rotation remains explicit future work; like celld today, the
 supported refresh command requires the installation to be stopped.
+
+## 2026-08-03 — celld2 honors its advertised Tokio worker setting
+
+The public configuration audit found one non-pressure setting which was
+present in `--help` but dead in production: celld2's `current_thread` runtime
+macro made `CELLD_TOKIO_THREADS` impossible to honor. Commit `4dfcbb2` uses
+the same explicit Tokio builder contract as celld: multi-thread runtime,
+Tokio's CPU-derived default, and a positive `CELLD_TOKIO_THREADS` override.
+This changes only the long-lived executor topology. The core remains one
+serialized actor future, accepted connections remain owned futures, and no
+per-request or per-effect `tokio::spawn` was added.
+
+A Linux production-process tooth starts otherwise bucketless celld2 instances
+with one and three requested runtime workers and requires the latter process
+to expose at least two additional `/proc/<pid>/task` entries. Reverting to the
+old macro fails that assertion. Strict release all-target/all-feature Clippy,
+the release workspace, all 81 private deterministic tests, the listener test,
+the live managed re-exec test, and `deno task check` pass.
+
+The exact Linux commit `4dfcbb2f0f1365a31feb7b332d2d3ec079081ce6`
+(SHA-256
+`861f36c13868d51fada3bd646e374c093fd382665c4526498126ebbc93e34d3c`)
+was then rolled into the retained one-vCPU lab with the unchanged pinned
+Litestream companion. The existing c64 Worker probe completed 115,704 verified
+responses in ten seconds (11,565 RPS, p99 15.0 ms), with zero transport,
+status, or integrity failures. That is 4.1% below the immediately prior smoke
+and 7.1% below the older `03e2ec2b` anchor on this shared one-vCPU shape—not an
+order-of-magnitude scheduling regression. The unchanged listener-backlog tooth
+again admitted 1,500 of 1,500 handshakes with zero timeouts. A controlled
+multi-core comparison remains the authoritative 50–90k throughput gate.
