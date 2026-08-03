@@ -1,20 +1,17 @@
 # Simulations
 
-Confidence in celld comes from several places. Most of it is built in: a large
-test suite exercises the ownership, fencing, and replication logic
-deterministically, down to injected process faults and adversarial event
-orderings. This page is about a different, complementary layer — end-to-end
-simulations on live fleets, where real nodes coordinate through a real object
-store under real workloads, and we observe what actually happens when things
-go wrong.
+Confidence in celld is built up in several ways. This page describes one of
+them: end-to-end simulations on live fleets, where real nodes coordinate
+through a real object store under real workloads, and we observe what actually
+happens when things go wrong.
 
-Simulations do not replace the tests; they corroborate them at a scale and
-realism the tests cannot reach. A deterministic test proves a transition is
-correct in isolation. A simulation proves the whole system, running on many
-machines with real storage latency and real network partitions, holds the same
-guarantees. This page records those runs in broad strokes and grows as we run
-more of them, across larger fleets, denser cell populations, longer partitions,
-and more varied failure modes.
+Simulations are empirical evidence at a scale and realism that reasoning alone
+cannot reach. Running the whole system on many machines, with real storage
+latency and real network partitions, and then breaking it deliberately, shows
+whether celld's guarantees hold in practice and not only by design. This page
+records those runs in broad strokes and grows as we run more of them, across
+larger fleets, denser cell populations, longer partitions, and more varied
+failure modes.
 
 Every result shares the same substrate: a fleet of celld nodes coordinating
 only through one S3-compatible bucket, one SQLite database per Durable Object,
