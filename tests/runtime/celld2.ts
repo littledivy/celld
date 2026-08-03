@@ -1427,6 +1427,43 @@ Deno.test("celld2 serves a response from the production V8 adapter", async () =>
   }
 });
 
+Deno.test("celld2 exposes the opt-in Worker Loader through production startup", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/worker-loader.js", import.meta.url).pathname,
+  );
+  const disabled = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_WORKERS: "1",
+  });
+  try {
+    const response = await fetch(disabled.origin, {
+      method: "POST",
+      body: "before",
+    });
+    assertEquals(response.status, 501);
+    assertEquals(await response.text(), "loader disabled");
+  } finally {
+    await stop(disabled.child, disabled.origin);
+  }
+
+  const enabled = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_WORKERS: "1",
+    CELLD_WORKER_LOADER: "loader",
+  });
+  try {
+    const response = await fetch(enabled.origin, {
+      method: "POST",
+      body: "hello",
+    });
+    assertEquals(response.status, 200);
+    assertEquals(response.headers.get("x-celld-loader"), "dynamic-isolate");
+    assertEquals(await response.text(), "loaded:POST:hello");
+  } finally {
+    await stop(enabled.child, enabled.origin);
+  }
+});
+
 Deno.test("celld2 streams the existing lab Worker response", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/stream-probe/index.js", import.meta.url).pathname,

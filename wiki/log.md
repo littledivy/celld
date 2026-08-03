@@ -11922,3 +11922,23 @@ private lab test proves the prebuilt path never needs Docker, rejects an
 incomplete or non-Linux/amd64 executable pair, writes the expected inventory,
 and preserves executable artifacts for both celld2 and its pinned Litestream
 companion.
+
+## 2026-08-03 — celld2 exposes Worker Loader through production startup
+
+The production-surface audit found a celld feature that was fully compiled into
+celld2 but unreachable: the copied Worker Loader/Code Mode implementation and
+its Workerd-derived V8 suite existed, while no production `WorkerConfig` ever
+received `CELLD_WORKER_LOADER`. The shared runtime construction boundary now
+accepts that explicit capability and grants it only to the primary deployment,
+matching celld. It remains absent unless the fleet names the binding; co-hosted
+service targets do not inherit it implicitly.
+
+On the x86_64 Linux builder, the unchanged raw Workerd loader case passed
+inside celld2, covering dynamic isolate creation, response marshalling, failure
+behavior, environment passing, egress denial, memoized workers, named-entrypoint
+RPC, limits, compatibility, and disposal. A new production-process tooth first
+proves the binding is absent by default, then starts the same release binary
+with `CELLD_WORKER_LOADER=loader`, creates a distinct dynamic isolate, and
+round-trips a POST body and response header through it. Strict release Clippy,
+all 84 private deterministic tests, strict DST Clippy, and the repository check
+also pass. No lifecycle state or asynchronous task moved out of the core.

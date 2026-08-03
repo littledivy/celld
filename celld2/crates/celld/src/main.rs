@@ -3006,8 +3006,17 @@ TUNING:
   GOMEMLIMIT                      Litestream Go heap limit
   RUST_LOG                        Runtime log filter (default: info)
 
+EXPERIMENTAL:
+  CELLD_WORKER_LOADER             Worker Loader binding name for Code Mode
+
 Documentation: https://celld.dev/docs"#
     );
+}
+
+fn worker_loader_binding() -> Option<String> {
+    std::env::var("CELLD_WORKER_LOADER")
+        .ok()
+        .filter(|name| !name.is_empty())
 }
 
 /// An activation effect that has not answered by now is not going to help the
@@ -3298,6 +3307,7 @@ async fn async_main() -> anyhow::Result<()> {
                 worker: deployment.options,
                 services: deployment.services,
                 asset_binding: deployment.asset_binding,
+                loader_binding: worker_loader_binding(),
                 cohosted,
                 workers,
                 data_dir,
@@ -3383,6 +3393,7 @@ async fn async_main() -> anyhow::Result<()> {
                     worker: options,
                     services: Vec::new(),
                     asset_binding: None,
+                    loader_binding: worker_loader_binding(),
                     cohosted: Vec::new(),
                     workers,
                     data_dir,

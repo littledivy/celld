@@ -63,6 +63,7 @@ pub struct RuntimeOptions {
     pub worker: WorkerConfigOptions,
     pub services: Vec<(String, String, Option<String>)>,
     pub asset_binding: Option<String>,
+    pub loader_binding: Option<String>,
     pub cohosted: Vec<CohostedWorker>,
     pub workers: usize,
     pub data_dir: PathBuf,
@@ -213,6 +214,7 @@ impl RuntimeManager {
             worker,
             services,
             asset_binding,
+            loader_binding,
             cohosted,
             workers,
             data_dir,
@@ -233,7 +235,8 @@ impl RuntimeManager {
         let config = Arc::new(
             WorkerConfig::new(worker)
                 .with_services(services)
-                .with_asset_binding(asset_binding),
+                .with_asset_binding(asset_binding)
+                .with_loader(loader_binding),
         );
         let stateless = StatelessRuntime::start(config.clone(), workers)?;
         let mut service_pools = HashMap::from([(primary_script, stateless.clone())]);
