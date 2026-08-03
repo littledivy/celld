@@ -11538,3 +11538,28 @@ mode and advanced to managed-mode startup, where no new demo port appeared.
 The 36-test celld2 process sweep remains 31 passing and the same five pressure
 snapshot assertions failing because their expected `/state` objects predate the
 new `shedding` field.
+
+## 2026-08-03 — celld2 passes the unchanged Workerd mode matrix
+
+After WebSocket close parity, the unchanged corpus reached managed startup and
+waited forever for a new demo port. The process had not crashed: celld2's CLI
+still selected its prototype default `127.0.0.1:8787`, while celld reserves the
+first free loopback port in 8080 through 8099 for an address-less managed node.
+The listener adapter already implemented the correct bounded selection; CLI
+default resolution had bypassed it before the final `--control-plane` or
+`--no-control-plane` mode was known.
+
+The final parsed mode now selects listener policy after all flags. Explicit
+`--listen`, `CELLD2_ADDR`, or `CELLD_ADDR` always wins. Without one, managed
+mode uses the existing auto-loopback range and standalone uses celld's fixed
+8080 default. This keeps port choice in startup rather than the deterministic
+lifecycle core: reserving an OS socket is inherently an adapter operation, and
+the production black-box corpus is the useful proof.
+
+Exact Linux commit `bcde349d` passed strict all-target/all-feature Clippy. More
+importantly, the unchanged `workerd` runtime-mode suite passed end to end for
+standalone, managed-online, and managed-offline processes under both managed R2
+and BYO storage. That six-mode vertical covers real deployment loading, V8 and
+Durable Object execution, request signals, alarms, regular and hibernatable
+WebSockets, failure semantics, authenticated online presence, and offline
+bucket-backed serving.
