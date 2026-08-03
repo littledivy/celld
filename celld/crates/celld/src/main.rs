@@ -2349,28 +2349,77 @@ where
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-    let node = target
+    let mut node = target
         .peer_node
-        .as_deref()
+        .clone()
         .context("remote WebSocket target has no node")?;
-    let addr = target
+    let mut addr = target
         .peer_addr
-        .as_deref()
+        .clone()
         .context("remote WebSocket target has no address")?;
-    let epoch = target
+    let mut epoch = target
         .peer_epoch
         .context("remote WebSocket target has no owner epoch")?;
-    let path = format!("/__ws/{}?id={}&epoch={epoch}", target.scope, target.id);
-    let mut request = format!("ws://{addr}{path}")
-        .into_client_request()
-        .context("build peer WebSocket request")?;
-    request
-        .headers_mut()
-        .extend(app.peer_auth.signed_headers("GET", &path, &[], node)?);
-    let (peer, response) = tokio_tungstenite::connect_async(request)
-        .await
-        .with_context(|| format!("connect WebSocket tunnel to peer {node} at {addr}"))?;
-    peer_auth::validate_response(response.headers())?;
+    let mut dispatcher = celld_logic::routing::Dispatcher::default();
+    let peer = loop {
+        let path = format!("/__ws/{}?id={}&epoch={epoch}", target.scope, target.id);
+        let mut request = format!("ws://{addr}{path}")
+            .into_client_request()
+            .context("build peer WebSocket request")?;
+        request
+            .headers_mut()
+            .extend(app.peer_auth.signed_headers("GET", &path, &[], &node)?);
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((peer, response)) => {
+                peer_auth::validate_response(response.headers())?;
+                break peer;
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                if response
+                    .headers()
+                    .get(STALE_ROUTE_HEADER)
+                    .is_some_and(|value| value == STALE_ROUTE_VALUE) =>
+            {
+                let celld_logic::routing::Next::Redispatch { .. } =
+                    dispatcher.on_failure(celld_logic::routing::Attempt::NotOwner)
+                else {
+                    anyhow::bail!("stale WebSocket route retry exhausted for {}", target.scope);
+                };
+                app.invalidate_remote(target.scope.clone(), node.clone(), epoch)
+                    .await;
+                let routed = app
+                    .request(target.scope.clone())
+                    .await
+                    .map_err(|error| anyhow::anyhow!("refresh WebSocket route: {error:?}"))?;
+                match routed.route {
+                    Route::Remote {
+                        node: fresh_node,
+                        addr: fresh_addr,
+                        epoch: fresh_epoch,
+                        peer_protocol,
+                    } => {
+                        anyhow::ensure!(
+                            peer_protocol == peer_auth::PROTOCOL_VERSION,
+                            "peer {fresh_node} speaks incompatible protocol {peer_protocol}"
+                        );
+                        node = fresh_node;
+                        addr = fresh_addr;
+                        epoch = fresh_epoch;
+                    }
+                    Route::Local => {
+                        drop(app.activity(routed.request, target.scope.clone()));
+                        anyhow::bail!(
+                            "WebSocket ownership moved local after remote target was created"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("connect WebSocket tunnel to peer {node} at {addr}"));
+            }
+        }
+    };
 
     client.set_auto_close(false);
     let mut client = FragmentCollector::new(client);
