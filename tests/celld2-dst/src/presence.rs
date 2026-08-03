@@ -78,3 +78,30 @@ fn presence_keeps_a_runtime_visible_during_durability() {
     ));
     assert_eq!(state.presence_snapshot().owned_cells(), 1);
 }
+
+#[test]
+fn fencing_atomically_withdraws_serving_and_the_resident_inventory() {
+    let mut state = State::new("node", config(1));
+    let publish = drive_to_publish(&mut state, 1, "cell");
+    one(on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    ));
+    assert_eq!(state.presence_snapshot().owned_cells(), 1);
+
+    let effects = on_event(&mut state, Event::NodeFenced);
+    assert!(
+        !effects.is_empty(),
+        "fencing a resident must perform cleanup"
+    );
+    assert_eq!(
+        state.presence_snapshot(),
+        PresenceSnapshot {
+            serving: false,
+            cells: Vec::new(),
+        }
+    );
+}
