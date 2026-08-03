@@ -1307,7 +1307,7 @@ impl State {
     fn read_self_node_lease(
         &mut self,
         op: OpId,
-        now_ms: u64,
+        _now_ms: u64,
         now_mono_ms: u64,
         result: Result<Option<NodeLeaseRecord>, Failure>,
         effects: &mut Vec<Effect>,
@@ -1355,16 +1355,11 @@ impl State {
                 let _ = record;
                 self.fence_node(effects);
             }
-            Ok(Some(record))
-                if record.expires_ms > now_ms
-                    && record.generation != pending.desired.generation =>
-            {
-                // A live process already owns this explicitly configured node
-                // id. Never steal its session merely because we can match the
-                // object's ETag.
-                self.node_authority = NodeAuthority::Failed;
-            }
             Ok(Some(record)) => {
+                // A configured node id is a singleton key: restarting that
+                // node replaces its prior process generation immediately. The
+                // ETag still serializes competing replacements, and a process
+                // which loses that CAS never becomes authoritative.
                 self.begin_node_lease_write(pending, CasGuard::Match(record.etag), effects);
             }
             Ok(None) => self.begin_node_lease_write(pending, CasGuard::Absent, effects),

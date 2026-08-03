@@ -1280,6 +1280,43 @@ fn node_authority_is_required_and_schedules_explicit_timers() {
 }
 
 #[test]
+fn a_configured_node_restart_replaces_its_prior_process_generation() {
+    let mut state = State::new("n1", node_config(1));
+    let read = one(on_event(
+        &mut state,
+        Event::StartNodeLease {
+            now_ms: 1_000,
+            spec: node_spec(90),
+        },
+    ));
+    let replace = one(on_event(
+        &mut state,
+        Event::SelfNodeLeaseRead {
+            op: op(&read),
+            now_ms: 1_000,
+            now_mono_ms: 0,
+            result: Ok(Some(NodeLeaseRecord {
+                node: "n1".into(),
+                addr: "127.0.0.1:8787".into(),
+                expires_ms: 10_000,
+                peer_protocol: 2,
+                generation: "prior-process".into(),
+                etag: "prior-etag".into(),
+            })),
+        },
+    ));
+    assert!(matches!(
+        replace,
+        Effect::CasNodeLease {
+            guard: CasGuard::Match(ref etag),
+            ref record,
+            ..
+        } if etag == "prior-etag" && record.generation == "generation-1"
+    ));
+    assert!(!state.node_authoritative());
+}
+
+#[test]
 fn hung_renewal_cannot_block_the_monotonic_fence() {
     let mut state = State::new("n1", node_config(1));
     establish_node_lease(&mut state, 90);
