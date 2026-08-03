@@ -12761,3 +12761,32 @@ Known local reds, not from today's fixes: the replication-gate wake-entry
 consume-delete fails for every sync mode (predates `22cb3ae`; likely the
 engine promotion) and `transientCapacityWaitsForPressureShedding` is
 flaky under host load (its 250 ms pending-window races alarm coverage).
+
+## 2026-08-03 — hibernated wake: bootstrap bytecode cache, and the restart cliff
+
+Attacked the wake's dominant phase. Phase instrumentation on a fleet node
+and locally split the 33 ms isolate startup into: prelude+harness JS
+compile+execute (the bulk), SQLite open (~1.3 ms), thread+runtime spawn
+(~0.1 ms), module top-level compile (near zero — bodies compile lazily).
+Neither the promoted engine nor the retired one ever used a V8 snapshot
+or code cache; every wake re-compiled ~23k lines of bootstrap.
+
+`8f3dfc1` adds a per-process bytecode cache: the first isolate compiles
+the bootstrap eagerly and publishes V8 code caches, later isolates
+consume them. Same-session hibernated wakes on a loaded node moved from
+activation p50 44.1 ms to 35.9 ms (isolate startup 33.1 to 26.7 ms; full
+request 76 to 61 ms). Locally the cached bootstrap is 1.2-1.5 ms against
+3.4 ms uncached. The residue is cache deserialization plus execution
+(~7-9 ms on a vc2 vCPU); a startup snapshot would remove both and is the
+next step, at the price of external-reference plumbing for the native
+bindings.
+
+The measurement also exposed a much larger wake cliff: after a node
+restart, prior-session hibernation snapshots are not reusable (takeover
+re-acquisition advances the epoch), so every wake pays a full litestream
+restore from R2 — measured 5.7-8.5 s per cell under 24-way concurrency,
+p50 9.3 s end to end. A restarted node turns its whole hibernated
+population into ten-second wakes until re-warmed. Worth its own design
+pass: the bucket check that already gates hibernation could equally
+prove a local snapshot is still the newest epoch and skip the remote
+restore.
