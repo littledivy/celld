@@ -2456,7 +2456,14 @@ impl State {
     }
 
     fn shed_one(&mut self, effects: &mut Vec<Effect>) {
-        if self.capacity_waiters.is_empty()
+        // Only when the blocker is headroom. A latched node is already walking
+        // down on its own schedule, and admission stays closed until it
+        // reaches the low watermark -- so shedding to make room for a waiter
+        // that cannot be admitted has no stopping condition, and every
+        // completed eviction re-enters here through `pump_capacity` and starts
+        // another. That empties the node.
+        if self.shedding
+            || self.capacity_waiters.is_empty()
             || self.cells.values().any(|cell| {
                 matches!(
                     cell.phase,

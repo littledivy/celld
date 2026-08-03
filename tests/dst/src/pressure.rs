@@ -81,6 +81,55 @@ fn resident_and_idle(state: &mut State, request: u64, cell: &str) {
     on_event(state, Event::ActivityFinished { request });
 }
 
+/// A node whose pressure ceiling sits below its hard cap, so the two limits
+/// can be told apart.
+fn ceiling_below_cap(max_resident: usize, high: usize, low: usize) -> Config {
+    Config {
+        pressure: PressureConfig {
+            resident_high: Some(high),
+            resident_low: low,
+            rss_high_bytes: None,
+            cpu_high_x100: None,
+        },
+        ..config(max_resident)
+    }
+}
+
+/// Answer every effect the way a healthy executor would, until the core has
+/// nothing outstanding. An eviction only vacates once its durability proof
+/// and runtime stop come back, so a test about shedding rate has to carry
+/// them through rather than count the effects it asked for.
+fn settle(state: &mut State, effects: Vec<Effect>) {
+    let mut queue = effects;
+    for _ in 0..10_000 {
+        let Some(effect) = queue.pop() else { return };
+        let event = match effect {
+            Effect::ReadOwner { op, .. } => Event::OwnerRead {
+                op,
+                now_ms: 0,
+                result: Ok(None),
+            },
+            Effect::CasOwner { op, .. } => Event::OwnerCasCompleted {
+                op,
+                result: Ok(celld_logic::CasOutcome::Applied),
+            },
+            Effect::Restore { op, .. } => Event::RestoreCompleted {
+                op,
+                result: Ok(celld_logic::RestoreOutcome { restored: false }),
+            },
+            Effect::StartRuntime { op, .. } => Event::RuntimeStarted { op, result: Ok(()) },
+            Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
+            Effect::EnsureDurable { op, .. } => {
+                Event::DurabilityChecked { op, result: Ok(()) }
+            }
+            Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
+            _ => continue,
+        };
+        queue.extend(on_event(state, event));
+    }
+    panic!("effects never quiesced");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +395,59 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
             "a cell used ten seconds ago is not cold: {effects:?}"
+        );
+    }
+
+    /// Shedding must stop at the low watermark. It must never empty the node.
+    ///
+    /// `pump_capacity` sheds one cell to make room whenever it cannot admit a
+    /// waiter, which is right when the blocker is headroom and wrong when it
+    /// is the shedding latch: the latch holds admission closed until residency
+    /// reaches the low watermark, so the waiter can never be admitted and the
+    /// loop's stopping condition is unreachable. Every completed eviction
+    /// re-enters `pump_capacity` through `runtime_stopped` and starts another.
+    /// One pressure sample that happens to coincide with a queued request
+    /// therefore evicts the entire working set, and everything afterwards is a
+    /// cold restore -- which is what a ring workload reports as heavy timeouts
+    /// while every hard limit is still respected.
+    #[test]
+    fn shedding_stops_at_the_low_watermark_and_never_empties_the_node() {
+        let mut state = State::new("n1", ceiling_below_cap(100, 20, 5));
+        for i in 0..20 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+        assert_eq!(state.occupied(), 20, "at the ceiling, well under the cap");
+
+        // The sampler has latched: this is the ordinary state under sustained
+        // load, not a corner.
+        let sample = load(state.occupied());
+        let latched = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: sample,
+                now_mono_ms: 0,
+            },
+        );
+        settle(&mut state, latched);
+        assert!(state.shed_reason().is_some(), "the latch is hot");
+
+        // A request for a new cell arrives and queues behind the ceiling.
+        let resolve = begin(&mut state, 100, "queued");
+        let queued = on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: op(&resolve),
+                now_ms: 0,
+                result: Ok(None),
+            },
+        );
+        settle(&mut state, queued);
+
+        assert!(
+            state.occupied() >= 5,
+            "shedding ran past the low watermark and left {} cells resident; \
+             the node discarded its working set to make room for one request",
+            state.occupied()
         );
     }
 }
