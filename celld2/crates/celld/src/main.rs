@@ -3008,6 +3008,7 @@ TUNING:
 
 EXPERIMENTAL:
   CELLD_WORKER_LOADER             Worker Loader binding name for Code Mode
+  CELLD_AI_BINDING, CELLD_AI_URL  AI binding name and endpoint
 
 Documentation: https://celld.dev/docs"#
     );
@@ -3352,7 +3353,7 @@ async fn async_main() -> anyhow::Result<()> {
                 do_classes,
                 bindings,
                 r2_bindings: Vec::new(),
-                ai_binding: None,
+                ai_binding: fleet::configured_ai_binding(None),
                 vars: Vec::new(),
                 node: node.clone(),
                 text: Vec::new(),

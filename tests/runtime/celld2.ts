@@ -1464,6 +1464,68 @@ Deno.test("celld2 exposes the opt-in Worker Loader through production startup", 
   }
 });
 
+Deno.test("celld2 exposes celld's environment-configured AI binding", async () => {
+  const s3 = new S3Fixture();
+  const source = await Deno.readTextFile(
+    decodeURIComponent(new URL("../fixtures/celld2/ai-binding.js", import.meta.url).pathname),
+  );
+  await seedWorkerDeployment(s3, source, "ai-v1");
+  const calls: unknown[] = [];
+  const ai = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (request) => {
+      const body = await request.json();
+      calls.push(body);
+      return Response.json({ accepted: body });
+    },
+  );
+  const address = ai.addr as Deno.NetAddr;
+  const endpoint = `http://${address.hostname}:${address.port}`;
+
+  const exercise = async (node: string, binding?: string) => {
+    const process = await start({
+      ...s3Environment(s3, node),
+      CELLD_BUCKET: "managed-test",
+      LITESTREAM_BIN: fakeLitestream,
+      CELLD_AI_URL: endpoint,
+      ...(binding ? { CELLD_AI_BINDING: binding } : {}),
+    });
+    try {
+      const response = await fetch(process.origin, {
+        method: "POST",
+        body: node,
+      });
+      const body = await response.text();
+      assertEquals(response.status, 200, body);
+      return JSON.parse(body);
+    } finally {
+      await stop(process.child, process.origin);
+    }
+  };
+
+  try {
+    assertEquals(await exercise("node-ai-default"), {
+      binding: "AI",
+      result: {
+        accepted: { model: "test-model", input: { prompt: "node-ai-default" } },
+      },
+    });
+    assertEquals(await exercise("node-ai-named", "MODEL"), {
+      binding: "MODEL",
+      result: {
+        accepted: { model: "test-model", input: { prompt: "node-ai-named" } },
+      },
+    });
+    assertEquals(calls, [
+      { model: "test-model", input: { prompt: "node-ai-default" } },
+      { model: "test-model", input: { prompt: "node-ai-named" } },
+    ]);
+  } finally {
+    await ai.shutdown();
+    await s3.server.shutdown();
+  }
+});
+
 Deno.test("celld2 streams the existing lab Worker response", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/stream-probe/index.js", import.meta.url).pathname,

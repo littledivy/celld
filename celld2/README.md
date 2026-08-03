@@ -61,6 +61,10 @@ Set `CELLD_WORKER_LOADER` to the `env` binding name which may create dynamic Wor
 Code Mode. The binding is absent by default. Loaded workers retain celld's copied size, environment,
 compatibility, egress, lifetime, and named-entrypoint behavior.
 
+`CELLD_AI_URL` installs the copied Workers AI adapter at `env.AI`; set `CELLD_AI_BINDING` to choose
+a different name. A binding declared by deployment metadata takes precedence over both environment
+fallbacks, matching celld.
+
 Set `CELLD2_DO_CLASSES` to a comma-separated list of exported Durable Object classes and
 `CELLD2_DATA_DIR` for direct-fixture cell databases. With exactly one class configured, `/do/<id>`
 expands to the full `Class:id` scope. Restore selects replicated or same-host crash state,
@@ -87,11 +91,11 @@ black-holed renewal, the original monotonic fence deadline still fires and exits
 The copied parity surface is now broad: the complete cell-job vocabulary, the private Workerd
 corpus, real Litestream restore/fencing, peer routing and cancellation, native deployment, managed
 enrollment and live deployment reload, alarms, assets, service bindings, Worker Loader/Code Mode,
-and HTTP/WebSocket paths all run through celld2. The highest-risk remaining boundaries are the
-separately owned multi-node capacity/pressure work, running-fleet credential rotation (celld
-currently requires a stopped installation for refresh), and a systematic silent-degradation audit.
-Those are state/effect or explicit shell-outcome slices, not reasons to move lifecycle decisions
-back out of `celld-logic`.
+AI, and HTTP/WebSocket paths all run through celld2. The highest-risk remaining boundaries are the
+separately owned multi-node capacity/pressure work, lazy node-lease/owner-release lifecycle,
+running-fleet credential rotation (celld currently requires a stopped installation for refresh),
+and a systematic silent-degradation audit. Those are state/effect or explicit shell-outcome slices,
+not reasons to move lifecycle decisions back out of `celld-logic`.
 
 Serving JavaScript hello world remains a performance gate after every high-risk adapter import.
 Benchmark both direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at

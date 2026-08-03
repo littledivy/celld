@@ -3,10 +3,10 @@
 > **Status: integrated lab candidate, 2026-08-03.**
 > The deterministic activation/residency/ownership core now drives the real V8,
 > SQLite, Litestream, S3, peer, deployment, managed-control-plane, alarm, asset,
-> service-binding, Worker Loader, HTTP, and WebSocket adapters. Private
+> service-binding, Worker Loader, AI, HTTP, and WebSocket adapters. Private
 > deterministic and production-process corpora plus the existing release lab
-> exercise the same binary. Pressure and a few fault/lifetime audits remain
-> active work; this is not yet a release
+> exercise the same binary. Pressure, lazy owner release, and a few
+> fault/lifetime audits remain active work; this is not yet a release
 > candidate.
 
 ## Hypothesis

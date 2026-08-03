@@ -11942,3 +11942,27 @@ with `CELLD_WORKER_LOADER=loader`, creates a distinct dynamic isolate, and
 round-trips a POST body and response header through it. Strict release Clippy,
 all 84 private deterministic tests, strict DST Clippy, and the repository check
 also pass. No lifecycle state or asynchronous task moved out of the core.
+
+## 2026-08-03 — celld2 restores environment-configured AI parity
+
+The same mechanical environment audit found that celld2 could construct the
+copied Workers AI adapter only when deployment metadata declared an AI
+binding. Celld also supports operator configuration: a manifest binding wins,
+then `CELLD_AI_BINDING`, then `AI` when only `CELLD_AI_URL` is set. Celld2 now
+uses that exact precedence for normal bucket deployments and direct fixtures.
+
+A new production-process tooth loads an immutable deployment from the fake S3
+protocol, starts the release binary and fake Litestream companion, and sends
+real outbound model requests to a local HTTP endpoint. It proves both the
+default `env.AI` name and an explicit `env.MODEL` name, including the exact
+model/input JSON and returned value. The focused Linux test, release workspace,
+strict all-target/all-feature Clippy, and repository check pass.
+
+The audit also identified the next non-pressure lifecycle frontier without
+editing the other agent's active ownership lane. Celld's experimental lazy
+node lease does not merely stop renewing: hibernation first conditionally
+releases each cell owner record, then an idle node may relinquish authority.
+Celld2 currently retains an `OwnedDormant` record after eviction and has no
+release-owner effect, so adding only `CELLD_LAZY_NODE_LEASE` would be unsafe.
+That parity slice should land on top of the explicit pressure/owner-release
+model rather than creating a second release path in parallel.

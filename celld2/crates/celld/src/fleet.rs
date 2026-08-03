@@ -371,8 +371,10 @@ async fn load_worker_from_pointer(
     let r2_bindings = bindings(&manifest, "r2_bucket")
         .filter_map(|binding| binding.get("name")?.as_str().map(str::to_string))
         .collect();
-    let ai_binding = bindings(&manifest, "ai")
-        .find_map(|binding| binding.get("name")?.as_str().map(str::to_string));
+    let ai_binding = configured_ai_binding(
+        bindings(&manifest, "ai")
+            .find_map(|binding| binding.get("name")?.as_str().map(str::to_string)),
+    );
     let services = service_bindings(&manifest);
     let vars = worker_vars(&manifest)?;
     let compat = crate::worker_compat(&manifest.raw_metadata);
@@ -412,6 +414,13 @@ async fn load_worker_from_pointer(
         assets,
         services,
     })
+}
+
+/// Apply celld's manifest-first precedence for the optional AI binding.
+pub fn configured_ai_binding(manifest_binding: Option<String>) -> Option<String> {
+    manifest_binding
+        .or_else(|| std::env::var("CELLD_AI_BINDING").ok())
+        .or_else(|| std::env::var_os("CELLD_AI_URL").map(|_| "AI".to_string()))
 }
 
 pub struct LoadedDeployment {
