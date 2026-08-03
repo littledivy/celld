@@ -12,6 +12,7 @@ pub mod fleet;
 pub mod js;
 pub mod ownership_store;
 pub mod peer_auth;
+pub mod peer_probe;
 pub mod protocol;
 pub mod replication;
 pub mod runtime;

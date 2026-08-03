@@ -57,56 +57,102 @@ pub async fn validate_bucket(client: &Client, bucket: &str) -> anyhow::Result<()
 }
 
 #[derive(Deserialize)]
-struct DiagnosticNode {
-    node: String,
-    expires_ms: u64,
-    addr: String,
+pub(crate) struct DiagnosticNode {
+    pub(crate) node: String,
+    pub(crate) expires_ms: u64,
+    pub(crate) addr: String,
     #[serde(default)]
-    peer_protocol: u16,
+    pub(crate) probe_public_key: String,
     #[serde(default)]
-    load: crate::ownership_store::NodeLoadWire,
+    pub(crate) peer_protocol: u16,
+    #[serde(default)]
+    pub(crate) load: crate::ownership_store::NodeLoadWire,
 }
 
-pub async fn diagnose(client: &Client, bucket: &str) -> anyhow::Result<()> {
+pub async fn diagnose(
+    client: &Client,
+    bucket: &str,
+    peers: Vec<String>,
+    unsafe_public_advertise: bool,
+) -> anyhow::Result<()> {
     validate_bucket(client, bucket).await?;
-    let listed = client
-        .list_objects_v2()
-        .bucket(bucket)
-        .prefix("nodes/")
-        .send()
-        .await
-        .context("enumerate node leases")?;
+    println!("ok bucket s3://{bucket}");
+
+    let enumerated = peers.is_empty();
+    let peers = if enumerated {
+        let peers = diagnostic_node_ids(client, bucket).await?;
+        println!("ok fleet {} node lease(s) enumerated", peers.len());
+        peers
+    } else {
+        peers
+    };
+    if peers.is_empty() {
+        return Ok(());
+    }
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
-        .build()?;
-    let now = crate::ownership_store::now_ms();
-    let mut live = 0_usize;
-    for object in listed.contents() {
-        let Some(key) = object.key() else {
-            continue;
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build peer diagnostic client")?;
+    let auth = crate::peer_auth::PeerAuth::new(
+        crate::peer_auth::load_existing(client, bucket).await?,
+        "diagnostic",
+    )?;
+    let mut failures = 0_usize;
+    let mut expired = 0_usize;
+    for peer in peers {
+        let node = match diagnostic_node(client, bucket, &peer).await {
+            Ok(Some(node)) => node,
+            Ok(None) if enumerated => {
+                expired += 1;
+                println!("skip peer {peer}: lease is expired");
+                continue;
+            }
+            Ok(None) => {
+                failures += 1;
+                eprintln!("fail peer {peer}: node {peer} lease is expired");
+                continue;
+            }
+            Err(error) => {
+                failures += 1;
+                eprintln!("fail peer {peer}: {error}");
+                continue;
+            }
         };
-        let node: DiagnosticNode = serde_json::from_str(&get_string(client, bucket, key).await?)
-            .with_context(|| format!("decode s3://{bucket}/{key}"))?;
-        if node.expires_ms <= now {
+        let advertise = match crate::startup::parse_advertise(&node.addr) {
+            Ok(advertise) => advertise,
+            Err(error) => {
+                failures += 1;
+                eprintln!(
+                    "fail peer {peer}: malformed advertise address {:?}: {error}",
+                    node.addr
+                );
+                continue;
+            }
+        };
+        if advertise.is_public_ip() && !unsafe_public_advertise {
+            failures += 1;
+            eprintln!(
+                "fail peer {peer}: unsafe public advertise address {}; use a private overlay or --unsafe-public-advertise",
+                node.addr
+            );
             continue;
         }
-        let response = http
-            .get(format!("http://{}/__celld/health", node.addr))
-            .send()
-            .await
-            .with_context(|| format!("probe peer {} at {}", node.node, node.addr))?;
-        if !response.status().is_success() {
-            bail!(
-                "peer {} at {} failed health probe with {}",
-                node.node,
-                node.addr,
-                response.status()
-            );
+        if let Err(error) = crate::peer_probe::probe(&http, &node, &auth).await {
+            failures += 1;
+            eprintln!("fail peer {peer} at {}: {error}", node.addr);
+            continue;
         }
-        let load_age_ms = now.saturating_sub(node.load.sampled_ms);
+        let load_age_ms = if node.load.sampled_ms == 0 {
+            "unknown".to_string()
+        } else {
+            crate::ownership_store::now_ms()
+                .saturating_sub(node.load.sampled_ms)
+                .to_string()
+        };
         println!(
-            "ok peer {} at {} (celld2 direct probe) protocol={} resident_cells={} \
+            "ok peer {} at {} (signed direct probe) protocol={} resident_cells={} \
              websockets={} rss_bytes={} cpu_percent={:.2} fds={}/{} pressured={} \
              shed_cells={} load_age_ms={}",
             node.node,
@@ -122,12 +168,68 @@ pub async fn diagnose(client: &Client, bucket: &str) -> anyhow::Result<()> {
             node.load.shed_cells,
             load_age_ms,
         );
-        live += 1;
     }
-    if live == 0 {
-        bail!("fleet contains no live node leases");
+    if expired > 0 {
+        println!("ok fleet skipped {expired} expired node lease(s)");
+    }
+    if failures > 0 {
+        bail!("fleet diagnostics failed for {failures} peer(s)");
     }
     Ok(())
+}
+
+async fn diagnostic_node(
+    client: &Client,
+    bucket: &str,
+    peer: &str,
+) -> anyhow::Result<Option<DiagnosticNode>> {
+    let key = format!("nodes/{peer}.json");
+    let node: DiagnosticNode = serde_json::from_str(&get_string(client, bucket, &key).await?)
+        .with_context(|| format!("decode s3://{bucket}/{key}"))?;
+    if node.node != peer {
+        bail!(
+            "node lease {key} identifies unexpected node {:?}",
+            node.node
+        );
+    }
+    if node.expires_ms <= crate::ownership_store::now_ms() {
+        return Ok(None);
+    }
+    if node.addr.is_empty() {
+        bail!("node {peer} lease has no advertised address");
+    }
+    Ok(Some(node))
+}
+
+async fn diagnostic_node_ids(client: &Client, bucket: &str) -> anyhow::Result<Vec<String>> {
+    let mut nodes = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut request = client.list_objects_v2().bucket(bucket).prefix("nodes/");
+        if let Some(token) = &token {
+            request = request.continuation_token(token);
+        }
+        let page = request.send().await.context("enumerate node leases")?;
+        for object in page.contents() {
+            let Some(node) = object
+                .key()
+                .and_then(|key| key.strip_prefix("nodes/"))
+                .and_then(|key| key.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if !node.is_empty() {
+                nodes.push(node.to_string());
+            }
+        }
+        match page.next_continuation_token() {
+            Some(next) => token = Some(next.to_string()),
+            None => break,
+        }
+    }
+    nodes.sort();
+    nodes.dedup();
+    Ok(nodes)
 }
 
 pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {

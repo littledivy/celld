@@ -31,6 +31,8 @@ struct NodeLeaseWire {
     #[serde(default)]
     addr: String,
     #[serde(default)]
+    probe_public_key: String,
+    #[serde(default)]
     peer_protocol: u16,
     #[serde(default, rename = "ownership_index_generation")]
     generation: String,
@@ -65,6 +67,7 @@ pub struct S3Ownership {
     client: Client,
     bucket: String,
     node: String,
+    probe_public_key: String,
 }
 
 impl S3Ownership {
@@ -73,6 +76,24 @@ impl S3Ownership {
             client,
             bucket,
             node,
+            probe_public_key: String::new(),
+        }
+    }
+
+    /// Configure the per-process key advertised for challenge-bound direct
+    /// probes. Read-only ownership adapters deliberately use [`Self::new`]
+    /// and cannot accidentally publish a lease.
+    pub fn with_probe_public_key(
+        client: Client,
+        bucket: String,
+        node: String,
+        probe_public_key: String,
+    ) -> Self {
+        Self {
+            client,
+            bucket,
+            node,
+            probe_public_key,
         }
     }
 
@@ -172,11 +193,17 @@ impl S3Ownership {
         guard: CasGuard,
         record: &NodeLeaseRecord,
     ) -> anyhow::Result<LeaseCasOutcome> {
+        if self.probe_public_key.is_empty() {
+            return Err(anyhow::anyhow!(
+                "refusing to publish a node lease without a signed-probe key"
+            ));
+        }
         let key = format!("nodes/{}.json", self.node);
         let body = ByteStream::from(serde_json::to_vec(&NodeLeaseWire {
             node: record.node.clone(),
             expires_ms: record.expires_ms,
             addr: record.addr.clone(),
+            probe_public_key: self.probe_public_key.clone(),
             peer_protocol: record.peer_protocol,
             generation: record.generation.clone(),
             load: process_load(),

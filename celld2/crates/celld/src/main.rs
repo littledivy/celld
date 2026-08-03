@@ -311,6 +311,7 @@ struct AppHandle {
     asset_script: Option<Arc<str>>,
     peer_http: reqwest::Client,
     peer_auth: Arc<PeerAuth>,
+    advertise: String,
     websockets: mpsc::UnboundedSender<WebSocketFuture>,
 }
 
@@ -2534,6 +2535,55 @@ async fn dispatch_service_rpc(app: AppHandle, call: SvcRpcReq) {
     let _ = call.reply.send(response);
 }
 
+async fn internal_probe(request: Request<Incoming>, app: AppHandle) -> HttpReply {
+    let (parts, body) = request.into_parts();
+    let body = match body.collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid probe body: {error}"),
+            ));
+        }
+    };
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path().to_string(), ToString::to_string);
+    if let Err(error) = app.peer_auth.verify(
+        &parts.method,
+        &path_and_query,
+        &parts.headers,
+        &body,
+        app.peer_auth.source(),
+    ) {
+        return peer_response(response(error.status(), error.message()));
+    }
+    if parts.method != hyper::Method::GET {
+        return peer_response(response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+        ));
+    }
+    let Some(challenge) = parts
+        .headers
+        .get("x-cells-probe-challenge")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return peer_response(response(StatusCode::BAD_REQUEST, "missing probe challenge"));
+    };
+    match celld2::peer_probe::respond(app.peer_auth.source(), &app.advertise, challenge) {
+        Ok(probe) => match serde_json::to_vec(&probe) {
+            Ok(body) => peer_response(response(StatusCode::OK, body)),
+            Err(_) => peer_response(response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "encode probe response",
+            )),
+        },
+        Err(_) => peer_response(response(StatusCode::BAD_REQUEST, "invalid probe challenge")),
+    }
+}
+
 async fn handle(
     request: Request<Incoming>,
     app: AppHandle,
@@ -2563,6 +2613,7 @@ async fn handle(
         }
         "/__celld/health" if app.healthy().await => response(StatusCode::OK, "{\"ok\":true}"),
         "/__celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
+        "/__celld/probe" => internal_probe(request, app).await,
         "/health" if app.runtime.is_none() && app.healthy().await => {
             response(StatusCode::OK, "{\"ok\":true}")
         }
@@ -2698,7 +2749,10 @@ struct Settings {
 
 enum Action {
     Run(Settings),
-    Diagnose(Settings),
+    Diagnose {
+        settings: Settings,
+        peers: Vec<String>,
+    },
     Deploy(Vec<String>),
     Connect(Vec<String>),
     Credentials(Vec<String>),
@@ -2761,6 +2815,7 @@ fn action_from_process() -> anyhow::Result<Action> {
         return Ok(Action::Help);
     }
     let mut listen_configured = configured_listen.is_some();
+    let mut peers = Vec::new();
     let mut settings = Settings {
         control_plane,
         bucket: celld2_bucket
@@ -2827,6 +2882,13 @@ fn action_from_process() -> anyhow::Result<Action> {
                 );
             }
             "--unsafe-public-advertise" => settings.unsafe_public_advertise = true,
+            "--peer" if diagnose => {
+                let peer = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--peer requires a node-session ID"))?;
+                celld2::startup::validate_peer_id(&peer)?;
+                peers.push(peer);
+            }
             "--no-control-plane" => settings.control_plane = false,
             other => {
                 anyhow::bail!("unknown command or option: {other}; run `celld2 --help` for usage")
@@ -2841,7 +2903,7 @@ fn action_from_process() -> anyhow::Result<Action> {
         };
     }
     Ok(if diagnose {
-        Action::Diagnose(settings)
+        Action::Diagnose { settings, peers }
     } else {
         Action::Run(settings)
     })
@@ -2855,7 +2917,7 @@ USAGE:
   celld2 --bucket s3://NAME [OPTIONS]
   celld2 --control-plane [OPTIONS]
   celld2 deploy [PROJECT] --bucket s3://NAME [OPTIONS]
-  celld2 diagnose --bucket s3://NAME [OPTIONS]
+  celld2 diagnose --bucket s3://NAME [OPTIONS] [--peer NODE_ID]...
   celld2 connect [OPTIONS]
 
 Production install: celld --bucket s3://NAME [OPTIONS]
@@ -2868,6 +2930,7 @@ OPTIONS:
   --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)
   --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT
                          (required when --listen is 0.0.0.0 or ::)
+  --peer NODE_ID         Diagnose one node with a signed direct probe; repeatable
   --unsafe-public-advertise
                          Permit a public peer IP without built-in TLS
   -h, --help             Show this help
@@ -2952,7 +3015,10 @@ async fn main() -> anyhow::Result<()> {
             println!("celld2 {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Action::Diagnose(mut settings) => {
+        Action::Diagnose {
+            mut settings,
+            peers,
+        } => {
             let bound = celld2::startup::bind_listener(&celld2::startup::RuntimeSettings {
                 listen: settings.listen.clone(),
                 advertise: settings.advertise.clone(),
@@ -2994,7 +3060,8 @@ async fn main() -> anyhow::Result<()> {
                 managed_storage.as_ref(),
             )
             .await;
-            return fleet::diagnose(&client, &bucket).await;
+            return fleet::diagnose(&client, &bucket, peers, settings.unsafe_public_advertise)
+                .await;
         }
         Action::Run(settings) => settings,
     };
@@ -3070,6 +3137,7 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .or_else(|| std::env::var("CELLD_NODE").ok())
         .unwrap_or_else(random_node_session_id);
+    let probe_public_key = celld2::peer_probe::install_signer()?;
     let workers = std::env::var("CELLD2_WORKERS")
         .ok()
         .or_else(|| std::env::var("CELLD_WORKERS").ok())
@@ -3178,7 +3246,12 @@ async fn main() -> anyhow::Result<()> {
                 alarm_observer: alarm_observer.clone(),
             })?;
             let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
-            let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
+            let ownership = Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
+                client,
+                bucket,
+                node.clone(),
+                probe_public_key.clone(),
+            )));
             (
                 Some(runtime),
                 Some(ownership),
@@ -3232,10 +3305,11 @@ async fn main() -> anyhow::Result<()> {
                     });
                     let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
                     (
-                        Some(Ownership::S3(Arc::new(S3Ownership::new(
+                        Some(Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
                             client,
                             bucket,
                             node.clone(),
+                            probe_public_key.clone(),
                         )))),
                         peer_key,
                         Some(wake),
@@ -3273,10 +3347,11 @@ async fn main() -> anyhow::Result<()> {
                     .await;
                     let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
                     (
-                        Some(Ownership::S3(Arc::new(S3Ownership::new(
+                        Some(Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
                             client,
                             bucket,
                             node.clone(),
+                            probe_public_key.clone(),
                         )))),
                         peer_key,
                     )
@@ -3313,6 +3388,7 @@ async fn main() -> anyhow::Result<()> {
         asset_script,
         peer_http: reqwest::Client::new(),
         peer_auth,
+        advertise: advertise.clone(),
         websockets: websocket_tx,
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
