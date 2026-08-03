@@ -12293,3 +12293,21 @@ shadow mode emits zero release decisions where the corpus requires two (`0 !==
 node-lease acquire/renew/release decision is moved into the core. This makes the
 next slice fail fast at the authority boundary rather than discovering the
 missing lifecycle piecemeal in the lab.
+
+## 2026-08-03 — the public async example validates the timer boundary
+
+The exact staged celld2 executable then deployed the checked-in
+`celld/examples/async` project through native `celld deploy`. Its semantic
+probe passed all three independent edges: `scheduler.wait()` advanced by 31
+ms, a controlled outbound fetch returned the expected 24-byte body, and 100
+concurrent async Durable Object updates formed the exact gap-free interval 606
+through 705. All 103 requests completed in 1.12 seconds with p99 140 ms on the
+one-vCPU colocated-driver setup.
+
+This is evidence for keeping two clock concepts distinct. JavaScript timers
+are ordinary runtime effects owned by the isolate adapter; coordination
+deadlines are explicit `celld-logic` timers whose firing is an input event.
+The state/effect executor does not need a universal timer service to make
+application timers deterministic. The exact node snapshot and semantic
+summary are under
+`.state/results/20260803T114810Z-celld2-fb7-async-example-green`.
