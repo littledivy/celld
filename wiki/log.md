@@ -11306,3 +11306,37 @@ one passed test with 35 filtered out.
 This establishes managed deployment/storage compatibility, not full managed
 parity. Presence, remote exploration, credential-propagation retry/reporting,
 and live deployment restart behavior remain explicit frontier items.
+
+## 2026-08-02 — managed presence becomes a core projection
+
+celld's production presence transport read three independently maintained shell
+structures: a readiness atomic, an owned-cell count, and a mutex-protected
+cell/epoch map. Porting those would have recreated exactly the split-brain
+state celld2 is meant to remove. Instead, `celld-logic::State` now produces one
+typed snapshot at an event boundary. It reports serving from node authority and
+includes only published `Resident` or still-routable `EnsuringDurability`
+runtimes, in stable cell order with their exact epochs. Publishing is the
+visibility edge; fencing atomically reports not serving and an empty inventory.
+
+The copied Managed Control Plane WebSocket remains a low-frequency shell
+agent. Each heartbeat asks the serial core actor for that snapshot, bounds the
+wire inventory to the control plane's 50-cell/200-byte protocol, and carries
+deployment notifications back toward the existing immutable deployment agent.
+celld2 advertises `assets-v1`, but deliberately does not claim either SQLite
+explorer capability until its request path exists. No heartbeat task or lock is
+added to the request path, and the shell owns no mutable presence model.
+
+The deterministic teeth prove pre-publication invisibility, exact sorted
+epochs, visibility during a durability proof, and atomic withdrawal on fence.
+The managed process fixture now upgrades an authenticated real WebSocket and
+requires a serving heartbeat followed by the exact `Counter:<id>` epoch after
+a JavaScript/SQLite request. On x86_64 Linux the complete 36-test process suite
+passed with the production V8 and fake Litestream children; all 48 DST tests,
+strict workspace Clippy, and the repository format/lint/type-check gate also
+passed. The same sweep includes the adjacent explicit `DelayQueue` timer
+coalescing change, so presence did not regress alarm, lease-fence, WebSocket,
+streaming, deployment, asset, or service-binding paths.
+
+Remote SQLite exploration is still the next managed boundary. It can now use
+the snapshot's exact epoch for active inspection without reintroducing a
+second resident inventory.
