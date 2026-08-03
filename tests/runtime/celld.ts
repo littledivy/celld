@@ -1417,6 +1417,82 @@ Deno.test("celld restores a taken-over cell through the production Litestream ad
   }
 });
 
+Deno.test("celld redispatches around a dead owner without running a request twice", async () => {
+  // The redispatch policy is proven pure in the deterministic suite: an
+  // ambiguous attempt is never retried, and a retry of any other class runs at
+  // most once. This covers the one class a live process can demonstrate
+  // end to end -- an owner that is gone, so the connection never lands and the
+  // redispatch is provably safe.
+  //
+  // It does not cover a live peer answering "not mine", which is the sharper
+  // question: whether that peer resolved ownership before running the handler
+  // or after. Evicting a cell invalidates the routers' cached routes, so the
+  // stale-route case cannot be constructed this way -- an attempt to test it
+  // here passed with redispatch disabled entirely, proving nothing. Left
+  // uncovered rather than covered badly.
+  //
+  // A counter is the right subject: it reports its own count, so a request
+  // that ran twice is not a timing artefact to be argued about, it is a
+  // number that is too big.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const ownerData = await Deno.makeTempDir({ prefix: "celld-amo-owner-" });
+  const routerData = await Deno.makeTempDir({ prefix: "celld-amo-router-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+
+  const owner = await start(
+    { ...credentials, CELLD_NODE: "amo-owner", CELLD_TEST_DATA_DIR: ownerData },
+    args,
+  );
+  const router = await start(
+    { ...credentials, CELLD_NODE: "amo-router", CELLD_TEST_DATA_DIR: routerData },
+    args,
+  );
+
+  const seen: string[] = [];
+  try {
+    // The owner takes the cell, and the router learns the route by using it,
+    // so what follows is a genuinely stale cached route rather than a cold
+    // lookup that would never have been wrong.
+    seen.push(await (await fetch(`${owner.origin}/counter?name=amo`)).text());
+    seen.push(await (await fetch(`${router.origin}/counter?name=amo`)).text());
+
+    // The owner goes away with its route still cached on the router, and its
+    // lease is expired so the cell may legitimately move. Every request from
+    // here fails against a node that is gone and has to be redispatched.
+    await stop(owner.child, owner.origin);
+    const lease = s3.read("nodes/amo-owner.json");
+    s3.seed("nodes/amo-owner.json", { ...lease, expires_ms: Date.now() - 1 });
+
+    for (let i = 0; i < 8; i++) {
+      seen.push(await (await fetch(`${router.origin}/counter?name=amo`)).text());
+    }
+  } finally {
+    await stop(router.child, router.origin);
+    await s3.server.shutdown();
+    await Deno.remove(ownerData, { recursive: true });
+    await Deno.remove(routerData, { recursive: true });
+  }
+
+  // Ten requests, so the counter must read exactly one through ten. A repeat
+  // means a redispatch ran a request the first attempt had already run; a gap
+  // means one ran and its answer was thrown away, which is the same bug seen
+  // from the other side.
+  assertEquals(
+    seen,
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
+    `counter observed ${JSON.stringify(seen)}; a repeat is a double run`,
+  );
+});
+
 Deno.test("celld streams a forwarded response instead of buffering it", async () => {
   // The Workerd corpus covers this for celld through its own proxy internals,
   // which celld does not have: it forwards through the dispatcher instead. The
