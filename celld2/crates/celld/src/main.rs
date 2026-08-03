@@ -5,10 +5,12 @@
 //! execution shape required for monotonic lease ticks to fence the node even
 //! when a storage operation remains hung, without spawning a task per effect.
 
+use anyhow::Context as _;
+use base64::Engine as _;
 use celld2::fleet;
-use celld2::js::{Compat, WorkerConfigOptions};
+use celld2::js::{Compat, DoCallReq, HttpResponse, WorkerConfigOptions};
 use celld2::ownership_store::{now_ms, S3Ownership};
-use celld2::runtime::RuntimeManager;
+use celld2::runtime::{Replication, RuntimeManager};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, RequestError, Route, State,
@@ -166,11 +168,13 @@ enum Message {
 
 type EffectFuture = Pin<Box<dyn Future<Output = Event> + Send>>;
 type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type DoCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Clone)]
 struct AppHandle {
     tx: mpsc::UnboundedSender<Message>,
     runtime: Option<RuntimeManager>,
+    peer_http: reqwest::Client,
 }
 
 impl AppHandle {
@@ -417,14 +421,10 @@ impl Actor {
             Effect::Restore { op, cell, spec } => {
                 if let Some(runtime) = self.runtime.clone() {
                     in_flight.push(Box::pin(async move {
-                        let result =
-                            runtime
-                                .restore_cell(&cell, spec.epoch)
-                                .await
-                                .map_err(|error| {
-                                    eprintln!("celld2 restore failed for {cell}: {error:#}");
-                                    Failure::Definite
-                                });
+                        let result = runtime.restore_cell(&cell, &spec).await.map_err(|error| {
+                            eprintln!("celld2 restore failed for {cell}: {error:#}");
+                            Failure::Definite
+                        });
                         Event::RestoreCompleted { op, result }
                     }));
                 } else {
@@ -538,6 +538,77 @@ fn runtime_response(worker_response: celld2::js::HttpResponse) -> HttpReply {
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker headers"))
 }
 
+async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
+    let DoCallReq {
+        request_id,
+        cancel,
+        scope,
+        name,
+        url,
+        method,
+        body,
+        headers,
+        reply,
+    } = call;
+    let operation = async {
+        let route = app
+            .request(scope.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("route {scope}: {error:?}"))?;
+        match route {
+            Route::Local => {
+                let runtime = app.runtime.as_ref().context("no cell runtime")?;
+                runtime
+                    .fetch_cell(scope, name, url, method, body, headers)
+                    .await
+            }
+            Route::Remote { addr, .. } => {
+                let encoded = serde_json::json!({
+                    "name": name,
+                    "url": url,
+                    "method": method,
+                    "bodyBase64": base64::engine::general_purpose::STANDARD.encode(body),
+                    "headers": headers,
+                    "requestId": request_id.map(celld2::js::request_id_string),
+                });
+                let response = app
+                    .peer_http
+                    .post(format!("http://{addr}/__do/{scope}"))
+                    .json(&encoded)
+                    .send()
+                    .await?;
+                let status = response.status().as_u16();
+                let headers = response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.to_string(), value.to_string()))
+                    })
+                    .collect();
+                let body = response.bytes().await?.to_vec();
+                Ok(HttpResponse {
+                    status,
+                    headers,
+                    body,
+                    ws: None,
+                    stream: None,
+                })
+            }
+        }
+    };
+    let result = match cancel {
+        Some(mut cancel) => tokio::select! {
+            result = operation => result,
+            _ = &mut cancel => Err(anyhow::anyhow!("Durable Object call cancelled")),
+        },
+        None => operation.await,
+    };
+    let _ = reply.send(result);
+}
+
 async fn request_payload(
     request: Request<Incoming>,
 ) -> Result<(String, String, Vec<u8>, Vec<(String, String)>), HttpReply> {
@@ -564,6 +635,65 @@ async fn request_payload(
         body.to_bytes().to_vec(),
         headers,
     ))
+}
+
+async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) -> HttpReply {
+    let body = match request.into_body().collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => return response(StatusCode::BAD_REQUEST, format!("invalid body: {error}")),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return response(StatusCode::BAD_REQUEST, format!("invalid JSON: {error}")),
+    };
+    let url = value
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("http://cell/")
+        .to_string();
+    let method = value
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("GET")
+        .to_string();
+    let name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let request_body = value
+        .get("bodyBase64")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|body| base64::engine::general_purpose::STANDARD.decode(body).ok())
+        .unwrap_or_default();
+    let headers = serde_json::from_value(
+        value
+            .get("headers")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
+    )
+    .unwrap_or_default();
+    match app.request(scope.clone()).await {
+        Ok(Route::Local) => {
+            let Some(runtime) = &app.runtime else {
+                return response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime");
+            };
+            match runtime
+                .fetch_cell(scope, name, url, method, request_body, headers)
+                .await
+            {
+                Ok(worker_response) => runtime_response(worker_response),
+                Err(error) => response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("cell Worker failed: {error:#}"),
+                ),
+            }
+        }
+        Ok(Route::Remote { .. }) => response(StatusCode::CONFLICT, "stale route"),
+        Err(error) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("route failed: {error:?}"),
+        ),
+    }
 }
 
 async fn handle(
@@ -594,6 +724,9 @@ async fn handle(
             let _ = shutdown.send(());
             response(StatusCode::OK, "{\"ok\":true}")
         }
+        _ if path.starts_with("/__do/") && app.runtime.is_some() => {
+            internal_do(request, app, path[6..].to_string()).await
+        }
         _ if path.starts_with("/do/") && app.runtime.is_some() => {
             let runtime = app.runtime.as_ref().expect("checked runtime");
             let cell = match runtime.cell_scope(&path[4..]) {
@@ -608,7 +741,7 @@ async fn handle(
             };
             match app.request(cell.clone()).await {
                 Ok(Route::Local) => match runtime
-                    .fetch_cell(cell, url, method, body, headers)
+                    .fetch_cell(cell, None, url, method, body, headers)
                     .await
                 {
                     Ok(worker_response) => runtime_response(worker_response),
@@ -795,6 +928,9 @@ OPTIONS:\n  --bucket s3://NAME\n  --endpoint URL\n  --region REGION\n  --listen 
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    if celld2::replication::is_litestream_supervisor_invocation() {
+        return celld2::replication::run_litestream_supervisor();
+    }
     let settings = match action_from_process()? {
         Action::Deploy(arguments) => return fleet::run_deploy(arguments).await,
         Action::Help => {
@@ -849,7 +985,18 @@ async fn main() -> anyhow::Result<()> {
             let client = fleet::s3_client(settings.endpoint.as_deref(), &settings.region).await;
             fleet::validate_bucket(&client, &bucket).await?;
             let options = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
-            let runtime = RuntimeManager::start(options, workers, data_dir)?;
+            let replication = if options.do_classes.is_empty() {
+                None
+            } else {
+                Some(Replication::start(
+                    client.clone(),
+                    &data_dir,
+                    bucket.clone(),
+                    settings.endpoint.clone(),
+                    settings.region.clone(),
+                )?)
+            };
+            let runtime = RuntimeManager::start(options, workers, data_dir, replication)?;
             let ownership = Ownership::S3(Arc::new(S3Ownership::new(client, bucket, node.clone())));
             (Some(runtime), Some(ownership))
         } else if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
@@ -887,7 +1034,7 @@ async fn main() -> anyhow::Result<()> {
                 None => None,
             };
             (
-                Some(RuntimeManager::start(options, workers, data_dir)?),
+                Some(RuntimeManager::start(options, workers, data_dir, None)?),
                 ownership,
             )
         } else {
@@ -910,7 +1057,13 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     let ownership_name = actor.ownership.name();
-    let app = AppHandle { tx, runtime };
+    let app = AppHandle {
+        tx,
+        runtime,
+        peer_http: reqwest::Client::new(),
+    };
+    let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
+    celld2::js::set_do_call_tx(do_call_tx);
     tokio::spawn(actor.run(rx));
 
     println!(
@@ -919,6 +1072,8 @@ async fn main() -> anyhow::Result<()> {
     );
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
+    let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
+    let mut replication_health = tokio::time::interval(std::time::Duration::from_millis(250));
     loop {
         tokio::select! {
             connection = listener.accept() => {
@@ -938,9 +1093,31 @@ async fn main() -> anyhow::Result<()> {
                 }));
             }
             Some(()) = connections.next(), if !connections.is_empty() => {}
+            call = do_call_rx.recv() => {
+                let Some(call) = call else {
+                    anyhow::bail!("Durable Object call channel closed");
+                };
+                do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
+            }
+            Some(()) = do_calls.next(), if !do_calls.is_empty() => {}
             _ = shutdown_rx.recv() => break,
             code = fence_rx.recv() => {
                 std::process::exit(code.unwrap_or(3));
+            }
+            _ = replication_health.tick() => {
+                if let Some(runtime) = &app.runtime {
+                    match runtime.replication_status() {
+                        Ok(None) => {}
+                        Ok(Some(status)) => {
+                            eprintln!("SELF-FENCE: replication process exited unexpectedly: {status}");
+                            std::process::exit(3);
+                        }
+                        Err(error) => {
+                            eprintln!("SELF-FENCE: replication process health check failed: {error}");
+                            std::process::exit(3);
+                        }
+                    }
+                }
             }
         }
     }

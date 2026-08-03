@@ -8,8 +8,10 @@ use crate::asyncrt;
 use crate::js::{
     self, CellJob, FetchRequest, HttpResponse, Worker, WorkerConfig, WorkerConfigOptions,
 };
+use crate::replication::{ActivationOptions, NodeRepl};
 use crate::storage;
 use anyhow::{anyhow, Context};
+use aws_sdk_s3::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, Once};
@@ -46,6 +48,80 @@ pub struct RuntimeManager {
     cells: Arc<Mutex<CellRegistry>>,
     data_dir: Arc<PathBuf>,
     default_do_class: Option<Arc<str>>,
+    replication: Option<Replication>,
+}
+
+#[derive(Clone)]
+pub struct Replication {
+    node: Arc<NodeRepl>,
+    client: Client,
+    litestream: Arc<str>,
+    bucket: Arc<str>,
+    endpoint: Option<Arc<str>>,
+    region: Arc<str>,
+}
+
+impl Replication {
+    pub fn start(
+        client: Client,
+        watch: &Path,
+        bucket: String,
+        endpoint: Option<String>,
+        region: String,
+    ) -> anyhow::Result<Self> {
+        let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
+        let version = std::process::Command::new(&litestream)
+            .arg("version")
+            .output()
+            .with_context(|| format!("litestream not found at {litestream:?}"))?;
+        let _version = String::from_utf8_lossy(&version.stdout);
+        let watch = watch
+            .to_str()
+            .context("replication watch path is not UTF-8")?;
+        let node = Arc::new(NodeRepl::start(
+            &litestream,
+            watch,
+            &bucket,
+            endpoint.as_deref(),
+            &region,
+            None,
+        )?);
+        Ok(Self {
+            node,
+            client,
+            litestream: Arc::from(litestream),
+            bucket: Arc::from(bucket),
+            endpoint: endpoint.map(Arc::from),
+            region: Arc::from(region),
+        })
+    }
+
+    async fn restore(
+        &self,
+        cell: &str,
+        spec: &celld_logic::RestoreSpec,
+    ) -> anyhow::Result<PathBuf> {
+        Ok(self
+            .node
+            .activate(ActivationOptions {
+                client: &self.client,
+                litestream: &self.litestream,
+                bucket: &self.bucket,
+                cell,
+                epoch: spec.epoch,
+                fresh: spec.fresh,
+                took_over: spec.took_over,
+                endpoint: self.endpoint.as_deref(),
+                region: &self.region,
+                credentials: None,
+            })
+            .await?
+            .path)
+    }
+
+    pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.node.process_status()
+    }
 }
 
 impl RuntimeManager {
@@ -53,6 +129,7 @@ impl RuntimeManager {
         options: WorkerConfigOptions,
         workers: usize,
         data_dir: PathBuf,
+        replication: Option<Replication>,
     ) -> anyhow::Result<Self> {
         if workers == 0 {
             return Err(anyhow!("stateless runtime requires at least one worker"));
@@ -70,6 +147,7 @@ impl RuntimeManager {
             cells: Arc::new(Mutex::new(CellRegistry::default())),
             data_dir: Arc::new(data_dir),
             default_do_class,
+            replication,
         })
     }
 
@@ -93,12 +171,34 @@ impl RuntimeManager {
         self.stateless.fetch(url, method, body, headers).await
     }
 
-    pub async fn restore_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
-        let path = self.db_path(cell, epoch);
+    pub async fn restore_cell(
+        &self,
+        cell: &str,
+        spec: &celld_logic::RestoreSpec,
+    ) -> anyhow::Result<()> {
+        let path = self.db_path(cell, spec.epoch);
+        if let Some(replication) = &self.replication {
+            let restored = replication.restore(cell, spec).await?;
+            if restored != path {
+                return Err(anyhow!(
+                    "replication restored {} instead of {}",
+                    restored.display(),
+                    path.display()
+                ));
+            }
+            return Ok(());
+        }
         let parent = path.parent().context("cell database has no parent")?;
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("create cell data directory {}", parent.display()))
+    }
+
+    pub fn replication_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match &self.replication {
+            Some(replication) => replication.process_status(),
+            None => Ok(None),
+        }
     }
 
     /// Materialize an isolate and retain it as non-routable until publication.
@@ -197,6 +297,7 @@ impl RuntimeManager {
     pub async fn fetch_cell(
         &self,
         cell: String,
+        name: Option<String>,
         url: String,
         method: String,
         body: Vec<u8>,
@@ -214,7 +315,7 @@ impl RuntimeManager {
         tx.send(CellJob::Fetch {
             request_id: None,
             scope: cell,
-            name: None,
+            name,
             url,
             method,
             body,

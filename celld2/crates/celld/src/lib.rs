@@ -10,6 +10,7 @@ pub mod fleet;
 pub mod js;
 pub mod ownership_store;
 pub mod protocol;
+pub mod replication;
 pub mod runtime;
 pub mod storage;
 pub mod wake;

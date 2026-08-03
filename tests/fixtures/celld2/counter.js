@@ -13,7 +13,12 @@ export class Counter {
 }
 
 export default {
-  fetch() {
+  fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/counter") {
+      const id = env.COUNTER.idFromName(url.searchParams.get("name") ?? "default");
+      return env.COUNTER.get(id).fetch(request);
+    }
     return new Response("stateless");
   },
 };

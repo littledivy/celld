@@ -1,7 +1,10 @@
 import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
 
 const binary = Deno.args[0];
-if (!binary) throw new Error("usage: celld2.ts /path/to/celld2");
+const fakeLitestream = Deno.args[1];
+if (!binary || !fakeLitestream) {
+  throw new Error("usage: celld2.ts /path/to/celld2 /path/to/fake-litestream");
+}
 
 function freePort(): number {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
@@ -56,7 +59,7 @@ async function json(origin: string, path: string) {
 }
 
 interface StoredObject {
-  body: string;
+  body: Uint8Array;
   etag: string;
 }
 
@@ -89,7 +92,14 @@ class S3Fixture {
 
   seed(key: string, value: unknown): void {
     this.objects.set(key, {
-      body: JSON.stringify(value),
+      body: new TextEncoder().encode(JSON.stringify(value)),
+      etag: `"seed-${this.#etag++}"`,
+    });
+  }
+
+  putText(key: string, value: string): void {
+    this.objects.set(key, {
+      body: new TextEncoder().encode(value),
       etag: `"seed-${this.#etag++}"`,
     });
   }
@@ -97,7 +107,7 @@ class S3Fixture {
   read(key: string): Record<string, unknown> {
     const object = this.objects.get(key);
     if (!object) throw new Error(`missing ${key}`);
-    return JSON.parse(object.body);
+    return JSON.parse(new TextDecoder().decode(object.body));
   }
 
   releaseStalledNodeLeaseWrites(): void {
@@ -112,12 +122,32 @@ class S3Fixture {
     this.requests.push({ method: request.method, key });
     if (request.method === "GET" && url.searchParams.get("list-type") === "2") {
       const requestedPrefix = url.searchParams.get("prefix") ?? "";
-      const contents = [...this.objects.keys()]
+      const delimiter = url.searchParams.get("delimiter");
+      const matching = [...this.objects.keys()]
         .filter((storedKey) => storedKey.startsWith(requestedPrefix))
+        .sort();
+      const commonPrefixes = delimiter
+        ? [
+          ...new Set(matching.flatMap((storedKey) => {
+            const suffix = storedKey.slice(requestedPrefix.length);
+            const boundary = suffix.indexOf(delimiter);
+            return boundary < 0
+              ? []
+              : [`${requestedPrefix}${suffix.slice(0, boundary + delimiter.length)}`];
+          })),
+        ]
+        : [];
+      const contents = matching
+        .filter((storedKey) =>
+          !delimiter || !storedKey.slice(requestedPrefix.length).includes(delimiter)
+        )
         .map((storedKey) => `<Contents><Key>${storedKey}</Key></Contents>`)
         .join("");
+      const prefixes = commonPrefixes
+        .map((storedKey) => `<CommonPrefixes><Prefix>${storedKey}</Prefix></CommonPrefixes>`)
+        .join("");
       return new Response(
-        `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>managed-test</Name><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`,
+        `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>managed-test</Name><IsTruncated>false</IsTruncated>${contents}${prefixes}</ListBucketResult>`,
         { headers: { "Content-Type": "application/xml" } },
       );
     }
@@ -133,7 +163,7 @@ class S3Fixture {
       return new Response(null, {
         headers: {
           ETag: object.etag,
-          "Content-Length": String(new TextEncoder().encode(object.body).length),
+          "Content-Length": String(object.body.length),
         },
       });
     }
@@ -148,7 +178,9 @@ class S3Fixture {
           headers: { "Content-Type": "application/xml" },
         });
       }
-      return new Response(object.body, { headers: { ETag: object.etag } });
+      return new Response(object.body.slice().buffer as ArrayBuffer, {
+        headers: { ETag: object.etag },
+      });
     }
     if (request.method === "PUT") {
       if (this.stallNodeLeaseWrites && key.startsWith("nodes/")) {
@@ -168,7 +200,10 @@ class S3Fixture {
           headers: { "Content-Type": "application/xml" },
         });
       }
-      const stored = { body: await request.text(), etag: `"put-${this.#etag++}"` };
+      const stored = {
+        body: new Uint8Array(await request.arrayBuffer()),
+        etag: `"put-${this.#etag++}"`,
+      };
       this.objects.set(key, stored);
       if (this.failAfterCommitKey === key) {
         this.failAfterCommitKey = null;
@@ -195,6 +230,96 @@ function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
     AWS_MAX_ATTEMPTS: "1",
   };
 }
+
+async function seedCounterDeployment(s3: S3Fixture): Promise<void> {
+  const source = await Deno.readTextFile(
+    decodeURIComponent(new URL("../fixtures/celld2/counter.js", import.meta.url).pathname),
+  );
+  s3.seed("deploy/current.json", {
+    script_name: "counter",
+    version: "v1",
+    prefix: "deploy/counter/v1",
+    rollout: { percent: 100 },
+  });
+  s3.seed("deploy/counter/v1/manifest.json", {
+    schema_version: 1,
+    version: "v1",
+    script_name: "counter",
+    main_module: "index.js",
+    do_classes: ["Counter"],
+    sqlite_classes: ["Counter"],
+    modules: [{ name: "index.js", bytes: source.length, sha256: "fixture" }],
+    raw_metadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "COUNTER",
+        class_name: "Counter",
+      }],
+    },
+  });
+  s3.putText("deploy/counter/v1/index.js", source);
+}
+
+async function waitForReplica(s3: S3Fixture): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if ([...s3.objects.keys()].some((key) => key.endsWith("/snapshot.sqlite"))) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("fake Litestream did not publish a replica");
+}
+
+Deno.test("celld2 restores a taken-over cell through the production Litestream adapter", async () => {
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const firstData = await Deno.makeTempDir({ prefix: "celld2-repl-first-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld2-repl-second-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  const first = await start(
+    { ...credentials, CELLD2_NODE: "node-a", CELLD2_DATA_DIR: firstData },
+    args,
+  );
+  try {
+    assertEquals(await (await fetch(`${first.origin}/counter?name=replicated`)).text(), "1");
+    assertEquals(await (await fetch(`${first.origin}/counter?name=replicated`)).text(), "2");
+    await waitForReplica(s3);
+  } finally {
+    await stop(first.child, first.origin);
+  }
+
+  const lease = s3.read("nodes/node-a.json");
+  s3.seed("nodes/node-a.json", { ...lease, expires_ms: Date.now() - 1 });
+  const second = await start(
+    { ...credentials, CELLD2_NODE: "node-b", CELLD2_DATA_DIR: secondData },
+    args,
+  );
+  try {
+    assertEquals(await (await fetch(`${second.origin}/counter?name=replicated`)).text(), "3");
+  } finally {
+    await stop(second.child, second.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
 
 Deno.test("celld2 deploys and serves the existing lab Worker through the fleet CLI", async () => {
   const s3 = new S3Fixture();
@@ -334,6 +459,28 @@ Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async (
     assertEquals(await (await fetch(`${origin}/do/counter-a`)).text(), "3");
     assertEquals((await json(origin, "/state")).body.publishes, 3);
     assertEquals((await json(origin, "/state")).body.stops, 2);
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 routes a production Durable Object namespace binding through the core", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-do-binding-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Counter",
+    CELLD2_DO_BINDINGS: "COUNTER=Counter",
+    CELLD2_WORKERS: "2",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  try {
+    assertEquals(await (await fetch(`${origin}/counter?name=bound`)).text(), "1");
+    assertEquals(await (await fetch(`${origin}/counter?name=bound`)).text(), "2");
+    assertEquals((await json(origin, "/state")).body.occupied, 1);
   } finally {
     await stop(child, origin);
     await Deno.remove(dataDir, { recursive: true });

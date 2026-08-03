@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod alarm;
+pub mod cache;
+pub mod restore;
 pub mod schedule;
 pub mod sqlite;
 pub mod wake;
