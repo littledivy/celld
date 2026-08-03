@@ -6379,6 +6379,70 @@ fn op_text_decoder_free(
 
 // ---- the JS harness: Web API + the DO object model ----
 
+/// Per-process compiled-bytecode cache for the fixed bootstrap scripts.
+/// Every cell wake pays a fresh isolate, and without this each one re-parses
+/// and re-compiles the same ~23k lines of prelude + harness — the single
+/// largest slice of hibernated-wake latency. The first isolate compiles
+/// eagerly and publishes the cache; every later isolate consumes it and only
+/// executes.
+type BootstrapCache = std::collections::HashMap<&'static str, std::sync::Arc<Vec<u8>>>;
+
+fn bootstrap_code_cache() -> &'static std::sync::Mutex<BootstrapCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BootstrapCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn run_bootstrap_script(scope: &mut v8::PinScope, name: &'static str, src: &str) -> Result<()> {
+    use v8::script_compiler::CompileOptions;
+    use v8::script_compiler::NoCacheReason;
+    let code = v8::String::new(scope, src).unwrap();
+    let cached = bootstrap_code_cache().lock().unwrap().get(name).cloned();
+    let unbound = match cached {
+        // `CachedData` borrows `bytes`; the Arc binding outlives the Source.
+        Some(bytes) => {
+            let data = v8::script_compiler::CachedData::new(&bytes);
+            let mut source = v8::script_compiler::Source::new_with_cached_data(code, None, data);
+            let unbound = v8::script_compiler::compile_unbound_script(
+                scope,
+                &mut source,
+                CompileOptions::ConsumeCodeCache,
+                NoCacheReason::NoReason,
+            )
+            .ok_or_else(|| anyhow!("bootstrap compile {name}"))?;
+            debug_assert!(
+                !source.get_cached_data().is_some_and(|data| data.rejected()),
+                "code cache rejected for {name}"
+            );
+            unbound
+        }
+        None => {
+            let mut source = v8::script_compiler::Source::new(code, None);
+            // Eager: a lazily-compiled cache would push function-body compile
+            // cost back into every consumer's first request.
+            let unbound = v8::script_compiler::compile_unbound_script(
+                scope,
+                &mut source,
+                CompileOptions::EagerCompile,
+                NoCacheReason::NoReason,
+            )
+            .ok_or_else(|| anyhow!("bootstrap compile {name}"))?;
+            if let Some(data) = unbound.create_code_cache() {
+                bootstrap_code_cache()
+                    .lock()
+                    .unwrap()
+                    .insert(name, std::sync::Arc::new(data.to_vec()));
+            }
+            unbound
+        }
+    };
+    unbound
+        .bind_to_current_context(scope)
+        .run(scope)
+        .ok_or_else(|| anyhow!("bootstrap run {name}"))?;
+    Ok(())
+}
+
 /// WPT-conformant Web APIs: TextEncoder, URL/URLSearchParams, atob/btoa, and
 /// Headers. Run once per isolate before the Cells/Cloudflare-specific harness.
 fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
@@ -6399,26 +6463,14 @@ fn install_prelude(scope: &mut v8::PinScope) -> Result<()> {
         ),
     ];
     for (name, src) in PRELUDE {
-        let code = v8::String::new(scope, src).unwrap();
-        let s = v8::Script::compile(scope, code, None)
-            .ok_or_else(|| anyhow!("prelude compile {name}"))?;
-        s.run(scope).ok_or_else(|| anyhow!("prelude run {name}"))?;
+        run_bootstrap_script(scope, name, src)?;
     }
     Ok(())
 }
 
 fn install_harness(scope: &mut v8::PinScope) -> Result<()> {
-    let boot = include_str!("js/harness.js");
-    let code = v8::String::new(scope, boot).unwrap();
-    let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("boot compile"))?;
-    s.run(scope).ok_or_else(|| anyhow!("boot run"))?;
-    let crypto = v8::String::new(scope, include_str!("js/crypto.js")).unwrap();
-    let script = v8::Script::compile(scope, crypto, None)
-        .ok_or_else(|| anyhow!("crypto prelude compile"))?;
-    script
-        .run(scope)
-        .ok_or_else(|| anyhow!("crypto prelude run"))?;
-    Ok(())
+    run_bootstrap_script(scope, "harness.js", include_str!("js/harness.js"))?;
+    run_bootstrap_script(scope, "crypto.js", include_str!("js/crypto.js"))
 }
 
 fn register_class(scope: &mut v8::PinScope, name: &str, cls: v8::Local<v8::Value>) -> Result<()> {
