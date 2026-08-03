@@ -11991,3 +11991,11 @@ killed helper is observed, and an unexpected replication-process exit
 self-fences the node. This is process-health coverage for the copied adapter;
 it is deliberately separate from the replication-gate and wake-entry model
 being developed in the state/effect lane.
+
+The promoted shared-process gate also covers the two remaining independent
+managed adapter cases. The BYO case proves initial enrollment, secret-free
+saved configuration, and an offline cold restart without another claim. The
+SQLite explorer reads both an active epoch and a restored replicated snapshot
+without acquiring ownership or loading Worker code. Both selectors pass the
+exact release and debug binaries on Linux. The selectors now live under the
+named `test:celld2:shared-process` task so the main gate remains legible.
