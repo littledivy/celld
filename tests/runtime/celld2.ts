@@ -24,6 +24,10 @@ async function start(
       ...Deno.env.toObject(),
       CELLD2_ADDR: `127.0.0.1:${port}`,
       CELLD2_MAX_RESIDENT: "1",
+      // Every bucket-backed fixture needs the same node dependency as
+      // production. Individual tests may add fault controls, but none should
+      // accidentally search PATH for a real `litestream` binary.
+      LITESTREAM_BIN: fakeLitestream,
       ...extraEnv,
     },
     stdout: "null",
@@ -2529,7 +2533,7 @@ Deno.test("celld2 reconciles a self-node lease create that committed before erro
   try {
     assertEquals((await json(origin, "/state")).body.ownership, "s3");
     const lease = s3.read("nodes/node-a.json");
-    const { load, ...leaseFields } = lease;
+    const { load, probe_public_key: probePublicKey, ...leaseFields } = lease;
     assertEquals(leaseFields, {
       node: "node-a",
       expires_ms: lease.expires_ms,
@@ -2537,6 +2541,10 @@ Deno.test("celld2 reconciles a self-node lease create that committed before erro
       peer_protocol: 2,
       ownership_index_generation: "node-a-generation",
     });
+    assert(
+      typeof probePublicKey === "string" && /^[0-9a-f]{64}$/.test(probePublicKey),
+      "the authoritative lease must publish a valid diagnostic probe key",
+    );
     assert(typeof (load as Record<string, unknown>).sampled_ms === "number");
     assertEquals(
       s3.requests.filter((request) =>

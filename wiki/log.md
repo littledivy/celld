@@ -12065,3 +12065,23 @@ EOF is the asserted corruption tooth. This remains the deliberately separate,
 reported timing-sensitive lane; deterministic coordination stays blocking in
 the DST gate, while real subprocess compatibility is now a parity requirement
 rather than one manual result.
+
+## 2026-08-03 — the combined celld2 gate exercises its real fixtures
+
+The first end-to-end invocation of `deno task test:celld2` passed all 81
+deterministic core cases, then exposed ten process-corpus failures. Four were
+stale fixture wiring rather than runtime defects: bucket-backed celld2 tests
+accepted the fake-Litestream argument without exporting it to child
+processes, and an ownership assertion had not learned the signed diagnostic
+probe key now carried by authoritative leases. The shared launcher now gives
+every fixture the explicitly supplied replication binary while preserving
+per-test overrides, and the ownership case validates the key as a 32-byte
+hex public key instead of ignoring it. Focused Linux runs pass all four cases,
+including native Worker deploy, Worker-plus-assets, asset-only deploy, and an
+ambiguous self-lease commit.
+
+The other six failures remain deliberately untouched here: five exact state
+snapshots in the concurrently developed pressure/residency lane now observe
+`shedding: null`, and the peer truncation tooth is in the separately owned
+at-most-once dispatch lane. Keeping those failures assigned to their semantic
+work avoids hiding an unfinished model change behind fixture churn.
