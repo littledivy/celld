@@ -183,6 +183,83 @@ Deno.test("celld2 serves a response from the production V8 adapter", async () =>
   }
 });
 
+Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-cell-runtime-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Counter",
+    CELLD2_WORKERS: "2",
+    CELLD2_DATA_DIR: dataDir,
+    CELLD2_FAIL_PUBLISH_ONCE: "1",
+  });
+  try {
+    const denied = await json(origin, "/do/counter-a");
+    assertEquals(denied.response.status, 503);
+    assertEquals(denied.body, { error: "PublishFailed" });
+    assertEquals((await json(origin, "/state")).body, {
+      ownership: "memory",
+      occupied: 0,
+      residents: [],
+      published: [],
+      publishes: 1,
+      stops: 1,
+    });
+
+    assertEquals(await (await fetch(`${origin}/do/counter-a`)).text(), "1");
+    assertEquals(await (await fetch(`${origin}/do/counter-a`)).text(), "2");
+    assertEquals((await json(origin, "/state")).body, {
+      ownership: "memory",
+      occupied: 1,
+      residents: ["Counter:counter-a"],
+      published: ["Counter:counter-a"],
+      publishes: 2,
+      stops: 1,
+    });
+
+    assert((await fetch(`${origin}/evict/Counter:counter-a`)).ok);
+    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    assertEquals(await (await fetch(`${origin}/do/counter-a`)).text(), "3");
+    assertEquals((await json(origin, "/state")).body.publishes, 3);
+    assertEquals((await json(origin, "/state")).body.stops, 2);
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld2 releases residency when cell storage cannot open", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-cell-start-failure-" });
+  await Deno.mkdir(`${dataDir}/Counter:broken/ltx/e1/db.sqlite`, { recursive: true });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Counter",
+    CELLD2_WORKERS: "2",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  try {
+    const failed = await json(origin, "/do/broken");
+    assertEquals(failed.response.status, 503);
+    assertEquals(failed.body, { error: "RuntimeFailed" });
+    assertEquals((await json(origin, "/state")).body, {
+      ownership: "memory",
+      occupied: 0,
+      residents: [],
+      published: [],
+      publishes: 0,
+      stops: 0,
+    });
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld2 publishes before routing and cleanup releases residency", async () => {
   const { child, origin } = await start();
   try {

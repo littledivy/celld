@@ -57,6 +57,13 @@ Set `CELLD2_SCRIPT_PATH` to load a JavaScript module into the stateless V8 pool;
 `CELLD2_WORKERS`. `GET /js` currently exercises the real copied Worker loader and response surface.
 This is the first adapter tooth, not the final ingress API.
 
+Set `CELLD2_DO_CLASSES` to a comma-separated list of exported Durable Object classes and
+`CELLD2_DATA_DIR` for cell databases. With exactly one class configured, `/do/<id>` expands to the
+full `Class:id` scope. Restore creates the epoch directory, `StartRuntime` opens SQLite and loads a
+cell-owned isolate, `Publish` exposes its handle, and `StopRuntime` removes that exact epoch and
+shuts it down. `CELLD2_DO_BINDINGS` accepts comma-separated `NAME=Class` bindings while deployment
+metadata loading is still being connected.
+
 The executor is a serial core actor, not a synchronous effect loop. It owns a
 `FuturesUnordered` set and polls its mailbox, storage futures, and explicit
 `ScheduleTimer` effects together. Accepted HTTP connections are polled the same way. There is no
@@ -64,10 +71,11 @@ Tokio task per effect, timer, connection, or request; the only executor task is 
 actor. For a black-holed renewal, the original monotonic fence deadline still fires and exits with
 code 3.
 
-This is deliberately not feature-complete. Per-cell runtime start, restore, and publication are
-still scripted, so the process is not yet a useful lab replacement. Deployment loading,
-admission across peers, eviction selection, Litestream, alarms, replication and resource lifetimes
-are subsequent state/effect slices, not imperative code to add to the shell.
+This is deliberately not feature-complete. Per-cell V8/SQLite activation and eviction are real, but
+restore does not yet consult Litestream and configuration still comes from environment variables
+rather than the deployment bucket. Admission across peers, eviction selection, alarms, replication,
+cross-cell host routing and the remaining resource lifetimes are subsequent state/effect slices,
+not imperative code to add to the shell.
 
 Serving JavaScript hello world is a performance gate. Before importing Litestream, benchmark both
 direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at several

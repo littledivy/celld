@@ -11041,3 +11041,25 @@ under 1ms). That clears the 50k floor and 90k target. This is intentionally a
 coarse architecture tooth, not a performance-analysis project: the important
 result is that deterministic lifecycle decisions govern publication of the
 runtime handle but are absent from the stateless warm-request data path.
+
+## 2026-08-02 — celld2 materializes real cell isolates through core effects
+
+`Restore`, `StartRuntime`, `Publish`, and `StopRuntime` no longer acknowledge a
+configured JavaScript cell script synthetically. A runtime manager owns the
+copied adapter resources: the epoch database path, starting and published
+handle maps, isolate thread, SQLite connection, and job channel. Starting puts
+the exact epoch in a non-routable map; only the core's publication effect moves
+it to the dispatch map; stop removes both possible locations before sending
+shutdown. The manager makes no acquisition, capacity, fencing, or retry
+decision.
+
+The private counter process tooth drives a full `Class:id` cell through real
+ownership, restore-directory creation, SQLite open, V8 class load, publication,
+two warm dispatches, eviction, and reactivation. Its first isolate is
+deliberately denied publication: the core stops it, releases residency, retries
+with a new isolate, and only then serves. The counter advances from 2 to 3
+after eviction, proving the isolate is recreated while SQLite state survives.
+A second tooth makes `db.sqlite` a directory and proves a real storage-open
+failure returns `RuntimeFailed` with no resident or published handle. This is
+enough to proceed to real deployment metadata; Litestream restore, cross-cell
+routing, alarms, pins/cancellation, and the broader job surface remain.

@@ -133,9 +133,13 @@ core owns whether those resources should exist and which generation they serve.
 3. **V8, deployments and bindings — in progress.** The production V8,
    bindings, SQLite, async-runtime, and wake modules now compile in the normal
    celld2 build. A stateless pool loads a supplied module and serves a real JS
-   response without a per-request core hop. Next put deployment loading and
-   per-cell isolate handles behind `StartRuntime`, scripted `CellEvent`, and
-   `StopRuntime`. Publication remains a separate core-authorized effect so
+   response without a per-request core hop. Per-cell V8/SQLite handles now sit
+   behind `Restore`, `StartRuntime`, `Publish`, and `StopRuntime`: starting
+   retains a non-routable exact-epoch handle, publication exposes it, and stop
+   removes it. A private counter tooth proves failed-publication cleanup,
+   retry, warm dispatch, eviction, and SQLite-preserving reactivation. Next
+   replace environment configuration with deployment metadata and route
+   cross-cell calls through core events. Publication remains separate so
    isolate startup cannot imply residency.
 4. **SQLite, Litestream and restore.** Copy replication and storage behind
    versioned restore/hibernate/sync effects. The core owns durability gates,
@@ -195,7 +199,7 @@ response bodies, and records concurrency, core count, CPU, and p50/p99. Missing
 50k blocks further subsystem imports; 50–90k passes the floor but remains an
 explicit optimization target.
 
-The V8/bindings copy has passed its first fail-fast boundary without importing
-`Ctx`: it compiles in celld2 and serves JavaScript hello world from a stateless
-pool. The next boundary is deployment metadata plus per-cell V8 behind
-`StartRuntime`, followed by the throughput gate and Litestream restore.
+The V8/bindings copy has passed its second fail-fast boundary without importing
+`Ctx`: it serves both stateless JavaScript and a SQLite-backed Durable Object
+whose real isolate handle follows the shipping core lifecycle. The next
+boundary is deployment metadata, followed by Litestream restore.

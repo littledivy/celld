@@ -1,15 +1,20 @@
-//! Stateless V8 runtime adapter.
+//! V8 runtime materialization behind core-authorized lifecycle effects.
 //!
-//! Lifecycle code publishes or drops this handle. Warm requests go directly
-//! to the already-published worker queue; they do not round-trip through the
-//! core actor when no lifecycle decision is required.
+//! The manager owns handles and filesystem paths, never lifecycle policy.
+//! StartRuntime, Publish, and StopRuntime decide when a cell handle moves from
+//! starting to externally dispatchable to closed.
 
 use crate::asyncrt;
-use crate::js::{self, HttpResponse, Worker, WorkerConfig, WorkerConfigOptions};
+use crate::js::{
+    self, CellJob, FetchRequest, HttpResponse, Worker, WorkerConfig, WorkerConfigOptions,
+};
+use crate::storage;
 use anyhow::{anyhow, Context};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, Once};
 
-struct Job {
+struct WorkerJob {
     url: String,
     method: String,
     body: Vec<u8>,
@@ -18,25 +23,52 @@ struct Job {
 }
 
 #[derive(Clone)]
-pub struct StatelessRuntime {
-    tx: mpsc::Sender<Job>,
+struct StatelessRuntime {
+    tx: mpsc::Sender<WorkerJob>,
 }
 
-impl StatelessRuntime {
-    /// Initialize V8 once and publish a shared queue only after every isolate
-    /// has compiled the module successfully.
-    pub fn start(source: String, workers: usize, node: String) -> anyhow::Result<Self> {
+#[derive(Clone)]
+struct CellHandle {
+    epoch: u64,
+    tx: mpsc::Sender<CellJob>,
+}
+
+#[derive(Default)]
+struct CellRegistry {
+    starting: HashMap<String, CellHandle>,
+    published: HashMap<String, CellHandle>,
+}
+
+#[derive(Clone)]
+pub struct RuntimeManager {
+    config: Arc<WorkerConfig>,
+    stateless: StatelessRuntime,
+    cells: Arc<Mutex<CellRegistry>>,
+    data_dir: Arc<PathBuf>,
+    default_do_class: Option<Arc<str>>,
+}
+
+impl RuntimeManager {
+    pub fn start(
+        source: String,
+        workers: usize,
+        node: String,
+        do_classes: Vec<String>,
+        bindings: Vec<(String, String)>,
+        data_dir: PathBuf,
+    ) -> anyhow::Result<Self> {
         if workers == 0 {
             return Err(anyhow!("stateless runtime requires at least one worker"));
         }
         static V8_INIT: Once = Once::new();
         V8_INIT.call_once(js::Engine::init);
 
+        let default_do_class = (do_classes.len() == 1).then(|| Arc::from(do_classes[0].as_str()));
         let config = Arc::new(WorkerConfig::new(WorkerConfigOptions {
             src: source,
             script_name: "celld2-main".into(),
-            do_classes: Vec::new(),
-            bindings: Vec::new(),
+            do_classes,
+            bindings,
             r2_bindings: Vec::new(),
             ai_binding: None,
             vars: Vec::new(),
@@ -44,7 +76,198 @@ impl StatelessRuntime {
             text: Vec::new(),
             compat: js::Compat::default(),
         }));
-        let (tx, rx) = mpsc::channel::<Job>();
+        let stateless = StatelessRuntime::start(config.clone(), workers)?;
+        Ok(Self {
+            config,
+            stateless,
+            cells: Arc::new(Mutex::new(CellRegistry::default())),
+            data_dir: Arc::new(data_dir),
+            default_do_class,
+        })
+    }
+
+    pub fn cell_scope(&self, id: &str) -> anyhow::Result<String> {
+        if id.contains(':') {
+            return Ok(id.to_string());
+        }
+        let class = self.default_do_class.as_deref().ok_or_else(|| {
+            anyhow!("a bare cell id requires exactly one configured Durable Object class")
+        })?;
+        Ok(format!("{class}:{id}"))
+    }
+
+    pub async fn fetch_worker(
+        &self,
+        url: String,
+        method: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) -> anyhow::Result<HttpResponse> {
+        self.stateless.fetch(url, method, body, headers).await
+    }
+
+    pub async fn restore_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let path = self.db_path(cell, epoch);
+        let parent = path.parent().context("cell database has no parent")?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create cell data directory {}", parent.display()))
+    }
+
+    /// Materialize an isolate and retain it as non-routable until publication.
+    pub async fn start_cell(&self, cell: String, epoch: u64) -> anyhow::Result<()> {
+        let db_path = self.db_path(&cell, epoch);
+        let (tx, rx) = mpsc::channel::<CellJob>();
+        let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
+        let config = self.config.clone();
+        let thread_cell = cell.clone();
+        let thread_tx = tx.clone();
+        std::thread::Builder::new()
+            .name(format!("celld2-cell-{cell}"))
+            .spawn(move || {
+                run_cell(thread_cell, db_path, config, rx, startup_tx);
+            })
+            .with_context(|| format!("spawn cell isolate {cell}"))?;
+
+        {
+            let mut cells = self.cells.lock().expect("cell registry poisoned");
+            if cells.starting.contains_key(&cell) || cells.published.contains_key(&cell) {
+                let _ = thread_tx.send(CellJob::Shutdown);
+                return Err(anyhow!("cell runtime already exists: {cell}"));
+            }
+            cells.starting.insert(
+                cell.clone(),
+                CellHandle {
+                    epoch,
+                    tx: thread_tx,
+                },
+            );
+        }
+
+        let result = match startup_rx.await {
+            Ok(result) => result,
+            Err(error) => {
+                self.remove_starting(&cell, epoch);
+                return Err(error).context("cell isolate exited during startup");
+            }
+        };
+        if let Err(error) = result {
+            self.remove_starting(&cell, epoch);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Make the exact started generation visible to request dispatch.
+    pub fn publish_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let mut cells = self.cells.lock().expect("cell registry poisoned");
+        if !cells
+            .starting
+            .get(cell)
+            .is_some_and(|handle| handle.epoch == epoch)
+        {
+            return Err(anyhow!("no started cell runtime for {cell} epoch {epoch}"));
+        }
+        let handle = cells
+            .starting
+            .remove(cell)
+            .expect("checked started runtime");
+        if let Some(replaced) = cells.published.insert(cell.to_string(), handle) {
+            let _ = replaced.tx.send(CellJob::Shutdown);
+            return Err(anyhow!("replaced published cell runtime for {cell}"));
+        }
+        Ok(())
+    }
+
+    pub fn stop_cell(&self, cell: &str, epoch: u64) {
+        let mut stopped = Vec::new();
+        {
+            let mut cells = self.cells.lock().expect("cell registry poisoned");
+            if cells
+                .starting
+                .get(cell)
+                .is_some_and(|handle| handle.epoch == epoch)
+            {
+                if let Some(handle) = cells.starting.remove(cell) {
+                    stopped.push(handle);
+                }
+            }
+            if cells
+                .published
+                .get(cell)
+                .is_some_and(|handle| handle.epoch == epoch)
+            {
+                if let Some(handle) = cells.published.remove(cell) {
+                    stopped.push(handle);
+                }
+            }
+        }
+        for handle in stopped {
+            let _ = handle.tx.send(CellJob::Shutdown);
+        }
+    }
+
+    pub async fn fetch_cell(
+        &self,
+        cell: String,
+        url: String,
+        method: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) -> anyhow::Result<HttpResponse> {
+        let tx = self
+            .cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(&cell)
+            .map(|handle| handle.tx.clone())
+            .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tx.send(CellJob::Fetch {
+            request_id: None,
+            scope: cell,
+            name: None,
+            url,
+            method,
+            body,
+            headers,
+            reply,
+        })
+        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        receive.await.context("cell isolate dropped response")?
+    }
+
+    fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
+        self.data_dir
+            .join(cell)
+            .join("ltx")
+            .join(format!("e{epoch}"))
+            .join("db.sqlite")
+    }
+
+    fn remove_starting(&self, cell: &str, epoch: u64) {
+        let handle = {
+            let mut cells = self.cells.lock().expect("cell registry poisoned");
+            if cells
+                .starting
+                .get(cell)
+                .is_some_and(|handle| handle.epoch == epoch)
+            {
+                cells.starting.remove(cell)
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = handle {
+            let _ = handle.tx.send(CellJob::Shutdown);
+        }
+    }
+}
+
+impl StatelessRuntime {
+    fn start(config: Arc<WorkerConfig>, workers: usize) -> anyhow::Result<Self> {
+        let (tx, rx) = mpsc::channel::<WorkerJob>();
         let rx = Arc::new(Mutex::new(rx));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
@@ -101,7 +324,7 @@ impl StatelessRuntime {
         Ok(Self { tx })
     }
 
-    pub async fn fetch(
+    async fn fetch(
         &self,
         url: String,
         method: String,
@@ -110,7 +333,7 @@ impl StatelessRuntime {
     ) -> anyhow::Result<HttpResponse> {
         let (reply, receive) = tokio::sync::oneshot::channel();
         self.tx
-            .send(Job {
+            .send(WorkerJob {
                 url,
                 method,
                 body,
@@ -119,5 +342,109 @@ impl StatelessRuntime {
             })
             .map_err(|_| anyhow!("stateless Worker pool stopped"))?;
         receive.await.context("stateless Worker dropped response")?
+    }
+}
+
+fn run_cell(
+    cell: String,
+    db_path: PathBuf,
+    config: Arc<WorkerConfig>,
+    rx: mpsc::Receiver<CellJob>,
+    startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+) {
+    asyncrt::init();
+    let opened = storage::open(&cell, path_text(&db_path));
+    if let Err(error) = opened {
+        let _ = startup.send(Err(error.context("cell storage open failed")));
+        return;
+    }
+    js::touch(&cell);
+    let mut worker = match Worker::load_config(config, std::slice::from_ref(&cell)) {
+        Ok(worker) => worker,
+        Err(error) => {
+            storage::close(&cell);
+            let _ = startup.send(Err(error.context("cell isolate load failed")));
+            return;
+        }
+    };
+    match storage::get_actor_name(&cell) {
+        Ok(Some(name)) => {
+            if let Err(error) = worker.set_id_name(&cell, &name) {
+                storage::close(&cell);
+                let _ = startup.send(Err(error.context("restore actor name")));
+                return;
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            storage::close(&cell);
+            let _ = startup.send(Err(error.context("read actor name")));
+            return;
+        }
+    }
+    if startup.send(Ok(())).is_err() {
+        storage::close(&cell);
+        return;
+    }
+
+    for job in &rx {
+        match job {
+            CellJob::Fetch {
+                request_id,
+                scope,
+                name,
+                url,
+                method,
+                body,
+                headers,
+                reply,
+            } => {
+                if let Some(name) = name {
+                    if let Err(error) = worker.set_id_name(&scope, &name) {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                }
+                worker.dispatch_to_and_reply(
+                    &scope,
+                    FetchRequest {
+                        url: &url,
+                        method: &method,
+                        body: &body,
+                        headers: &headers,
+                        request_id,
+                    },
+                    &rx,
+                    reply,
+                );
+            }
+            CellJob::Shutdown => break,
+            unsupported => {
+                tracing::warn!(
+                    kind = cell_job_kind(&unsupported),
+                    cell,
+                    "unsupported top-level cell job"
+                );
+            }
+        }
+    }
+    storage::unwatch_alarm(&cell);
+    storage::close(&cell);
+}
+
+fn path_text(path: &Path) -> &str {
+    path.to_str().expect("celld2 data path must be UTF-8")
+}
+
+fn cell_job_kind(job: &CellJob) -> &'static str {
+    match job {
+        CellJob::Fetch { .. } => "fetch",
+        CellJob::WorkerFetch { .. } => "worker_fetch",
+        CellJob::AbortFetch { .. } => "abort_fetch",
+        CellJob::Rpc { .. } => "rpc",
+        CellJob::WsOpen { .. } => "ws_open",
+        CellJob::WsMessage { .. } => "ws_message",
+        CellJob::WsClosed { .. } => "ws_closed",
+        CellJob::Shutdown => "shutdown",
     }
 }

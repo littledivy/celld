@@ -6,7 +6,7 @@
 //! when a storage operation remains hung, without spawning a task per effect.
 
 use celld2::ownership_store::{now_ms, S3Ownership};
-use celld2::runtime::StatelessRuntime;
+use celld2::runtime::RuntimeManager;
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, RequestError, Route, State,
@@ -167,7 +167,7 @@ type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[derive(Clone)]
 struct AppHandle {
     tx: mpsc::UnboundedSender<Message>,
-    runtime: Option<StatelessRuntime>,
+    runtime: Option<RuntimeManager>,
 }
 
 impl AppHandle {
@@ -208,6 +208,7 @@ impl AppHandle {
 struct Actor {
     state: State,
     ownership: Ownership,
+    runtime: Option<RuntimeManager>,
     pending: BTreeMap<u64, oneshot::Sender<Result<Route, RequestError>>>,
     published: BTreeSet<String>,
     next_request: u64,
@@ -225,6 +226,7 @@ impl Actor {
         fail_publish_once: bool,
         advertise: String,
         fence: mpsc::UnboundedSender<i32>,
+        runtime: Option<RuntimeManager>,
     ) -> anyhow::Result<Self> {
         let node = std::env::var("CELLD2_NODE")
             .ok()
@@ -265,6 +267,7 @@ impl Actor {
                 },
             ),
             ownership,
+            runtime,
             pending: BTreeMap::new(),
             published: BTreeSet::new(),
             next_request: 1,
@@ -411,25 +414,60 @@ impl Actor {
                     Event::OwnerCasCompleted { op, result }
                 }));
             }
-            Effect::Restore { op, .. } => {
-                immediate.push_back(Event::RestoreCompleted { op, result: Ok(()) });
+            Effect::Restore { op, cell, epoch } => {
+                if let Some(runtime) = self.runtime.clone() {
+                    in_flight.push(Box::pin(async move {
+                        let result = runtime.restore_cell(&cell, epoch).await.map_err(|error| {
+                            eprintln!("celld2 restore failed for {cell}: {error:#}");
+                            Failure::Definite
+                        });
+                        Event::RestoreCompleted { op, result }
+                    }));
+                } else {
+                    immediate.push_back(Event::RestoreCompleted { op, result: Ok(()) });
+                }
             }
-            Effect::StartRuntime { op, .. } => {
-                immediate.push_back(Event::RuntimeStarted { op, result: Ok(()) });
+            Effect::StartRuntime { op, cell, epoch } => {
+                if let Some(runtime) = self.runtime.clone() {
+                    in_flight.push(Box::pin(async move {
+                        let result =
+                            runtime
+                                .start_cell(cell.clone(), epoch)
+                                .await
+                                .map_err(|error| {
+                                    eprintln!("celld2 runtime start failed for {cell}: {error:#}");
+                                    Failure::Definite
+                                });
+                        Event::RuntimeStarted { op, result }
+                    }));
+                } else {
+                    immediate.push_back(Event::RuntimeStarted { op, result: Ok(()) });
+                }
             }
-            Effect::Publish { op, cell, .. } => {
+            Effect::Publish { op, cell, epoch } => {
                 self.publishes += 1;
                 let result = if self.fail_publish_once {
                     self.fail_publish_once = false;
                     Err(Failure::Ambiguous)
                 } else {
-                    self.published.insert(cell);
-                    Ok(())
+                    self.runtime
+                        .as_ref()
+                        .map_or(Ok(()), |runtime| runtime.publish_cell(&cell, epoch))
+                        .map_err(|error| {
+                            eprintln!("celld2 runtime publication failed for {cell}: {error:#}");
+                            Failure::Definite
+                        })
                 };
+                if result.is_ok() {
+                    self.published.insert(cell);
+                }
                 immediate.push_back(Event::Published { op, result });
             }
-            Effect::StopRuntime { op, cell, .. } => {
+            Effect::StopRuntime { op, cell, epoch } => {
                 self.stops += 1;
+                if let Some(runtime) = &self.runtime {
+                    runtime.stop_cell(&cell, epoch);
+                }
                 self.published.remove(&cell);
                 immediate.push_back(Event::RuntimeStopped { op });
             }
@@ -496,6 +534,34 @@ fn runtime_response(worker_response: celld2::js::HttpResponse) -> HttpReply {
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker headers"))
 }
 
+async fn request_payload(
+    request: Request<Incoming>,
+) -> Result<(String, String, Vec<u8>, Vec<(String, String)>), HttpReply> {
+    let (parts, body) = request.into_parts();
+    let body = body.collect().await.map_err(|error| {
+        response(
+            StatusCode::BAD_REQUEST,
+            format!("request body failed: {error}"),
+        )
+    })?;
+    let headers = parts
+        .headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.to_string(), value.to_string()))
+        })
+        .collect();
+    Ok((
+        format!("http://celld2.local{}", parts.uri),
+        parts.method.to_string(),
+        body.to_bytes().to_vec(),
+        headers,
+    ))
+}
+
 async fn handle(
     request: Request<Incoming>,
     app: AppHandle,
@@ -505,35 +571,11 @@ async fn handle(
     let result = match path.as_str() {
         "/js" if app.runtime.is_some() => {
             let runtime = app.runtime.as_ref().expect("checked runtime");
-            let (parts, body) = request.into_parts();
-            let body = match body.collect().await {
-                Ok(body) => body.to_bytes().to_vec(),
-                Err(error) => {
-                    return Ok(response(
-                        StatusCode::BAD_REQUEST,
-                        format!("request body failed: {error}"),
-                    ));
-                }
+            let (url, method, body, headers) = match request_payload(request).await {
+                Ok(payload) => payload,
+                Err(response) => return Ok(response),
             };
-            let headers = parts
-                .headers
-                .iter()
-                .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|value| (name.to_string(), value.to_string()))
-                })
-                .collect();
-            match runtime
-                .fetch(
-                    format!("http://celld2.local{}", parts.uri),
-                    parts.method.to_string(),
-                    body,
-                    headers,
-                )
-                .await
-            {
+            match runtime.fetch_worker(url, method, body, headers).await {
                 Ok(worker_response) => runtime_response(worker_response),
                 Err(error) => response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -547,6 +589,46 @@ async fn handle(
         "/shutdown" => {
             let _ = shutdown.send(());
             response(StatusCode::OK, "{\"ok\":true}")
+        }
+        _ if path.starts_with("/do/") && app.runtime.is_some() => {
+            let runtime = app.runtime.as_ref().expect("checked runtime");
+            let cell = match runtime.cell_scope(&path[4..]) {
+                Ok(cell) => cell,
+                Err(error) => {
+                    return Ok(response(StatusCode::BAD_REQUEST, format!("{error:#}")));
+                }
+            };
+            let (url, method, body, headers) = match request_payload(request).await {
+                Ok(payload) => payload,
+                Err(response) => return Ok(response),
+            };
+            match app.request(cell.clone()).await {
+                Ok(Route::Local) => match runtime
+                    .fetch_cell(cell, url, method, body, headers)
+                    .await
+                {
+                    Ok(worker_response) => runtime_response(worker_response),
+                    Err(error) => response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("cell Worker failed: {error:#}"),
+                    ),
+                },
+                Ok(Route::Remote {
+                    node,
+                    addr,
+                    epoch,
+                    peer_protocol,
+                }) => response(
+                    StatusCode::TEMPORARY_REDIRECT,
+                    format!(
+                        "{{\"route\":\"remote\",\"node\":{node:?},\"addr\":{addr:?},\"epoch\":{epoch},\"peer_protocol\":{peer_protocol}}}"
+                    ),
+                ),
+                Err(error) => response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("{{\"error\":\"{error:?}\"}}"),
+                ),
+            }
         }
         _ if path.starts_with("/cell/") => {
             let cell = path[6..].to_string();
@@ -592,9 +674,6 @@ async fn main() -> anyhow::Result<()> {
     let advertise = listener.local_addr()?.to_string();
     let (tx, rx) = mpsc::unbounded_channel();
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
-    let actor =
-        Actor::from_environment(max_resident, fail_publish_once, advertise, fence_tx).await?;
-    let ownership_name = actor.ownership.name();
     let runtime = if let Ok(script_path) = std::env::var("CELLD2_SCRIPT_PATH") {
         let source = std::fs::read_to_string(&script_path)?;
         let workers = std::env::var("CELLD2_WORKERS")
@@ -605,14 +684,42 @@ async fn main() -> anyhow::Result<()> {
                     .map(usize::from)
                     .unwrap_or(1)
             });
-        Some(StatelessRuntime::start(
-            source,
-            workers,
-            std::env::var("CELLD2_NODE").unwrap_or_else(|_| "celld2-local".into()),
+        let node = std::env::var("CELLD2_NODE")
+            .ok()
+            .or_else(|| std::env::var("CELLD_NODE").ok())
+            .unwrap_or_else(|| "celld2-local".into());
+        let do_classes = std::env::var("CELLD2_DO_CLASSES")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        let bindings = std::env::var("CELLD2_DO_BINDINGS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|value| value.split_once('='))
+            .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
+            .filter(|(name, class)| !name.is_empty() && !class.is_empty())
+            .collect();
+        let data_dir = std::env::var_os("CELLD2_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("celld2-{}", std::process::id())));
+        Some(RuntimeManager::start(
+            source, workers, node, do_classes, bindings, data_dir,
         )?)
     } else {
         None
     };
+    let actor = Actor::from_environment(
+        max_resident,
+        fail_publish_once,
+        advertise,
+        fence_tx,
+        runtime.clone(),
+    )
+    .await?;
+    let ownership_name = actor.ownership.name();
     let app = AppHandle { tx, runtime };
     tokio::spawn(actor.run(rx));
 
