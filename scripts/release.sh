@@ -82,7 +82,6 @@ stage() {
   git archive "HEAD:celld" | tar -x -C "$tmp"
   leak_gate "$tmp"
 
-  local parent_args=()
   if [ "$PRE_ANNOUNCEMENT" = 1 ]; then
     published=$(gh release view "$tag" --repo "$PUBLIC_REPO" \
       --json isDraft --jq .isDraft 2>/dev/null || echo absent)
@@ -90,20 +89,26 @@ stage() {
       echo "release: replacing published $tag (pre-announcement practice)"
       gh release delete "$tag" --repo "$PUBLIC_REPO" --yes --cleanup-tag
     fi
-  else
-    parent=$(git ls-remote "$PUBLIC_URL" refs/heads/main | cut -f1)
-    test -n "$parent" ||
-      { echo "release: cannot resolve public main" >&2; exit 1; }
-    parent_args=(-p "$parent")
   fi
 
-  local message="$tmp/message"
-  cat > "$message" <<EOF
-$tag
+  # The candidate forks from public main. Without a parent it is a root
+  # commit, so every file reads as added and the release shows no diff at
+  # all -- a reviewer cannot see what changed. The first release has no
+  # main to fork from; every one after it does.
+  local parent_args=()
+  parent=$(git ls-remote "$PUBLIC_URL" refs/heads/main | cut -f1)
+  if [ -n "$parent" ]; then
+    parent_args=(-p "$parent")
+  else
+    echo "release: no public main yet; staging a root commit" >&2
+  fi
 
-Co-authored-by: Yusuke Tanaka <wing0920@gmail.com>
-Co-authored-by: William Perron <hey@wperron.io>
-EOF
+  # Subject only. The body becomes the published release notes, so it is
+  # written per release rather than templated; `release-notes.sh` drafts
+  # one from the staged candidate. Trailers, including any co-authors,
+  # belong to the release that earned them and are added by hand.
+  local message="$tmp/message"
+  printf '%s\n' "$tag" > "$message"
   echo "release: edit the commit message, then continue"
   "${EDITOR:-vi}" "$message"
 

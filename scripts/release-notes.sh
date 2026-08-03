@@ -16,6 +16,13 @@ set -euo pipefail
 PUBLIC_URL="https://github.com/denoland/celld.git"
 WORDS=120
 
+# Run from this repository. The public clone holds only release commits,
+# all authored by the releaser, so both the change list and the co-authors
+# can only be read here; the agent never sees it.
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+release_author="ry@tinyclouds.org"
+
 work=${1:-$(mktemp -d)}
 rm -rf "$work"
 git clone --quiet "$PUBLIC_URL" "$work"
@@ -29,6 +36,21 @@ git -C "$work" fetch --quiet origin candidate:candidate ||
 git -C "$work" checkout --quiet candidate
 git -C "$work" commit --quiet --amend -m "$(git -C "$work" log -1 --format=%s)"
 
+# Seed the agent with the subjects of the changes that make up this
+# release. Deriving them from the diff alone is slow and it misses
+# things; a subject says where to look. They are claims to check, not
+# text to copy — the diff still decides what the notes say. Set
+# CELLD_PREVIOUS_RELEASE to the commit the last release was cut from.
+changes="$work/CHANGES.txt"
+: > "$changes"
+if [ -n "${CELLD_PREVIOUS_RELEASE:-}" ]; then
+  git log --format='%s' "$CELLD_PREVIOUS_RELEASE"..HEAD -- celld/ |
+    grep -vE '^(test|docs|chore|ci)' > "$changes" || true
+  echo "release-notes: seeded $(wc -l < "$changes" | tr -d ' ') subjects" >&2
+else
+  echo "release-notes: no CELLD_PREVIOUS_RELEASE; reading the diff cold" >&2
+fi
+
 read -r -d '' prompt <<EOF || true
 Work only inside this git repository: $work
 It is a clone of the open-source project celld. Do not read or search any
@@ -38,9 +60,14 @@ It has a few commits: main is the previous release and candidate is the next
 one. Write the description for the candidate release commit — text users will
 read as the published release notes.
 
-Study \`git diff -M main candidate\` to learn what changed. It is a large diff;
-navigate it with \`git diff -M --stat\`, per-file diffs, and rg rather than
-reading it end to end. Ignore trivial changes like file renames.
+CHANGES.txt in that directory lists the subjects of the changes that make up
+this release. Start there: it tells you where to look. Treat each line as a
+claim to confirm in the code, not as text to copy — several will turn out to
+be too small to mention, and the diff, not the list, decides what you write.
+
+Confirm what you write against \`git diff -M main candidate\`. It is a large
+diff; navigate it with \`git diff -M --stat\`, per-file diffs, and rg rather
+than reading it end to end. Ignore trivial changes like file renames.
 
 Requirements:
 - $WORDS words maximum. This is a
@@ -58,3 +85,18 @@ EOF
 claude -p "$prompt" \
   --add-dir "$work" \
   --allowedTools Read Grep Glob "Bash(git:*)" "Bash(rg:*)"
+
+# Co-authors are whoever actually touched the engine since the last
+# release, minus the release author. Carrying a fixed list forward
+# credits people for work they had no part in.
+if [ -n "${CELLD_PREVIOUS_RELEASE:-}" ]; then
+  # grep exits 1 when it filters everything out, which is the ordinary
+  # case for a release the author wrote alone; pipefail would make that
+  # an error.
+  authors=$(git log --format='%an <%ae>' "$CELLD_PREVIOUS_RELEASE"..HEAD \
+    -- celld/ | sort -u | { grep -vF "$release_author" || true; })
+  if [ -n "$authors" ]; then
+    printf '\n'
+    printf '%s\n' "$authors" | sed 's/^/Co-authored-by: /'
+  fi
+fi

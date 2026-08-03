@@ -48,5 +48,5 @@ other key — `routes`, `vars`, `kv_namespaces`, and the rest — fails the
 deploy with an error naming it rather than being silently dropped. Remove it
 or deploy that project with Wrangler.
 
-See the [v0.0.1 limitations](limitations.md) for the exact boundary of the
+See the [limitations](limitations.md) for the exact boundary of the
 implemented Worker surface in this release.

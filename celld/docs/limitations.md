@@ -1,6 +1,6 @@
-# v0.0.1 limitations
+# Limitations
 
-celld v0.0.1 is an alpha of the standalone engine, not a drop-in replacement
+celld is an alpha of the standalone engine, not a drop-in replacement
 for the entire Cloudflare Workers platform.
 
 - A fleet runs one application deployment. There is no public multi-tenant

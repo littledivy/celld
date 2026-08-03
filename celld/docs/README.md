@@ -23,7 +23,7 @@ than managed: a runaway object can only affect its own cell.
 - [Environment variables](#environment-variables)
 - [Cloudflare service compatibility](cloudflare-compat.md)
 - [Support matrix](support.md)
-- [v0.0.1 limitations](limitations.md)
+- [limitations](limitations.md)
 - [Security](security.md)
 - [Simulations](simulations.md)
 
@@ -80,7 +80,7 @@ celld deploy . \
 co-deployed or asset-only static assets. The asset subset includes the assets
 binding, HTML and not-found handling, worker-first routes, `_headers`, and
 `_redirects`. It refuses unknown Wrangler configuration rather than silently
-dropping it. See the [v0.0.1 limitations](limitations.md) for the current
+dropping it. See the [limitations](limitations.md) for the current
 deployment boundary.
 
 ## Start a node
@@ -114,7 +114,7 @@ is no join command and no fixed membership list.
 
 The bucket provides discovery and authority, not network reachability.
 Peer HTTP is versioned, body-bound, HMAC-authenticated, clock-bounded, and
-replay-protected, but v0.0.1 does not terminate TLS. Put advertised addresses
+replay-protected, but celld does not terminate TLS. Put advertised addresses
 on a trusted private network or an encrypted overlay such as WireGuard or
 Tailscale. Do not expose the peer port directly to the public internet.
 

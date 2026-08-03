@@ -55,8 +55,8 @@ The release image includes `celld`, the pinned Litestream binary, and esbuild
 for `celld deploy`. It is published for Linux x86-64 and ARM64:
 
 ```sh
-docker pull ghcr.io/denoland/celld:0.0.2
-docker run --rm ghcr.io/denoland/celld:0.0.2 --version
+docker pull ghcr.io/denoland/celld:latest
+docker run --rm ghcr.io/denoland/celld:latest --version
 ```
 
 `latest` and the Cargo version are convenient mutable tags. Use
@@ -72,7 +72,7 @@ docker run --rm --network host \
   -e AWS_SESSION_TOKEN \
   -e CELLD_WATCH=/var/lib/celld/state \
   -v celld-state:/var/lib/celld \
-  ghcr.io/denoland/celld:0.0.2 \
+  ghcr.io/denoland/celld:latest \
   --bucket s3://my-cells-bucket \
   --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
   --region auto \
