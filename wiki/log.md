@@ -11905,3 +11905,20 @@ the newly deployed co-hosted graph restored and continued the prior replicated
 SQLite state instead of substituting a synthetic test actor. The lab was then
 returned to Worker benchmark version A, and the installed symlink and running
 service remain on `4dfcbb2`.
+
+## 2026-08-03 — celld2 lab accepts remote builder artifacts
+
+The celld2 fast-loop helper can now stage an exact executable pair produced on
+a Linux builder with `--from-binaries CELLD LITESTREAM`. It copies the pair
+into the same commit-scoped artifact layout used by local Docker builds,
+records both SHA-256 hashes and the claimed source commit, and feeds the
+existing checksum-verifying `upload-celld` path. This keeps Rust/V8 builds off
+the operator laptop without creating a second lab deployment mechanism.
+
+The lane is deliberately identified as `celld2-prebuilt-fast-loop` and remains
+ungated: the external builder is responsible for the source-identity claim,
+while publication evidence still requires the gated release workflow. A
+private lab test proves the prebuilt path never needs Docker, rejects an
+incomplete or non-Linux/amd64 executable pair, writes the expected inventory,
+and preserves executable artifacts for both celld2 and its pinned Litestream
+companion.

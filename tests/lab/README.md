@@ -282,6 +282,18 @@ binary lane:
 ./fleet.sh start-loaded
 ```
 
+To keep the Rust/V8 build off the operator laptop, copy an exact Linux celld2 binary and its pinned
+Litestream companion from a builder, then use the same commit-scoped staging and upload lane:
+
+```sh
+./fast-celld2.sh --build-only --from-binaries /path/to/celld2 /path/to/litestream HEAD
+./fast-celld2.sh --from-binaries /path/to/celld2 /path/to/litestream HEAD
+```
+
+This is still an ungated fast-loop artifact. `--from-binaries` rejects non-Linux/amd64 executables
+and records both checksums and the claimed source commit, but the builder is responsible for making
+that source claim true; release evidence still requires the gated artifact workflow below.
+
 `configure` then runs the image under systemd with host networking and `/var/lib/celld` mounted from
 the VM. Candidate upload and `configure` only stage the next image and unit; they never stop or
 restart an already-running service. This keeps image transfer outside the measured rollout and

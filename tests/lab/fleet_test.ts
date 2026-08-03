@@ -1,6 +1,114 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
+Deno.test("celld2 lab stages remote builder artifacts without Docker", async () => {
+  const state = await Deno.makeTempDir({ prefix: "celld2-prebuilt-" });
+  const script = fileURLToPath(
+    new URL("./fast-celld2.sh", import.meta.url),
+  );
+  const repo = fileURLToPath(new URL("../../", import.meta.url));
+  const candidate = new TextDecoder().decode(
+    (await new Deno.Command("git", {
+      args: ["rev-parse", "HEAD"],
+      cwd: repo,
+      stdout: "piped",
+    }).output()).stdout,
+  ).trim();
+  const fakeFile = `${state}/file`;
+  const path = `${state}:${Deno.env.get("PATH")!}`;
+
+  try {
+    const incomplete = await new Deno.Command(script, {
+      args: ["--build-only", "--from-binaries", Deno.execPath()],
+      cwd: repo,
+      env: { LAB_STATE_DIR: state },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(incomplete.code, 2);
+    assert.match(
+      new TextDecoder().decode(incomplete.stderr),
+      /usage: \.\/fast-celld2\.sh/,
+    );
+
+    await Deno.writeTextFile(
+      fakeFile,
+      "#!/bin/sh\nprintf '%s\\n' 'Mach-O 64-bit executable arm64'\n",
+    );
+    await Deno.chmod(fakeFile, 0o700);
+    const wrongFormat = await new Deno.Command(script, {
+      args: [
+        "--build-only",
+        "--from-binaries",
+        Deno.execPath(),
+        Deno.execPath(),
+      ],
+      cwd: repo,
+      env: { LAB_STATE_DIR: state, PATH: path },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(wrongFormat.code, 2);
+    assert.match(
+      new TextDecoder().decode(wrongFormat.stderr),
+      /requires Linux x86_64 executables/,
+    );
+
+    await Deno.writeTextFile(
+      fakeFile,
+      "#!/bin/sh\nprintf '%s\\n' 'ELF 64-bit LSB executable, x86-64'\n",
+    );
+
+    const result = await new Deno.Command(script, {
+      args: [
+        "--build-only",
+        "--from-binaries",
+        Deno.execPath(),
+        Deno.execPath(),
+        "HEAD",
+      ],
+      cwd: repo,
+      env: { LAB_STATE_DIR: state, PATH: path },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(result.code, 0, new TextDecoder().decode(result.stderr));
+
+    const artifactDir = `${state}/celld2-artifacts/${candidate}`;
+    const inventory = JSON.parse(
+      await Deno.readTextFile(`${artifactDir}/inventory.json`),
+    );
+    assert.deepEqual(
+      {
+        schema: inventory.schema,
+        mode: inventory.mode,
+        candidate_commit: inventory.candidate_commit,
+        target: inventory.target,
+        image: inventory.image,
+      },
+      {
+        schema: 1,
+        mode: "celld2-prebuilt-fast-loop",
+        candidate_commit: candidate,
+        target: "x86_64-unknown-linux-gnu",
+        image: null,
+      },
+    );
+    assert.match(inventory.celld.binary_sha256, /^[0-9a-f]{64}$/);
+    assert.equal(
+      inventory.celld.binary_sha256,
+      inventory.litestream.binary_sha256,
+    );
+    for (const name of ["celld", "litestream"]) {
+      const info = await Deno.stat(`${artifactDir}/${name}`);
+      assert.ok(info.isFile);
+      assert.ok((info.mode! & 0o111) !== 0);
+    }
+  } finally {
+    await Deno.remove(state, { recursive: true });
+  }
+});
+
 Deno.test("release lab bounds every readiness diagnosis by the remaining deadline", async () => {
   const fleet = await Deno.readTextFile(
     new URL("./fleet.sh", import.meta.url),
