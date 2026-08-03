@@ -12240,3 +12240,37 @@ The focused Linux managed trio passes against the release binary: initial
 enrollment/storage scoping, live deployment reload, and live credential
 rotation. Release workspace tests and strict all-target/all-feature Clippy
 also pass.
+
+## 2026-08-03 — the celld2 actor lab separates composition from pressure
+
+The exact pushed `e4a1e0f` celld2 tree was rebuilt on Linux and staged through
+the existing prebuilt lab lane. The running executable is
+`6e04e7730156e83bff03369790d34172d4d381e0463b89f99e0f3931cc9806a8`;
+the pinned Litestream companion remains
+`44f2b3714d864611838fa29d36da35dd0c98358775bd7c9243e8749e1cce0bba`.
+Native `celld deploy` installed the actor benchmark, and a real one-node
+correctness run passed self calls, A-to-B calls, and the reentrant A-to-B-to-A
+cycle. Cold self activation took 280 ms, its hot repeat 3 ms, and the warm
+reentrant repeat 18 ms on the one-vCPU colocated-driver setup.
+
+Raising only the working set to 100 disjoint ten-cell rings exposed a sharp,
+non-performance red: six traversals completed, sixteen hit their 30-second
+client deadline, and successful p50 was 12.9 seconds. The evidence distinguishes
+this from V8 startup. New isolates generally published in 17--100 ms, while
+resident turnover released exactly one cell about every 1.51 seconds. The lab
+exports the public settings `CELLD_MAX_RESIDENT_CELLS=64` and
+`CELLD_RESIDENT_LOW_WATER=48`; celld2 applies the first as its hard reservation
+cap, but its pressure classifier currently reads only `CELLD2_MAX_RESIDENT` and
+`CELLD2_RESIDENT_LOW_WATER`. It therefore never enters the low-water sweep and
+waiters advance at the durability-gated one-slot eviction rate. This is the
+production-shell explanation that the separately owned pressure/residency
+model now needs to encode and reject. Exact summaries and journals are under
+`.state/results/20260803T113752Z-celld2-e4-ring-pressure-red`.
+
+The same candidate then deployed the co-hosted service-binding graph. A single
+semantic pass completed 1,000 service fetches, 1,000 entrypoint RPCs, and 200
+serialized Durable Object calls in 1.30 seconds with no response or counter
+gaps. That isolates the result: ordinary core/V8 service composition is healthy
+below the residency boundary; the ring failure is admission/turnover policy,
+not a general effect/event hop cost. The bound node snapshot is
+`.state/results/20260803T113926Z-celld2-e4-service-bindings-green`.
