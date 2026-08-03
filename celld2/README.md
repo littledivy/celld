@@ -69,7 +69,9 @@ credentials override the ambient AWS chain for the SDK and are passed explicitly
 the deploy agent writes the same immutable bucket artifacts before the runtime loads them. Managed
 presence is projected directly from `celld-logic`: only published runtimes appear, with their exact
 epochs, and fencing atomically withdraws both serving status and inventory. The remote SQLite
-explorer remains a separate, unadvertised capability.
+explorer uses that same projection to copy an active epoch or restore a private replicated snapshot;
+it never claims ownership or loads Worker code. Schema and row previews are read-only and bounded,
+and a stuck Litestream inspection is killed without blocking ordinary ingress.
 
 The executor is a serial core actor, not a synchronous effect loop. It owns a
 `FuturesUnordered` set and polls its mailbox, storage futures, and explicit
@@ -78,10 +80,10 @@ Tokio task per effect, timer, connection, or request; the core actor is long-liv
 process agents such as managed deployment polling pay for their own low-frequency task. For a
 black-holed renewal, the original monotonic fence deadline still fires and exits with code 3.
 
-This remains deliberately incomplete. The highest-risk remaining parity boundaries are the managed
-SQLite explorer, multi-node capacity admission and pressure behavior, the rest of the production job
-surface, and a systematic silent-degradation audit. Those are state/effect or explicit shell outcome
-slices, not reasons to move lifecycle decisions back out of `celld-logic`.
+This remains deliberately incomplete. The highest-risk remaining parity boundaries are multi-node
+capacity admission and pressure behavior, live managed deployment/credential propagation, the rest
+of the production job surface, and a systematic silent-degradation audit. Those are state/effect or
+explicit shell outcome slices, not reasons to move lifecycle decisions back out of `celld-logic`.
 
 Serving JavaScript hello world remains a performance gate after every high-risk adapter import.
 Benchmark both direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at

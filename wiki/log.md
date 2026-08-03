@@ -11340,3 +11340,47 @@ streaming, deployment, asset, or service-binding paths.
 Remote SQLite exploration is still the next managed boundary. It can now use
 the snapshot's exact epoch for active inspection without reintroducing a
 second resident inventory.
+
+## 2026-08-03 — managed SQLite exploration crosses both state boundaries
+
+The explorer now uses the core presence snapshot as its only active-runtime
+authority. If the requested cell and epoch are present, SQLite's backup API
+copies committed database and WAL state into a private read-only snapshot. If
+the core says the cell is absent, Litestream restores the newest completed
+replica into a temporary directory without claiming ownership, activating an
+isolate, or placing the file under the watched replication tree. A race from
+active to hibernated returns `active_snapshot_unavailable`; it does not silently
+fall through to a potentially different replicated epoch.
+
+The production protocol limits moved with the adapter: validated cell and
+request IDs, 100-cell listing pages, 100 schema entries, 32 columns, 25 rows,
+2 KiB values, and a 96 KiB response budget. Table names must first resolve in
+`sqlite_schema` and are then quoted. Binary, text, integer, real, and null
+values retain explicit type tags. celld2 now truthfully advertises
+`sqlite-explorer-v1` and `sqlite-explorer-v2` on its authenticated presence
+socket.
+
+The private managed vertical creates an explicit `notes` table in a real V8
+Durable Object, inspects its exact active epoch, waits for replication, evicts
+the runtime, lists the bucket cell, and inspects the hibernated replica. The
+preview is identical across the boundary and a later request advances the
+counter, proving inspection neither mutated nor claimed the cell. It also
+forces the fake Litestream restore child to hang: ordinary `/health` remains
+responsive within one second, the child is killed at the seven-second
+explorer deadline, and the socket returns a stable `inspection_failed`. This
+tooth fails if the old synchronous `Command::output()` is restored on Tokio's
+single runtime thread.
+
+Exact Linux commit `b9fea88531c441866d603edddd4c2dab3d5286b1` passed
+the focused vertical and then all 36 process tests. All 48 deterministic tests,
+strict celld2 and fake-Litestream Clippy, and the repository
+format/lint/type-check gate also passed.
+
+One first broad run exposed a separate intermittent failure worth preserving:
+the chatroom alarm test remained stuck for more than two minutes in a Durable
+Object history fetch even though `/health` and `/state` were responsive and the
+cell remained resident. The test passed alone in 181 ms, immediately after the
+managed explorer test in 168 ms, and in the repeated full sweep in 177 ms, so
+the trigger is not yet isolated. This is evidence for—not a substitute for—the
+request-progress deadline being developed in the timed lane: a live process
+must not permit one request to wait forever.
