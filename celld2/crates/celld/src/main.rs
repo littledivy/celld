@@ -3034,7 +3034,12 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Action::Version => {
-            println!("celld2 {}", env!("CARGO_PKG_VERSION"));
+            let profile = if cfg!(debug_assertions) {
+                " (debug)"
+            } else {
+                ""
+            };
+            println!("celld2 {}{profile}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Action::Diagnose {
@@ -3478,18 +3483,23 @@ async fn main() -> anyhow::Result<()> {
         // live owner elsewhere resolves to that owner rather than stealing
         // it. The scan only reports what the bucket says is due.
         let scan_app = app.clone();
-        let period = std::time::Duration::from_millis(
-            std::env::var("CELLD2_WAKE_SCAN_MS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(60_000),
-        );
+        let waker_node = node.clone();
+        let tick_ms = positive_environment_alias::<u64>(
+            "CELLD2_WAKE_SCAN_MS",
+            "CELLD_WAKER_TICK_MS",
+        )?
+        .unwrap_or(60_000);
+        let period = std::time::Duration::from_millis(tick_ms);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await;
+            let mut dead_node_gc = celld2::dead_node_gc::DeadNodeGc::default();
             loop {
                 tick.tick().await;
+                dead_node_gc
+                    .run_elected_pass(&client, &bucket, &waker_node, tick_ms)
+                    .await;
                 for (cell, due_ms) in
                     celld2::wake::due_scan(&client, &bucket, now_ms() as i64).await
                 {

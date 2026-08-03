@@ -9,6 +9,8 @@ mod timed;
 #[cfg(test)]
 mod dead_node;
 #[cfg(test)]
+mod dead_node_reconciliation;
+#[cfg(test)]
 mod pressure;
 #[cfg(test)]
 mod pressure_units;

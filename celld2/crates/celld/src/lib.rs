@@ -15,6 +15,7 @@ mod fault;
 pub mod assets;
 pub mod asyncrt;
 pub mod control_plane;
+pub mod dead_node_gc;
 pub mod deploy;
 pub mod fleet;
 pub mod js;

@@ -15,13 +15,10 @@
 //! every due cell every cycle, so a core that reclaimed on sight would have
 //! the whole fleet fighting over the same cells forever.
 //!
-//! Note what is deliberately *not* ported. celld's dead-node reconciliation
-//! garbage-collects `node-cells/` markers, and its own comments record that
-//! new processes no longer write them and that "the index has no reader
-//! beyond this GC". celld2 never wrote them, so there is nothing to collect;
-//! porting it would be importing a legacy cleanup path for debris that cannot
-//! exist. The capability that mattered was always the wake entries plus lazy
-//! takeover, and that is what these tests pin.
+//! Wake entries plus lazy takeover are the serving-safety mechanism these
+//! tests pin. The shell separately garbage-collects `node-cells/` markers:
+//! celld2 does not create them, but it must coexist with celld and historical
+//! process generations in the same fleet bucket.
 
 use celld_logic::{on_event, Effect, Event, NodeLeaseRecord, OwnerRecord, Phase, State};
 
