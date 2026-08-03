@@ -210,11 +210,26 @@ impl Replication {
             .sync_wait(cell, epoch, Duration::from_secs(10))
             .await
         {
-            SyncWait::Durable => Ok(()),
-            SyncWait::Unsupported | SyncWait::Failed => Err(anyhow!(
-                "replica durability could not be proved for {cell} epoch {epoch}"
-            )),
+            SyncWait::Durable => {}
+            SyncWait::Unsupported | SyncWait::Failed => {
+                return Err(anyhow!(
+                    "replica durability could not be proved for {cell} epoch {epoch}"
+                ))
+            }
         }
+        // Then ask the bucket, because these are not the same question.
+        // `sync_wait` asks the watcher about a path, and it can only answer
+        // for databases it registered -- registration is not guaranteed to
+        // cover every published cell. Hibernation deletes the only local copy,
+        // so the last thing checked before it goes has to be the artifact
+        // itself rather than a report about it.
+        if !crate::replication::epoch_replicated(&self.client, &self.bucket, cell, epoch).await {
+            return Err(anyhow!(
+                "no replica objects for {cell} epoch {epoch}; refusing to \
+                 hibernate state the bucket cannot restore"
+            ));
+        }
+        Ok(())
     }
 
     async fn hibernate(&self, cell: &str, epoch: u64) {

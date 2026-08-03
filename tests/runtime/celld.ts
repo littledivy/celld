@@ -211,6 +211,9 @@ class S3Fixture {
   /// Hold wake-entry writes open so a caller waiting on one can be observed
   /// waiting. Released writes go on to succeed normally.
   stallWakeWrites = false;
+  /// Reject replica writes, so a cell's epoch prefix stays empty however hard
+  /// the replicator tries -- the state of a cell the watcher never registered.
+  failReplicaWrites = false;
   requiredSignedAccessKey: string | null = null;
   requiredSignedSessionToken: string | null = null;
   readonly stalledNodeLeaseWrites: Array<() => void> = [];
@@ -343,6 +346,12 @@ class S3Fixture {
       });
     }
     if (request.method === "PUT") {
+      if (this.failReplicaWrites && key.includes("/ltx/")) {
+        return new Response("<Error><Code>InternalError</Code></Error>", {
+          status: 500,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
       if (this.stallWakeWrites && key.startsWith("wake/")) {
         await new Promise<void>((resolve) => this.stalledWakeWrites.push(resolve));
       }
@@ -2412,6 +2421,10 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
     assert([...s3.objects.keys()].some((key) => key.startsWith("wake/")));
 
     const resident = (await json(origin, "/state")).body.residents[0];
+    // Hibernation is refused until the bucket actually holds this epoch, and
+    // the fake replicator uploads on its own schedule rather than inside the
+    // sync it acknowledges.
+    await waitForReplica(s3);
     assert((await fetch(`${origin}/evict/${resident}`)).ok);
     assertEquals((await json(origin, "/state")).body.occupied, 0);
 
@@ -2478,6 +2491,68 @@ async function evictionUnderSync(sync: string): Promise<{ before: number; after:
     await Deno.remove(dataDir, { recursive: true });
   }
 }
+
+Deno.test("celld refuses to hibernate a cell with no replica objects", async () => {
+  // The fleet's registration ceiling leaves a fifth to a third of published
+  // cells with no database registered for replication. `sync_wait` asks the
+  // watcher about a path, so for those cells its answer says nothing about
+  // whether bytes exist -- and hibernating on that answer deletes the only
+  // copy. That is the eviction cohort that 404s on restore and then retries
+  // forever.
+  //
+  // Here the bucket simply has no objects under the cell's epoch prefix. The
+  // node must keep the cell rather than trade it for room.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-no-replica-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+    // The watcher answers every sync as durable, exactly as it would for a
+    // cell it never registered.
+    CELLD_FAKE_LITESTREAM_SYNC: "ok",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const { child, origin } = await start(
+    { ...credentials, CELLD_NODE: "no-replica", CELLD_TEST_DATA_DIR: dataDir },
+    args,
+  );
+  try {
+    s3.failReplicaWrites = true;
+    assertEquals(await (await fetch(`${origin}/counter?name=orphan`)).text(), "1");
+    const resident = (await json(origin, "/state")).body.residents[0];
+    for (const key of [...s3.objects.keys()]) {
+      if (key.includes("/ltx/")) s3.objects.delete(key);
+    }
+    await fetch(`${origin}/evict/${resident}`);
+    const deadline = Date.now() + 15_000;
+    let occupied = 1;
+    while (Date.now() < deadline) {
+      occupied = (await json(origin, "/state")).body.occupied as number;
+      if (occupied === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assertEquals(
+      [...s3.objects.keys()].filter((key) => key.includes("/ltx/")),
+      [],
+      "the premise: this cell has no replica objects at all",
+    );
+    assertEquals(
+      occupied,
+      1,
+      "a cell with no replica objects was hibernated; its state is gone and \
+       every restore of it will 404",
+    );
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
 
 Deno.test("celld refuses to hibernate state the bucket cannot restore", async () => {
   // Hibernation throws away the only local copy. It is only safe if the
