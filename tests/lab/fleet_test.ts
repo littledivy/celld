@@ -16,6 +16,16 @@ Deno.test("release lab bounds every readiness diagnosis by the remaining deadlin
   );
 });
 
+Deno.test("release lab restores the OS resolver before enabling it", async () => {
+  const fleet = await Deno.readTextFile(
+    new URL("./fleet.sh", import.meta.url),
+  );
+  const unmask = fleet.indexOf("systemctl unmask systemd-resolved");
+  const enable = fleet.indexOf("systemctl enable --now systemd-resolved");
+  assert.notEqual(unmask, -1, "setup must handle provider images that mask resolved");
+  assert.ok(unmask < enable, "resolved must be unmasked before it is enabled");
+});
+
 Deno.test("paid release lab validates frozen intent and current R2 bucket credentials", async () => {
   const state = await Deno.makeTempDir({ prefix: "celld-paid-preregister-" });
   const candidate = "a".repeat(40);

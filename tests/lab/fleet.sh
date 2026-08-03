@@ -1634,6 +1634,7 @@ fi
 # Keep the OS resolver as Tailscale's upstream across reboot. If Tailscale
 # replaces /etc/resolv.conf directly, its next boot can discover only its own
 # 100.100.100.100 stub and return SERVFAIL for public names.
+sudo systemctl unmask systemd-resolved
 sudo systemctl enable --now systemd-resolved
 sudo ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 sudo systemctl enable --now tailscaled
