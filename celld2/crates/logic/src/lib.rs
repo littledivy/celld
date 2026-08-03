@@ -10,6 +10,7 @@ pub mod alarm;
 pub mod cache;
 pub mod peer;
 pub mod restore;
+pub mod routing;
 pub mod schedule;
 pub mod sqlite;
 pub mod wake;
@@ -190,6 +191,14 @@ pub enum Event {
     /// from the same core rather than an external caller choosing a victim.
     Evict {
         cell: CellId,
+    },
+    /// Retire an exact cached remote route after a dispatch failure which is
+    /// known not to have executed the request. Newer route generations are
+    /// unaffected by delayed failure reports.
+    InvalidateRemote {
+        cell: CellId,
+        node: NodeId,
+        epoch: Epoch,
     },
     NodeFenced,
 }
@@ -1454,6 +1463,22 @@ impl State {
         });
     }
 
+    fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        if matches!(
+            &cell.phase,
+            Phase::Remote {
+                node: current,
+                epoch: current_epoch,
+                ..
+            } if current == node && *current_epoch == epoch
+        ) {
+            cell.phase = Phase::Dormant;
+        }
+    }
+
     fn fence(&mut self, effects: &mut Vec<Effect>) {
         if self.fenced {
             return;
@@ -1555,6 +1580,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
+        Event::InvalidateRemote { cell, node, epoch } => {
+            state.invalidate_remote(&cell, &node, epoch)
+        }
         Event::NodeFenced => state.fence_node(&mut effects),
     }
     debug_assert!(state.validate().is_ok());

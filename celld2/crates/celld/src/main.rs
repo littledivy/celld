@@ -159,6 +159,12 @@ enum Message {
         cell: String,
         reply: oneshot::Sender<()>,
     },
+    InvalidateRemote {
+        cell: String,
+        node: String,
+        epoch: u64,
+        reply: oneshot::Sender<()>,
+    },
     Snapshot {
         reply: oneshot::Sender<String>,
     },
@@ -191,6 +197,22 @@ impl AppHandle {
     async fn evict(&self, cell: String) {
         let (reply, receive) = oneshot::channel();
         if self.tx.send(Message::Evict { cell, reply }).is_ok() {
+            let _ = receive.await;
+        }
+    }
+
+    async fn invalidate_remote(&self, cell: String, node: String, epoch: u64) {
+        let (reply, receive) = oneshot::channel();
+        if self
+            .tx
+            .send(Message::InvalidateRemote {
+                cell,
+                node,
+                epoch,
+                reply,
+            })
+            .is_ok()
+        {
             let _ = receive.await;
         }
     }
@@ -362,6 +384,15 @@ impl Actor {
                     let _ = reply.send(());
                 }
             },
+            Message::InvalidateRemote {
+                cell,
+                node,
+                epoch,
+                reply,
+            } => {
+                self.drive(Event::InvalidateRemote { cell, node, epoch }, in_flight);
+                let _ = reply.send(());
+            }
             Message::Snapshot { reply } => {
                 let _ = reply.send(self.state_json());
             }
@@ -654,6 +685,32 @@ fn runtime_response(worker_response: celld2::js::HttpResponse) -> HttpReply {
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker headers"))
 }
 
+#[derive(Debug)]
+struct StalePeerRoute {
+    scope: String,
+}
+
+impl std::fmt::Display for StalePeerRoute {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "peer no longer owns {}", self.scope)
+    }
+}
+
+impl std::error::Error for StalePeerRoute {}
+
+fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attempt {
+    if error.downcast_ref::<StalePeerRoute>().is_some() {
+        celld_logic::routing::Attempt::NotOwner
+    } else if error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_connect)
+    {
+        celld_logic::routing::Attempt::NeverConnected
+    } else {
+        celld_logic::routing::Attempt::Ambiguous
+    }
+}
+
 async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
     let DoCallReq {
         request_id,
@@ -667,52 +724,56 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
         reply,
     } = call;
     let operation = async {
-        let route = app
-            .request(scope.clone())
-            .await
-            .map_err(|error| anyhow::anyhow!("route {scope}: {error:?}"))?;
-        match route {
-            Route::Local => {
-                let runtime = app.runtime.as_ref().context("no cell runtime")?;
-                runtime
-                    .fetch_cell(scope, name, url, method, body, headers)
-                    .await
-            }
-            Route::Remote {
+        let mut dispatcher = celld_logic::routing::Dispatcher::default();
+        loop {
+            let route = app
+                .request(scope.clone())
+                .await
+                .map_err(|error| anyhow::anyhow!("route {scope}: {error:?}"))?;
+            let Route::Remote {
                 node,
                 addr,
+                epoch,
                 peer_protocol,
-                ..
-            } => {
+            } = route
+            else {
+                let runtime = app.runtime.as_ref().context("no cell runtime")?;
+                break runtime
+                    .fetch_cell(scope, name, url, method, body, headers)
+                    .await;
+            };
+            let remote = async {
                 anyhow::ensure!(
                     peer_protocol == peer_auth::PROTOCOL_VERSION,
                     "peer {node} speaks incompatible protocol {peer_protocol}"
                 );
                 let encoded = serde_json::json!({
-                    "name": name,
-                    "url": url,
-                    "method": method,
-                    "bodyBase64": base64::engine::general_purpose::STANDARD.encode(body),
-                    "headers": headers,
+                    "name": &name,
+                    "url": &url,
+                    "method": &method,
+                    "bodyBase64": base64::engine::general_purpose::STANDARD.encode(&body),
+                    "headers": &headers,
                     "requestId": request_id.map(celld2::js::request_id_string),
                 });
-                let body = serde_json::to_vec(&encoded)?;
+                let encoded = serde_json::to_vec(&encoded)?;
                 let path = format!("/__do/{scope}");
                 let request = app.peer_auth.sign(
                     app.peer_http.post(format!("http://{addr}{path}")),
                     "POST",
                     &path,
-                    &body,
+                    &encoded,
                     &node,
                 )?;
-                let response = request.body(body).send().await?;
+                let response = request.body(encoded).send().await?;
                 peer_auth::validate_response(response.headers())?;
                 if response
                     .headers()
                     .get(STALE_ROUTE_HEADER)
                     .is_some_and(|value| value == STALE_ROUTE_VALUE)
                 {
-                    anyhow::bail!("peer {node} no longer owns {scope}");
+                    return Err(anyhow::Error::new(StalePeerRoute {
+                        scope: scope.clone(),
+                    }));
                 }
                 let status = response.status().as_u16();
                 let headers = response
@@ -733,6 +794,21 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     ws: None,
                     stream: None,
                 })
+            }
+            .await;
+            match remote {
+                Ok(response) => break Ok(response),
+                Err(error) => {
+                    let attempt = classify_remote_attempt(&error);
+                    if matches!(
+                        dispatcher.on_failure(attempt),
+                        celld_logic::routing::Next::Redispatch { .. }
+                    ) {
+                        app.invalidate_remote(scope.clone(), node, epoch).await;
+                        continue;
+                    }
+                    break Err(error);
+                }
             }
         }
     };

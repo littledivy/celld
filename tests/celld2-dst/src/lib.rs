@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[cfg(test)]
+mod routing;
+
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
     RequestError, Route, State,
@@ -343,6 +346,60 @@ fn a_live_incompatible_peer_is_not_mistaken_for_a_dead_owner() {
         }
     );
     assert_eq!(state.phase("a"), Some(&Phase::Dormant));
+}
+
+#[test]
+fn remote_route_invalidation_is_scoped_to_the_observed_owner_generation() {
+    let mut state = State::new("n1", config(1));
+    let read = begin(&mut state, 1, "a");
+    let lease = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            result: Ok(Some(OwnerRecord {
+                node: Some("n2".into()),
+                epoch: 7,
+                etag: "foreign-etag".into(),
+            })),
+        },
+    ));
+    on_event(
+        &mut state,
+        Event::NodeLeaseRead {
+            op: op(&lease),
+            now_ms: 1_000,
+            result: Ok(Some(NodeLeaseRecord {
+                node: "n2".into(),
+                addr: "10.0.0.2:8787".into(),
+                expires_ms: 2_000,
+                peer_protocol: 2,
+                generation: String::new(),
+                etag: String::new(),
+            })),
+        },
+    );
+
+    assert!(on_event(
+        &mut state,
+        Event::InvalidateRemote {
+            cell: "a".into(),
+            node: "n2".into(),
+            epoch: 6,
+        },
+    )
+    .is_empty());
+    assert!(matches!(state.phase("a"), Some(Phase::Remote { epoch: 7, .. })));
+    assert!(on_event(
+        &mut state,
+        Event::InvalidateRemote {
+            cell: "a".into(),
+            node: "n2".into(),
+            epoch: 7,
+        },
+    )
+    .is_empty());
+    assert_eq!(state.phase("a"), Some(&Phase::Dormant));
+    assert!(matches!(begin(&mut state, 2, "a"), Effect::ReadOwner { .. }));
 }
 
 #[test]

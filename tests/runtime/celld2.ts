@@ -547,6 +547,167 @@ Deno.test("celld2 authenticates a cross-node Durable Object dispatch", async () 
   }
 });
 
+Deno.test("celld2 redispatches an authenticated stale-owner response once", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+  );
+  const common = {
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Counter",
+    CELLD2_DO_BINDINGS: "COUNTER=Counter",
+  };
+  const seedData = await Deno.makeTempDir({ prefix: "celld2-route-seed-" });
+  const targetData = await Deno.makeTempDir({ prefix: "celld2-route-target-" });
+  const ingressData = await Deno.makeTempDir({ prefix: "celld2-route-ingress-" });
+  const seeder = await start({
+    ...s3Environment(s3, "node-seed"),
+    ...common,
+    CELLD2_DATA_DIR: seedData,
+  });
+  await fetch(`${seeder.origin}/counter?name=moved`);
+  const ownerKey = [...s3.objects.keys()].find((key) =>
+    key.startsWith("cells/") && key.endsWith("/own.json")
+  );
+  assert(ownerKey);
+  const scope = ownerKey.slice("cells/".length, -"/own.json".length);
+  await stop(seeder.child, seeder.origin);
+
+  const target = await start({
+    ...s3Environment(s3, "node-new"),
+    ...common,
+    CELLD2_DATA_DIR: targetData,
+  });
+  const staleReached = Promise.withResolvers<void>();
+  const releaseStale = Promise.withResolvers<void>();
+  let staleCalls = 0;
+  const staleServer = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async () => {
+      staleCalls++;
+      staleReached.resolve();
+      await releaseStale.promise;
+      return new Response("stale route", {
+        status: 409,
+        headers: {
+          "x-cells-peer-version": "2",
+          "x-cells-route-error": "stale-owner",
+        },
+      });
+    },
+  );
+  const staleAddress = staleServer.addr as Deno.NetAddr;
+  s3.seed(ownerKey, { node: "node-old", epoch: 10 });
+  s3.seed("nodes/node-old.json", {
+    node: "node-old",
+    addr: `${staleAddress.hostname}:${staleAddress.port}`,
+    expires_ms: Date.now() + 60_000,
+    peer_protocol: 2,
+  });
+
+  const ingress = await start({
+    ...s3Environment(s3, "node-ingress"),
+    ...common,
+    CELLD2_DATA_DIR: ingressData,
+  });
+  try {
+    const pending = fetch(`${ingress.origin}/counter?name=moved`);
+    await Promise.race([
+      staleReached.promise,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("stale peer was not reached")), 5_000)
+      ),
+    ]);
+    s3.seed(ownerKey, { node: "node-new", epoch: 11 });
+    releaseStale.resolve();
+    assertEquals(await (await pending).text(), "1");
+    assertEquals(staleCalls, 1);
+    assertEquals(s3.read(ownerKey), { node: "node-new", epoch: 12 });
+    assert(scope.length > 0);
+  } finally {
+    releaseStale.resolve();
+    await stop(ingress.child, ingress.origin);
+    await stop(target.child, target.origin);
+    await staleServer.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(seedData, { recursive: true });
+    await Deno.remove(targetData, { recursive: true });
+    await Deno.remove(ingressData, { recursive: true });
+  }
+});
+
+Deno.test("celld2 never redispatches a truncated peer response", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+  );
+  const common = {
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Counter",
+    CELLD2_DO_BINDINGS: "COUNTER=Counter",
+  };
+  const seedData = await Deno.makeTempDir({ prefix: "celld2-truncated-seed-" });
+  const ingressData = await Deno.makeTempDir({ prefix: "celld2-truncated-ingress-" });
+  const seeder = await start({
+    ...s3Environment(s3, "node-seed"),
+    ...common,
+    CELLD2_DATA_DIR: seedData,
+  });
+  await fetch(`${seeder.origin}/counter?name=truncated`);
+  const ownerKey = [...s3.objects.keys()].find((key) =>
+    key.startsWith("cells/") && key.endsWith("/own.json")
+  );
+  assert(ownerKey);
+  await stop(seeder.child, seeder.origin);
+
+  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  let peerCalls = 0;
+  const serving = (async () => {
+    try {
+      for await (const connection of listener) {
+        peerCalls++;
+        const buffer = new Uint8Array(64 * 1024);
+        await connection.read(buffer);
+        await connection.write(new TextEncoder().encode(
+          "HTTP/1.1 200 OK\r\n" +
+            "x-cells-peer-version: 2\r\n" +
+            "content-length: 20\r\n" +
+            "connection: close\r\n\r\nshort",
+        ));
+        connection.close();
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.BadResource)) throw error;
+    }
+  })();
+  const peerAddress = listener.addr as Deno.NetAddr;
+  s3.seed(ownerKey, { node: "node-truncated", epoch: 10 });
+  s3.seed("nodes/node-truncated.json", {
+    node: "node-truncated",
+    addr: `${peerAddress.hostname}:${peerAddress.port}`,
+    expires_ms: Date.now() + 60_000,
+    peer_protocol: 2,
+  });
+  const ingress = await start({
+    ...s3Environment(s3, "node-ingress"),
+    ...common,
+    CELLD2_DATA_DIR: ingressData,
+  });
+  try {
+    const failed = await fetch(`${ingress.origin}/counter?name=truncated`);
+    assert(!failed.ok);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assertEquals(peerCalls, 1);
+  } finally {
+    await stop(ingress.child, ingress.origin);
+    listener.close();
+    await serving;
+    await s3.server.shutdown();
+    await Deno.remove(seedData, { recursive: true });
+    await Deno.remove(ingressData, { recursive: true });
+  }
+});
+
 Deno.test("celld2 releases residency when cell storage cannot open", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
