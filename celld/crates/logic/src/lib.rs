@@ -725,6 +725,16 @@ struct Cell {
     waiting_activation: Option<ColdStart>,
     alarm: Option<AlarmState>,
     alarm_wake: bool,
+    /// When this cell's hibernation was last refused, if it has been.
+    ///
+    /// A cell that cannot prove its replica durable goes back to residency,
+    /// and being cold is exactly why nobody registered it -- so it settles at
+    /// the head of the eviction order and is chosen again on the next pass,
+    /// and the one after. Enough of those and the node has no shed candidate
+    /// it will ever succeed with. Recording the refusal lets the order prefer
+    /// cells that have not just failed, while still coming back to them when
+    /// they are all that is left.
+    hibernation_refused_mono_ms: Option<u64>,
     /// When this cell last did something, on the remembered monotonic clock.
     ///
     /// Eviction order is the whole reason this exists. Without it the shed
@@ -801,6 +811,7 @@ impl Default for Cell {
             waiting_activation: None,
             alarm: None,
             alarm_wake: false,
+            hibernation_refused_mono_ms: None,
             last_used_mono_ms: 0,
         }
     }
@@ -3075,6 +3086,7 @@ impl State {
         result: Result<(), Failure>,
         effects: &mut Vec<Effect>,
     ) {
+        let now = self.now_mono_ms;
         let Some(id) = self.find_cell(|phase| {
             matches!(phase, Phase::EnsuringDurability { op: current, .. } if *current == op)
         }) else {
@@ -3102,6 +3114,7 @@ impl State {
             }
             Err(_) => {
                 cell.phase = Phase::Resident { epoch };
+                cell.hibernation_refused_mono_ms = Some(now);
                 self.hibernation_permits.remove(&id);
             }
         }
@@ -3170,9 +3183,18 @@ impl State {
                     })
                     && !self.is_active(id)
             })
-            // Least recently used, with the id as a tiebreak so the choice
-            // stays a function of the state and not of map iteration order.
-            .min_by_key(|(id, cell)| (cell.last_used_mono_ms, (*id).clone()))
+            // Cells that have never been refused first, then by how long ago
+            // the refusal was, then least recently used, with the id as a
+            // tiebreak so the choice stays a function of the state and not of
+            // map iteration order. A refused cell is still reachable -- it
+            // just stops being the answer every time.
+            .min_by_key(|(id, cell)| {
+                (
+                    cell.hibernation_refused_mono_ms,
+                    cell.last_used_mono_ms,
+                    (*id).clone(),
+                )
+            })
             .map(|(id, _)| id.clone())
     }
 

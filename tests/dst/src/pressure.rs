@@ -643,4 +643,66 @@ mod tests {
             "a node at its ceiling found nothing to shed: every cell is pinned"
         );
     }
+
+    /// A cell that cannot be proved durable must not become a wall.
+    ///
+    /// The durability gate returns an unprovable cell to residency, which is
+    /// right. What must not happen is the walk down picking that same cell
+    /// every time: the fleet's watcher covers only part of its residents, so
+    /// a node can hold hundreds of cells that will never prove durable, and a
+    /// selection that keeps choosing the least recently used one would retry
+    /// it forever while cells it could actually shed sit behind it.
+    #[test]
+    fn an_unprovable_cell_does_not_block_shedding_the_rest() {
+        // Four unprovable cells sort ahead of everything else, which is what
+        // the fleet produces: a cell the watcher never registered is also a
+        // cell nobody touches, so it settles at the head of the eviction order
+        // and stays there. Four is the hibernation bound, so they can fill
+        // every permit between them.
+        let mut state = State::new("n1", ceiling_below_cap(100, 8, 1));
+        for i in 0..4 {
+            resident_and_idle(&mut state, i, &format!("a{i}"));
+        }
+        for i in 4..8 {
+            resident_and_idle(&mut state, i, &format!("c{i}"));
+        }
+
+        let mut evicted = Vec::new();
+        for round in 0..6 {
+            let sample = load(state.occupied());
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: sample,
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            // Answer every proof for "a" with a failure, everything else
+            // succeeds -- the shape of a node whose watcher missed one cell.
+            let mut queue = effects;
+            while let Some(effect) = queue.pop() {
+                let event = match effect {
+                    Effect::EnsureDurable { op, ref cell, .. } => {
+                        if cell.starts_with("a") {
+                            Event::DurabilityChecked {
+                                op,
+                                result: Err(celld_logic::Failure::Definite),
+                            }
+                        } else {
+                            evicted.push(cell.clone());
+                            Event::DurabilityChecked { op, result: Ok(()) }
+                        }
+                    }
+                    Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
+                    _ => continue,
+                };
+                queue.extend(on_event(&mut state, event));
+            }
+        }
+        assert!(
+            !evicted.is_empty(),
+            "six sampling rounds shed nothing: the unprovable cell is chosen \
+             every time and the node can never come down"
+        );
+    }
 }
