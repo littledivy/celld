@@ -77,6 +77,7 @@ pub struct PresenceSnapshot {
     pub serving: bool,
     pub cells: Vec<PresenceCell>,
     pub activity: ActivitySnapshot,
+    pub lazy_lease_shadow: LeaseLifecycleShadowBatch,
 }
 
 impl PresenceSnapshot {
@@ -156,6 +157,56 @@ pub struct NodeLeaseSpec {
     pub peer_protocol: u16,
     pub generation: String,
     pub ttl_ms: u64,
+    pub mode: NodeLeaseMode,
+    pub linger_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NodeLeaseMode {
+    #[default]
+    Continuous,
+    Shadow,
+    Lazy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeLeaseAuthorityAction {
+    Hold,
+    Renew,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseLifecycleShadowSnapshot {
+    pub mode: NodeLeaseMode,
+    pub active_cells: usize,
+    pub serving_cells: usize,
+    pub idle_ms: u64,
+    pub linger_ms: u64,
+    pub lease_active: bool,
+    pub elapsed_since_ok_ms: u64,
+    pub elapsed_since_renew_ms: u64,
+    pub ttl_ms: u64,
+    pub shadow_release_reported: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseLifecycleShadowExpected {
+    pub shadow_release: bool,
+    pub authority_action: NodeLeaseAuthorityAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseLifecycleShadowDecision {
+    pub sequence: u64,
+    pub observed_at_ms: u64,
+    pub snapshot: LeaseLifecycleShadowSnapshot,
+    pub expected: LeaseLifecycleShadowExpected,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeaseLifecycleShadowBatch {
+    pub dropped: u64,
+    pub decisions: Vec<LeaseLifecycleShadowDecision>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +297,15 @@ pub enum Event {
         request: RequestId,
         cell: CellId,
     },
+    /// Production form of [`Event::Request`] with the sampled clocks needed
+    /// to acquire an idle lazy node lease. Untimed model slices retain the
+    /// compact variant above and use the state's last observed clocks.
+    RequestAt {
+        request: RequestId,
+        cell: CellId,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
     /// Reserve an idle resident isolate for a top-level Worker request. The
     /// shell falls back to the stateless pool when no resident is available;
     /// choosing and pinning a resident is lifecycle policy and therefore
@@ -283,6 +343,11 @@ pub enum Event {
     },
     WakeHint {
         cell: CellId,
+    },
+    WakeHintAt {
+        cell: CellId,
+        now_ms: u64,
+        now_mono_ms: u64,
     },
     OwnerRead {
         op: OpId,
@@ -396,6 +461,14 @@ pub enum Effect {
         guard: CasGuard,
         record: NodeLeaseRecord,
     },
+    /// Shadow mode proposed the lazy release but deliberately retained
+    /// authority. The shell only records this decision; it performs no I/O.
+    ObserveNodeLeaseShadowRelease {
+        sequence: u64,
+    },
+    /// Lazy mode stopped renewing its idle node lease. The bucket object is
+    /// intentionally left to expire; this effect is observability only.
+    ObserveNodeLeaseReleased,
     ReadOwner {
         op: OpId,
         cell: CellId,
@@ -615,6 +688,8 @@ struct HeldNodeLease {
     last_ok_mono_ms: u64,
     last_attempt_mono_ms: u64,
     timer_generation: u64,
+    inactive_since_mono_ms: Option<u64>,
+    shadow_release_reported: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -622,13 +697,26 @@ struct PendingNodeLease {
     spec: NodeLeaseSpec,
     desired: NodeLeaseRecord,
     prior: Option<HeldNodeLease>,
+    /// This read follows a write whose result was ambiguous. It may prove the
+    /// desired record landed, but must not turn a failed create into an
+    /// unbounded read/write loop.
+    readback_only: bool,
 }
 
 #[derive(Clone, Debug)]
 enum NodeAuthority {
     Unstarted,
-    Reading { op: OpId, pending: PendingNodeLease },
-    Writing { op: OpId, pending: PendingNodeLease },
+    /// Lazy lifecycle with no live lease. The spec is retained so the next
+    /// local dependency can acquire before touching cell ownership.
+    Inactive(NodeLeaseSpec),
+    Reading {
+        op: OpId,
+        pending: PendingNodeLease,
+    },
+    Writing {
+        op: OpId,
+        pending: PendingNodeLease,
+    },
     Held(HeldNodeLease),
     Failed,
     Fenced,
@@ -680,6 +768,15 @@ pub struct State {
     /// late completion must trigger compensating cleanup, not be ignored.
     retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
     node_authority: NodeAuthority,
+    /// Requests admitted while a lazy node is inactive. They are not entered
+    /// into per-cell routing state until the node lease is authoritative, so
+    /// a failed lease acquisition cannot create cell ownership.
+    node_lease_waiters: BTreeMap<RequestId, CellId>,
+    /// Alarm/wake demand has no request to complete, but it obeys the same
+    /// acquire-before-ownership rule.
+    node_wake_waiters: BTreeSet<CellId>,
+    lazy_lease_shadow: LeaseLifecycleShadowBatch,
+    next_shadow_sequence: u64,
     /// The most recent monotonic instant any event carried. Not a clock read:
     /// the core never asks what time it is, it remembers what it was told, so
     /// a handler that was not handed a timestamp can still arm a deadline
@@ -727,6 +824,10 @@ impl State {
             node_lease_cache: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
+            node_lease_waiters: BTreeMap::new(),
+            node_wake_waiters: BTreeSet::new(),
+            lazy_lease_shadow: LeaseLifecycleShadowBatch::default(),
+            next_shadow_sequence: 1,
             now_mono_ms: 0,
             shed_floor: 0,
             shedding: false,
@@ -753,6 +854,43 @@ impl State {
             }
             _ => false,
         }
+    }
+
+    /// Whether the process can accept new traffic. An idle lazy node is ready
+    /// even though it intentionally holds no authority: a DO request first
+    /// acquires the lease, while stateless Worker traffic needs none.
+    pub fn ready_to_serve(&self) -> bool {
+        if self.fenced {
+            return false;
+        }
+        self.node_authoritative()
+            || matches!(
+                &self.node_authority,
+                NodeAuthority::Inactive(NodeLeaseSpec {
+                    mode: NodeLeaseMode::Lazy,
+                    ..
+                }) | NodeAuthority::Reading {
+                    pending: PendingNodeLease {
+                        spec: NodeLeaseSpec {
+                            mode: NodeLeaseMode::Lazy,
+                            ..
+                        },
+                        prior: None,
+                        ..
+                    },
+                    ..
+                } | NodeAuthority::Writing {
+                    pending: PendingNodeLease {
+                        spec: NodeLeaseSpec {
+                            mode: NodeLeaseMode::Lazy,
+                            ..
+                        },
+                        prior: None,
+                        ..
+                    },
+                    ..
+                }
+            )
     }
 
     pub fn phase(&self, cell: &str) -> Option<&Phase> {
@@ -805,9 +943,10 @@ impl State {
             })
             .collect();
         PresenceSnapshot {
-            serving: self.node_authoritative(),
+            serving: self.ready_to_serve(),
             cells,
             activity: self.activity,
+            lazy_lease_shadow: self.lazy_lease_shadow.clone(),
         }
     }
 
@@ -905,6 +1044,18 @@ impl State {
                 return Err(format!("request index {request} has no matching waiter"));
             }
         }
+        for (request, id) in &self.node_lease_waiters {
+            if self.request_cells.contains_key(request)
+                || self.active_requests.contains_key(request)
+            {
+                return Err(format!(
+                    "request {request} waits for node authority and is already routed"
+                ));
+            }
+            if id.is_empty() {
+                return Err(format!("request {request} has an empty node-lease target"));
+            }
+        }
         for (request, id) in &self.active_requests {
             if self.request_cells.contains_key(request) {
                 return Err(format!("request {request} is both pending and active"));
@@ -970,6 +1121,86 @@ impl State {
 
     pub fn websocket_count(&self, id: &str) -> usize {
         self.cells.get(id).map_or(0, |cell| cell.websockets.len())
+    }
+
+    /// Distinct local cell lifecycles which require this process's node
+    /// authority. Hibernated cells do not pin a lazy lease by themselves, but
+    /// a host-held WebSocket does even after its isolate has hibernated.
+    fn node_lease_dependency_count(&self) -> usize {
+        let mut cells = BTreeSet::new();
+        cells.extend(self.node_lease_waiters.values().cloned());
+        cells.extend(self.node_wake_waiters.iter().cloned());
+        for (id, cell) in &self.cells {
+            if phase_depends_on_node_lease(&cell.phase) || !cell.websockets.is_empty() {
+                cells.insert(id.clone());
+            }
+        }
+        cells.len()
+    }
+
+    /// Update idle/liveness bookkeeping after every state transition. This is
+    /// deliberately derived from core state rather than an executor-owned
+    /// active-cell counter, which used to let the model and production drift.
+    fn update_node_lease_dependencies(&mut self, now_mono_ms: u64) {
+        let active = self.node_lease_dependency_count();
+        let held = match &mut self.node_authority {
+            NodeAuthority::Held(held) => Some(held),
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
+                pending.prior.as_mut()
+            }
+            _ => None,
+        };
+        let Some(held) = held else {
+            return;
+        };
+        if active == 0 {
+            held.inactive_since_mono_ms.get_or_insert(now_mono_ms);
+        } else {
+            held.inactive_since_mono_ms = None;
+            held.shadow_release_reported = false;
+        }
+    }
+
+    fn record_shadow_release(
+        &mut self,
+        held: &HeldNodeLease,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        const MAX_SHADOW_DECISIONS: usize = 8;
+        let sequence = self.next_shadow_sequence;
+        self.next_shadow_sequence = self.next_shadow_sequence.saturating_add(1);
+        if self.lazy_lease_shadow.decisions.len() == MAX_SHADOW_DECISIONS {
+            self.lazy_lease_shadow.decisions.remove(0);
+            self.lazy_lease_shadow.dropped = self.lazy_lease_shadow.dropped.saturating_add(1);
+        }
+        let idle_ms = held
+            .inactive_since_mono_ms
+            .map_or(0, |inactive| now_mono_ms.saturating_sub(inactive));
+        self.lazy_lease_shadow
+            .decisions
+            .push(LeaseLifecycleShadowDecision {
+                sequence,
+                observed_at_ms: now_ms,
+                snapshot: LeaseLifecycleShadowSnapshot {
+                    mode: NodeLeaseMode::Shadow,
+                    active_cells: self.node_lease_dependency_count(),
+                    serving_cells: self.residents().len(),
+                    idle_ms,
+                    linger_ms: held.spec.linger_ms,
+                    lease_active: true,
+                    elapsed_since_ok_ms: now_mono_ms.saturating_sub(held.last_ok_mono_ms),
+                    elapsed_since_renew_ms: now_mono_ms.saturating_sub(held.last_attempt_mono_ms),
+                    ttl_ms: held.spec.ttl_ms,
+                    shadow_release_reported: false,
+                },
+                expected: LeaseLifecycleShadowExpected {
+                    shadow_release: true,
+                    authority_action: NodeLeaseAuthorityAction::Renew,
+                },
+            });
+        effects.push(Effect::ObserveNodeLeaseShadowRelease { sequence });
     }
 
     fn complete_request(
@@ -1235,10 +1466,23 @@ impl State {
     fn start_node_lease(&mut self, now_ms: u64, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
         if !matches!(
             self.node_authority,
-            NodeAuthority::Unstarted | NodeAuthority::Failed
+            NodeAuthority::Unstarted | NodeAuthority::Failed | NodeAuthority::Inactive(_)
         ) {
             return;
         }
+        if spec.mode == NodeLeaseMode::Lazy {
+            self.node_authority = NodeAuthority::Inactive(spec);
+            return;
+        }
+        self.begin_node_lease_acquisition(now_ms, spec, effects);
+    }
+
+    fn begin_node_lease_acquisition(
+        &mut self,
+        now_ms: u64,
+        spec: NodeLeaseSpec,
+        effects: &mut Vec<Effect>,
+    ) {
         let desired = NodeLeaseRecord {
             node: self.node.clone(),
             addr: spec.addr.clone(),
@@ -1251,16 +1495,33 @@ impl State {
             spec,
             desired,
             prior: None,
+            readback_only: false,
         };
         let op = self.op();
         self.node_authority = NodeAuthority::Reading { op, pending };
         effects.push(Effect::ReadSelfNodeLease { op });
     }
 
+    fn fail_initial_node_lease(&mut self, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
+        self.node_authority = if spec.mode == NodeLeaseMode::Lazy {
+            NodeAuthority::Inactive(spec)
+        } else {
+            NodeAuthority::Failed
+        };
+        for (request, _) in std::mem::take(&mut self.node_lease_waiters) {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeUnavailable),
+            });
+        }
+        self.node_wake_waiters.clear();
+    }
+
     fn hold_node_lease(
         &mut self,
         spec: NodeLeaseSpec,
         record: NodeLeaseRecord,
+        prior: Option<HeldNodeLease>,
         now_mono_ms: u64,
         effects: &mut Vec<Effect>,
     ) {
@@ -1278,13 +1539,23 @@ impl State {
             timer: Timer::NodeLeaseFence { generation },
             at_mono_ms: now_mono_ms.saturating_add(spec.ttl_ms).saturating_add(1),
         });
+        let inactive_since_mono_ms = prior
+            .as_ref()
+            .and_then(|held| held.inactive_since_mono_ms)
+            .or_else(|| (self.node_lease_dependency_count() == 0).then_some(now_mono_ms));
+        let shadow_release_reported = prior
+            .as_ref()
+            .is_some_and(|held| held.shadow_release_reported);
         self.node_authority = NodeAuthority::Held(HeldNodeLease {
             spec,
             record,
             last_ok_mono_ms: now_mono_ms,
             last_attempt_mono_ms: now_mono_ms,
             timer_generation: generation,
+            inactive_since_mono_ms,
+            shadow_release_reported,
         });
+        self.drain_node_lease_waiters(effects);
     }
 
     fn resume_node_lease_after_failure(
@@ -1301,6 +1572,15 @@ impl State {
             at_mono_ms: now_mono_ms.saturating_add(retry_after),
         });
         self.node_authority = NodeAuthority::Held(prior);
+    }
+
+    fn release_or_fence_node_lease(&mut self, held: HeldNodeLease, effects: &mut Vec<Effect>) {
+        if held.spec.mode == NodeLeaseMode::Lazy && self.node_lease_dependency_count() == 0 {
+            self.node_authority = NodeAuthority::Inactive(held.spec);
+            effects.push(Effect::ObserveNodeLeaseReleased);
+        } else {
+            self.fence_node(effects);
+        }
     }
 
     fn begin_node_lease_write(
@@ -1344,11 +1624,11 @@ impl State {
                 if let Some(prior) = pending.prior {
                     self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
                 } else {
-                    self.node_authority = NodeAuthority::Failed;
+                    self.fail_initial_node_lease(pending.spec, effects);
                 }
             }
             Ok(Some(record)) if same_node_lease(&record, &pending.desired) => {
-                self.hold_node_lease(pending.spec, record, now_mono_ms, effects);
+                self.hold_node_lease(pending.spec, record, pending.prior, now_mono_ms, effects);
             }
             Ok(Some(record))
                 if pending
@@ -1364,7 +1644,13 @@ impl State {
                 // A renewal was ambiguous and read-back no longer names our
                 // exact generation, or the record vanished. Authority is lost.
                 let _ = record;
-                self.fence_node(effects);
+                self.release_or_fence_node_lease(pending.prior.expect("checked above"), effects);
+            }
+            Ok(_) if pending.readback_only => {
+                // The ambiguous initial write did not publish the exact
+                // desired generation. Fail this activation; a later request
+                // may retry from a fresh read, but this one cannot spin.
+                self.fail_initial_node_lease(pending.spec, effects);
             }
             Ok(Some(record)) => {
                 // A configured node id is a singleton key: restarting that
@@ -1404,13 +1690,20 @@ impl State {
             Ok(LeaseCasOutcome::Applied { etag }) => {
                 let mut record = pending.desired;
                 record.etag = etag;
-                self.hold_node_lease(pending.spec, record, now_mono_ms, effects);
+                self.hold_node_lease(pending.spec, record, pending.prior, now_mono_ms, effects);
             }
             Ok(LeaseCasOutcome::Rejected) if pending.prior.is_some() => {
-                self.fence_node(effects);
+                self.release_or_fence_node_lease(pending.prior.expect("checked above"), effects);
             }
-            Ok(LeaseCasOutcome::Rejected) | Err(Failure::Ambiguous) => {
+            Ok(LeaseCasOutcome::Rejected) => {
                 let read = self.op();
+                self.node_authority = NodeAuthority::Reading { op: read, pending };
+                effects.push(Effect::ReadSelfNodeLease { op: read });
+            }
+            Err(Failure::Ambiguous) => {
+                let read = self.op();
+                let mut pending = pending;
+                pending.readback_only = true;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
                 effects.push(Effect::ReadSelfNodeLease { op: read });
             }
@@ -1418,7 +1711,7 @@ impl State {
                 if let Some(prior) = pending.prior {
                     self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
                 } else {
-                    self.node_authority = NodeAuthority::Failed;
+                    self.fail_initial_node_lease(pending.spec, effects);
                 }
             }
         }
@@ -1542,6 +1835,7 @@ impl State {
         now_mono_ms: u64,
         effects: &mut Vec<Effect>,
     ) {
+        self.update_node_lease_dependencies(now_mono_ms);
         let timer = match timer {
             Timer::CellAlarm { cell, generation } => {
                 self.cell_alarm_timer(&cell, generation, now_ms, now_mono_ms, effects);
@@ -1571,7 +1865,7 @@ impl State {
                 if generation == held.timer_generation
                     && now_mono_ms.saturating_sub(held.last_ok_mono_ms) > held.spec.ttl_ms =>
             {
-                self.fence_node(effects);
+                self.release_or_fence_node_lease(held, effects);
             }
             Timer::NodeLeaseRenew { generation }
                 if generation == held.timer_generation
@@ -1582,6 +1876,23 @@ impl State {
                 else {
                     unreachable!("held checked above")
                 };
+                let idle_ms = prior
+                    .inactive_since_mono_ms
+                    .map_or(0, |inactive| now_mono_ms.saturating_sub(inactive));
+                let idle_long_enough =
+                    prior.inactive_since_mono_ms.is_some() && idle_ms >= prior.spec.linger_ms;
+                if prior.spec.mode == NodeLeaseMode::Shadow
+                    && idle_long_enough
+                    && !prior.shadow_release_reported
+                {
+                    self.record_shadow_release(&prior, now_ms, now_mono_ms, effects);
+                    prior.shadow_release_reported = true;
+                }
+                if prior.spec.mode == NodeLeaseMode::Lazy && idle_long_enough {
+                    self.node_authority = NodeAuthority::Inactive(prior.spec);
+                    effects.push(Effect::ObserveNodeLeaseReleased);
+                    return;
+                }
                 prior.last_attempt_mono_ms = now_mono_ms;
                 let spec = prior.spec.clone();
                 let desired = NodeLeaseRecord {
@@ -1598,6 +1909,7 @@ impl State {
                         spec,
                         desired,
                         prior: Some(prior),
+                        readback_only: false,
                     },
                     guard,
                     effects,
@@ -1673,6 +1985,22 @@ impl State {
         now_mono_ms: u64,
         effects: &mut Vec<Effect>,
     ) {
+        if !self.node_authoritative() {
+            if let Some(spec) = self.lazy_node_lease_spec() {
+                self.node_wake_waiters.insert(id.to_string());
+                if matches!(self.node_authority, NodeAuthority::Inactive(_)) {
+                    self.begin_node_lease_acquisition(now_ms, spec, effects);
+                }
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+            }
+            return;
+        }
         let Some(mut cell) = self.cells.remove(id) else {
             return;
         };
@@ -1826,8 +2154,22 @@ impl State {
         effects.push(Effect::Halt { code: 3 });
     }
 
-    fn request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
-        if self.request_cells.contains_key(&request) {
+    fn lazy_node_lease_spec(&self) -> Option<NodeLeaseSpec> {
+        match &self.node_authority {
+            NodeAuthority::Inactive(spec) if spec.mode == NodeLeaseMode::Lazy => Some(spec.clone()),
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. }
+                if pending.prior.is_none() && pending.spec.mode == NodeLeaseMode::Lazy =>
+            {
+                Some(pending.spec.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn request(&mut self, request: RequestId, id: CellId, now_ms: u64, effects: &mut Vec<Effect>) {
+        if self.request_cells.contains_key(&request)
+            || self.node_lease_waiters.contains_key(&request)
+        {
             return;
         }
         if self.fenced {
@@ -1837,14 +2179,35 @@ impl State {
             });
             return;
         }
-        if !self.node_authoritative() {
+        if self.node_authoritative() {
+            self.request_authorized(request, id, effects);
+            return;
+        }
+        if let Some(spec) = self.lazy_node_lease_spec() {
+            self.node_lease_waiters.insert(request, id);
+            if matches!(self.node_authority, NodeAuthority::Inactive(_)) {
+                self.begin_node_lease_acquisition(now_ms, spec, effects);
+            }
+        } else {
             effects.push(Effect::Complete {
                 request,
                 result: Err(RequestError::NodeUnavailable),
             });
-            return;
         }
+    }
 
+    fn drain_node_lease_waiters(&mut self, effects: &mut Vec<Effect>) {
+        let requests = std::mem::take(&mut self.node_lease_waiters);
+        for (request, cell) in requests {
+            self.request_authorized(request, cell, effects);
+        }
+        let wakes = std::mem::take(&mut self.node_wake_waiters);
+        for cell in wakes {
+            self.wake_hint_authorized(cell, effects);
+        }
+    }
+
+    fn request_authorized(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         match &cell.phase {
             Phase::Resident { .. } => {
@@ -1908,10 +2271,23 @@ impl State {
         self.cells.insert(id, cell);
     }
 
-    fn wake_hint(&mut self, id: CellId, effects: &mut Vec<Effect>) {
-        if self.fenced || !self.node_authoritative() {
+    fn wake_hint(&mut self, id: CellId, now_ms: u64, effects: &mut Vec<Effect>) {
+        if self.fenced {
             return;
         }
+        if self.node_authoritative() {
+            self.wake_hint_authorized(id, effects);
+            return;
+        }
+        if let Some(spec) = self.lazy_node_lease_spec() {
+            self.node_wake_waiters.insert(id);
+            if matches!(self.node_authority, NodeAuthority::Inactive(_)) {
+                self.begin_node_lease_acquisition(now_ms, spec, effects);
+            }
+        }
+    }
+
+    fn wake_hint_authorized(&mut self, id: CellId, effects: &mut Vec<Effect>) {
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         cell.alarm_wake = true;
         match cell.phase {
@@ -1934,6 +2310,9 @@ impl State {
     }
 
     fn cancel(&mut self, request: RequestId) {
+        if self.node_lease_waiters.remove(&request).is_some() {
+            return;
+        }
         let Some(id) = self.request_cells.remove(&request) else {
             return;
         };
@@ -2655,6 +3034,13 @@ impl State {
         self.activation_permits.clear();
         self.capacity_waiters.clear();
         self.active_requests.clear();
+        for (request, _) in std::mem::take(&mut self.node_lease_waiters) {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeFenced),
+            });
+        }
+        self.node_wake_waiters.clear();
         let ids: Vec<CellId> = self.cells.keys().cloned().collect();
         for id in ids {
             let mut cell = self.cells.remove(&id).expect("id came from map");
@@ -2721,6 +3107,8 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
     match event {
         Event::SelfNodeLeaseRead { now_mono_ms, .. }
         | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
+        | Event::RequestAt { now_mono_ms, .. }
+        | Event::WakeHintAt { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
         | Event::AlarmObserved { now_mono_ms, .. }
         | Event::AlarmFinished { now_mono_ms, .. }
@@ -2754,7 +3142,13 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             now_ms,
             now_mono_ms,
         } => state.timer_fired(timer, now_ms, now_mono_ms, &mut effects),
-        Event::Request { request, cell } => state.request(request, cell, &mut effects),
+        Event::Request { request, cell } => state.request(request, cell, 0, &mut effects),
+        Event::RequestAt {
+            request,
+            cell,
+            now_ms,
+            ..
+        } => state.request(request, cell, now_ms, &mut effects),
         Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
@@ -2779,7 +3173,8 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             now_mono_ms,
             result,
         } => state.alarm_finished(op, now_ms, now_mono_ms, result, &mut effects),
-        Event::WakeHint { cell } => state.wake_hint(cell, &mut effects),
+        Event::WakeHint { cell } => state.wake_hint(cell, 0, &mut effects),
+        Event::WakeHintAt { cell, now_ms, .. } => state.wake_hint(cell, now_ms, &mut effects),
         Event::OwnerRead { op, now_ms, result } => {
             state.owner_read(op, now_ms, result, &mut effects)
         }
@@ -2806,6 +3201,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::NodeFenced => state.fence_node(&mut effects),
     }
     state.pump_activations(&mut effects);
+    state.update_node_lease_dependencies(state.now_mono_ms);
     debug_assert!(state.validate().is_ok());
     state.arm_operation_deadlines(&mut effects);
     effects
@@ -2845,6 +3241,24 @@ fn phase_holds_activation(phase: &Phase) -> bool {
             | Phase::Starting { .. }
             | Phase::Publishing { .. }
             | Phase::Cleaning { .. }
+    )
+}
+
+fn phase_depends_on_node_lease(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::WaitingActivation
+            | Phase::ReadingOwner { .. }
+            | Phase::ReadingNodeLease { .. }
+            | Phase::WaitingCapacity
+            | Phase::Acquiring { .. }
+            | Phase::ReconcilingAcquire { .. }
+            | Phase::Restoring { .. }
+            | Phase::Starting { .. }
+            | Phase::Publishing { .. }
+            | Phase::EnsuringDurability { .. }
+            | Phase::Cleaning { .. }
+            | Phase::Resident { .. }
     )
 }
 

@@ -20,8 +20,8 @@ use celld::runtime::{
 };
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome, OpId,
-    NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
-    Timer, WebSocketKind, WorkerRoute,
+    NodeLeaseMode, NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State,
+    StopCause, Timer, WebSocketKind, WorkerRoute,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -625,6 +625,7 @@ struct ActorIdentity {
     node: String,
     advertise: String,
     region: String,
+    managed: bool,
 }
 
 impl Actor {
@@ -640,6 +641,7 @@ impl Actor {
             node,
             advertise,
             region,
+            managed,
         } = identity;
         let ownership = if let Some(ownership) = ownership {
             ownership
@@ -662,11 +664,22 @@ impl Actor {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(10_000);
+        let lease_mode = match std::env::var("CELLD_LAZY_NODE_LEASE").as_deref() {
+            Ok("on") => NodeLeaseMode::Lazy,
+            Ok("shadow") => NodeLeaseMode::Shadow,
+            _ => NodeLeaseMode::Continuous,
+        };
+        let lease_linger_ms = std::env::var("CELLD_LEASE_LINGER_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(if managed { 0 } else { ttl_ms });
         let lease_spec = NodeLeaseSpec {
             addr: std::env::var("CELLD_ADVERTISE").unwrap_or(advertise),
             peer_protocol: peer_auth::PROTOCOL_VERSION,
             generation: std::env::var("CELLD_TEST_GENERATION").unwrap_or(process_generation),
             ttl_ms,
+            mode: lease_mode,
+            linger_ms: lease_linger_ms,
         };
         Ok(Self {
             state: State::new(
@@ -782,7 +795,15 @@ impl Actor {
                 self.pending.insert(request, reply);
                 self.begin_route_if_cold(&cell);
                 self.request_cells.insert(request, cell.clone());
-                self.drive(Event::Request { request, cell }, in_flight);
+                self.drive(
+                    Event::RequestAt {
+                        request,
+                        cell,
+                        now_ms: now_ms(),
+                        now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                    },
+                    in_flight,
+                );
                 if let Some(op) = retired_durability {
                     if let Some((_, waiters)) = self.durability_waiters.remove(&op) {
                         for waiter in waiters {
@@ -856,7 +877,14 @@ impl Actor {
                 }
             }
             Message::WakeHint { cell } => {
-                self.drive(Event::WakeHint { cell }, in_flight);
+                self.drive(
+                    Event::WakeHintAt {
+                        cell,
+                        now_ms: now_ms(),
+                        now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                    },
+                    in_flight,
+                );
             }
             Message::Evict { cell, reply } if self.state.is_active(&cell) => {
                 let _ = reply.send(());
@@ -900,7 +928,7 @@ impl Actor {
                 let _ = reply.send(self.state_json());
             }
             Message::Health { reply } => {
-                let _ = reply.send(self.state.node_authoritative());
+                let _ = reply.send(self.state.ready_to_serve());
             }
             Message::Presence { reply } => {
                 let _ = reply.send(self.state.presence_snapshot());
@@ -1005,6 +1033,21 @@ impl Actor {
                         result,
                     })
                 }));
+            }
+            Effect::ObserveNodeLeaseShadowRelease { sequence } => {
+                tracing::info!(
+                    event = "node_lease_shadow_release",
+                    node = %self.state.node(),
+                    sequence,
+                    "lazy lease shadow mode would stop renewal"
+                );
+            }
+            Effect::ObserveNodeLeaseReleased => {
+                tracing::info!(
+                    event = "node_lease_released",
+                    node = %self.state.node(),
+                    "no locally dependent cells; stopping node lease renewal"
+                );
             }
             Effect::ReadOwner { op, cell } => {
                 self.route_effect_started(&cell);
@@ -4164,6 +4207,7 @@ async fn async_main() -> anyhow::Result<()> {
             node: node.clone(),
             advertise: advertise.clone(),
             region: settings.region.clone(),
+            managed: settings.control_plane,
         },
     )
     .await?;

@@ -21,6 +21,8 @@ mod logic_predicates;
 #[cfg(test)]
 mod activation_budget;
 #[cfg(test)]
+mod lazy_node_lease;
+#[cfg(test)]
 mod node_route_cache;
 #[cfg(test)]
 mod presence;
@@ -107,6 +109,8 @@ fn node_spec(ttl_ms: u64) -> NodeLeaseSpec {
         peer_protocol: 2,
         generation: "generation-1".into(),
         ttl_ms,
+        mode: celld_logic::NodeLeaseMode::Continuous,
+        linger_ms: 0,
     }
 }
 
@@ -178,6 +182,8 @@ fn op(effect: &Effect) -> OpId {
         | Effect::StopRuntime { op, .. }
         | Effect::FireAlarm { op, .. } => *op,
         Effect::ScheduleTimer { .. }
+        | Effect::ObserveNodeLeaseShadowRelease { .. }
+        | Effect::ObserveNodeLeaseReleased
         | Effect::Complete { .. }
         | Effect::CompleteWorker { .. }
         | Effect::Halt { .. } => {
@@ -1533,6 +1539,8 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             Effect::ScheduleTimer { .. }
             | Effect::ReadSelfNodeLease { .. }
             | Effect::CasNodeLease { .. }
+            | Effect::ObserveNodeLeaseShadowRelease { .. }
+            | Effect::ObserveNodeLeaseReleased
             | Effect::CompleteWorker { .. }
             | Effect::Halt { .. } => {
                 return Err("unexpected node-authority effect in lease-disabled simulation".into());

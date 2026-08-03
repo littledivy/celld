@@ -968,6 +968,12 @@ async fn presence_session(
                 if let Some(observation) = lease_shadow {
                     message["lease_shadow"] = observation;
                 }
+                if !snapshot.lazy_lease_shadow.decisions.is_empty()
+                    || snapshot.lazy_lease_shadow.dropped > 0
+                {
+                    message["lazy_lease_shadow"] =
+                        lazy_lease_shadow_json(&snapshot.lazy_lease_shadow);
+                }
                 socket
                     .send(tokio_tungstenite::tungstenite::Message::Text(
                         message.to_string().into(),
@@ -1027,6 +1033,51 @@ async fn presence_session(
             }
         }
     }
+}
+
+fn lazy_lease_shadow_json(
+    batch: &celld_logic::LeaseLifecycleShadowBatch,
+) -> serde_json::Value {
+    let decisions = batch
+        .decisions
+        .iter()
+        .map(|decision| {
+            let snapshot = &decision.snapshot;
+            let mode = match snapshot.mode {
+                celld_logic::NodeLeaseMode::Continuous => "continuous",
+                celld_logic::NodeLeaseMode::Shadow => "shadow",
+                celld_logic::NodeLeaseMode::Lazy => "lazy",
+            };
+            let authority_action = match decision.expected.authority_action {
+                celld_logic::NodeLeaseAuthorityAction::Hold => "hold",
+                celld_logic::NodeLeaseAuthorityAction::Renew => "renew",
+            };
+            serde_json::json!({
+                "sequence": decision.sequence,
+                "observed_at_ms": decision.observed_at_ms,
+                "snapshot": {
+                    "mode": mode,
+                    "active_cells": snapshot.active_cells,
+                    "serving_cells": snapshot.serving_cells,
+                    "idle_ms": snapshot.idle_ms,
+                    "linger_ms": snapshot.linger_ms,
+                    "lease_active": snapshot.lease_active,
+                    "elapsed_since_ok_ms": snapshot.elapsed_since_ok_ms,
+                    "elapsed_since_renew_ms": snapshot.elapsed_since_renew_ms,
+                    "ttl_ms": snapshot.ttl_ms,
+                    "shadow_release_reported": snapshot.shadow_release_reported,
+                },
+                "expected": {
+                    "shadow_release": decision.expected.shadow_release,
+                    "authority_action": authority_action,
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "dropped": batch.dropped,
+        "decisions": decisions,
+    })
 }
 
 /// Independently observe bucket truth for rollout comparison. This is an

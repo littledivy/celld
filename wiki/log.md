@@ -12524,3 +12524,37 @@ matrix now reaches its first honest behavioral red: with
 instead of two. That gate remains blocking. It proves the remaining work is
 the already-known deterministic activation budget, not a stale path, package,
 binary, or environment alias.
+
+## 2026-08-03 — lazy node authority becomes deterministic lifecycle policy
+
+The promoted engine now models continuous, shadow, and lazy node-lease
+lifecycle in `celld-logic`. An idle lazy node starts without a bucket read or
+write; its first local cell dependency queues behind explicit node-lease
+acquisition, and a failed acquisition completes the request before cell
+ownership can begin. A later request retries from a fresh read. Resident
+activation, in-flight requests, alarms, and host-held WebSockets keep the
+shared lease live; after the last dependency hibernates durably, the next
+versioned renewal timer stops renewal and leaves the bucket record to expire.
+No lease task or per-activation task was added.
+
+Shadow mode makes the same idle-release proposal without executing it. The
+core retains a bounded, sequenced decision history; the shell emits the
+structured log and includes the replayable batch in advisory presence. A new
+active lifecycle resets the proposal latch, so one startup-idle interval plus
+one completed cell lifecycle produces exactly two decisions rather than one
+per renewal tick.
+
+The first production run found an adapter-level distinction the old manager
+had hidden: an idle lazy node is ready to accept Worker traffic and acquire on
+future DO demand even though it is intentionally not authoritative yet. The
+boot wake scan treated `not authoritative` as `not ready` and exited after ten
+seconds. Readiness is now a separate core projection, while every cell route
+still requires actual authority.
+
+All 151 deterministic tests pass. Strict Clippy passes for both public crates
+and the private simulator. The focused real-process matrix passes shadow
+observation, zero-I/O idle startup, reacquisition, slow-request/alarm/
+hibernatable-WebSocket pins, blocked acquisition before ownership, retry after
+storage recovery, and active-node self-fencing across standalone, managed R2,
+and BYO modes. The surrounding lease, replication, BYO, explorer, activation,
+Workerd, and credential process selectors remain green.
