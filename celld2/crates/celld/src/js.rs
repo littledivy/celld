@@ -9,8 +9,10 @@
 use crate::asyncrt;
 use crate::storage;
 use anyhow::{anyhow, Result};
+use futures_util::StreamExt as _;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -295,6 +297,7 @@ static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 enum HttpStreamSource {
     Response(reqwest::Response),
     Receiver(tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>),
+    Stream(HttpChunkStream),
 }
 struct HttpStreamEntry {
     created: Instant,
@@ -329,7 +332,8 @@ fn response_stream_writers() -> &'static std::sync::Mutex<HashMap<u64, ResponseS
     RESPONSE_STREAM_WRITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-pub type HttpChunkReceiver = tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>;
+pub type HttpChunkStream =
+    Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, String>> + Send>>;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WsTarget {
@@ -357,7 +361,7 @@ fn encode_http_response(mut response: HttpResponse, ws_target: bool) -> String {
     }
     if let Some(stream) = response.stream.take() {
         let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-        register_http_stream(stream_id, HttpStreamSource::Receiver(stream));
+        register_http_stream(stream_id, HttpStreamSource::Stream(stream));
         obj["streamId"] = serde_json::json!(stream_id);
     } else {
         match std::str::from_utf8(&response.body) {
@@ -373,7 +377,7 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
     /// A final Worker response that directly forwards an outbound fetch body.
     /// Main hands this reqwest stream to Axum without materializing it.
-    pub stream: Option<HttpChunkReceiver>,
+    pub stream: Option<HttpChunkStream>,
     pub headers: Vec<(String, String)>,
     pub ws: Option<WsTarget>,
 }
@@ -3513,37 +3517,23 @@ async fn next_http_stream_chunk(source: &mut HttpStreamSource) -> Result<Option<
             Some(Err(error)) => Err(error),
             None => Ok(None),
         },
+        HttpStreamSource::Stream(stream) => stream.next().await.transpose(),
     }
 }
 
-/// Move a host response source into a channel-owned pump. This stream lifetime
-/// intentionally outlives the JS handler: the receiver returned in
-/// HttpResponse owns it, and dropping the receiver stops the pump.
-fn pump_http_stream(mut source: HttpStreamSource) -> HttpChunkReceiver {
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
-    asyncrt::op_handle().spawn(async move {
-        loop {
-            match next_http_stream_chunk(&mut source).await {
-                Ok(Some(bytes)) => {
-                    if tx.send(Ok(bytes)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    let _ = tx.send(Err(error)).await;
-                    break;
-                }
-            }
-        }
-    });
-    rx
-}
-
-fn http_stream_receiver(source: HttpStreamSource) -> HttpChunkReceiver {
+/// Move a host response source into a directly-polled stream. No pump task is
+/// needed: the eventual HTTP or JS consumer supplies the backpressure.
+fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
     match source {
-        HttpStreamSource::Receiver(receiver) => receiver,
-        source => pump_http_stream(source),
+        HttpStreamSource::Response(response) => Box::pin(response.bytes_stream().map(|chunk| {
+            chunk
+                .map(|bytes| bytes.to_vec())
+                .map_err(|error| format!("response stream: {error}"))
+        })),
+        HttpStreamSource::Receiver(receiver) => {
+            Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver))
+        }
+        HttpStreamSource::Stream(stream) => stream,
     }
 }
 
@@ -3770,8 +3760,8 @@ fn op_response_stream_close(
     rv.set(promise_for(scope, id));
 }
 
-pub fn reqwest_response_stream(response: reqwest::Response) -> HttpChunkReceiver {
-    pump_http_stream(HttpStreamSource::Response(response))
+pub fn reqwest_response_stream(response: reqwest::Response) -> HttpChunkStream {
+    http_chunk_stream(HttpStreamSource::Response(response))
 }
 
 /// Timer op behind `setTimeout`: a promise resolving after `ms`.
@@ -7491,7 +7481,7 @@ fn read_response(
             .unwrap()
             .remove(&stream_id)
             .and_then(|stream| stream.source)
-            .map(http_stream_receiver)
+            .map(http_chunk_stream)
     };
     if stream_id != 0 && stream.is_none() {
         return Err(anyhow!(

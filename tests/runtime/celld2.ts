@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
 
 const binary = Deno.args[0];
 const fakeLitestream = Deno.args[1];
@@ -418,6 +418,29 @@ Deno.test("celld2 serves a response from the production V8 adapter", async () =>
   }
 });
 
+Deno.test("celld2 streams the existing lab Worker response", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../lab/stream-probe/index.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-stream-lab-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Streamer",
+    CELLD2_DO_BINDINGS: "STREAMER=Streamer",
+    CELLD2_DATA_DIR: dataDir,
+  });
+  try {
+    const streamed = await fetch(`${origin}/?chunks=4&delay=5&size=3`);
+    assertEquals(streamed.status, 200);
+    assertEquals(streamed.headers.get("x-writes"), "1");
+    assertEquals(await streamed.text(), "0:xxx\n1:xxx\n2:xxx\n3:xxx\n");
+    assertEquals(await (await fetch(`${origin}/count`)).json(), { writes: 1 });
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld2 sheds an idle resident when capacity is exhausted", async () => {
   const { child, origin } = await start();
   try {
@@ -603,6 +626,43 @@ Deno.test("celld2 authenticates a cross-node Durable Object dispatch", async () 
   }
 });
 
+Deno.test("celld2 forwards a cross-node Durable Object stream without a pump task", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../lab/stream-probe/index.js", import.meta.url).pathname,
+  );
+  const dataA = await Deno.makeTempDir({ prefix: "celld2-stream-peer-a-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld2-stream-peer-b-" });
+  const common = {
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "Streamer",
+    CELLD2_DO_BINDINGS: "STREAMER=Streamer",
+  };
+  const a = await start({
+    ...s3Environment(s3, "node-a"),
+    ...common,
+    CELLD2_DATA_DIR: dataA,
+  });
+  let b: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    await (await fetch(`${a.origin}/?n=shared&chunks=1&delay=0&size=1`)).text();
+    b = await start({
+      ...s3Environment(s3, "node-b"),
+      ...common,
+      CELLD2_DATA_DIR: dataB,
+    });
+    const streamed = await fetch(`${b.origin}/?n=shared&chunks=4&delay=5&size=2`);
+    assertEquals(streamed.headers.get("x-writes"), "2");
+    assertEquals(await streamed.text(), "0:xx\n1:xx\n2:xx\n3:xx\n");
+  } finally {
+    if (b) await stop(b.child, b.origin);
+    await stop(a.child, a.origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataA, { recursive: true });
+    await Deno.remove(dataB, { recursive: true });
+  }
+});
+
 Deno.test("celld2 redispatches an authenticated stale-owner response once", async () => {
   const s3 = new S3Fixture();
   const scriptPath = decodeURIComponent(
@@ -751,7 +811,8 @@ Deno.test("celld2 never redispatches a truncated peer response", async () => {
   });
   try {
     const failed = await fetch(`${ingress.origin}/counter?name=truncated`);
-    assert(!failed.ok);
+    assertEquals(failed.status, 200);
+    await assertRejects(() => failed.text());
     await new Promise((resolve) => setTimeout(resolve, 100));
     assertEquals(peerCalls, 1);
   } finally {

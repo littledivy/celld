@@ -17,8 +17,9 @@ use celld_logic::{
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -689,7 +690,7 @@ impl Actor {
     }
 }
 
-type HttpReply = Response<Full<Bytes>>;
+type HttpReply = Response<UnsyncBoxBody<Bytes, std::io::Error>>;
 
 const STALE_ROUTE_HEADER: &str = "x-cells-route-error";
 const STALE_ROUTE_VALUE: &str = "stale-owner";
@@ -698,7 +699,11 @@ fn response(status: StatusCode, body: impl Into<Bytes>) -> HttpReply {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(Full::new(body.into()))
+        .body(
+            Full::new(body.into())
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
         .expect("static HTTP response")
 }
 
@@ -711,18 +716,34 @@ fn peer_response(mut response: HttpReply) -> HttpReply {
 }
 
 fn runtime_response(worker_response: celld2::js::HttpResponse) -> HttpReply {
-    if worker_response.stream.is_some() {
-        return response(StatusCode::NOT_IMPLEMENTED, "streaming is not wired");
-    }
     let Ok(status) = StatusCode::from_u16(worker_response.status) else {
         return response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker status");
     };
     let mut builder = Response::builder().status(status);
     for (name, value) in worker_response.headers {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "connection" | "content-length" | "transfer-encoding"
+        ) {
+            continue;
+        }
         builder = builder.header(name, value);
     }
+    let body = match worker_response.stream {
+        Some(stream) => {
+            let chunks = stream.map(|chunk| {
+                chunk
+                    .map(|bytes| Frame::data(Bytes::from(bytes)))
+                    .map_err(std::io::Error::other)
+            });
+            StreamBody::new(chunks).boxed_unsync()
+        }
+        None => Full::new(Bytes::from(worker_response.body))
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    };
     builder
-        .body(Full::new(Bytes::from(worker_response.body)))
+        .body(body)
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker headers"))
 }
 
@@ -831,13 +852,12 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .map(|value| (name.to_string(), value.to_string()))
                     })
                     .collect();
-                let body = response.bytes().await?.to_vec();
                 Ok(HttpResponse {
                     status,
                     headers,
-                    body,
+                    body: Vec::new(),
                     ws: None,
-                    stream: None,
+                    stream: Some(celld2::js::reqwest_response_stream(response)),
                 })
             }
             .await;
