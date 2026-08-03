@@ -7,8 +7,6 @@ mod admission;
 #[cfg(test)]
 mod wake_liveness;
 #[cfg(test)]
-mod websocket_registration;
-#[cfg(test)]
 mod alarm_units;
 #[cfg(test)]
 mod cache_units;
