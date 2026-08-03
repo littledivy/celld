@@ -2440,6 +2440,64 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
   }
 });
 
+async function evictionUnderSync(sync: string): Promise<{ before: number; after: number }> {
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const dataDir = await Deno.makeTempDir({ prefix: `celld-replica-gate-${sync}-` });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+    CELLD_FAKE_LITESTREAM_SYNC: sync,
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const { child, origin } = await start(
+    { ...credentials, CELLD_NODE: `replica-gate-${sync}`, CELLD_TEST_DATA_DIR: dataDir },
+    args,
+  );
+  try {
+    assertEquals(await (await fetch(`${origin}/counter?name=gated`)).text(), "1");
+    const before = (await json(origin, "/state")).body.occupied as number;
+    const resident = (await json(origin, "/state")).body.residents[0];
+    await fetch(`${origin}/evict/${resident}`);
+    // The proof has ten seconds to fail; give the verdict room to land.
+    const deadline = Date.now() + 15_000;
+    let after = before;
+    while (Date.now() < deadline) {
+      after = (await json(origin, "/state")).body.occupied as number;
+      if (after !== before) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return { before, after };
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+}
+
+Deno.test("celld refuses to hibernate state the bucket cannot restore", async () => {
+  // Hibernation throws away the only local copy. It is only safe if the
+  // bucket already holds the current epoch, so the durability proof is not
+  // bookkeeping -- it is the difference between evicting a cell and losing
+  // it. The gate has to fail closed: an unprovable replica keeps the cell
+  // resident, however much the node would prefer the room.
+  const wedged = await evictionUnderSync("reject");
+  assertEquals(
+    wedged.after,
+    wedged.before,
+    "a cell was hibernated while replication could not prove its epoch durable",
+  );
+
+  // And the same eviction goes through once the proof succeeds, so the
+  // refusal above is the gate deciding rather than eviction being broken.
+  const healthy = await evictionUnderSync("ok");
+  assertEquals(healthy.after, 0, "a provable replica must let the cell go");
+});
+
 Deno.test("celld withholds the alarm acknowledgement until the wake entry lands", async () => {
   // The kill test next door shows an acknowledged alarm surviving, but a kill
   // a few milliseconds later cannot distinguish "durable before the answer"
