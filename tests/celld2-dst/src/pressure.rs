@@ -18,7 +18,7 @@
 //! the only question it knew how to ask was whether it had used its slots.
 
 use celld_logic::pressure::{Load, PressureConfig};
-use celld_logic::{on_event, Config, Effect, Event, Phase, State};
+use celld_logic::{on_event, Config, Effect, Event, Phase, State, Timer};
 
 use crate::{begin, config, drive_to_publish, one, op};
 
@@ -41,6 +41,22 @@ fn load(resident_cells: usize) -> Load {
         rss_bytes: 0,
         cpu_percent_x100: 0,
     }
+}
+
+/// Advance the core's remembered clock.
+///
+/// The core never reads a clock, it remembers what events told it, so a test
+/// that cares about time has to hand it some. An operation deadline for an op
+/// that does not exist expires nothing and carries the timestamp.
+fn tick(state: &mut State, now_mono_ms: u64) {
+    on_event(
+        state,
+        Event::TimerFired {
+            timer: Timer::OperationDeadline { op: u64::MAX },
+            now_ms: 1_000 + now_mono_ms,
+            now_mono_ms,
+        },
+    );
 }
 
 /// Bring `cell` to resident and report the request as finished, so it is idle
@@ -216,6 +232,40 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
             "a relieved node must stop shedding even though it still has \
              something it could take: {effects:?}"
+        );
+    }
+
+    /// Eviction order is least-recently-used, not whatever the cell map hands
+    /// back first. Before this the candidate was the alphabetically first
+    /// eligible cell, so a node under sustained pressure would evict its
+    /// busiest cell over and over -- restoring it, shedding it again -- while
+    /// an idle cell further down the alphabet was never touched.
+    #[test]
+    fn the_least_recently_used_cell_is_the_one_that_goes() {
+        let mut state = State::new("n1", shedding_config(4, 2));
+        resident_and_idle(&mut state, 1, "a");
+        resident_and_idle(&mut state, 2, "b");
+
+        // "a" sorts first but is the one still in use.
+        tick(&mut state, 10_000);
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 3,
+                cell: "a".into(),
+            },
+        );
+        on_event(&mut state, Event::ActivityFinished { request: 3 });
+
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(4) });
+        let evicted = effects.iter().find_map(|effect| match effect {
+            Effect::EnsureDurable { cell, .. } => Some(cell.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            evicted.as_deref(),
+            Some("b"),
+            "the idle cell must go, not the one that sorts first"
         );
     }
 }

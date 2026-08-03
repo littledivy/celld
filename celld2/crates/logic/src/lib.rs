@@ -504,6 +504,14 @@ struct Cell {
     waiting_for: Option<Activation>,
     alarm: Option<AlarmState>,
     alarm_wake: bool,
+    /// When this cell last did something, on the remembered monotonic clock.
+    ///
+    /// Eviction order is the whole reason this exists. Without it the shed
+    /// candidate is whichever cell sorts first by id, so a node under
+    /// sustained pressure evicts its alphabetically-first cell over and over
+    /// -- restoring and shedding the busiest cell on the node while an idle
+    /// one further down the alphabet is never touched.
+    last_used_mono_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -556,6 +564,7 @@ impl Default for Cell {
             waiting_for: None,
             alarm: None,
             alarm_wake: false,
+            last_used_mono_ms: 0,
         }
     }
 }
@@ -811,6 +820,10 @@ impl State {
     ) {
         if result == Ok(Route::Local) {
             self.active_requests.insert(request, id.to_string());
+            let now = self.now_mono_ms;
+            if let Some(cell) = self.cells.get_mut(id) {
+                cell.last_used_mono_ms = now;
+            }
         }
         effects.push(Effect::Complete { request, result });
     }
@@ -2133,34 +2146,29 @@ impl State {
         {
             return;
         }
-        let victim = self.cells.iter().find_map(|(id, cell)| {
-            (matches!(cell.phase, Phase::Resident { .. })
-                && cell
-                    .alarm
-                    .as_ref()
-                    .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
-                && !self.is_active(id))
-            .then(|| id.clone())
-        });
-        if let Some(victim) = victim {
+        if let Some(victim) = self.shed_candidate() {
             self.begin_eviction(&victim, effects);
         }
     }
 
-    /// A cell that may be shed right now: resident, idle, and not holding an
-    /// alarm the node still owes. Deliberately the same predicate `shed_one`
-    /// uses, so demand shedding and pressure shedding cannot disagree about
-    /// what is safe to take.
+    /// The cell to shed right now: resident, idle, not holding an alarm the
+    /// node still owes, and the least recently used of those. Demand shedding
+    /// and pressure shedding both come through here, so they cannot disagree
+    /// about what is safe to take or which one to take first.
     fn shed_candidate(&self) -> Option<CellId> {
-        self.cells.iter().find_map(|(id, cell)| {
-            (matches!(cell.phase, Phase::Resident { .. })
-                && cell
-                    .alarm
-                    .as_ref()
-                    .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
-                && !self.is_active(id))
-            .then(|| id.clone())
-        })
+        self.cells
+            .iter()
+            .filter(|(id, cell)| {
+                matches!(cell.phase, Phase::Resident { .. })
+                    && cell.alarm.as_ref().is_none_or(|alarm| {
+                        matches!(alarm, AlarmState::Armed { covered: true, .. })
+                    })
+                    && !self.is_active(id)
+            })
+            // Least recently used, with the id as a tiebreak so the choice
+            // stays a function of the state and not of map iteration order.
+            .min_by_key(|(id, cell)| (cell.last_used_mono_ms, (*id).clone()))
+            .map(|(id, _)| id.clone())
     }
 
     /// Fold a resource sample into the shedding latch, then act on it.
@@ -2199,7 +2207,12 @@ impl State {
     }
 
     fn activity_finished(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
-        self.active_requests.remove(&request);
+        if let Some(id) = self.active_requests.remove(&request) {
+            let now = self.now_mono_ms;
+            if let Some(cell) = self.cells.get_mut(&id) {
+                cell.last_used_mono_ms = now;
+            }
+        }
         self.shed_one(effects);
     }
 
