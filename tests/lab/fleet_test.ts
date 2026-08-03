@@ -124,6 +124,18 @@ Deno.test("release lab bounds every readiness diagnosis by the remaining deadlin
   );
 });
 
+Deno.test("release lab gives staged binaries an explicit serial restart path", async () => {
+  const fleet = await Deno.readTextFile(
+    new URL("./fleet.sh", import.meta.url),
+  );
+  assert.match(fleet, /restart-loaded\s+restart loaded nodes serially and wait ready/);
+  assert.match(
+    fleet,
+    /restart_loaded\(\) \{[\s\S]*for node in "\$\{LOADED_NODES\[@\]\}"; do[\s\S]*systemctl restart celld[\s\S]*wait_ready 180 "\$\{#LOADED_NODES\[@\]\}"/,
+  );
+  assert.match(fleet, /restart-loaded\) restart_loaded ;;/);
+});
+
 Deno.test("release lab restores the OS resolver before enabling it", async () => {
   const fleet = await Deno.readTextFile(
     new URL("./fleet.sh", import.meta.url),

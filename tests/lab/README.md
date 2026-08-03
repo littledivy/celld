@@ -298,11 +298,18 @@ that source claim true; release evidence still requires the gated artifact workf
 the VM. Candidate upload and `configure` only stage the next image and unit; they never stop or
 restart an already-running service. This keeps image transfer outside the measured rollout and
 prevents the fast loop from accidentally imposing a fleet-wide outage. Restart nodes explicitly, one
-at a time, after the candidate is present everywhere. Loaded-node units are enabled so they return
-after a host reboot; the spare driver is disabled and credentialless. Setup keeps `/etc/resolv.conf`
-on systemd-resolved so Tailscale retains a public DNS upstream across that reboot. The build is
-explicitly ungated: after the focused reproduction passes, run the complete release workflow below
-and reinstall its celld/Litestream pair before collecting release evidence or publishing.
+at a time, after the candidate is present everywhere:
+
+```sh
+./fleet.sh restart-loaded
+```
+
+Unlike `start-loaded`, this replaces an already-running process and waits for fresh fleet metrics
+after each node before continuing. Loaded-node units are enabled so they return after a host reboot;
+the spare driver is disabled and credentialless. Setup keeps `/etc/resolv.conf` on systemd-resolved
+so Tailscale retains a public DNS upstream across that reboot. The build is explicitly ungated:
+after the focused reproduction passes, run the complete release workflow below and reinstall its
+celld/Litestream pair before collecting release evidence or publishing.
 
 Every process start generates its own node-session ID and uses a distinct directory below
 `/var/lib/celld/sessions`. Dead session directories stay mounted for same-host crash recovery, but

@@ -53,6 +53,7 @@ Commands:
   deploy-services              deploy the co-hosted service-binding fixture
   deploy-example NAME          deploy an exact public celld example to R2
   start-loaded                 start the configured loaded nodes
+  restart-loaded               restart loaded nodes serially and wait ready
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
   wait-ready [SECONDS] [PEERS] wait for fresh load metrics from the active fleet
@@ -2340,6 +2341,19 @@ start_nodes() {
   done
 }
 
+restart_loaded() {
+  local node
+  for node in "${LOADED_NODES[@]}"; do
+    echo "restarting $node"
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'sudo systemctl restart celld'
+    # A staged executable does not replace the inode of an already-running
+    # process. Prove each new process has published fresh load before moving
+    # to the next node, so a rollout cannot silently measure the old binary or
+    # restart the complete fleet at once.
+    wait_ready 180 "${#LOADED_NODES[@]}" >/dev/null
+  done
+}
+
 wait_ready() {
   local timeout=${1:-120}
   local expected=${2:-${#LOADED_NODES[@]}}
@@ -2919,7 +2933,7 @@ case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
-        deploy-worker-bench | deploy-example | start-loaded | start-spare | start-all | \
+        deploy-worker-bench | deploy-example | start-loaded | restart-loaded | start-spare | start-all | \
         wait-ready | listener-backlog | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
@@ -2973,6 +2987,7 @@ case "$command" in
         deploy_fixture tests/lab/static-assets "$1"
         ;;
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
+      restart-loaded) restart_loaded ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
           echo "no spare nodes are provisioned" >&2

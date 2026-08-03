@@ -12168,3 +12168,35 @@ selector proves unavailable-node negative caching, then stops at celld2's
 missing authenticated `/__abort` endpoint; that peer-cancellation frontier is
 left with the separately owned peer-dispatch work rather than partially
 implemented here.
+
+## 2026-08-03 — exact authority-isolated celld2 stays green in the live lab
+
+The Linux builder produced the exact `d44b58c` tree with celld2 SHA-256
+`bc317505b1e3cb735086f0ad332ac9f11b44a03d3c4e668dc8417457c70d5623`.
+The lab staged it through the checksum-verifying prebuilt lane alongside the
+unchanged pinned Litestream companion
+`44f2b3714d864611838fa29d36da35dd0c98358775bd7c9243e8749e1cce0bba`.
+The running `/proc/$pid/exe` and staged file matched before measurement, and a
+signed diagnostic probe found the fresh node generation healthy.
+
+The one-vCPU colocated-generator Worker smoke completed 97,451 verified
+JavaScript responses in ten seconds at c16 (9,742 RPS, p99 5.34 ms) and
+122,623 at c64 (12,257 RPS, p99 12.52 ms), with zero transport, status, or
+integrity failures. This is the same conservative lower-bound shape as the
+previous current-candidate smoke, not the controlled 50–90k reference-machine
+acceptance test. The independent paused-listener probe admitted all 1,500 of
+1,500 handshakes in 1.5 seconds with no timeouts.
+
+The rollout also found a harness attribution trap: `start-loaded` uses
+`systemctl start`, so it correctly leaves an already-active process on its old
+inode after a new binary is staged. The lab now exposes `restart-loaded`, which
+restarts loaded nodes serially and waits for fresh whole-fleet metrics after
+each node. A source-level regression tooth distinguishes that path from the
+idempotent initial-start command.
+
+The next hibernation parity slice must remain in the deterministic core.
+`CELLD_HIBERNATIONS` in celld bounds replica verification, candidate reserve,
+in-flight residency accounting, runtime stop, local-replica cleanup, and
+conditional ownership handoff. A semaphore in the celld2 shell would therefore
+create a second owner of lifecycle and capacity truth; the limit belongs in the
+state/effect eviction queue after the concurrently edited pressure core lands.
