@@ -159,9 +159,20 @@ mod tests {
     fn a_node_at_its_ceiling_sheds_without_being_asked() {
         let mut state = State::new("n1", shedding_config(2, 1));
         resident_and_idle(&mut state, 1, "a");
+        resident_and_idle(&mut state, 2, "b");
         assert!(state.waiting().is_empty(), "nothing is queued for capacity");
 
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(2), now_mono_ms: 0 });
+        // Sampled from what is actually resident, as the shell does. A load
+        // the node does not have cannot drive a walk down that has to know
+        // when to stop.
+        let sample = load(state.occupied());
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: sample,
+                now_mono_ms: 0,
+            },
+        );
         assert!(
             effects
                 .iter()
@@ -272,9 +283,17 @@ mod tests {
     #[test]
     fn reaching_the_low_watermark_stops_shedding() {
         let mut state = State::new("n1", shedding_config(10, 5));
-        resident_and_idle(&mut state, 1, "a");
-        resident_and_idle(&mut state, 2, "b");
-        let shed = on_event(&mut state, Event::LoadSampled { load: load(10), now_mono_ms: 0 });
+        for i in 0..10 {
+            resident_and_idle(&mut state, i, &format!("c{i}"));
+        }
+        let sample = load(state.occupied());
+        let shed = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: sample,
+                now_mono_ms: 0,
+            },
+        );
         assert!(
             shed.iter()
                 .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
@@ -301,7 +320,9 @@ mod tests {
     /// an idle cell further down the alphabet was never touched.
     #[test]
     fn the_least_recently_used_cell_is_the_one_that_goes() {
-        let mut state = State::new("n1", shedding_config(4, 2));
+        // Two cells at a ceiling of two, coming down to one: exactly one of
+        // them goes, so which one is the whole question.
+        let mut state = State::new("n1", shedding_config(2, 1));
         resident_and_idle(&mut state, 1, "a");
         resident_and_idle(&mut state, 2, "b");
 
@@ -316,7 +337,14 @@ mod tests {
         );
         on_event(&mut state, Event::ActivityFinished { request: 3 });
 
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(4), now_mono_ms: 0 });
+        let sample = load(state.occupied());
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: sample,
+                now_mono_ms: 0,
+            },
+        );
         let evicted = effects.iter().find_map(|effect| match effect {
             Effect::EnsureDurable { cell, .. } => Some(cell.clone()),
             _ => None,
@@ -448,6 +476,62 @@ mod tests {
             "shedding ran past the low watermark and left {} cells resident; \
              the node discarded its working set to make room for one request",
             state.occupied()
+        );
+    }
+
+    /// A queued request must be readmitted in a few samples, not tens.
+    ///
+    /// With demand shedding standing down under the latch, the sampler owns
+    /// the walk down -- and it releases one cell per sample. A node fifteen
+    /// cells above its low watermark therefore refuses every request for
+    /// fifteen sampling periods, fifteen seconds at the default cadence,
+    /// while sitting well under its hard cap. Bounded, unlike the cascade it
+    /// replaced, but still an admission blackout measured in seconds.
+    #[test]
+    fn a_latched_node_readmits_queued_work_within_a_few_samples() {
+        let mut state = State::new("n1", ceiling_below_cap(100, 20, 5));
+        for i in 0..20 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+        let sample = load(state.occupied());
+        let latched = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: sample,
+                now_mono_ms: 0,
+            },
+        );
+        settle(&mut state, latched);
+
+        let resolve = begin(&mut state, 100, "queued");
+        let queued = on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: op(&resolve),
+                now_ms: 0,
+                result: Ok(None),
+            },
+        );
+        settle(&mut state, queued);
+        assert_eq!(state.waiting(), vec!["queued"], "it is waiting on the latch");
+
+        let mut samples = 0;
+        while state.waiting() == vec!["queued"] && samples < 60 {
+            samples += 1;
+            let sample = load(state.occupied());
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: sample,
+                    now_mono_ms: samples as u64 * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+        }
+        assert!(
+            samples <= 3,
+            "a queued request waited {samples} sampling periods to be admitted, \
+             {samples}s at the default cadence, on a node under its hard cap"
         );
     }
 }

@@ -685,6 +685,16 @@ pub struct State {
     /// a handler that was not handed a timestamp can still arm a deadline
     /// relative to the event being processed.
     now_mono_ms: u64,
+    /// How far down the current sample asked the node to shed.
+    ///
+    /// The walk down runs at eviction speed rather than sample speed: each
+    /// completed eviction starts the next while residency is still above this
+    /// floor. Without one it is a cell per sample, so a node fifteen over its
+    /// watermark refuses work for fifteen sampling periods. Recomputed every
+    /// sample, so a resource trigger comes down by a proportion of what was
+    /// last measured rather than aiming at a cell count that means nothing to
+    /// it.
+    shed_floor: usize,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// deterministic suite could not reach. It is carried here so a sample
@@ -718,6 +728,7 @@ impl State {
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
             now_mono_ms: 0,
+            shed_floor: 0,
             shedding: false,
             shed_reason: None,
         }
@@ -2388,6 +2399,7 @@ impl State {
         }
         self.cells.insert(id, cell);
         self.pump_capacity(effects);
+        self.shed_toward_floor(effects);
     }
 
     fn durability_checked(
@@ -2547,16 +2559,44 @@ impl State {
             self.evict_idle(now_mono_ms, effects);
             return;
         }
-        // One cell per sample, and the latch alone decides when to stop.
-        //
-        // celld computed a `release_target` and shed toward it in a batch,
-        // because its loop only ran once a tick and could not see the effect
-        // of its own evictions. Re-evaluating each sample makes that target
-        // redundant -- and worse than redundant, unreachable: shedding is only
-        // held while residency is above the low watermark, and the target is
-        // never above the current count, so a guard on it can never fire.
-        // The walk down is therefore proportional to the measured load rather
-        // than to a count taken before any eviction landed.
+        // How far this sample asks the node to come down. A residency trigger
+        // aims at the low watermark; a resource trigger takes a proportion of
+        // what was just measured, because the effect of an eviction on RSS or
+        // CPU is not visible until the next sample.
+        let Some(reason) = self.shed_reason else {
+            return;
+        };
+        self.shed_floor = self
+            .config
+            .pressure
+            .release_target(load.resident_cells, reason);
+        self.shed_toward_floor(effects);
+    }
+
+    /// Continue a latched walk down as each eviction lands.
+    ///
+    /// `shed_one` stands down while the latch is hot, because its stopping
+    /// condition -- the waiter got in -- cannot be met until the node is
+    /// relieved. This is the other half: a stopping condition that can be met,
+    /// so the node reaches its floor at the speed evictions complete rather
+    /// than one per sampling period. Serialized like every other eviction
+    /// path, so a walk down never puts the whole working set in flight.
+    fn shed_toward_floor(&mut self, effects: &mut Vec<Effect>) {
+        if !self.shedding || self.occupied() <= self.shed_floor {
+            return;
+        }
+        if self.cells.values().any(|cell| {
+            matches!(
+                cell.phase,
+                Phase::EnsuringDurability { .. }
+                    | Phase::Cleaning {
+                        cause: StopCause::Evict,
+                        ..
+                    }
+            )
+        }) {
+            return;
+        }
         if let Some(victim) = self.shed_candidate() {
             self.begin_eviction(&victim, effects);
         }
