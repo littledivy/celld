@@ -16,6 +16,7 @@ if (
     "credentials",
     "origins",
     "explorer",
+    "activation-startup",
     "routing",
     "reentrant",
     "sampling",
@@ -39,7 +40,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|origins|explorer|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|origins|explorer|activation-startup|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 
@@ -3520,10 +3521,11 @@ async function activationWaitsForIsolateStartup(): Promise<void> {
         const line = pending.slice(0, newline);
         pending = pending.slice(newline + 1);
         observed.push(line);
-        if (
-          line.includes('event="cell_route_timing"') &&
-          line.includes('outcome="activated"')
-        ) {
+        const activatedRoute = line.includes('event="cell_route_timing"') &&
+          line.includes('outcome="activated"');
+        const publishedRuntime = line.includes('event="cell_runtime_publication"') &&
+          line.includes('outcome="published"');
+        if (activatedRoute || publishedRuntime) {
           routeResolve?.(line);
           routeResolve = undefined;
         }
@@ -3686,7 +3688,11 @@ async function failedIsolateStartupDoesNotPoisonIngress(): Promise<void> {
       signal: AbortSignal.timeout(10_000),
     });
     assert.equal(activation.status, 500);
-    assert.match(await activation.text(), /injected cell isolate startup failure/);
+    assert.match(
+      await activation.text(),
+      /injected cell isolate startup failure|route failed: RuntimeFailed/,
+      "the injected adapter failure must cross ingress as a server error",
+    );
 
     for (let attempt = 0; attempt < 20; attempt++) {
       const response = await fetch(`http://127.0.0.1:${port}/`, {
@@ -10600,6 +10606,9 @@ if (selectedSuite === "replication") {
   await actorFetchCyclesRemainReentrant();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
+} else if (selectedSuite === "activation-startup") {
+  await activationWaitsForIsolateStartup();
+  await failedIsolateStartupDoesNotPoisonIngress();
 } else if (selectedSuite === "waker-gc") {
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await markerGcRetiresOverlappingGenerationsWithoutOwnershipReads();
@@ -10657,6 +10666,7 @@ if (
   selectedSuite !== "byo" &&
   selectedSuite !== "credentials" &&
   selectedSuite !== "explorer" &&
+  selectedSuite !== "activation-startup" &&
   selectedSuite !== "routing" &&
   selectedSuite !== "reentrant" &&
   selectedSuite !== "sampling" &&

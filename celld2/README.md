@@ -92,10 +92,11 @@ The copied parity surface is now broad: the complete cell-job vocabulary, the pr
 corpus, real Litestream restore/fencing, peer routing and cancellation, native deployment, managed
 enrollment and live deployment reload, alarms, assets, service bindings, Worker Loader/Code Mode,
 AI, and HTTP/WebSocket paths all run through celld2. The highest-risk remaining boundaries are the
-separately owned multi-node capacity/pressure work, lazy node-lease/owner-release lifecycle,
-running-fleet credential rotation (celld currently requires a stopped installation for refresh),
-and a systematic silent-degradation audit. Those are state/effect or explicit shell-outcome slices,
-not reasons to move lifecycle decisions back out of `celld-logic`.
+separately owned multi-node capacity/pressure work, lazy node-lease/owner-release lifecycle, the
+deterministic cold-activation budget behind `CELLD_ACTIVATIONS`, running-fleet credential rotation
+(celld currently requires a stopped installation for refresh), and a systematic silent-degradation
+audit. Those are state/effect or explicit shell-outcome slices, not reasons to move lifecycle
+decisions back out of `celld-logic`.
 
 Serving JavaScript hello world remains a performance gate after every high-risk adapter import.
 Benchmark both direct warm V8 dispatch and the complete keep-alive HTTP/core/V8 response path at

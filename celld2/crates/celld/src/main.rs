@@ -3315,6 +3315,8 @@ async fn async_main() -> anyhow::Result<()> {
                 replication,
                 wake: Some(wake.clone()),
                 alarm_observer: alarm_observer.clone(),
+                node: node.clone(),
+                region: settings.region.clone(),
             })?;
             let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
             let ownership = Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
@@ -3401,6 +3403,8 @@ async fn async_main() -> anyhow::Result<()> {
                     replication: None,
                     wake: wake.clone(),
                     alarm_observer: alarm_observer.clone(),
+                    node: node.clone(),
+                    region: settings.region.clone(),
                 })?),
                 ownership,
                 peer_key,

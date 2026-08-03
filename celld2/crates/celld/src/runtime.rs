@@ -26,6 +26,7 @@ struct StatelessRuntime {
 
 struct CellHandle {
     epoch: u64,
+    startup_us: u64,
     tx: mpsc::Sender<CellJob>,
     stopped: tokio::sync::oneshot::Receiver<()>,
     next_alarm_ms: Arc<AtomicI64>,
@@ -50,6 +51,8 @@ pub struct RuntimeManager {
     replication: Option<Replication>,
     wake: Option<Arc<WakeFlusher>>,
     alarm_observer: AlarmObserver,
+    node: Arc<str>,
+    region: Arc<str>,
 }
 
 pub struct CohostedWorker {
@@ -70,6 +73,8 @@ pub struct RuntimeOptions {
     pub replication: Option<Replication>,
     pub wake: Option<Arc<WakeFlusher>>,
     pub alarm_observer: AlarmObserver,
+    pub node: String,
+    pub region: String,
 }
 
 /// Owned HTTP request crossing from the async shell into a V8 executor.
@@ -221,6 +226,8 @@ impl RuntimeManager {
             replication,
             wake,
             alarm_observer,
+            node,
+            region,
         } = options;
         if workers == 0 {
             return Err(anyhow!("stateless runtime requires at least one worker"));
@@ -276,6 +283,8 @@ impl RuntimeManager {
             replication,
             wake,
             alarm_observer,
+            node: Arc::from(node),
+            region: Arc::from(region),
         })
     }
 
@@ -457,22 +466,28 @@ impl RuntimeManager {
             .get(class)
             .cloned()
             .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
-        let thread_cell = cell.clone();
         let thread_tx = tx.clone();
         let next_alarm_ms = Arc::new(AtomicI64::new(-1));
         let thread_alarm = next_alarm_ms.clone();
         let alarm_observer = self.alarm_observer.clone();
+        let startup_timing = CellIsolateStartupTiming {
+            started: Instant::now(),
+            scope: cell.clone(),
+            node: self.node.clone(),
+            region: self.region.clone(),
+            epoch,
+        };
         std::thread::Builder::new()
             .name(format!("celld2-cell-{cell}"))
             .spawn(move || {
                 run_cell(
-                    thread_cell,
                     db_path,
                     config,
                     rx,
                     startup_tx,
                     thread_alarm,
                     alarm_observer,
+                    startup_timing,
                 );
                 let _ = stopped_tx.send(());
             })
@@ -488,6 +503,7 @@ impl RuntimeManager {
                 cell.clone(),
                 CellHandle {
                     epoch,
+                    startup_us: 0,
                     tx: thread_tx,
                     stopped: stopped_rx,
                     next_alarm_ms,
@@ -502,10 +518,20 @@ impl RuntimeManager {
                 return Err(error).context("cell isolate exited during startup");
             }
         };
-        if let Err(error) = result {
-            self.remove_starting(&cell, epoch);
-            return Err(error);
-        }
+        let startup_us = match result {
+            Ok(startup_us) => startup_us,
+            Err(error) => {
+                self.remove_starting(&cell, epoch);
+                return Err(error);
+            }
+        };
+        let mut cells = self.cells.lock().expect("cell registry poisoned");
+        let handle = cells
+            .starting
+            .get_mut(&cell)
+            .filter(|handle| handle.epoch == epoch)
+            .ok_or_else(|| anyhow!("started cell runtime disappeared: {cell} epoch {epoch}"))?;
+        handle.startup_us = startup_us;
         Ok(())
     }
 
@@ -523,10 +549,23 @@ impl RuntimeManager {
             .starting
             .remove(cell)
             .expect("checked started runtime");
+        let startup_us = handle.startup_us;
         if let Some(replaced) = cells.published.insert(cell.to_string(), handle) {
             let _ = replaced.tx.send(CellJob::Shutdown);
             return Err(anyhow!("replaced published cell runtime for {cell}"));
         }
+        drop(cells);
+        tracing::info!(
+            event = "cell_runtime_publication",
+            outcome = "published",
+            scope = %cell,
+            node = %self.node,
+            region = %self.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            epoch,
+            isolate_startup_us = startup_us,
+            "cell runtime published"
+        );
         Ok(())
     }
 
@@ -933,19 +972,62 @@ impl StatelessRuntime {
     }
 }
 
+struct CellIsolateStartupTiming {
+    started: Instant,
+    scope: String,
+    node: Arc<str>,
+    region: Arc<str>,
+    epoch: u64,
+}
+
+impl CellIsolateStartupTiming {
+    fn emit(&self, outcome: &str, failure_phase: &str) -> u64 {
+        let total_us = self.started.elapsed().as_micros() as u64;
+        tracing::info!(
+            event = "cell_isolate_startup_timing",
+            outcome,
+            failure_phase,
+            scope = %self.scope,
+            node = %self.node,
+            region = %self.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            epoch = self.epoch,
+            total_us,
+            "cell isolate startup completed"
+        );
+        total_us
+    }
+}
+
 fn run_cell(
-    cell: String,
     db_path: PathBuf,
     config: Arc<WorkerConfig>,
     rx: mpsc::Receiver<CellJob>,
-    startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    startup: tokio::sync::oneshot::Sender<anyhow::Result<u64>>,
     next_alarm_ms: Arc<AtomicI64>,
     alarm_observer: AlarmObserver,
+    startup_timing: CellIsolateStartupTiming,
 ) {
+    let cell = startup_timing.scope.clone();
     asyncrt::init();
+    #[cfg(debug_assertions)]
+    if let Ok(barrier) = std::env::var("CELLD_TEST_CELL_STARTUP_BARRIER") {
+        while !Path::new(&barrier).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let opened = storage::open(&cell, path_text(&db_path));
     if let Err(error) = opened {
+        startup_timing.emit("error", "storage_open");
         let _ = startup.send(Err(error.context("cell storage open failed")));
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if std::env::var("CELLD_TEST_CELL_STARTUP_FAILURE").as_deref() == Ok("1") {
+        let error = anyhow!("injected cell isolate startup failure");
+        startup_timing.emit("error", "worker_load");
+        storage::close(&cell);
+        let _ = startup.send(Err(error));
         return;
     }
     storage::watch_alarm(&cell, next_alarm_ms);
@@ -954,6 +1036,7 @@ fn run_cell(
     let mut worker = match Worker::load_config(config, std::slice::from_ref(&cell)) {
         Ok(worker) => worker,
         Err(error) => {
+            startup_timing.emit("error", "worker_load");
             storage::close(&cell);
             let _ = startup.send(Err(error.context("cell isolate load failed")));
             return;
@@ -962,6 +1045,7 @@ fn run_cell(
     match storage::get_actor_name(&cell) {
         Ok(Some(name)) => {
             if let Err(error) = worker.set_id_name(&cell, &name) {
+                startup_timing.emit("error", "actor_name_restore");
                 storage::close(&cell);
                 let _ = startup.send(Err(error.context("restore actor name")));
                 return;
@@ -969,12 +1053,14 @@ fn run_cell(
         }
         Ok(None) => {}
         Err(error) => {
+            startup_timing.emit("error", "actor_name_read");
             storage::close(&cell);
             let _ = startup.send(Err(error.context("read actor name")));
             return;
         }
     }
-    if startup.send(Ok(())).is_err() {
+    let startup_us = startup_timing.emit("ready", "");
+    if startup.send(Ok(startup_us)).is_err() {
         storage::close(&cell);
         return;
     }

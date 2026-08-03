@@ -12085,3 +12085,33 @@ snapshots in the concurrently developed pressure/residency lane now observe
 `shedding: null`, and the peer truncation tooth is in the separately owned
 at-most-once dispatch lane. Keeping those failures assigned to their semantic
 work avoids hiding an unfinished model change behind fixture churn.
+
+## 2026-08-03 — production V8 startup gains a non-vacuous parity gate
+
+The unchanged production `routing` corpus found that celld2's core already
+waited for `RuntimeStarted` before emitting `Publish`, but the copied V8
+adapter had neither celld's debug startup controls nor a production-observable
+startup boundary. The model could prove its own ordering while no black-box
+test could hold the real isolate thread at that edge.
+
+Celld2 now emits one structured isolate-startup outcome with cell, node,
+region, version, epoch, phase, and elapsed time. Successful publication emits
+a separate structured lifecycle event carrying the measured isolate startup
+time; it does not masquerade as celld's broader route-timing event. The debug
+adapter accepts the same startup barrier and injected Worker-load failure as
+celld. The shared corpus observes either celld's activated-route event or
+celld2's explicit publication event, proves publication remains absent while
+the real isolate is blocked, then proves a failed isolate returns a server
+error while twenty ordinary Worker requests remain healthy. The new focused
+selector is part of `test:celld2:shared-process`; the complete shared gate,
+workspace tests, and strict Clippy pass on Linux.
+
+Continuing the unchanged routing selector exposed the next real architectural
+gap: with `CELLD_ACTIVATIONS=2`, celld2 sent all 16 cold owner reads at once.
+Celld holds a permit across the complete nonresident route, from the first
+ownership lookup through proxy resolution or local publication. A semaphore
+around individual S3 calls would satisfy a shallow concurrency counter while
+still allowing sixteen lifecycle attempts to interleave, so celld2 will model
+the activation budget and its queue in `celld-logic`. That work is left for
+the explicit coordination slice after the concurrently edited timed-capacity
+core lands; the shell does not gain a hidden backpressure policy meanwhile.
