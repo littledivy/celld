@@ -2740,6 +2740,7 @@ fn action_from_process() -> anyhow::Result<Action> {
             .filter(|value| !value.trim().is_empty())
     };
     let celld_bucket = env("CELLD_BUCKET");
+    let celld2_bucket = env("CELLD2_BUCKET");
     let control_plane = match env("CELLD_CLOUD").as_deref() {
         Some(value) if value.eq_ignore_ascii_case("on") => true,
         Some(value) if value.eq_ignore_ascii_case("off") => false,
@@ -2747,10 +2748,19 @@ fn action_from_process() -> anyhow::Result<Action> {
         None => false,
     };
     let configured_listen = env("CELLD2_ADDR").or_else(|| env("CELLD_ADDR"));
+    if !diagnose
+        && arguments.is_empty()
+        && !control_plane
+        && celld_bucket.is_none()
+        && celld2_bucket.is_none()
+        && configured_listen.is_none()
+    {
+        return Ok(Action::Help);
+    }
     let mut listen_configured = configured_listen.is_some();
     let mut settings = Settings {
         control_plane,
-        bucket: env("CELLD2_BUCKET")
+        bucket: celld2_bucket
             .or_else(|| celld_bucket.clone())
             .map(|value| value.trim_start_matches("s3://").to_string()),
         load_deployment: celld_bucket.is_some(),
@@ -2836,9 +2846,67 @@ fn action_from_process() -> anyhow::Result<Action> {
 
 fn print_help() {
     println!(
-        "celld2 — deterministic decision core experiment\n\n\
-USAGE:\n  celld2 --bucket s3://NAME [OPTIONS]\n  celld2 --control-plane [OPTIONS]\n  celld2 connect [OPTIONS]\n  celld2 deploy [PROJECT] --bucket s3://NAME [OPTIONS]\n\n\
-OPTIONS:\n  --control-plane\n  --bucket s3://NAME\n  --endpoint URL\n  --region REGION\n  --listen IP:PORT\n  --advertise ADDR:PORT\n  --unsafe-public-advertise\n  -h, --help\n  -V, --version"
+        r#"celld2 — deterministic celld successor
+
+USAGE:
+  celld2 --bucket s3://NAME [OPTIONS]
+  celld2 --control-plane [OPTIONS]
+  celld2 deploy [PROJECT] --bucket s3://NAME [OPTIONS]
+  celld2 diagnose --bucket s3://NAME [OPTIONS]
+  celld2 connect [OPTIONS]
+
+Production install: celld --bucket s3://NAME [OPTIONS]
+
+OPTIONS:
+  --control-plane        Use an enrolled installation
+  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain
+  --endpoint URL         Optional S3-compatible endpoint
+  --region REGION        Storage region (default: AWS_REGION or us-east-1)
+  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)
+  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT
+                         (required when --listen is 0.0.0.0 or ::)
+  --unsafe-public-advertise
+                         Permit a public peer IP without built-in TLS
+  -h, --help             Show this help
+  -V, --version          Show the celld2 version
+
+ENVIRONMENT:
+  CELLD_BUCKET                    Fleet bucket; same as --bucket
+  S3_ENDPOINT                     S3-compatible endpoint; same as --endpoint
+  AWS_REGION, AWS_DEFAULT_REGION  Storage region (default: us-east-1)
+  AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+                                  Explicit credentials in the standard AWS chain
+  CELLD_ADDR                      Listener; same as --listen
+  CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
+  CELLD_UNSAFE_PUBLIC_ADVERTISE   `on` permits a literal public peer IP
+  CELLD_NODE                      Node-session ID (default: generated)
+  CELLD_WATCH                     Local SQLite/Litestream working directory
+  LITESTREAM_BIN, CELLD_ESBUILD   Override helper executable paths
+  CELLD_WORKERS                   Stateless Worker pool size
+  CELLD_ACTIVATIONS               Concurrent cold activations
+  CELLD_MAX_COHOSTED              Service-binding isolate limit (default: 8)
+  CELLD_VARS_FILE, CELLD_VAR_*    Worker variable overrides
+  CELLD_ASSET_CACHE_DIR           Downloaded static-asset cache directory
+  CELLD_ASSET_CACHE_BYTES         Asset cache limit
+
+TUNING:
+  CELLD_TTL_MS                    Node lease lifetime (default: 10000)
+  CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
+  CELLD_MAX_RESIDENT_CELLS        Enable resident-cell pressure shedding
+  CELLD_RESIDENT_LOW_WATER        Resident recovery target
+  CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
+  CELLD_MAX_RSS_MB                Linux RSS pressure threshold
+  CELLD_MAX_CPU_PERCENT           Linux CPU pressure threshold
+  CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
+  CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
+  CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
+  CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
+  CELLD_HANDLER_BUDGET_S          JavaScript handler budget
+  CELLD_TOKIO_THREADS             Tokio runtime worker threads
+  GOMEMLIMIT                      Litestream Go heap limit
+  RUST_LOG                        Runtime log filter (default: info)
+
+Documentation: https://celld.dev/docs"#
     );
 }
 
