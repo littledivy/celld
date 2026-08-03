@@ -75,9 +75,6 @@ if ((${#ingress_ips[@]} != LAB_LOADED_NODE_COUNT)); then
 fi
 
 local_output="$STATE/results/$label"
-remote_source="/opt/cells-lab/stateful-cutover/$commit"
-remote_output="/var/lib/cells-driver/results/$label"
-remote_cache="/var/lib/cells-driver/deno-cache"
 cell="cutover-$label"
 ssh_opts=(
   -o BatchMode=yes
@@ -90,6 +87,14 @@ if [[ -e "$local_output" ]]; then
   echo "result path already exists: $local_output" >&2
   exit 2
 fi
+remote_user_dir=$(ssh "${ssh_opts[@]}" "$target" pwd)
+if [[ ! "$remote_user_dir" =~ ^/[a-zA-Z0-9/_.-]+$ ]]; then
+  echo "unsafe remote user directory: $remote_user_dir" >&2
+  exit 2
+fi
+remote_source="$remote_user_dir/.cells-lab/stateful-cutover/$commit"
+remote_output="$remote_user_dir/.cells-lab/results/$label"
+remote_cache="$remote_user_dir/.cells-lab/deno-cache"
 mkdir -p "$local_output"
 ssh "${ssh_opts[@]}" "$target" \
   "test ! -e '$remote_output' && mkdir -p '$remote_source' '$remote_output' '$remote_cache'"
