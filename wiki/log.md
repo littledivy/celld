@@ -11738,3 +11738,27 @@ Strict release all-target/all-feature Clippy, the release workspace build, all
 release `waker-gc` selector pass. The temporary 1.7 GiB symbol-free debug target
 and the earlier symbol-heavy debug target were removed after verification;
 only regenerable builder artifacts were deleted.
+
+## 2026-08-03 — celld2 passes the native deployment workflow
+
+The full private native-deploy corpus now runs against the same release binary
+used for the integration slices. Its first attempt stopped on the test's
+unsupported-key tooth: the fixture expected `vars` to be rejected, but celld2
+already intentionally supports string variable bindings. It then reached the
+fixture's deliberately absent asset directory. This was a corpus assumption,
+not a reason to remove a useful celld2 capability.
+
+Commit `12d03e7` changes that shared tooth to `routes`, which inspection of
+both current deploy parsers confirms remains unsupported and delegated to
+Wrangler. The assertion still proves unsupported schema is rejected before
+asset filesystem I/O, and it remains valid for both engines.
+
+With that capability-neutral tooth, celld2 passes the workflow end to end:
+missing-esbuild failure before storage writes, JSONC parsing, content-addressed
+bundle identity across invocation paths, changed-source identity, dry runs
+without bucket mutation, compare-and-swap pointer publication, asset-only and
+Worker-plus-assets manifests, global blob reuse and corrupt-metadata repair
+ordering, and actual startup from the published deployment. The running
+release binary serves the static asset, immutable caching headers, redirect,
+assets binding, and a SQLite Durable Object request (`count:1`). This is a
+stronger deploy/lab boundary than merely accepting `celld2 deploy` arguments.
