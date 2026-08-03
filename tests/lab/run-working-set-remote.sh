@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$ROOT/../.." && pwd)
-STATE="$ROOT/.state"
+STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
 CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 DENO_IMAGE=${DENO_IMAGE:-denoland/deno:2.9.4}
 
@@ -43,6 +43,7 @@ seed=${WORKING_SET_SEED:-20260731}
 sample_interval=${WORKING_SET_FLEET_SAMPLE_SECONDS:-60}
 skip_seed=${WORKING_SET_SKIP_SEED:-0}
 min_recent_retention=${WORKING_SET_MIN_RECENT_RETENTION:-0.80}
+min_residents=${WORKING_SET_MIN_RESIDENTS:-0}
 max_residents=${WORKING_SET_MAX_RESIDENTS:-$((LAB_MAX_RESIDENT_CELLS * LAB_LOADED_NODE_COUNT))}
 
 if [[ ! "$namespace" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]; then
@@ -59,6 +60,10 @@ for value_name in cells resident_target hot_cells seed_concurrency request_concu
 done
 if [[ ! "$settle_duration" =~ ^[0-9]+$ ]]; then
   echo "settle_duration must be a non-negative integer" >&2
+  exit 2
+fi
+if [[ ! "$min_residents" =~ ^[0-9]+$ ]]; then
+  echo "min_residents must be a non-negative integer" >&2
   exit 2
 fi
 if [[ ! "$request_rate" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
@@ -247,6 +252,7 @@ jq -n \
   --argjson seed "$seed" \
   --argjson skip_seed "$skip_seed" \
   --argjson max_residents "$max_residents" \
+  --argjson min_residents "$min_residents" \
   --argjson min_recent_retention "$min_recent_retention" \
   --argjson exit_code "$run_status" \
   '{
@@ -271,6 +277,7 @@ jq -n \
     seed:$seed,
     skip_seed:($skip_seed == 1),
     max_residents:$max_residents,
+    min_residents:$min_residents,
     min_recent_retention:$min_recent_retention,
     exit_code:$exit_code
   }' >"$local_output/driver.json"
@@ -284,6 +291,7 @@ if [[ -s "$local_output/working-set.jsonl" ]]; then
     --results "$local_output/working-set.jsonl" \
     --journals "$local_output/journals" \
     --output "$local_output/working-set-summary.json" \
+    --min-residents "$min_residents" \
     --max-residents "$max_residents" \
     --min-recent-retention "$min_recent_retention" \
     --max-idle-evictions 0

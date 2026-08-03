@@ -8,6 +8,30 @@ interface Manifest {
   ingresses: string[];
 }
 
+interface RuntimeState {
+  occupied: number;
+  shedding: string | null;
+  residents: string[];
+  published: string[];
+}
+
+interface ResidencySnapshot {
+  type: "residency_snapshot";
+  phase: string;
+  total_residents: number;
+  unique_residents: number;
+  duplicate_scopes: string[];
+  resident_scopes: string[];
+  failures: string[];
+  nodes: Array<{
+    ingress: string;
+    occupied: number;
+    shedding: string | null;
+    residents: string[];
+    published: number;
+  }>;
+}
+
 interface LoadSocket {
   send(value: string): void;
   close(code?: number, reason?: string): void;
@@ -320,6 +344,14 @@ async function run(options: WorkingSetOptions) {
       duration_ms: Math.round(performance.now() - started),
     });
   }
+  let residencyFailures = 0;
+  const seededResidency = await captureResidency(
+    manifest.ingresses,
+    "seed_complete",
+    options.requestTimeoutMs,
+    emit,
+  );
+  residencyFailures += seededResidency.failures.length;
 
   await Deno.writeTextFile(
     options.corpus,
@@ -349,6 +381,7 @@ async function run(options: WorkingSetOptions) {
     const summary = await runPhase(manifest.ingresses, options, phase, emit);
     phaseSummaries.push(summary);
     phaseFailures += Number(summary.failures);
+    residencyFailures += Number(summary.residency_snapshot_failures);
   }
 
   const sampleStarted = performance.now();
@@ -370,9 +403,17 @@ async function run(options: WorkingSetOptions) {
       emit({ type: "final_sample_failure", cell, ...failure(error) });
     }
   });
+  const finalResidency = await captureResidency(
+    manifest.ingresses,
+    "final_sample",
+    options.requestTimeoutMs,
+    emit,
+  );
+  residencyFailures += finalResidency.failures.length;
   const summary = {
     type: "working_set_summary",
-    ok: seedFailures === 0 && phaseFailures === 0 && sampleFailures === 0,
+    ok: seedFailures === 0 && phaseFailures === 0 && sampleFailures === 0 &&
+      residencyFailures === 0,
     started_at: startedAt,
     namespace: options.namespace,
     cells: options.cells,
@@ -380,6 +421,7 @@ async function run(options: WorkingSetOptions) {
     hot_cells: options.hotCells,
     seed_failures: seedFailures,
     phase_failures: phaseFailures,
+    residency_snapshot_failures: residencyFailures,
     final_sample_cells: sample.length,
     final_sample_failures: sampleFailures,
     final_sample_duration_ms: Math.round(performance.now() - sampleStarted),
@@ -533,6 +575,12 @@ async function runPhase(
   const requestDurationMs = Math.round(performance.now() - started);
   emit({ type: "phase_settle_start", phase: phase.name, duration_ms: options.settleDurationMs });
   await delay(options.settleDurationMs);
+  const residency = await captureResidency(
+    ingresses,
+    phase.name,
+    options.requestTimeoutMs,
+    emit,
+  );
   const durationMs = Math.round(performance.now() - started);
   const summary = {
     type: "phase_summary",
@@ -544,6 +592,9 @@ async function runPhase(
     requests,
     successes,
     failures,
+    resident_cells: residency.unique_residents,
+    duplicate_resident_scopes: residency.duplicate_scopes.length,
+    residency_snapshot_failures: residency.failures.length,
     achieved_requests_per_second: achievedRequestsPerSecond(requests, requestDurationMs),
     max_event_lateness_ms: Math.round(maxLatenessMs),
     latency_ms: {
@@ -555,6 +606,67 @@ async function runPhase(
   emit(summary);
   console.log(JSON.stringify(summary));
   return summary;
+}
+
+async function captureResidency(
+  ingresses: string[],
+  phase: string,
+  timeoutMs: number,
+  emit: (value: Record<string, unknown>) => void,
+): Promise<ResidencySnapshot> {
+  const failures: string[] = [];
+  const nodes = await Promise.all(ingresses.map(async (ingress) => {
+    try {
+      const response = await fetch(new URL("/state", trailingSlash(ingress)), {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const state = await response.json() as Partial<RuntimeState>;
+      if (
+        !Number.isSafeInteger(state.occupied) || !Array.isArray(state.residents) ||
+        !state.residents.every((scope) => typeof scope === "string") ||
+        !Array.isArray(state.published)
+      ) {
+        throw new Error("invalid /state payload");
+      }
+      return {
+        ingress,
+        occupied: state.occupied as number,
+        shedding: typeof state.shedding === "string" ? state.shedding : null,
+        residents: state.residents as string[],
+        published: state.published.length,
+      };
+    } catch (error) {
+      failures.push(`${ingress}: ${error instanceof Error ? error.message : String(error)}`);
+      return { ingress, occupied: 0, shedding: null, residents: [], published: 0 };
+    }
+  }));
+  const counts = new Map<string, number>();
+  for (const node of nodes) {
+    for (const scope of node.residents) counts.set(scope, (counts.get(scope) ?? 0) + 1);
+  }
+  const residentScopes = [...counts.keys()].sort();
+  const duplicateScopes = residentScopes.filter((scope) => (counts.get(scope) ?? 0) > 1);
+  const snapshot: ResidencySnapshot = {
+    type: "residency_snapshot",
+    phase,
+    total_residents: nodes.reduce((sum, node) => sum + node.residents.length, 0),
+    unique_residents: residentScopes.length,
+    duplicate_scopes: duplicateScopes,
+    resident_scopes: residentScopes,
+    failures,
+    nodes,
+  };
+  emit({ ...snapshot });
+  console.log(JSON.stringify({
+    type: snapshot.type,
+    phase,
+    total_residents: snapshot.total_residents,
+    unique_residents: snapshot.unique_residents,
+    duplicate_scopes: duplicateScopes.length,
+    failures: failures.length,
+  }));
+  return snapshot;
 }
 
 async function verifyCell(

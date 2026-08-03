@@ -12558,3 +12558,20 @@ hibernatable-WebSocket pins, blocked acquisition before ownership, retry after
 storage recovery, and active-node self-fencing across standalone, managed R2,
 and BYO modes. The surrounding lease, replication, BYO, explorer, activation,
 Workerd, and credential process selectors remain green.
+
+## 2026-08-03 — working-set proof reads live residency
+
+The release-lab working-set hill now records the exact resident Durable Object
+identities from every node's `/state` endpoint after seeding, after each traffic
+phase, and after the final sample. Its summary rejects missing node snapshots,
+unknown identities, cross-node duplicate residency, inconsistent counts, and
+snapshots outside an explicit resident floor and ceiling. Cycling is proven by
+resident-set departures between snapshots instead of retired celld log phrases;
+journal reconstruction remains only for archived-run compatibility.
+
+The 10-node demo profile now sheds from 1,250 to 1,000 residents per node. This
+preserves a fleet-wide 10,000-resident floor while leaving 2,500 cells of
+headroom for observable cycling. The pilot and full-run examples require that
+floor explicitly. A private test constructs a real 10,000-identity snapshot,
+proves turnover, and then makes the same evidence red with one duplicated
+identity. Repository checks and all 20 release-lab workload tests pass.

@@ -5,6 +5,7 @@ export interface WorkingSetSummaryOptions {
   results: string;
   journals: string;
   output: string;
+  minResidents: number;
   maxResidents: number;
   minRecentRetention: number;
   maxIdleEvictions: number;
@@ -17,12 +18,16 @@ interface DriverEvent {
   cell?: number;
   request?: number;
   outcome?: string;
-  failures?: number;
+  failures?: number | string[];
   namespace?: string;
   cells?: number;
   resident_target?: number;
   hot_cells?: number;
   hotStart?: number | null;
+  total_residents?: number;
+  unique_residents?: number;
+  duplicate_scopes?: string[];
+  resident_scopes?: string[];
 }
 
 interface JournalEvent {
@@ -30,6 +35,13 @@ interface JournalEvent {
   cell: number;
   kind: "activation" | "pressure_eviction" | "idle_eviction";
   node: string;
+}
+
+interface SnapshotDiagnostics {
+  ok: boolean;
+  failures: number;
+  duplicates: number;
+  unknownScopes: number;
 }
 
 if (import.meta.main) {
@@ -45,6 +57,7 @@ function parseOptions(args: string[]): WorkingSetSummaryOptions {
     results: "",
     journals: "",
     output: "",
+    minResidents: 0,
     maxResidents: 10_000,
     minRecentRetention: 0.8,
     maxIdleEvictions: 0,
@@ -69,6 +82,9 @@ function parseOptions(args: string[]): WorkingSetSummaryOptions {
       case "--max-residents":
         options.maxResidents = positiveInteger(value(), flag);
         break;
+      case "--min-residents":
+        options.minResidents = nonNegativeInteger(value(), flag);
+        break;
       case "--min-recent-retention":
         options.minRecentRetention = fraction(value(), flag);
         break;
@@ -81,6 +97,9 @@ function parseOptions(args: string[]): WorkingSetSummaryOptions {
   }
   if (options.results === "" || options.journals === "" || options.output === "") {
     throw new Error("--results, --journals, and --output are required");
+  }
+  if (options.minResidents > options.maxResidents) {
+    throw new Error("--min-residents must not exceed --max-residents");
   }
   return options;
 }
@@ -135,9 +154,36 @@ export async function summarizeWorkingSet(options: WorkingSetSummaryOptions) {
   journalEvents.sort((left, right) => left.atMs - right.atMs);
 
   const resident = new Uint8Array(run.cells);
+  const residencySnapshots = driverEvents.filter((event) => event.type === "residency_snapshot");
+  const usesResidencySnapshots = residencySnapshots.length > 0;
+  let previousSnapshot = residencySnapshots.find((event) => event.phase === "seed_complete");
   let cursor = 0;
   let pressureEvictions = 0;
   let idleEvictions = 0;
+  let residentTurnover = 0;
+  let snapshotFailures = 0;
+  let duplicateResidencies = 0;
+  let unknownResidentScopes = 0;
+  let snapshotIntegrityFailures = 0;
+  const snapshotDiagnostics = new Map<DriverEvent, SnapshotDiagnostics>();
+  for (const snapshot of residencySnapshots) {
+    const scopes = snapshot.resident_scopes ?? [];
+    const failures = Array.isArray(snapshot.failures) ? snapshot.failures.length : 0;
+    const duplicates = snapshot.duplicate_scopes?.length ?? 0;
+    const unknownScopes = scopes.reduce(
+      (count, scope) => count + Number(!scopeToCell.has(scope)),
+      0,
+    );
+    const residentCount = snapshot.unique_residents ?? -1;
+    const ok = failures === 0 && duplicates === 0 && unknownScopes === 0 &&
+      snapshot.total_residents === residentCount && residentCount === scopes.length &&
+      residentCount >= options.minResidents && residentCount <= options.maxResidents;
+    snapshotDiagnostics.set(snapshot, { ok, failures, duplicates, unknownScopes });
+    snapshotFailures += failures;
+    duplicateResidencies += duplicates;
+    unknownResidentScopes += unknownScopes;
+    snapshotIntegrityFailures += Number(!ok);
+  }
   const phaseResults: Record<string, unknown>[] = [];
   let phasesOk = true;
   for (const summary of driverEvents.filter((event) => event.type === "phase_summary")) {
@@ -155,6 +201,31 @@ export async function summarizeWorkingSet(options: WorkingSetSummaryOptions) {
       resident[event.cell] = event.kind === "activation" ? 1 : 0;
       if (event.kind === "pressure_eviction") pressureEvictions++;
       if (event.kind === "idle_eviction") idleEvictions++;
+    }
+
+    const snapshot = residencySnapshots.find((event) => event.phase === summary.phase);
+    let phaseSnapshotOk = !usesResidencySnapshots;
+    let phaseTurnover: number | null = null;
+    let phaseDuplicates: number | null = null;
+    let phaseSnapshotFailures: number | null = null;
+    let phaseUnknownScopes: number | null = null;
+    if (snapshot !== undefined) {
+      resident.fill(0);
+      const scopes = snapshot.resident_scopes ?? [];
+      for (const scope of scopes) {
+        const cell = scopeToCell.get(scope);
+        if (cell !== undefined) resident[cell] = 1;
+      }
+      const previousScopes = new Set(previousSnapshot?.resident_scopes ?? []);
+      const currentScopes = new Set(scopes);
+      phaseTurnover = [...previousScopes].filter((scope) => !currentScopes.has(scope)).length;
+      residentTurnover += phaseTurnover;
+      const diagnostics = snapshotDiagnostics.get(snapshot)!;
+      phaseDuplicates = diagnostics.duplicates;
+      phaseSnapshotFailures = diagnostics.failures;
+      phaseUnknownScopes = diagnostics.unknownScopes;
+      phaseSnapshotOk = diagnostics.ok;
+      previousSnapshot = snapshot;
     }
 
     const lastRequest = new Map<number, number>();
@@ -179,7 +250,8 @@ export async function summarizeWorkingSet(options: WorkingSetSummaryOptions) {
         .reduce((count, value) => count + value, 0);
       hotRetention = hotResidents / run.hot_cells;
     }
-    const phaseOk = Number(summary.failures ?? 0) === 0 &&
+    const phaseOk = Number(summary.failures ?? 0) === 0 && phaseSnapshotOk &&
+      residentCells >= options.minResidents &&
       residentCells <= options.maxResidents &&
       recentRetention >= options.minRecentRetention;
     phasesOk &&= phaseOk;
@@ -188,6 +260,8 @@ export async function summarizeWorkingSet(options: WorkingSetSummaryOptions) {
       ok: phaseOk,
       requests: lastRequest.size,
       resident_cells: residentCells,
+      minimum_residents: options.minResidents,
+      maximum_residents: options.maxResidents,
       recent_window_cells: recent.length,
       recent_window_residents: recentResident,
       recent_retention: rounded(recentRetention),
@@ -195,6 +269,10 @@ export async function summarizeWorkingSet(options: WorkingSetSummaryOptions) {
       hot_retention: hotRetention === null ? null : rounded(hotRetention),
       pressure_evictions: pressureEvictions - pressureBefore,
       idle_evictions: idleEvictions - idleBefore,
+      resident_turnover: phaseTurnover,
+      duplicate_resident_scopes: phaseDuplicates,
+      residency_snapshot_failures: phaseSnapshotFailures,
+      unknown_resident_scopes: phaseUnknownScopes,
     });
   }
 
@@ -206,9 +284,11 @@ export async function summarizeWorkingSet(options: WorkingSetSummaryOptions) {
   const driverSummary = driverEvents.find((event) => event.type === "working_set_summary") as
     | (DriverEvent & { ok?: boolean })
     | undefined;
-  const ok = driverSummary?.ok === true && phasesOk && pressureEvictions > 0 &&
+  const cyclingObserved = usesResidencySnapshots ? residentTurnover > 0 : pressureEvictions > 0;
+  const ok = driverSummary?.ok === true && phasesOk && cyclingObserved &&
     idleEvictions <= options.maxIdleEvictions && selfFenceEvents === 0 &&
-    activationFailures === 0;
+    activationFailures === 0 && snapshotFailures === 0 && duplicateResidencies === 0 &&
+    unknownResidentScopes === 0 && snapshotIntegrityFailures === 0;
   const report = {
     schema: 1,
     generated_at: new Date().toISOString(),
@@ -216,9 +296,16 @@ export async function summarizeWorkingSet(options: WorkingSetSummaryOptions) {
     namespace: run.namespace,
     cells: run.cells,
     resident_target: run.resident_target,
+    min_residents: options.minResidents,
     max_residents: options.maxResidents,
     minimum_recent_retention: options.minRecentRetention,
     pressure_evictions: pressureEvictions,
+    resident_turnover: residentTurnover,
+    residency_source: usesResidencySnapshots ? "runtime_state" : "legacy_journal",
+    residency_snapshot_failures: snapshotFailures,
+    residency_snapshot_integrity_failures: snapshotIntegrityFailures,
+    duplicate_resident_scopes: duplicateResidencies,
+    unknown_resident_scopes: unknownResidentScopes,
     idle_evictions: idleEvictions,
     self_fence_events: selfFenceEvents,
     activation_failures: activationFailures,

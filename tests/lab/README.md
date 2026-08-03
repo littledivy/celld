@@ -758,9 +758,9 @@ or otherwise clear the prior resident cohort before a fresh-prefix resident-dens
 both generations resident intentionally turns the run into a capacity-shedding experiment.
 
 The working-set hill deliberately makes the durable population much larger than RAM capacity. For
-ten loaded nodes, the following settings impose a 10,000-resident hard ceiling and shed toward
-9,000. The one-day idle interval ensures the experiment measures pressure LRU rather than ordinary
-idle eviction:
+ten loaded nodes, the following settings preserve a 10,000-resident floor while allowing pressure
+shedding to cycle between 10,000 and 12,500 residents. The one-day idle interval ensures the
+experiment measures pressure eviction rather than ordinary idle eviction:
 
 ```sh
 ./fleet.sh stop-all
@@ -770,8 +770,8 @@ LAB_WORKERS=128
 LAB_ACTIVATIONS=96
 LAB_HIBERNATIONS=4
 LAB_IDLE_EVICT_S=86400
-LAB_MAX_RESIDENT_CELLS=1000
-LAB_RESIDENT_LOW_WATER=900
+LAB_MAX_RESIDENT_CELLS=1250
+LAB_RESIDENT_LOW_WATER=1000
 LAB_PRESSURE_OWNERSHIP=release
 
 ./fleet.sh configure
@@ -798,6 +798,7 @@ WORKING_SET_HOT_CELLS=8000 \
 WORKING_SET_PHASE_DURATION_SECONDS=30 \
 WORKING_SET_SETTLE_SECONDS=15 \
 WORKING_SET_FINAL_SAMPLE=1000 \
+WORKING_SET_MIN_RESIDENTS=10000 \
 ./run-working-set-remote.sh "working-set-pilot-$stamp"
 ```
 
@@ -808,6 +809,7 @@ shifts to a disjoint 8,000-cell cohort, and finally addresses the complete corpu
 ```sh
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 WORKING_SET_NAMESPACE="lru-$stamp" \
+WORKING_SET_MIN_RESIDENTS=10000 \
 ./run-working-set-remote.sh "working-set-100000-$stamp"
 ```
 
@@ -818,13 +820,14 @@ rather than only the hot cohorts. Seeding retries one cell for up to ten minutes
 a correctly enforced resident ceiling temporarily rejects cold admission while the node sheds to its
 low watermark; `WORKING_SET_SEED_RETRY_SECONDS` changes that budget.
 
-The wrapper reconstructs residency from committed activation and hibernation events using each
-room's deterministic Durable Object ID. A green run requires zero request or durability failures,
-zero activation failures or self-fences, at least one pressure eviction, no ordinary idle eviction,
-no phase above the declared fleet capacity, and at least 80% retention among the most recently
-touched resident-sized window. The threshold is intentionally stronger than random replacement but
-leaves room for the 9,000-to-10,000 watermark sawtooth. Preserve the first red result before
-changing that threshold or any one workload axis.
+The driver captures every node's live `/state` at seed completion, after every traffic phase, and
+after the final sample. Each snapshot records the exact resident Durable Object identities, so the
+summary can reject cross-node duplicate residency and prove both the resident floor and set turnover
+without depending on log wording. A green run requires zero request, durability, or state snapshot
+failures; zero duplicate or unknown resident identities; zero activation failures or self-fences;
+nonzero resident-set turnover; no ordinary idle eviction; every snapshot within the declared fleet
+bounds; and at least 80% retention among the most recently touched resident-sized window. Preserve
+the first red result before changing that threshold or any one workload axis.
 
 For smaller steps that fit the operator machine's port range, the equivalent direct command is:
 

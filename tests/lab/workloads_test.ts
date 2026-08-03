@@ -273,6 +273,7 @@ Deno.test("release working-set summary gates recent residency and pressure evict
       results: `${directory}/working-set.jsonl`,
       journals,
       output: `${directory}/summary.json`,
+      minResidents: 0,
       maxResidents: 10,
       minRecentRetention: 0.8,
       maxIdleEvictions: 0,
@@ -284,6 +285,8 @@ Deno.test("release working-set summary gates recent residency and pressure evict
       ok: true,
       requests: 10,
       resident_cells: 10,
+      minimum_residents: 0,
+      maximum_residents: 10,
       recent_window_cells: 10,
       recent_window_residents: 10,
       recent_retention: 1,
@@ -291,7 +294,110 @@ Deno.test("release working-set summary gates recent residency and pressure evict
       hot_retention: 1,
       pressure_evictions: 1,
       idle_evictions: 0,
+      resident_turnover: null,
+      duplicate_resident_scopes: null,
+      residency_snapshot_failures: null,
+      unknown_resident_scopes: null,
     }]);
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
+});
+
+Deno.test("release working-set live-state oracle proves 10k residents and has duplicate teeth", async () => {
+  const directory = await Deno.makeTempDir();
+  const journals = `${directory}/journals`;
+  await Deno.mkdir(journals);
+  try {
+    const namespace = "ten-k-proof";
+    const before = Array.from({ length: 10_000 }, (_, cell) => roomScope(namespace, cell));
+    const after = Array.from({ length: 10_000 }, (_, cell) => roomScope(namespace, cell + 1));
+    const driver: Record<string, unknown>[] = [
+      {
+        at: "2026-08-03T00:00:00.000Z",
+        type: "run_start",
+        namespace,
+        cells: 10_001,
+        resident_target: 10_000,
+        hot_cells: 8_000,
+      },
+      {
+        at: "2026-08-03T00:00:01.000Z",
+        type: "residency_snapshot",
+        phase: "seed_complete",
+        total_residents: 10_000,
+        unique_residents: 10_000,
+        duplicate_scopes: [],
+        resident_scopes: before,
+        failures: [],
+      },
+      {
+        at: "2026-08-03T00:00:02.000Z",
+        type: "phase_start",
+        phase: "stable_hotset",
+        hotStart: 0,
+      },
+      ...Array.from({ length: 10_000 }, (_, request) => ({
+        at: "2026-08-03T00:00:03.000Z",
+        type: "request",
+        phase: "stable_hotset",
+        request,
+        cell: request + 1,
+        outcome: "success",
+      })),
+      {
+        at: "2026-08-03T00:00:04.000Z",
+        type: "residency_snapshot",
+        phase: "stable_hotset",
+        total_residents: 10_000,
+        unique_residents: 10_000,
+        duplicate_scopes: [],
+        resident_scopes: after,
+        failures: [],
+      },
+      {
+        at: "2026-08-03T00:00:05.000Z",
+        type: "phase_summary",
+        phase: "stable_hotset",
+        failures: 0,
+      },
+      {
+        at: "2026-08-03T00:00:06.000Z",
+        type: "working_set_summary",
+        ok: true,
+      },
+    ];
+    const results = `${directory}/working-set.jsonl`;
+    const writeDriver = () =>
+      Deno.writeTextFile(
+        results,
+        driver.map((event) => JSON.stringify(event)).join("\n") + "\n",
+      );
+    await writeDriver();
+    const options = {
+      results,
+      journals,
+      output: `${directory}/summary.json`,
+      minResidents: 10_000,
+      maxResidents: 10_000,
+      minRecentRetention: 1,
+      maxIdleEvictions: 0,
+    };
+    const green = await summarizeWorkingSet(options);
+    assert.equal(green.ok, true);
+    assert.equal(green.residency_source, "runtime_state");
+    assert.equal(green.resident_turnover, 1);
+    assert.equal(green.phases[0].resident_cells, 10_000);
+
+    const phaseSnapshot = driver.find((event) =>
+      event.type === "residency_snapshot" && event.phase === "stable_hotset"
+    )!;
+    phaseSnapshot.total_residents = 10_001;
+    phaseSnapshot.duplicate_scopes = [after[0]];
+    await writeDriver();
+    const red = await summarizeWorkingSet(options);
+    assert.equal(red.ok, false);
+    assert.equal(red.duplicate_resident_scopes, 1);
   } finally {
     await Deno.remove(directory, { recursive: true });
   }
