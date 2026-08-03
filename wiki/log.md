@@ -12648,3 +12648,32 @@ sharded ingress across ten nodes. An arbitrary load balancer can still
 concentrate every new owner on its ingress node. Capacity placement must become
 versioned core state (membership/load observations, reservations, distinct
 peer traversal, and rejection) rather than copying the retired shell cache.
+
+## 2026-08-03 — capacity placement becomes versioned core state
+
+The capacity parity gap closed. A full node now places a genuinely unowned
+cell through a new `ReadCapacityPeers` effect: the storage shell enumerates
+recent node leases and returns their advisory load records, and the core owns
+selection, one-reservation-per-unchanged-sample projection, and refusal
+exclusions. A handoff arrives as `CapacityRequestAt` and must either reserve a
+real local slot immediately or refuse (409 plus the stale-route marker); the
+forwarding node records the refusal against the exact load sample it disproves
+and traverses the next candidate deterministically. The four-node raced-burst
+process test now proves the full story: both handoffs choose stale target A,
+one reserves A's real final slot, and the loser rejects A, rejects full
+target B, and lands on spare target C.
+
+Making that test deterministic exposed a pressure fact worth remembering:
+`CELLD_RESIDENT_LOW_WATER` defaults to four-fifths of
+`CELLD_MAX_RESIDENT_CELLS`, so a node seeded exactly to its watermark sheds
+back below it and quietly reopens a local slot. The earlier red where the
+raced loser landed on the ingress was that reopened slot, not a traversal
+failure. The fixture now pins ingress and target-B seeds with regular
+(non-hibernatable) websockets, which excludes them from `shed_candidate` and
+holds both nodes latched at their high watermark.
+
+Known red, predating this change: `capacitySamplingOutrunsSlowMaintenanceSweep`
+fails on unmodified main because the maintenance sweep no longer issues the
+`/ltx/e` replica LIST its fixture blocks on — likely fallout from teaching the
+fake Litestream to replicate only changed sqlite snapshots. It needs its own
+investigation.
