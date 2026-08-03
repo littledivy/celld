@@ -8,13 +8,14 @@ use crate::asyncrt;
 use crate::js::{
     self, CellJob, FetchRequest, HttpResponse, Worker, WorkerConfig, WorkerConfigOptions,
 };
-use crate::replication::{ActivationOptions, NodeRepl};
+use crate::replication::{ActivationOptions, NodeRepl, SyncWait};
 use crate::storage;
 use anyhow::{anyhow, Context};
 use aws_sdk_s3::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, Once};
+use std::time::Duration;
 
 struct WorkerJob {
     url: String,
@@ -29,10 +30,10 @@ struct StatelessRuntime {
     tx: mpsc::Sender<WorkerJob>,
 }
 
-#[derive(Clone)]
 struct CellHandle {
     epoch: u64,
     tx: mpsc::Sender<CellJob>,
+    stopped: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -122,6 +123,23 @@ impl Replication {
     pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         self.node.process_status()
     }
+
+    async fn ensure_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        match self
+            .node
+            .sync_wait(cell, epoch, Duration::from_secs(5))
+            .await
+        {
+            SyncWait::Durable => Ok(()),
+            SyncWait::Unsupported | SyncWait::Failed => Err(anyhow!(
+                "replica durability could not be proved for {cell} epoch {epoch}"
+            )),
+        }
+    }
+
+    async fn hibernate(&self, cell: &str, epoch: u64) {
+        self.node.hibernate(cell, epoch, true).await;
+    }
 }
 
 impl RuntimeManager {
@@ -201,11 +219,19 @@ impl RuntimeManager {
         }
     }
 
+    pub async fn ensure_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        match &self.replication {
+            Some(replication) => replication.ensure_durable(cell, epoch).await,
+            None => Ok(()),
+        }
+    }
+
     /// Materialize an isolate and retain it as non-routable until publication.
     pub async fn start_cell(&self, cell: String, epoch: u64) -> anyhow::Result<()> {
         let db_path = self.db_path(&cell, epoch);
         let (tx, rx) = mpsc::channel::<CellJob>();
         let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
         let config = self.config.clone();
         let thread_cell = cell.clone();
         let thread_tx = tx.clone();
@@ -213,6 +239,7 @@ impl RuntimeManager {
             .name(format!("celld2-cell-{cell}"))
             .spawn(move || {
                 run_cell(thread_cell, db_path, config, rx, startup_tx);
+                let _ = stopped_tx.send(());
             })
             .with_context(|| format!("spawn cell isolate {cell}"))?;
 
@@ -227,6 +254,7 @@ impl RuntimeManager {
                 CellHandle {
                     epoch,
                     tx: thread_tx,
+                    stopped: stopped_rx,
                 },
             );
         }
@@ -266,7 +294,7 @@ impl RuntimeManager {
         Ok(())
     }
 
-    pub fn stop_cell(&self, cell: &str, epoch: u64) {
+    pub async fn stop_cell(&self, cell: &str, epoch: u64, hibernate: bool) {
         let mut stopped = Vec::new();
         {
             let mut cells = self.cells.lock().expect("cell registry poisoned");
@@ -289,8 +317,15 @@ impl RuntimeManager {
                 }
             }
         }
+        let stopped_runtime = !stopped.is_empty();
         for handle in stopped {
             let _ = handle.tx.send(CellJob::Shutdown);
+            let _ = handle.stopped.await;
+        }
+        if stopped_runtime && hibernate {
+            if let Some(replication) = &self.replication {
+                replication.hibernate(cell, epoch).await;
+            }
         }
     }
 

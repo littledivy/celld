@@ -13,7 +13,7 @@ use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::runtime::{Replication, RuntimeManager};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
-    NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, RequestError, Route, State,
+    NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::{BodyExt, Full};
@@ -217,6 +217,9 @@ struct Actor {
     ownership: Ownership,
     runtime: Option<RuntimeManager>,
     pending: BTreeMap<u64, oneshot::Sender<Result<Route, RequestError>>>,
+    eviction_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
+    durability_waiters: BTreeMap<u64, (String, Vec<oneshot::Sender<()>>)>,
+    eviction_stops: BTreeMap<u64, Vec<oneshot::Sender<()>>>,
     published: BTreeSet<String>,
     next_request: u64,
     fail_publish_once: bool,
@@ -273,6 +276,9 @@ impl Actor {
             ownership,
             runtime,
             pending: BTreeMap::new(),
+            eviction_waiters: BTreeMap::new(),
+            durability_waiters: BTreeMap::new(),
+            eviction_stops: BTreeMap::new(),
             published: BTreeSet::new(),
             next_request: 1,
             fail_publish_once,
@@ -311,15 +317,48 @@ impl Actor {
     fn handle_message(&mut self, message: Message, in_flight: &mut FuturesUnordered<EffectFuture>) {
         match message {
             Message::Request { cell, reply } => {
+                let retired_durability = match self.state.phase(&cell) {
+                    Some(Phase::EnsuringDurability { op, .. }) => Some(*op),
+                    _ => None,
+                };
                 let request = self.next_request;
                 self.next_request += 1;
                 self.pending.insert(request, reply);
                 self.drive(Event::Request { request, cell }, in_flight);
+                if let Some(op) = retired_durability {
+                    if let Some((_, waiters)) = self.durability_waiters.remove(&op) {
+                        for waiter in waiters {
+                            let _ = waiter.send(());
+                        }
+                    }
+                }
             }
-            Message::Evict { cell, reply } => {
-                self.drive(Event::Evict { cell }, in_flight);
-                let _ = reply.send(());
-            }
+            Message::Evict { cell, reply } => match self.state.phase(&cell) {
+                Some(Phase::Resident { .. }) => {
+                    self.eviction_waiters
+                        .entry(cell.clone())
+                        .or_default()
+                        .push(reply);
+                    self.drive(Event::Evict { cell }, in_flight);
+                }
+                Some(Phase::EnsuringDurability { op, .. }) => {
+                    self.durability_waiters
+                        .entry(*op)
+                        .or_insert_with(|| (cell, Vec::new()))
+                        .1
+                        .push(reply);
+                }
+                Some(Phase::Cleaning {
+                    op,
+                    cause: StopCause::Evict,
+                    ..
+                }) => {
+                    self.eviction_stops.entry(*op).or_default().push(reply);
+                }
+                _ => {
+                    let _ = reply.send(());
+                }
+            },
             Message::Snapshot { reply } => {
                 let _ = reply.send(self.state_json());
             }
@@ -332,8 +371,43 @@ impl Actor {
     fn drive(&mut self, first: Event, in_flight: &mut FuturesUnordered<EffectFuture>) {
         let mut events = VecDeque::from([first]);
         while let Some(event) = events.pop_front() {
-            for effect in on_event(&mut self.state, event) {
+            let durability = match &event {
+                Event::DurabilityChecked { op, .. } => Some(*op),
+                _ => None,
+            };
+            let stopped = match &event {
+                Event::RuntimeStopped { op } => Some(*op),
+                _ => None,
+            };
+            let effects = on_event(&mut self.state, event);
+            if let Some(op) = durability {
+                if let Some((_, waiters)) = self.durability_waiters.remove(&op) {
+                    let stop = effects.iter().find_map(|effect| match effect {
+                        Effect::StopRuntime {
+                            op,
+                            cause: StopCause::Evict,
+                            ..
+                        } => Some(*op),
+                        _ => None,
+                    });
+                    if let Some(stop) = stop {
+                        self.eviction_stops.entry(stop).or_default().extend(waiters);
+                    } else {
+                        for waiter in waiters {
+                            let _ = waiter.send(());
+                        }
+                    }
+                }
+            }
+            for effect in effects {
                 self.execute(effect, &mut events, in_flight);
+            }
+            if let Some(op) = stopped {
+                if let Some(waiters) = self.eviction_stops.remove(&op) {
+                    for waiter in waiters {
+                        let _ = waiter.send(());
+                    }
+                }
             }
             self.state.validate().expect("celld2 core invariant");
         }
@@ -467,13 +541,41 @@ impl Actor {
                 }
                 immediate.push_back(Event::Published { op, result });
             }
-            Effect::StopRuntime { op, cell, epoch } => {
-                self.stops += 1;
-                if let Some(runtime) = &self.runtime {
-                    runtime.stop_cell(&cell, epoch);
+            Effect::EnsureDurable { op, cell, epoch } => {
+                let waiters = self.eviction_waiters.remove(&cell).unwrap_or_default();
+                self.durability_waiters.insert(op, (cell.clone(), waiters));
+                if let Some(runtime) = self.runtime.clone() {
+                    in_flight.push(Box::pin(async move {
+                        let result = runtime.ensure_durable(&cell, epoch).await.map_err(|error| {
+                            eprintln!(
+                                "celld2 durability proof failed for {cell} epoch {epoch}: {error:#}"
+                            );
+                            Failure::Ambiguous
+                        });
+                        Event::DurabilityChecked { op, result }
+                    }));
+                } else {
+                    immediate.push_back(Event::DurabilityChecked { op, result: Ok(()) });
                 }
+            }
+            Effect::StopRuntime {
+                op,
+                cell,
+                epoch,
+                cause,
+            } => {
+                self.stops += 1;
                 self.published.remove(&cell);
-                immediate.push_back(Event::RuntimeStopped { op });
+                if let Some(runtime) = self.runtime.clone() {
+                    in_flight.push(Box::pin(async move {
+                        runtime
+                            .stop_cell(&cell, epoch, cause == StopCause::Evict)
+                            .await;
+                        Event::RuntimeStopped { op }
+                    }));
+                } else {
+                    immediate.push_back(Event::RuntimeStopped { op });
+                }
             }
             Effect::Complete { request, result } => {
                 if let Some(reply) = self.pending.remove(&request) {

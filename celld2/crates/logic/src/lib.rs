@@ -174,6 +174,10 @@ pub enum Event {
         op: OpId,
         result: Result<(), Failure>,
     },
+    DurabilityChecked {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
     RuntimeStopped {
         op: OpId,
     },
@@ -254,10 +258,18 @@ pub enum Effect {
         cell: CellId,
         epoch: Epoch,
     },
+    /// Prove that every commit made before this effect is recoverable from
+    /// replica authority. Voluntary eviction cannot begin until this succeeds.
+    EnsureDurable {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+    },
     StopRuntime {
         op: OpId,
         cell: CellId,
         epoch: Epoch,
+        cause: StopCause,
     },
     Complete {
         request: RequestId,
@@ -266,6 +278,13 @@ pub enum Effect {
     Halt {
         code: i32,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopCause {
+    Cleanup,
+    Evict,
+    Fence,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,9 +344,16 @@ pub enum Phase {
         op: OpId,
         epoch: Epoch,
     },
+    /// The runtime remains published and routable while replica durability is
+    /// being proved. A failed or ambiguous proof returns to `Resident`.
+    EnsuringDurability {
+        op: OpId,
+        epoch: Epoch,
+    },
     Cleaning {
         op: OpId,
         epoch: Epoch,
+        cause: StopCause,
     },
     OwnedDormant {
         epoch: Epoch,
@@ -454,7 +480,12 @@ impl State {
     pub fn residents(&self) -> Vec<CellId> {
         self.cells
             .iter()
-            .filter(|(_, cell)| matches!(cell.phase, Phase::Resident { .. }))
+            .filter(|(_, cell)| {
+                matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                )
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -908,6 +939,17 @@ impl State {
                 request,
                 result: Ok(Route::Local),
             }),
+            Phase::EnsuringDurability { epoch, .. } => {
+                // The runtime is still published, so a new request wins the
+                // race with voluntary eviction. Retiring the operation makes
+                // its eventual durability completion harmless.
+                let epoch = *epoch;
+                cell.phase = Phase::Resident { epoch };
+                effects.push(Effect::Complete {
+                    request,
+                    result: Ok(Route::Local),
+                });
+            }
             Phase::Remote {
                 node,
                 addr,
@@ -1293,13 +1335,17 @@ impl State {
                 self.finish_requests(&mut cell, Ok(Route::Local), effects);
             }
             Err(_) => {
-                self.finish_requests(&mut cell, Err(RequestError::PublishFailed), effects);
                 let next = self.op();
-                cell.phase = Phase::Cleaning { op: next, epoch };
+                cell.phase = Phase::Cleaning {
+                    op: next,
+                    epoch,
+                    cause: StopCause::Cleanup,
+                };
                 effects.push(Effect::StopRuntime {
                     op: next,
                     cell: id.clone(),
                     epoch,
+                    cause: StopCause::Cleanup,
                 });
             }
         }
@@ -1312,12 +1358,67 @@ impl State {
         ) else {
             return;
         };
-        let cell = self.cells.get_mut(&id).expect("cell found above");
-        let Phase::Cleaning { epoch, .. } = cell.phase else {
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
             unreachable!()
         };
-        cell.phase = Phase::OwnedDormant { epoch };
+        match cause {
+            StopCause::Cleanup => {
+                cell.phase = Phase::OwnedDormant { epoch };
+                self.finish_requests(&mut cell, Err(RequestError::PublishFailed), effects);
+            }
+            StopCause::Evict if cell.requests.is_empty() => {
+                cell.phase = Phase::OwnedDormant { epoch };
+            }
+            StopCause::Evict => self.activate_or_wait(
+                &id,
+                &mut cell,
+                Activation::Restore(RestoreSpec {
+                    epoch,
+                    fresh: false,
+                    took_over: false,
+                }),
+                effects,
+            ),
+            StopCause::Fence => unreachable!("fenced cells do not wait for runtime shutdown"),
+        }
+        self.cells.insert(id, cell);
         self.pump_capacity(effects);
+    }
+
+    fn durability_checked(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(|phase| {
+            matches!(phase, Phase::EnsuringDurability { op: current, .. } if *current == op)
+        }) else {
+            return;
+        };
+        let cell = self.cells.get_mut(&id).expect("cell found above");
+        let Phase::EnsuringDurability { epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        match result {
+            Ok(()) => {
+                let stop = self.next_op;
+                self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
+                cell.phase = Phase::Cleaning {
+                    op: stop,
+                    epoch,
+                    cause: StopCause::Evict,
+                };
+                effects.push(Effect::StopRuntime {
+                    op: stop,
+                    cell: id,
+                    epoch,
+                    cause: StopCause::Evict,
+                });
+            }
+            Err(_) => cell.phase = Phase::Resident { epoch },
+        }
     }
 
     fn evict(&mut self, id: &str, effects: &mut Vec<Effect>) {
@@ -1329,8 +1430,8 @@ impl State {
         };
         let op = self.next_op;
         self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
-        cell.phase = Phase::Cleaning { op, epoch };
-        effects.push(Effect::StopRuntime {
+        cell.phase = Phase::EnsuringDurability { op, epoch };
+        effects.push(Effect::EnsureDurable {
             op,
             cell: id.to_string(),
             epoch,
@@ -1358,6 +1459,7 @@ impl State {
                     op,
                     cell: id.clone(),
                     epoch,
+                    cause: StopCause::Fence,
                 });
             }
             self.finish_requests(&mut cell, Err(RequestError::NodeFenced), effects);
@@ -1391,6 +1493,7 @@ impl State {
                 op: cleanup,
                 cell,
                 epoch,
+                cause: StopCause::Cleanup,
             });
         }
     }
@@ -1431,6 +1534,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
         Event::RuntimeStarted { op, result } => state.runtime_started(op, result, &mut effects),
         Event::Published { op, result } => state.published(op, result, &mut effects),
+        Event::DurabilityChecked { op, result } => {
+            state.durability_checked(op, result, &mut effects)
+        }
         Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
         Event::NodeFenced => state.fence_node(&mut effects),
@@ -1455,6 +1561,7 @@ fn phase_occupies_capacity(phase: &Phase) -> bool {
             | Phase::Restoring { .. }
             | Phase::Starting { .. }
             | Phase::Publishing { .. }
+            | Phase::EnsuringDurability { .. }
             | Phase::Cleaning { .. }
             | Phase::Resident { .. }
     )
@@ -1463,6 +1570,7 @@ fn phase_occupies_capacity(phase: &Phase) -> bool {
 fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
     match phase {
         Phase::Publishing { epoch, .. }
+        | Phase::EnsuringDurability { epoch, .. }
         | Phase::Cleaning { epoch, .. }
         | Phase::Resident { epoch } => Some(*epoch),
         _ => None,

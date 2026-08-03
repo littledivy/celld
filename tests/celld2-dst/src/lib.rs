@@ -78,6 +78,7 @@ fn op(effect: &Effect) -> OpId {
         | Effect::Restore { op, .. }
         | Effect::StartRuntime { op, .. }
         | Effect::Publish { op, .. }
+        | Effect::EnsureDurable { op, .. }
         | Effect::StopRuntime { op, .. } => *op,
         Effect::ScheduleTimer { .. } | Effect::Complete { .. } | Effect::Halt { .. } => {
             panic!("effect has no operation id")
@@ -350,7 +351,22 @@ fn capacity_is_reserved_fifo_and_released_after_cleanup() {
     assert_eq!(state.waiting(), vec!["b"]);
     assert_eq!(state.occupied(), 1);
 
-    let stop_a = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+    let durable_a = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+    assert!(matches!(
+        durable_a,
+        Effect::EnsureDurable {
+            ref cell,
+            epoch: 1,
+            ..
+        } if cell == "a"
+    ));
+    let stop_a = one(on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: op(&durable_a),
+            result: Ok(()),
+        },
+    ));
     let acquire_b = one(on_event(
         &mut state,
         Event::RuntimeStopped { op: op(&stop_a) },
@@ -358,6 +374,163 @@ fn capacity_is_reserved_fifo_and_released_after_cleanup() {
     assert!(matches!(acquire_b, Effect::CasOwner { cell, .. } if cell == "b"));
     assert_eq!(state.occupied(), 1);
     state.validate().unwrap();
+}
+
+#[test]
+fn failed_durability_proof_cancels_eviction_and_keeps_routing() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+
+    let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+    assert!(matches!(
+        state.phase("a"),
+        Some(Phase::EnsuringDurability { epoch: 1, .. })
+    ));
+    assert_eq!(state.residents(), vec!["a"]);
+    assert!(on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: op(&durable),
+            result: Err(Failure::Ambiguous),
+        },
+    )
+    .is_empty());
+    assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
+    assert_eq!(
+        one(on_event(
+            &mut state,
+            Event::Request {
+                request: 2,
+                cell: "a".into(),
+            },
+        )),
+        Effect::Complete {
+            request: 2,
+            result: Ok(Route::Local),
+        }
+    );
+}
+
+#[test]
+fn a_request_retires_an_inflight_durability_proof() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+
+    assert_eq!(
+        one(on_event(
+            &mut state,
+            Event::Request {
+                request: 2,
+                cell: "a".into(),
+            },
+        )),
+        Effect::Complete {
+            request: 2,
+            result: Ok(Route::Local),
+        }
+    );
+    assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
+    assert!(on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: op(&durable),
+            result: Ok(()),
+        },
+    )
+    .is_empty());
+    assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
+}
+
+#[test]
+fn a_request_arriving_during_eviction_reactivates_after_shutdown() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+    let stop = one(on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: op(&durable),
+            result: Ok(()),
+        },
+    ));
+    assert!(on_event(
+        &mut state,
+        Event::Request {
+            request: 2,
+            cell: "a".into(),
+        },
+    )
+    .is_empty());
+
+    let restore = one(on_event(
+        &mut state,
+        Event::RuntimeStopped { op: op(&stop) },
+    ));
+    assert!(matches!(
+        restore,
+        Effect::Restore {
+            ref cell,
+            ref spec,
+            ..
+        } if cell == "a" && spec.epoch == 1 && !spec.fresh && !spec.took_over
+    ));
+}
+
+#[test]
+fn fencing_bypasses_an_inflight_durability_proof() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    let durable = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
+
+    let fenced = on_event(&mut state, Event::NodeFenced);
+    assert!(fenced.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::StopRuntime {
+                cell,
+                cause: celld_logic::StopCause::Fence,
+                ..
+            } if cell == "a"
+        )
+    }));
+    assert!(on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: op(&durable),
+            result: Ok(()),
+        },
+    )
+    .is_empty());
+    assert_eq!(state.phase("a"), Some(&Phase::Fenced));
 }
 
 #[test]
@@ -371,17 +544,22 @@ fn publish_failure_is_not_residency_and_cleanup_holds_the_slot() {
             result: Err(Failure::Ambiguous),
         },
     );
-    assert!(effects.contains(&Effect::Complete {
-        request: 1,
-        result: Err(RequestError::PublishFailed),
-    }));
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Complete { .. })));
     let stop = effects
         .iter()
         .find(|effect| matches!(effect, Effect::StopRuntime { .. }))
         .unwrap();
     assert!(matches!(state.phase("a"), Some(Phase::Cleaning { .. })));
     assert_eq!(state.occupied(), 1);
-    assert!(on_event(&mut state, Event::RuntimeStopped { op: op(stop) }).is_empty());
+    assert_eq!(
+        on_event(&mut state, Event::RuntimeStopped { op: op(stop) }),
+        vec![Effect::Complete {
+            request: 1,
+            result: Err(RequestError::PublishFailed),
+        }]
+    );
     assert_eq!(state.occupied(), 0);
     assert_eq!(state.phase("a"), Some(&Phase::OwnedDormant { epoch: 1 }));
 }
@@ -811,6 +989,14 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     },
                 }
             }
+            Effect::EnsureDurable { op, .. } => Event::DurabilityChecked {
+                op,
+                result: if fail {
+                    Err(Failure::Ambiguous)
+                } else {
+                    Ok(())
+                },
+            },
             Effect::StopRuntime { op, cell, .. } => {
                 published.insert(cell, false);
                 Event::RuntimeStopped { op }
