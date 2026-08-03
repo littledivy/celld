@@ -1,3 +1,5 @@
+//! Challenge-bound proof that a diagnostic reached the node named by a lease.
+
 use anyhow::{anyhow, Context};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
@@ -7,6 +9,7 @@ use std::sync::OnceLock;
 const PROBE_DOMAIN: &str = "cells-peer-probe-v1";
 const CHALLENGE_BYTES: usize = 32;
 const MAX_RESPONSE_BYTES: usize = 4096;
+pub(crate) const REEXEC_SIGNER_ENV: &str = "CELLD_REEXEC_PROBE_SIGNING_KEY";
 static INSTALLED_SIGNER: OnceLock<PeerProbeSigner> = OnceLock::new();
 
 pub struct PeerProbeSigner {
@@ -23,19 +26,23 @@ pub struct PeerProbeResponse {
 }
 
 impl PeerProbeSigner {
-    pub fn generate() -> Self {
+    fn generate() -> Self {
         let mut secret = [0_u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut secret);
+        Self::from_secret(secret)
+    }
+
+    fn from_secret(mut secret: [u8; 32]) -> Self {
         let key = SigningKey::from_bytes(&secret);
         secret.fill(0);
         Self { key }
     }
 
-    pub fn public_key_hex(&self) -> String {
+    fn public_key_hex(&self) -> String {
         encode_hex(&self.key.verifying_key().to_bytes())
     }
 
-    pub fn respond(
+    fn respond(
         &self,
         node: &str,
         advertise: &str,
@@ -56,12 +63,36 @@ impl PeerProbeSigner {
 }
 
 pub fn install_signer() -> anyhow::Result<String> {
-    let signer = PeerProbeSigner::generate();
+    let signer = match std::env::var(REEXEC_SIGNER_ENV) {
+        Ok(encoded) => {
+            // The handoff exists only in the new image's initial environment.
+            // Remove it before any adapter subprocess is launched.
+            std::env::remove_var(REEXEC_SIGNER_ENV);
+            PeerProbeSigner::from_secret(
+                decode_hex(&encoded).context("invalid re-exec peer probe signing key")?,
+            )
+        }
+        Err(std::env::VarError::NotPresent) => PeerProbeSigner::generate(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            std::env::remove_var(REEXEC_SIGNER_ENV);
+            return Err(anyhow!("re-exec peer probe signing key is not UTF-8"));
+        }
+    };
     let public_key = signer.public_key_hex();
     INSTALLED_SIGNER
         .set(signer)
         .map_err(|_| anyhow!("peer probe signer is already installed"))?;
     Ok(public_key)
+}
+
+pub(crate) fn reexec_signer_secret() -> anyhow::Result<String> {
+    let signer = INSTALLED_SIGNER
+        .get()
+        .context("peer probe signer is not installed")?;
+    let mut secret = signer.key.to_bytes();
+    let encoded = encode_hex(&secret);
+    secret.fill(0);
+    Ok(encoded)
 }
 
 pub fn respond(node: &str, advertise: &str, challenge: &str) -> anyhow::Result<PeerProbeResponse> {
@@ -71,9 +102,9 @@ pub fn respond(node: &str, advertise: &str, challenge: &str) -> anyhow::Result<P
         .respond(node, advertise, challenge)
 }
 
-pub async fn probe(
+pub(crate) async fn probe(
     client: &reqwest::Client,
-    node: &crate::ownership::NodeRec,
+    node: &crate::fleet::DiagnosticNode,
     auth: &crate::peer_auth::PeerAuth,
 ) -> anyhow::Result<()> {
     if node.probe_public_key.is_empty() {
@@ -105,14 +136,14 @@ pub async fn probe(
         .with_context(|| format!("connect directly to node {} at {}", node.node, node.addr))?;
     let status = response.status();
     if !status.is_success() {
-        // Distinguish an authentication rejection from an intermediary
-        // (a proxy 502 is not the node speaking).
         return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
-            anyhow!("node {} rejected the signed probe (HTTP {status})", node.node)
+            anyhow!(
+                "node {} rejected the signed probe (HTTP {status})",
+                node.node
+            )
         } else {
             anyhow!(
-                "node {} probe failed with HTTP {status}; an intermediary \
-                 may have answered instead of the node",
+                "node {} probe failed with HTTP {status}; an intermediary may have answered instead of the node",
                 node.node
             )
         });
@@ -131,7 +162,7 @@ pub async fn probe(
 }
 
 fn verify(
-    expected: &crate::ownership::NodeRec,
+    expected: &crate::fleet::DiagnosticNode,
     challenge: &str,
     response: &PeerProbeResponse,
 ) -> anyhow::Result<()> {
@@ -198,40 +229,5 @@ fn hex_nibble(value: u8) -> anyhow::Result<u8> {
         b'0'..=b'9' => Ok(value - b'0'),
         b'a'..=b'f' => Ok(value - b'a' + 10),
         _ => Err(anyhow!("hexadecimal must be lowercase ASCII")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{verify, PeerProbeSigner};
-
-    #[test]
-    fn signed_probe_binds_node_address_and_challenge() {
-        let signer = PeerProbeSigner::generate();
-        let challenge = "01".repeat(32);
-        let node = crate::ownership::NodeRec {
-            node: "node_test".to_string(),
-            expires_ms: u64::MAX,
-            addr: "127.0.0.1:8080".to_string(),
-            probe_public_key: signer.public_key_hex(),
-            peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
-            ownership_index_generation: String::new(),
-            load: crate::ownership::NodeLoad::default(),
-        };
-        let mut response = signer
-            .respond(&node.node, &node.addr, &challenge)
-            .unwrap();
-        verify(&node, &challenge, &response).unwrap();
-
-        response.advertise = "127.0.0.1:8081".to_string();
-        assert!(verify(&node, &challenge, &response).is_err());
-    }
-
-    #[test]
-    fn probe_challenge_is_fixed_lowercase_hex() {
-        let signer = PeerProbeSigner::generate();
-        assert!(signer.respond("node", "127.0.0.1:8080", &"00".repeat(32)).is_ok());
-        assert!(signer.respond("node", "127.0.0.1:8080", &"AA".repeat(32)).is_err());
-        assert!(signer.respond("node", "127.0.0.1:8080", "00").is_err());
     }
 }

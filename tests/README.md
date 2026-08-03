@@ -7,20 +7,18 @@ Tests are grouped by the system they exercise:
 - `lab/` is the ongoing standalone real-fleet harness, its workloads, and their local tests.
 - `runtime/` contains black-box celld process, deployment, asset, and Litestream integration tests.
   Despite exercising both managed and standalone modes, these tests do not depend on CMCP.
-- `dst/` drives the real coordination core under deterministic faults.
-- `celld2-dst/` drives the experimental clean-sheet core. Its scripted process conformance lives in
-  `runtime/celld2.ts`; both remain behind the separate `deno task test:celld2` gate. That gate also
-  runs the shared Litestream-supervisor, Workerd process, managed-credential, BYO cold-restart,
-  read-only SQLite-explorer, native-deploy, and Wrangler/CMCP asset workflows unchanged against
-  celld2.
+- `dst/` drives celld's real coordination core under deterministic faults.
+- `runtime/celld.ts` contains the additional process coverage developed with the decision-core-first
+  engine. It runs as part of `deno task test:private`; `deno task test:celld` is the focused engine
+  gate.
 - `p0/` contains deterministic falsification and performance fixtures.
 - `workerd/` contains the Workerd-derived Durable Object conformance corpus.
 - `fixtures/` contains data shared by the private test suites.
 
-`run.ts` orchestrates the private engine corpus. Its separate `real-litestream` mode drives the same
-pinned-replicator fault matrix against both celld and celld2. `install_test.sh` verifies the public
-installer. The wiki contains the design, coverage, and results writing; `raw/` contains its
-immutable source material.
+`run.ts` orchestrates the private engine corpus. Its separate `real-litestream` mode drives the
+pinned-replicator fault matrix against celld. `install_test.sh` verifies the public installer. The
+wiki contains the design, coverage, and results writing; `raw/` contains its immutable source
+material.
 
 The Cells engine remains independently buildable and testable. Its `celld_internal_tests` cfg
 (enabled by this repository's runner via `RUSTFLAGS="--cfg celld_internal_tests"`, never by a public

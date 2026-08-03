@@ -34,6 +34,8 @@ const SUPPORTED_KEYS: &[&str] = &[
     "durable_objects",
     "migrations",
     "assets",
+    "services",
+    "vars",
 ];
 
 const MAX_ASSET_FILES: usize = 20_000;
@@ -59,7 +61,8 @@ directory, where celld looks for wrangler.jsonc or wrangler.json.\n\n\
 OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket s3://NAME     Fleet bucket; defaults to CELLD_BUCKET\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  -h, --help             Show this help\n\n\
 Credentials come from the standard AWS credential chain.\n\n\
 Worker projects require `esbuild` on PATH; asset-only projects do not. Static\n\
-assets are supported. Routes and vars are not; deploy those with Wrangler.\n\
+assets, service bindings, and string vars are supported. Routes are not; use\n\
+Wrangler for route configuration.\n\
 Nodes load a deployment at startup, so an existing node keeps serving the old\n\
 version until it restarts."
     );
@@ -217,6 +220,21 @@ impl Built {
                             },
                         ))
                     }
+                    Some("service") => {
+                        let service = binding.get("service").and_then(Value::as_str)?;
+                        let target = binding
+                            .get("entrypoint")
+                            .and_then(Value::as_str)
+                            .map_or_else(
+                                || service.to_string(),
+                                |entrypoint| format!("{service}#{entrypoint}"),
+                            );
+                        Some((format!("env.{name} (Service)"), target))
+                    }
+                    Some("plain_text") => Some((
+                        format!("env.{name} (Text)"),
+                        "Environment Variable".to_string(),
+                    )),
                     _ => None,
                 }
             })
@@ -559,8 +577,70 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
             "class_name": class_name,
         }));
     }
-    if main.is_none() && (!do_classes.is_empty() || !sqlite_classes.is_empty()) {
-        bail!("an asset-only project cannot declare Durable Objects");
+    let services = match object.get("services") {
+        None => &[][..],
+        Some(Value::Array(services)) => services.as_slice(),
+        Some(_) => bail!("config `services` must be an array"),
+    };
+    let mut service_count = 0_usize;
+    for service in services {
+        let binding = service
+            .get("binding")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("service binding has no `binding`"))?;
+        if !valid_binding(binding) {
+            bail!("invalid service binding name: {binding:?}");
+        }
+        let target = service
+            .get("service")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("service binding {binding} has no `service`"))?;
+        let entrypoint = service
+            .get("entrypoint")
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    anyhow!("service binding {binding} `entrypoint` must be a string")
+                })
+            })
+            .transpose()?;
+        let mut encoded = json!({
+            "type": "service",
+            "name": binding,
+            "service": target,
+        });
+        if let Some(entrypoint) = entrypoint {
+            encoded["entrypoint"] = json!(entrypoint);
+        }
+        bindings.push(encoded);
+        service_count += 1;
+    }
+    let vars = match object.get("vars") {
+        None => None,
+        Some(Value::Object(vars)) => Some(vars),
+        Some(_) => bail!("config `vars` must be an object"),
+    };
+    let mut var_count = 0_usize;
+    for (name, value) in vars.into_iter().flatten() {
+        if !valid_binding(name) {
+            bail!("invalid var binding name: {name:?}");
+        }
+        let value = value
+            .as_str()
+            .ok_or_else(|| anyhow!("var binding {name} must be a string"))?;
+        bindings.push(json!({
+            "type": "plain_text",
+            "name": name,
+            "text": value,
+        }));
+        var_count += 1;
+    }
+    if main.is_none()
+        && (!do_classes.is_empty()
+            || !sqlite_classes.is_empty()
+            || service_count > 0
+            || var_count > 0)
+    {
+        bail!("an asset-only project cannot declare Worker bindings");
     }
     if let Some(binding) = assets
         .as_ref()
@@ -1057,6 +1137,7 @@ fn run_esbuild(root: &Path, entry: &str) -> anyhow::Result<Vec<u8>> {
         .arg("--target=es2024")
         .arg("--conditions=workerd,worker,browser")
         .arg("--external:node:*")
+        .arg("--external:cloudflare:*")
         .output()
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {

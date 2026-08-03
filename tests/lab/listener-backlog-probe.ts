@@ -60,12 +60,12 @@ const selected = options(Deno.args);
 const reservation = Deno.listen({ hostname: "127.0.0.1", port: 0 });
 const port = (reservation.addr as Deno.NetAddr).port;
 reservation.close();
-const dataDir = await Deno.makeTempDir({ prefix: "celld2-listener-probe-" });
+const dataDir = await Deno.makeTempDir({ prefix: "celld-listener-probe-" });
 const child = new Deno.Command(selected.binary, {
   args: ["--listen", `127.0.0.1:${port}`],
   env: {
     ...Deno.env.toObject(),
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_DATA_DIR: dataDir,
   },
   stdout: "null",
   stderr: "piped",
@@ -88,7 +88,7 @@ try {
       const status = await child.status;
       const stderr = await new Response(child.stderr).text();
       throw new Error(
-        `celld2 did not become ready (exit ${status.code}): ${stderr}`,
+        `celld did not become ready (exit ${status.code}): ${stderr}`,
       );
     }
     await delay(20);

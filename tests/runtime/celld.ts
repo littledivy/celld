@@ -3,7 +3,7 @@ import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
 const binary = Deno.args[0];
 const fakeLitestream = Deno.args[1];
 if (!binary || !fakeLitestream) {
-  throw new Error("usage: celld2.ts /path/to/celld2 /path/to/fake-litestream");
+  throw new Error("usage: celld.ts /path/to/celld /path/to/fake-litestream");
 }
 
 function freePort(): number {
@@ -22,8 +22,8 @@ async function start(
     args,
     env: {
       ...Deno.env.toObject(),
-      CELLD2_ADDR: `127.0.0.1:${port}`,
-      CELLD2_MAX_RESIDENT: "1",
+      CELLD_ADDR: `127.0.0.1:${port}`,
+      CELLD_MAX_RESIDENT_CELLS: "1",
       // Every bucket-backed fixture needs the same node dependency as
       // production. Individual tests may add fault controls, but none should
       // accidentally search PATH for a real `litestream` binary.
@@ -50,7 +50,7 @@ async function start(
   }
   const status = await child.status;
   const stderr = await new Response(child.stderr).text();
-  throw new Error(`celld2 did not become ready (exit ${status.code}): ${stderr}`);
+  throw new Error(`celld did not become ready (exit ${status.code}): ${stderr}`);
 }
 
 async function stop(child: Deno.ChildProcess, origin: string) {
@@ -58,7 +58,7 @@ async function stop(child: Deno.ChildProcess, origin: string) {
   const status = await child.status;
   if (!status.success) {
     const stderr = await new Response(child.stderr).text();
-    throw new Error(`celld2 exited ${status.code}: ${stderr}`);
+    throw new Error(`celld exited ${status.code}: ${stderr}`);
   }
 }
 
@@ -110,7 +110,7 @@ function socketEvent(
   });
 }
 
-Deno.test("celld2 reserves and validates the production listener boundary", async () => {
+Deno.test("celld reserves and validates the production listener boundary", async () => {
   const unspecified = await runCli(["--listen", "0.0.0.0:0"]);
   assertEquals(unspecified.success, false);
   assert(unspecified.stderr.includes("--advertise is required"));
@@ -606,14 +606,14 @@ async function waitForManagedCommandCompletion(
     if (request) return request.body as Record<string, unknown>;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  throw new Error("celld2 did not report managed command completion");
+  throw new Error("celld did not report managed command completion");
 }
 
 function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
   return {
-    CELLD2_BUCKET: "managed-test",
-    CELLD2_NODE: node,
-    CELLD2_S3_ENDPOINT: s3.origin(),
+    CELLD_TEST_BUCKET: "managed-test",
+    CELLD_NODE: node,
+    S3_ENDPOINT: s3.origin(),
     AWS_ACCESS_KEY_ID: "fixture-access",
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
@@ -659,7 +659,7 @@ async function seedWorkerDeployment(
 
 async function seedCounterDeployment(s3: S3Fixture): Promise<void> {
   const source = await Deno.readTextFile(
-    decodeURIComponent(new URL("../fixtures/celld2/counter.js", import.meta.url).pathname),
+    decodeURIComponent(new URL("../fixtures/celld/counter.js", import.meta.url).pathname),
   );
   await seedWorkerDeployment(s3, source, "v1");
 }
@@ -676,7 +676,7 @@ async function waitForReplica(s3: S3Fixture): Promise<void> {
   throw new Error("fake Litestream did not publish a replica");
 }
 
-Deno.test("celld2 enrolls and serves with managed storage credentials", async () => {
+Deno.test("celld enrolls and serves with managed storage credentials", async () => {
   const s3 = new S3Fixture();
   s3.requiredSignedAccessKey = "managed-access";
   s3.requiredSignedSessionToken = "managed-session";
@@ -707,15 +707,15 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
       }
     };`;
   const control = new ControlPlaneFixture(s3, source);
-  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-config-" });
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-data-" });
+  const configDir = await Deno.makeTempDir({ prefix: "celld-managed-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-managed-data-" });
   const litestreamEnv = `${dataDir}/litestream.env`;
   const restoreMode = `${dataDir}/restore.mode`;
   const managed = await start({
     CELLD_CONTROL_URL: control.origin(),
     CELLD_CONFIG_DIR: configDir,
-    CELLD2_DATA_DIR: dataDir,
-    CELLD2_NODE: "node-managed",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_NODE: "node-managed",
     LITESTREAM_BIN: fakeLitestream,
     CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
     CELLD_FAKE_LITESTREAM_RESTORE_MODE_FILE: restoreMode,
@@ -931,7 +931,7 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
   }
 });
 
-Deno.test("celld2 accepts a supported managed SQLite migration", async () => {
+Deno.test("celld accepts a supported managed SQLite migration", async () => {
   if (Deno.build.os === "windows") return;
   const s3 = new S3Fixture();
   s3.requiredSignedAccessKey = "managed-access";
@@ -946,13 +946,13 @@ Deno.test("celld2 accepts a supported managed SQLite migration", async () => {
     `export class Counter { fetch() { return new Response("supported-migration"); } }
      export default { fetch(request, env) { return env.COUNTER.get(env.COUNTER.idFromName("x")).fetch(request); } };`,
   );
-  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-accept-config-" });
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-accept-data-" });
+  const configDir = await Deno.makeTempDir({ prefix: "celld-managed-accept-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-managed-accept-data-" });
   const managed = await start({
     CELLD_CONTROL_URL: control.origin(),
     CELLD_CONFIG_DIR: configDir,
-    CELLD2_DATA_DIR: dataDir,
-    CELLD2_NODE: "node-managed-accept",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_NODE: "node-managed-accept",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     LITESTREAM_BIN: fakeLitestream,
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
@@ -1002,13 +1002,13 @@ async function assertManagedDeploymentRefused(
      export default { fetch(request, env) { return env.COUNTER.get(env.COUNTER.idFromName("x")).fetch(request); } };`,
     mutateDeployment,
   );
-  const configDir = await Deno.makeTempDir({ prefix: `celld2-managed-${suffix}-config-` });
-  const dataDir = await Deno.makeTempDir({ prefix: `celld2-managed-${suffix}-data-` });
+  const configDir = await Deno.makeTempDir({ prefix: `celld-managed-${suffix}-config-` });
+  const dataDir = await Deno.makeTempDir({ prefix: `celld-managed-${suffix}-data-` });
   const managed = await start({
     CELLD_CONTROL_URL: control.origin(),
     CELLD_CONFIG_DIR: configDir,
-    CELLD2_DATA_DIR: dataDir,
-    CELLD2_NODE: `node-managed-${suffix}`,
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_NODE: `node-managed-${suffix}`,
     LITESTREAM_BIN: fakeLitestream,
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
@@ -1046,7 +1046,7 @@ async function assertManagedDeploymentRefused(
   }
 }
 
-Deno.test("celld2 refuses unsupported managed class migrations before publication", async () => {
+Deno.test("celld refuses unsupported managed class migrations before publication", async () => {
   await assertManagedDeploymentRefused("migration-refusal", "renamed_classes", (deployment) => {
     const manifest = deployment.manifest as Record<string, unknown>;
     const rawMetadata = manifest.raw_metadata as Record<string, unknown>;
@@ -1061,14 +1061,14 @@ Deno.test("celld2 refuses unsupported managed class migrations before publicatio
   });
 });
 
-Deno.test("celld2 refuses a managed module transport mismatch before publication", async () => {
+Deno.test("celld refuses a managed module transport mismatch before publication", async () => {
   await assertManagedDeploymentRefused("module-refusal", "transport modules", (deployment) => {
     const modules = deployment.modules as Array<Record<string, unknown>>;
     modules[0].name = "different.js";
   });
 });
 
-Deno.test("celld2 refuses a downloaded managed module with the wrong size", async () => {
+Deno.test("celld refuses a downloaded managed module with the wrong size", async () => {
   await assertManagedDeploymentRefused(
     "module-size-refusal",
     "size mismatch",
@@ -1081,7 +1081,7 @@ Deno.test("celld2 refuses a downloaded managed module with the wrong size", asyn
   );
 });
 
-Deno.test("celld2 reloads a live managed deployment notification", async () => {
+Deno.test("celld reloads a live managed deployment notification", async () => {
   if (Deno.build.os === "windows") return;
   const s3 = new S3Fixture();
   s3.requiredSignedAccessKey = "managed-access";
@@ -1107,13 +1107,13 @@ Deno.test("celld2 reloads a live managed deployment notification", async () => {
       }
     };`;
   const control = new ControlPlaneFixture(s3, source("managed-live-v1"));
-  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-reload-config-" });
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-reload-data-" });
+  const configDir = await Deno.makeTempDir({ prefix: "celld-managed-reload-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-managed-reload-data-" });
   const managed = await start({
     CELLD_CONTROL_URL: control.origin(),
     CELLD_CONFIG_DIR: configDir,
-    CELLD2_DATA_DIR: dataDir,
-    CELLD2_NODE: "node-managed-reload",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_NODE: "node-managed-reload",
     CELLD_TTL_MS: "500",
     LITESTREAM_BIN: fakeLitestream,
     CELLD_PRESENCE_HEARTBEAT_MS: "50",
@@ -1204,7 +1204,7 @@ Deno.test("celld2 reloads a live managed deployment notification", async () => {
   }
 });
 
-Deno.test("celld2 rebuilds every managed adapter after a live credential rotation", async () => {
+Deno.test("celld rebuilds every managed adapter after a live credential rotation", async () => {
   if (Deno.build.os === "windows") return;
   const s3 = new S3Fixture();
   s3.requiredSignedAccessKey = "managed-access";
@@ -1216,8 +1216,8 @@ Deno.test("celld2 rebuilds every managed adapter after a live credential rotatio
     "managed-rotation-v1",
   );
   const control = new ControlPlaneFixture(s3);
-  const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-rotation-config-" });
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-rotation-data-" });
+  const configDir = await Deno.makeTempDir({ prefix: "celld-managed-rotation-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-managed-rotation-data-" });
   const litestreamEnv = `${dataDir}/litestream.env`;
   await Deno.writeTextFile(
     `${configDir}/cloud.json`,
@@ -1243,8 +1243,8 @@ Deno.test("celld2 rebuilds every managed adapter after a live credential rotatio
   );
   const managed = await start({
     CELLD_CONFIG_DIR: configDir,
-    CELLD2_DATA_DIR: dataDir,
-    CELLD2_NODE: "node-managed-rotation",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_NODE: "node-managed-rotation",
     CELLD_TTL_MS: "5000",
     LITESTREAM_BIN: fakeLitestream,
     CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
@@ -1349,11 +1349,11 @@ Deno.test("celld2 rebuilds every managed adapter after a live credential rotatio
   }
 });
 
-Deno.test("celld2 restores a taken-over cell through the production Litestream adapter", async () => {
+Deno.test("celld restores a taken-over cell through the production Litestream adapter", async () => {
   const s3 = new S3Fixture();
   await seedCounterDeployment(s3);
-  const firstData = await Deno.makeTempDir({ prefix: "celld2-repl-first-" });
-  const secondData = await Deno.makeTempDir({ prefix: "celld2-repl-second-" });
+  const firstData = await Deno.makeTempDir({ prefix: "celld-repl-first-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-repl-second-" });
   const credentials = {
     AWS_ACCESS_KEY_ID: "fixture-access",
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
@@ -1371,7 +1371,7 @@ Deno.test("celld2 restores a taken-over cell through the production Litestream a
     "auto",
   ];
   const first = await start(
-    { ...credentials, CELLD2_NODE: "node-a", CELLD2_DATA_DIR: firstData },
+    { ...credentials, CELLD_NODE: "node-a", CELLD_TEST_DATA_DIR: firstData },
     args,
   );
   try {
@@ -1385,7 +1385,7 @@ Deno.test("celld2 restores a taken-over cell through the production Litestream a
   const lease = s3.read("nodes/node-a.json");
   s3.seed("nodes/node-a.json", { ...lease, expires_ms: Date.now() - 1 });
   const second = await start(
-    { ...credentials, CELLD2_NODE: "node-b", CELLD2_DATA_DIR: secondData },
+    { ...credentials, CELLD_NODE: "node-b", CELLD_TEST_DATA_DIR: secondData },
     args,
   );
   try {
@@ -1398,16 +1398,16 @@ Deno.test("celld2 restores a taken-over cell through the production Litestream a
   }
 });
 
-Deno.test("celld2 streams a forwarded response instead of buffering it", async () => {
+Deno.test("celld streams a forwarded response instead of buffering it", async () => {
   // The Workerd corpus covers this for celld through its own proxy internals,
-  // which celld2 does not have: it forwards through the dispatcher instead. The
+  // which celld does not have: it forwards through the dispatcher instead. The
   // property is the same either way -- a response crosses the hop incrementally
-  // -- so it is re-expressed here against the path celld2 actually uses rather
+  // -- so it is re-expressed here against the path celld actually uses rather
   // than left uncovered.
   const s3 = new S3Fixture();
   await seedCounterDeployment(s3);
-  const firstData = await Deno.makeTempDir({ prefix: "celld2-stream-first-" });
-  const secondData = await Deno.makeTempDir({ prefix: "celld2-stream-second-" });
+  const firstData = await Deno.makeTempDir({ prefix: "celld-stream-first-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-stream-second-" });
   const credentials = {
     AWS_ACCESS_KEY_ID: "fixture-access",
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
@@ -1418,11 +1418,11 @@ Deno.test("celld2 streams a forwarded response instead of buffering it", async (
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const owner = await start(
-    { ...credentials, CELLD2_NODE: "stream-owner", CELLD2_DATA_DIR: firstData },
+    { ...credentials, CELLD_NODE: "stream-owner", CELLD_TEST_DATA_DIR: firstData },
     args,
   );
   const forwarder = await start(
-    { ...credentials, CELLD2_NODE: "stream-forwarder", CELLD2_DATA_DIR: secondData },
+    { ...credentials, CELLD_NODE: "stream-forwarder", CELLD_TEST_DATA_DIR: secondData },
     args,
   );
   try {
@@ -1463,7 +1463,7 @@ Deno.test("celld2 streams a forwarded response instead of buffering it", async (
   }
 });
 
-Deno.test("celld2 deploys and serves the existing lab Worker through the fleet CLI", async () => {
+Deno.test("celld deploys and serves the existing lab Worker through the fleet CLI", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(
     new URL("../lab/worker-bench", import.meta.url).pathname,
@@ -1497,7 +1497,7 @@ Deno.test("celld2 deploys and serves the existing lab Worker through the fleet C
   assert(s3.objects.has("deploy/current.json"));
 
   const { child, origin } = await start(
-    { ...credentials, CELLD2_NODE: "node-a" },
+    { ...credentials, CELLD_NODE: "node-a" },
     [
       "--bucket",
       "s3://managed-test",
@@ -1542,19 +1542,19 @@ Deno.test("celld2 deploys and serves the existing lab Worker through the fleet C
   }
 });
 
-Deno.test("celld2 serves deployed assets, Worker-first routes, and the assets binding", async () => {
+Deno.test("celld serves deployed assets, Worker-first routes, and the assets binding", async () => {
   const s3 = new S3Fixture();
-  const project = await Deno.makeTempDir({ prefix: "celld2-assets-project-" });
-  const cache = await Deno.makeTempDir({ prefix: "celld2-assets-cache-" });
+  const project = await Deno.makeTempDir({ prefix: "celld-assets-project-" });
+  const cache = await Deno.makeTempDir({ prefix: "celld-assets-cache-" });
   await Deno.mkdir(`${project}/src`, { recursive: true });
   await Deno.mkdir(`${project}/dist/assets`, { recursive: true });
-  const page = "<!doctype html><main>celld2 assets</main>";
+  const page = "<!doctype html><main>celld assets</main>";
   const script = "document.querySelector('main').dataset.version='a';";
   await Deno.writeTextFile(`${project}/dist/index.html`, page);
   await Deno.writeTextFile(`${project}/dist/assets/app.js`, script);
   await Deno.writeTextFile(
     `${project}/dist/_headers`,
-    "/*\n  X-Site: celld2\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n",
+    "/*\n  X-Site: celld\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n",
   );
   await Deno.writeTextFile(
     `${project}/dist/_redirects`,
@@ -1574,7 +1574,7 @@ Deno.test("celld2 serves deployed assets, Worker-first routes, and the assets bi
   await Deno.writeTextFile(
     `${project}/wrangler.jsonc`,
     JSON.stringify({
-      name: "celld2-assets",
+      name: "celld-assets",
       main: "./src/index.js",
       compatibility_date: "2026-08-02",
       assets: {
@@ -1610,14 +1610,14 @@ Deno.test("celld2 serves deployed assets, Worker-first routes, and the assets bi
 
   const { child, origin } = await start({
     ...credentials,
-    CELLD2_NODE: "assets-node",
+    CELLD_NODE: "assets-node",
     CELLD_ASSET_CACHE_DIR: cache,
   }, args);
   try {
     const index = await fetch(`${origin}/`);
     assertEquals(index.status, 200);
     assertEquals(await index.text(), page);
-    assertEquals(index.headers.get("x-site"), "celld2");
+    assertEquals(index.headers.get("x-site"), "celld");
     const etag = index.headers.get("etag");
     assert(etag);
     assertEquals(
@@ -1647,17 +1647,17 @@ Deno.test("celld2 serves deployed assets, Worker-first routes, and the assets bi
   }
 });
 
-Deno.test("celld2 serves an asset-only deployment without a user Worker", async () => {
+Deno.test("celld serves an asset-only deployment without a user Worker", async () => {
   const s3 = new S3Fixture();
-  const project = await Deno.makeTempDir({ prefix: "celld2-assets-only-" });
-  const cache = await Deno.makeTempDir({ prefix: "celld2-assets-only-cache-" });
-  const page = "<!doctype html><main>asset-only celld2</main>";
+  const project = await Deno.makeTempDir({ prefix: "celld-assets-only-" });
+  const cache = await Deno.makeTempDir({ prefix: "celld-assets-only-cache-" });
+  const page = "<!doctype html><main>asset-only celld</main>";
   await Deno.mkdir(`${project}/dist`, { recursive: true });
   await Deno.writeTextFile(`${project}/dist/index.html`, page);
   await Deno.writeTextFile(
     `${project}/wrangler.jsonc`,
     JSON.stringify({
-      name: "celld2-asset-only",
+      name: "celld-asset-only",
       compatibility_date: "2026-08-02",
       assets: {
         directory: "./dist",
@@ -1693,7 +1693,7 @@ Deno.test("celld2 serves an asset-only deployment without a user Worker", async 
 
   const { child, origin } = await start({
     ...credentials,
-    CELLD2_NODE: "asset-only-node",
+    CELLD_NODE: "asset-only-node",
     CELLD_ASSET_CACHE_DIR: cache,
   }, args);
   try {
@@ -1708,10 +1708,10 @@ Deno.test("celld2 serves an asset-only deployment without a user Worker", async 
   }
 });
 
-Deno.test("celld2 co-hosts deployed service fetch, RPC, vars, and Durable Objects", async () => {
+Deno.test("celld co-hosts deployed service fetch, RPC, vars, and Durable Objects", async () => {
   const s3 = new S3Fixture();
-  const root = await Deno.makeTempDir({ prefix: "celld2-services-" });
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-services-data-" });
+  const root = await Deno.makeTempDir({ prefix: "celld-services-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-services-data-" });
   const target = `${root}/target`;
   const main = `${root}/main`;
   await Deno.mkdir(`${target}/src`, { recursive: true });
@@ -1804,8 +1804,8 @@ Deno.test("celld2 co-hosts deployed service fetch, RPC, vars, and Durable Object
 
   const { child, origin } = await start({
     ...credentials,
-    CELLD2_NODE: "service-node",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_NODE: "service-node",
+    CELLD_TEST_DATA_DIR: dataDir,
   }, args);
   try {
     assertEquals(await (await fetch(`${origin}/fetch`)).json(), {
@@ -1827,13 +1827,13 @@ Deno.test("celld2 co-hosts deployed service fetch, RPC, vars, and Durable Object
   }
 });
 
-Deno.test("celld2 serves a response from the production V8 adapter", async () => {
+Deno.test("celld serves a response from the production V8 adapter", async () => {
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/hello.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/hello.js", import.meta.url).pathname,
   );
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_WORKERS: "2",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_WORKERS: "2",
   });
   try {
     const response = await fetch(`${origin}/js`);
@@ -1845,13 +1845,13 @@ Deno.test("celld2 serves a response from the production V8 adapter", async () =>
   }
 });
 
-Deno.test("celld2 exposes the opt-in Worker Loader through production startup", async () => {
+Deno.test("celld exposes the opt-in Worker Loader through production startup", async () => {
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/worker-loader.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/worker-loader.js", import.meta.url).pathname,
   );
   const disabled = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_WORKERS: "1",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_WORKERS: "1",
   });
   try {
     const response = await fetch(disabled.origin, {
@@ -1865,8 +1865,8 @@ Deno.test("celld2 exposes the opt-in Worker Loader through production startup", 
   }
 
   const enabled = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_WORKERS: "1",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_WORKERS: "1",
     CELLD_WORKER_LOADER: "loader",
   });
   try {
@@ -1882,10 +1882,10 @@ Deno.test("celld2 exposes the opt-in Worker Loader through production startup", 
   }
 });
 
-Deno.test("celld2 exposes celld's environment-configured AI binding", async () => {
+Deno.test("celld exposes celld's environment-configured AI binding", async () => {
   const s3 = new S3Fixture();
   const source = await Deno.readTextFile(
-    decodeURIComponent(new URL("../fixtures/celld2/ai-binding.js", import.meta.url).pathname),
+    decodeURIComponent(new URL("../fixtures/celld/ai-binding.js", import.meta.url).pathname),
   );
   await seedWorkerDeployment(s3, source, "ai-v1");
   const calls: unknown[] = [];
@@ -1944,16 +1944,16 @@ Deno.test("celld2 exposes celld's environment-configured AI binding", async () =
   }
 });
 
-Deno.test("celld2 streams the existing lab Worker response", async () => {
+Deno.test("celld streams the existing lab Worker response", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/stream-probe/index.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-stream-lab-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-stream-lab-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Streamer",
-    CELLD2_DO_BINDINGS: "STREAMER=Streamer",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Streamer",
+    CELLD_TEST_DO_BINDINGS: "STREAMER=Streamer",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
     const streamed = await fetch(`${origin}/?chunks=4&delay=5&size=3`);
@@ -1967,7 +1967,7 @@ Deno.test("celld2 streams the existing lab Worker response", async () => {
   }
 });
 
-Deno.test("celld2 sheds an idle resident when capacity is exhausted", async () => {
+Deno.test("celld sheds an idle resident when capacity is exhausted", async () => {
   const { child, origin } = await start();
   try {
     assertEquals((await json(origin, "/cell/a")).response.status, 200);
@@ -1975,6 +1975,7 @@ Deno.test("celld2 sheds an idle resident when capacity is exhausted", async () =
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
+      shedding: null,
       residents: ["b"],
       published: ["b"],
       publishes: 2,
@@ -1985,17 +1986,17 @@ Deno.test("celld2 sheds an idle resident when capacity is exhausted", async () =
   }
 });
 
-Deno.test("celld2 runs the existing actor lab self and cycle paths", async () => {
+Deno.test("celld runs the existing actor lab self and cycle paths", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/actor-bench/index.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-actor-lab-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-actor-lab-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "BenchActor",
-    CELLD2_DO_BINDINGS: "ACTOR=BenchActor",
-    CELLD2_DATA_DIR: dataDir,
-    CELLD2_MAX_RESIDENT: "8",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "BenchActor",
+    CELLD_TEST_DO_BINDINGS: "ACTOR=BenchActor",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_MAX_RESIDENT_CELLS: "8",
   });
   try {
     for (
@@ -2023,16 +2024,16 @@ Deno.test("celld2 runs the existing actor lab self and cycle paths", async () =>
   }
 });
 
-Deno.test("celld2 reactivates a hibernated chatroom from a WebSocket frame", async () => {
+Deno.test("celld reactivates a hibernated chatroom from a WebSocket frame", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-websocket-lab-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-websocket-lab-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "ChatRoom",
-    CELLD2_DO_BINDINGS: "CHATROOM=ChatRoom",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "ChatRoom",
+    CELLD_TEST_DO_BINDINGS: "CHATROOM=ChatRoom",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   const socket = new WebSocket(
     `${origin.replace("http://", "ws://")}/rooms/socket-room?client_id=client-1&after=0`,
@@ -2072,16 +2073,16 @@ Deno.test("celld2 reactivates a hibernated chatroom from a WebSocket frame", asy
   }
 });
 
-Deno.test("celld2 keeps a regular WebSocket resident until it closes", async () => {
+Deno.test("celld keeps a regular WebSocket resident until it closes", async () => {
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/regular_websocket.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/regular_websocket.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-regular-websocket-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-regular-websocket-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "RegularSocket",
-    CELLD2_DO_BINDINGS: "REGULAR=RegularSocket",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "RegularSocket",
+    CELLD_TEST_DO_BINDINGS: "REGULAR=RegularSocket",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   const socket = new WebSocket(`${origin.replace("http://", "ws://")}/regular`);
   try {
@@ -2107,22 +2108,22 @@ Deno.test("celld2 keeps a regular WebSocket resident until it closes", async () 
   }
 });
 
-Deno.test("celld2 tunnels a chatroom WebSocket to its authenticated peer owner", async () => {
+Deno.test("celld tunnels a chatroom WebSocket to its authenticated peer owner", async () => {
   const s3 = new S3Fixture();
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,
   );
-  const dataA = await Deno.makeTempDir({ prefix: "celld2-websocket-peer-a-" });
-  const dataB = await Deno.makeTempDir({ prefix: "celld2-websocket-peer-b-" });
+  const dataA = await Deno.makeTempDir({ prefix: "celld-websocket-peer-a-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld-websocket-peer-b-" });
   const common = {
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "ChatRoom",
-    CELLD2_DO_BINDINGS: "CHATROOM=ChatRoom",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "ChatRoom",
+    CELLD_TEST_DO_BINDINGS: "CHATROOM=ChatRoom",
   };
   const owner = await start({
     ...s3Environment(s3, "websocket-owner"),
     ...common,
-    CELLD2_DATA_DIR: dataA,
+    CELLD_TEST_DATA_DIR: dataA,
   });
   let ingress: Awaited<ReturnType<typeof start>> | undefined;
   let socket: WebSocket | undefined;
@@ -2132,7 +2133,7 @@ Deno.test("celld2 tunnels a chatroom WebSocket to its authenticated peer owner",
     ingress = await start({
       ...s3Environment(s3, "websocket-ingress"),
       ...common,
-      CELLD2_DATA_DIR: dataB,
+      CELLD_TEST_DATA_DIR: dataB,
     });
     socket = new WebSocket(
       `${ingress.origin.replace("http://", "ws://")}/rooms/peer-room?client_id=peer-client&after=0`,
@@ -2171,7 +2172,7 @@ Deno.test("celld2 tunnels a chatroom WebSocket to its authenticated peer owner",
   }
 });
 
-Deno.test("celld2 runs both outbound WebSocket paths from the existing lab", async () => {
+Deno.test("celld runs both outbound WebSocket paths from the existing lab", async () => {
   const echo = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     (request) => {
@@ -2185,12 +2186,12 @@ Deno.test("celld2 runs both outbound WebSocket paths from the existing lab", asy
   const scriptPath = decodeURIComponent(
     new URL("../lab/ws-client-probe/index.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-outbound-websocket-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-outbound-websocket-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "WsClient",
-    CELLD2_DO_BINDINGS: "WS_CLIENT=WsClient",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "WsClient",
+    CELLD_TEST_DO_BINDINGS: "WS_CLIENT=WsClient",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
     const worker = await (await fetch(
@@ -2216,16 +2217,16 @@ Deno.test("celld2 runs both outbound WebSocket paths from the existing lab", asy
   }
 });
 
-Deno.test("celld2 drives the existing chatroom alarm through a core timer", async () => {
+Deno.test("celld drives the existing chatroom alarm through a core timer", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-alarm-lab-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-alarm-lab-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "ChatRoom",
-    CELLD2_DO_BINDINGS: "CHATROOM=ChatRoom",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "ChatRoom",
+    CELLD_TEST_DO_BINDINGS: "CHATROOM=ChatRoom",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
     const scheduledAt = Date.now() + 100;
@@ -2259,12 +2260,12 @@ Deno.test("celld2 drives the existing chatroom alarm through a core timer", asyn
   }
 });
 
-Deno.test("celld2 hibernates a covered alarm and wakes it without a request", async () => {
+Deno.test("celld hibernates a covered alarm and wakes it without a request", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(
     new URL("../lab/chatroom", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-hibernated-alarm-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-hibernated-alarm-" });
   const credentials = {
     AWS_ACCESS_KEY_ID: "fixture-access",
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
@@ -2291,8 +2292,8 @@ Deno.test("celld2 hibernates a covered alarm and wakes it without a request", as
 
   const { child, origin } = await start({
     ...credentials,
-    CELLD2_NODE: "node-a",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_NODE: "node-a",
+    CELLD_TEST_DATA_DIR: dataDir,
   }, args);
   try {
     const scheduledAt = Date.now() + 750;
@@ -2337,11 +2338,11 @@ Deno.test("celld2 hibernates a covered alarm and wakes it without a request", as
   }
 });
 
-Deno.test("celld2 boot scan restores and fires a hibernated alarm", async () => {
+Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(new URL("../lab/chatroom", import.meta.url).pathname);
-  const firstData = await Deno.makeTempDir({ prefix: "celld2-alarm-boot-a-" });
-  const secondData = await Deno.makeTempDir({ prefix: "celld2-alarm-boot-b-" });
+  const firstData = await Deno.makeTempDir({ prefix: "celld-alarm-boot-a-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-alarm-boot-b-" });
   const credentials = {
     AWS_ACCESS_KEY_ID: "fixture-access",
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
@@ -2368,8 +2369,8 @@ Deno.test("celld2 boot scan restores and fires a hibernated alarm", async () => 
 
   const first = await start({
     ...credentials,
-    CELLD2_NODE: "node-a",
-    CELLD2_DATA_DIR: firstData,
+    CELLD_NODE: "node-a",
+    CELLD_TEST_DATA_DIR: firstData,
   }, args);
   const scheduledAt = Date.now() + 1_000;
   const armed = await fetch(`${first.origin}/rooms/restart/alarm`, {
@@ -2392,8 +2393,8 @@ Deno.test("celld2 boot scan restores and fires a hibernated alarm", async () => 
 
   const second = await start({
     ...credentials,
-    CELLD2_NODE: "node-b",
-    CELLD2_DATA_DIR: secondData,
+    CELLD_NODE: "node-b",
+    CELLD_TEST_DATA_DIR: secondData,
   }, args);
   try {
     const deadline = Date.now() + 5_000;
@@ -2418,17 +2419,17 @@ Deno.test("celld2 boot scan restores and fires a hibernated alarm", async () => 
   }
 });
 
-Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async () => {
+Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async () => {
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-cell-runtime-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-cell-runtime-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Counter",
-    CELLD2_WORKERS: "2",
-    CELLD2_DATA_DIR: dataDir,
-    CELLD2_FAIL_PUBLISH_ONCE: "1",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_WORKERS: "2",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_TEST_FAIL_PUBLISH_ONCE: "1",
   });
   try {
     const denied = await json(origin, "/do/counter-a");
@@ -2437,6 +2438,7 @@ Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async (
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 0,
+      shedding: null,
       residents: [],
       published: [],
       publishes: 1,
@@ -2448,6 +2450,7 @@ Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async (
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
+      shedding: null,
       residents: ["Counter:counter-a"],
       published: ["Counter:counter-a"],
       publishes: 2,
@@ -2465,17 +2468,17 @@ Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async (
   }
 });
 
-Deno.test("celld2 routes a production Durable Object namespace binding through the core", async () => {
+Deno.test("celld routes a production Durable Object namespace binding through the core", async () => {
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-do-binding-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-do-binding-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Counter",
-    CELLD2_DO_BINDINGS: "COUNTER=Counter",
-    CELLD2_WORKERS: "2",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DO_BINDINGS: "COUNTER=Counter",
+    CELLD_WORKERS: "2",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
     assertEquals(await (await fetch(`${origin}/counter?name=bound`)).text(), "1");
@@ -2487,16 +2490,16 @@ Deno.test("celld2 routes a production Durable Object namespace binding through t
   }
 });
 
-Deno.test("celld2 routes native structured-clone RPC through the core", async () => {
+Deno.test("celld routes native structured-clone RPC through the core", async () => {
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/native_rpc.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/native_rpc.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-native-rpc-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-native-rpc-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "RpcActor",
-    CELLD2_DO_BINDINGS: "RPC=RpcActor",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "RpcActor",
+    CELLD_TEST_DO_BINDINGS: "RPC=RpcActor",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
     assertEquals(await (await fetch(`${origin}/`)).json(), {
@@ -2517,22 +2520,22 @@ Deno.test("celld2 routes native structured-clone RPC through the core", async ()
   }
 });
 
-Deno.test("celld2 preserves structured-clone RPC across peer routing", async () => {
+Deno.test("celld preserves structured-clone RPC across peer routing", async () => {
   const s3 = new S3Fixture();
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/native_rpc.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/native_rpc.js", import.meta.url).pathname,
   );
-  const dataA = await Deno.makeTempDir({ prefix: "celld2-rpc-peer-a-" });
-  const dataB = await Deno.makeTempDir({ prefix: "celld2-rpc-peer-b-" });
+  const dataA = await Deno.makeTempDir({ prefix: "celld-rpc-peer-a-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld-rpc-peer-b-" });
   const common = {
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "RpcActor",
-    CELLD2_DO_BINDINGS: "RPC=RpcActor",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "RpcActor",
+    CELLD_TEST_DO_BINDINGS: "RPC=RpcActor",
   };
   const owner = await start({
     ...s3Environment(s3, "rpc-owner"),
     ...common,
-    CELLD2_DATA_DIR: dataA,
+    CELLD_TEST_DATA_DIR: dataA,
   });
   let ingress: Awaited<ReturnType<typeof start>> | undefined;
   try {
@@ -2540,7 +2543,7 @@ Deno.test("celld2 preserves structured-clone RPC across peer routing", async () 
     ingress = await start({
       ...s3Environment(s3, "rpc-ingress"),
       ...common,
-      CELLD2_DATA_DIR: dataB,
+      CELLD_TEST_DATA_DIR: dataB,
     });
     assertEquals(await (await fetch(`${ingress.origin}/`)).json(), {
       calls: 2,
@@ -2559,16 +2562,16 @@ Deno.test("celld2 preserves structured-clone RPC across peer routing", async () 
   }
 });
 
-Deno.test("celld2 rejects unsigned internal Durable Object calls", async () => {
+Deno.test("celld rejects unsigned internal Durable Object calls", async () => {
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-peer-auth-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-peer-auth-" });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Counter",
-    CELLD2_DO_BINDINGS: "COUNTER=Counter",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DO_BINDINGS: "COUNTER=Counter",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
     const denied = await fetch(`${origin}/__do/Counter:unsigned`, {
@@ -2584,22 +2587,22 @@ Deno.test("celld2 rejects unsigned internal Durable Object calls", async () => {
   }
 });
 
-Deno.test("celld2 authenticates a cross-node Durable Object dispatch", async () => {
+Deno.test("celld authenticates a cross-node Durable Object dispatch", async () => {
   const s3 = new S3Fixture();
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
   );
-  const dataA = await Deno.makeTempDir({ prefix: "celld2-peer-a-" });
-  const dataB = await Deno.makeTempDir({ prefix: "celld2-peer-b-" });
+  const dataA = await Deno.makeTempDir({ prefix: "celld-peer-a-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld-peer-b-" });
   const common = {
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Counter",
-    CELLD2_DO_BINDINGS: "COUNTER=Counter",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DO_BINDINGS: "COUNTER=Counter",
   };
   const a = await start({
     ...s3Environment(s3, "node-a"),
     ...common,
-    CELLD2_DATA_DIR: dataA,
+    CELLD_TEST_DATA_DIR: dataA,
   });
   let b: Awaited<ReturnType<typeof start>> | undefined;
   try {
@@ -2607,7 +2610,7 @@ Deno.test("celld2 authenticates a cross-node Durable Object dispatch", async () 
     b = await start({
       ...s3Environment(s3, "node-b"),
       ...common,
-      CELLD2_DATA_DIR: dataB,
+      CELLD_TEST_DATA_DIR: dataB,
     });
     assertEquals(await (await fetch(`${b.origin}/counter?name=shared`)).text(), "2");
   } finally {
@@ -2619,22 +2622,22 @@ Deno.test("celld2 authenticates a cross-node Durable Object dispatch", async () 
   }
 });
 
-Deno.test("celld2 forwards a cross-node Durable Object stream without a pump task", async () => {
+Deno.test("celld forwards a cross-node Durable Object stream without a pump task", async () => {
   const s3 = new S3Fixture();
   const scriptPath = decodeURIComponent(
     new URL("../lab/stream-probe/index.js", import.meta.url).pathname,
   );
-  const dataA = await Deno.makeTempDir({ prefix: "celld2-stream-peer-a-" });
-  const dataB = await Deno.makeTempDir({ prefix: "celld2-stream-peer-b-" });
+  const dataA = await Deno.makeTempDir({ prefix: "celld-stream-peer-a-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld-stream-peer-b-" });
   const common = {
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Streamer",
-    CELLD2_DO_BINDINGS: "STREAMER=Streamer",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Streamer",
+    CELLD_TEST_DO_BINDINGS: "STREAMER=Streamer",
   };
   const a = await start({
     ...s3Environment(s3, "node-a"),
     ...common,
-    CELLD2_DATA_DIR: dataA,
+    CELLD_TEST_DATA_DIR: dataA,
   });
   let b: Awaited<ReturnType<typeof start>> | undefined;
   try {
@@ -2642,7 +2645,7 @@ Deno.test("celld2 forwards a cross-node Durable Object stream without a pump tas
     b = await start({
       ...s3Environment(s3, "node-b"),
       ...common,
-      CELLD2_DATA_DIR: dataB,
+      CELLD_TEST_DATA_DIR: dataB,
     });
     const streamed = await fetch(`${b.origin}/?n=shared&chunks=4&delay=5&size=2`);
     assertEquals(streamed.headers.get("x-writes"), "2");
@@ -2656,23 +2659,23 @@ Deno.test("celld2 forwards a cross-node Durable Object stream without a pump tas
   }
 });
 
-Deno.test("celld2 redispatches an authenticated stale-owner response once", async () => {
+Deno.test("celld redispatches an authenticated stale-owner response once", async () => {
   const s3 = new S3Fixture();
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
   );
   const common = {
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Counter",
-    CELLD2_DO_BINDINGS: "COUNTER=Counter",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DO_BINDINGS: "COUNTER=Counter",
   };
-  const seedData = await Deno.makeTempDir({ prefix: "celld2-route-seed-" });
-  const targetData = await Deno.makeTempDir({ prefix: "celld2-route-target-" });
-  const ingressData = await Deno.makeTempDir({ prefix: "celld2-route-ingress-" });
+  const seedData = await Deno.makeTempDir({ prefix: "celld-route-seed-" });
+  const targetData = await Deno.makeTempDir({ prefix: "celld-route-target-" });
+  const ingressData = await Deno.makeTempDir({ prefix: "celld-route-ingress-" });
   const seeder = await start({
     ...s3Environment(s3, "node-seed"),
     ...common,
-    CELLD2_DATA_DIR: seedData,
+    CELLD_TEST_DATA_DIR: seedData,
   });
   await fetch(`${seeder.origin}/counter?name=moved`);
   const ownerKey = [...s3.objects.keys()].find((key) =>
@@ -2685,7 +2688,7 @@ Deno.test("celld2 redispatches an authenticated stale-owner response once", asyn
   const target = await start({
     ...s3Environment(s3, "node-new"),
     ...common,
-    CELLD2_DATA_DIR: targetData,
+    CELLD_TEST_DATA_DIR: targetData,
   });
   const staleReached = Promise.withResolvers<void>();
   const releaseStale = Promise.withResolvers<void>();
@@ -2717,7 +2720,7 @@ Deno.test("celld2 redispatches an authenticated stale-owner response once", asyn
   const ingress = await start({
     ...s3Environment(s3, "node-ingress"),
     ...common,
-    CELLD2_DATA_DIR: ingressData,
+    CELLD_TEST_DATA_DIR: ingressData,
   });
   try {
     const pending = fetch(`${ingress.origin}/counter?name=moved`);
@@ -2745,22 +2748,22 @@ Deno.test("celld2 redispatches an authenticated stale-owner response once", asyn
   }
 });
 
-Deno.test("celld2 never redispatches a truncated peer response", async () => {
+Deno.test("celld never redispatches a truncated peer response", async () => {
   const s3 = new S3Fixture();
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
   );
   const common = {
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Counter",
-    CELLD2_DO_BINDINGS: "COUNTER=Counter",
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DO_BINDINGS: "COUNTER=Counter",
   };
-  const seedData = await Deno.makeTempDir({ prefix: "celld2-truncated-seed-" });
-  const ingressData = await Deno.makeTempDir({ prefix: "celld2-truncated-ingress-" });
+  const seedData = await Deno.makeTempDir({ prefix: "celld-truncated-seed-" });
+  const ingressData = await Deno.makeTempDir({ prefix: "celld-truncated-ingress-" });
   const seeder = await start({
     ...s3Environment(s3, "node-seed"),
     ...common,
-    CELLD2_DATA_DIR: seedData,
+    CELLD_TEST_DATA_DIR: seedData,
   });
   await fetch(`${seeder.origin}/counter?name=truncated`);
   const ownerKey = [...s3.objects.keys()].find((key) =>
@@ -2800,7 +2803,7 @@ Deno.test("celld2 never redispatches a truncated peer response", async () => {
   const ingress = await start({
     ...s3Environment(s3, "node-ingress"),
     ...common,
-    CELLD2_DATA_DIR: ingressData,
+    CELLD_TEST_DATA_DIR: ingressData,
   });
   try {
     const failed = await fetch(`${ingress.origin}/counter?name=truncated`);
@@ -2818,17 +2821,17 @@ Deno.test("celld2 never redispatches a truncated peer response", async () => {
   }
 });
 
-Deno.test("celld2 releases residency when cell storage cannot open", async () => {
+Deno.test("celld releases residency when cell storage cannot open", async () => {
   const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
   );
-  const dataDir = await Deno.makeTempDir({ prefix: "celld2-cell-start-failure-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-cell-start-failure-" });
   await Deno.mkdir(`${dataDir}/Counter:broken/ltx/e1/db.sqlite`, { recursive: true });
   const { child, origin } = await start({
-    CELLD2_SCRIPT_PATH: scriptPath,
-    CELLD2_DO_CLASSES: "Counter",
-    CELLD2_WORKERS: "2",
-    CELLD2_DATA_DIR: dataDir,
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_WORKERS: "2",
+    CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
     const failed = await json(origin, "/do/broken");
@@ -2837,6 +2840,7 @@ Deno.test("celld2 releases residency when cell storage cannot open", async () =>
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 0,
+      shedding: null,
       residents: [],
       published: [],
       publishes: 0,
@@ -2848,7 +2852,7 @@ Deno.test("celld2 releases residency when cell storage cannot open", async () =>
   }
 });
 
-Deno.test("celld2 publishes before routing and cleanup releases residency", async () => {
+Deno.test("celld publishes before routing and cleanup releases residency", async () => {
   const { child, origin } = await start();
   try {
     const first = await json(origin, "/cell/a");
@@ -2859,6 +2863,7 @@ Deno.test("celld2 publishes before routing and cleanup releases residency", asyn
     assertEquals(activated.body, {
       ownership: "memory",
       occupied: 1,
+      shedding: null,
       residents: ["a"],
       published: ["a"],
       publishes: 1,
@@ -2873,6 +2878,7 @@ Deno.test("celld2 publishes before routing and cleanup releases residency", asyn
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 0,
+      shedding: null,
       residents: [],
       published: [],
       publishes: 1,
@@ -2887,8 +2893,8 @@ Deno.test("celld2 publishes before routing and cleanup releases residency", asyn
   }
 });
 
-Deno.test("celld2 publish failure never leaks a resident route and retries cleanly", async () => {
-  const { child, origin } = await start({ CELLD2_FAIL_PUBLISH_ONCE: "1" });
+Deno.test("celld publish failure never leaks a resident route and retries cleanly", async () => {
+  const { child, origin } = await start({ CELLD_TEST_FAIL_PUBLISH_ONCE: "1" });
   try {
     const failed = await json(origin, "/cell/x");
     assertEquals(failed.response.status, 503);
@@ -2896,6 +2902,7 @@ Deno.test("celld2 publish failure never leaks a resident route and retries clean
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 0,
+      shedding: null,
       residents: [],
       published: [],
       publishes: 1,
@@ -2908,6 +2915,7 @@ Deno.test("celld2 publish failure never leaks a resident route and retries clean
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
+      shedding: null,
       residents: ["x"],
       published: ["x"],
       publishes: 2,
@@ -2918,7 +2926,7 @@ Deno.test("celld2 publish failure never leaks a resident route and retries clean
   }
 });
 
-Deno.test("celld2 drives conditional ownership through the real S3 adapter", async () => {
+Deno.test("celld drives conditional ownership through the real S3 adapter", async () => {
   const s3 = new S3Fixture();
   const { child, origin } = await start(s3Environment(s3, "node-a"));
   try {
@@ -2940,7 +2948,7 @@ Deno.test("celld2 drives conditional ownership through the real S3 adapter", asy
   }
 });
 
-Deno.test("celld2 reconciles a self-node lease create that committed before error", async () => {
+Deno.test("celld reconciles a self-node lease create that committed before error", async () => {
   const s3 = new S3Fixture();
   s3.failAfterCommitKey = "nodes/node-a.json";
   const { child, origin } = await start(s3Environment(s3, "node-a"));
@@ -2953,7 +2961,7 @@ Deno.test("celld2 reconciles a self-node lease create that committed before erro
       expires_ms: lease.expires_ms,
       addr: lease.addr,
       peer_protocol: 2,
-      ownership_index_generation: "node-a-generation",
+      ownership_index_generation: probePublicKey,
     });
     assert(
       typeof probePublicKey === "string" && /^[0-9a-f]{64}$/.test(probePublicKey),
@@ -2972,7 +2980,7 @@ Deno.test("celld2 reconciles a self-node lease create that committed before erro
   }
 });
 
-Deno.test("celld2 routes a live S3 owner and conditionally takes over an expired one", async () => {
+Deno.test("celld routes a live S3 owner and conditionally takes over an expired one", async () => {
   const s3 = new S3Fixture();
   s3.seed("cells/live-cell/own.json", { node: "node-b", epoch: 7 });
   s3.seed("cells/stale-cell/own.json", { node: "node-b", epoch: 11 });
@@ -3014,7 +3022,7 @@ Deno.test("celld2 routes a live S3 owner and conditionally takes over an expired
   }
 });
 
-Deno.test("celld2 reconciles an S3 CAS whose error arrives after commit", async () => {
+Deno.test("celld reconciles an S3 CAS whose error arrives after commit", async () => {
   const s3 = new S3Fixture();
   s3.failAfterCommitKey = "cells/ambiguous/own.json";
   const { child, origin } = await start(s3Environment(s3, "node-a"));
@@ -3035,12 +3043,12 @@ Deno.test("celld2 reconciles an S3 CAS whose error arrives after commit", async 
   }
 });
 
-Deno.test("celld2 processes another request while an ownership effect is in flight", async () => {
+Deno.test("celld processes another request while an ownership effect is in flight", async () => {
   const s3 = new S3Fixture();
   s3.delayedGet = { key: "cells/slow/own.json", milliseconds: 750 };
   const { child, origin } = await start({
     ...s3Environment(s3, "node-a"),
-    CELLD2_MAX_RESIDENT: "2",
+    CELLD_MAX_RESIDENT_CELLS: "2",
   });
   try {
     const slow = json(origin, "/cell/slow");
@@ -3066,12 +3074,12 @@ Deno.test("celld2 processes another request while an ownership effect is in flig
   }
 });
 
-Deno.test("celld2 self-fences while an S3 lease renewal remains hung", async () => {
+Deno.test("celld self-fences while an S3 lease renewal remains hung", async () => {
   const s3 = new S3Fixture();
   const started = Date.now();
   const { child, origin } = await start({
     ...s3Environment(s3, "node-a"),
-    CELLD2_TTL_MS: "300",
+    CELLD_TTL_MS: "300",
   });
   let exited = false;
   try {
@@ -3082,7 +3090,7 @@ Deno.test("celld2 self-fences while an S3 lease renewal remains hung", async () 
     const status = await Promise.race([
       child.status,
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("celld2 did not self-fence")), 2_000)
+        setTimeout(() => reject(new Error("celld did not self-fence")), 2_000)
       ),
     ]);
     exited = true;

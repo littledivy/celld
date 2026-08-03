@@ -104,6 +104,7 @@ pub struct ActivationOptions<'a> {
 
 pub struct ActivationResult {
     pub path: PathBuf,
+    pub restored: bool,
     pub replica_discovery_us: u64,
     pub restore_us: u64,
 }
@@ -146,15 +147,16 @@ fn restore_url(
 /// this cell at this epoch? Hibernation deletes the local files; doing that
 /// with an empty replica strands the cell (restore finds "no matching backup
 /// files"). One LIST per eviction attempt — evictions are rare.
-pub async fn epoch_replicated(
-    c: &Client,
-    bucket: &str,
-    cell: &str,
-    epoch: u64,
-) -> bool {
+pub async fn epoch_replicated(c: &Client, bucket: &str, cell: &str, epoch: u64) -> bool {
     let prefix = format!("cells/{cell}/ltx/e{epoch}/");
-    match c.list_objects_v2().bucket(bucket).prefix(prefix).max_keys(1)
-        .send().await {
+    match c
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(prefix)
+        .max_keys(1)
+        .send()
+        .await
+    {
         Ok(page) => !page.contents().is_empty(),
         Err(error) => {
             tracing::warn!(%error, cell, epoch, "replica check failed");
@@ -213,6 +215,8 @@ pub async fn restore_snapshot(
     region: &str,
     credentials: Option<&StorageCredentials>,
 ) -> anyhow::Result<Option<RestoredSnapshot>> {
+    use anyhow::Context;
+
     let Some(epoch) = highest_nonempty_epoch(c, bucket, cell).await? else {
         return Ok(None);
     };
@@ -237,8 +241,16 @@ pub async fn restore_snapshot(
         .arg(&url)
         .env("AWS_REGION", region);
     apply_credentials(&mut command, credentials);
-    let snapshot = RestoredSnapshot { epoch, path, directory };
-    let output = command.output()?;
+    let snapshot = RestoredSnapshot {
+        epoch,
+        path,
+        directory,
+    };
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(7), command.output())
+        .await
+        .context("restore replicated snapshot timed out")??;
     if !output.status.success() {
         anyhow::bail!(
             "restore replicated snapshot failed: {}",
@@ -278,10 +290,7 @@ impl NodeRepl {
         let url = storage_url(format!("s3://{bucket}/cells"), endpoint, region);
         // Short, unique control-socket path: macOS caps UDS paths at 104
         // bytes, and session watch directories can exceed that.
-        let mut socket = std::env::temp_dir().join(format!(
-            "celld-ls-{}.sock",
-            std::process::id()
-        ));
+        let mut socket = std::env::temp_dir().join(format!("celld-ls-{}.sock", std::process::id()));
         // A long TMPDIR pushes the path past the cap, the daemon's bind
         // fails, and `sync_wait` degrades to `Unsupported` — every
         // consume-delete then proceeds ungated with one warning as the only
@@ -349,12 +358,7 @@ dbs:
     /// call issued after a commit proves that commit durable. `Unsupported`
     /// means the daemon never created the socket (fake or old litestream);
     /// callers warn once and fall back to ungated behavior.
-    pub async fn sync_wait(
-        &self,
-        cell: &str,
-        epoch: u64,
-        timeout: Duration,
-    ) -> SyncWait {
+    pub async fn sync_wait(&self, cell: &str, epoch: u64, timeout: Duration) -> SyncWait {
         use tokio::io::AsyncReadExt;
         use tokio::io::AsyncWriteExt;
         if !self.socket.exists() {
@@ -432,7 +436,11 @@ dbs:
         }
         builder.create(&directory)?;
         let path = directory.join("snapshot.sqlite");
-        let snapshot = RestoredSnapshot { epoch, path, directory };
+        let snapshot = RestoredSnapshot {
+            epoch,
+            path,
+            directory,
+        };
         sqlite_snapshot(&source, snapshot.path())?;
         Ok(Some(snapshot))
     }
@@ -442,7 +450,10 @@ dbs:
     /// celld, so the runtime must stop serving rather than silently extend its
     /// host-loss durability window.
     pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        let mut child = self.child.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match child.as_mut() {
             Some(child) => child.try_wait(),
             None => Ok(None),
@@ -507,7 +518,10 @@ dbs:
     /// the db path for the caller to open. The restore lands on a temp file
     /// and is renamed in atomically, so the watcher only ever sees a complete
     /// db.
-    pub async fn activate(&self, options: ActivationOptions<'_>) -> anyhow::Result<ActivationResult> {
+    pub async fn activate(
+        &self,
+        options: ActivationOptions<'_>,
+    ) -> anyhow::Result<ActivationResult> {
         let ActivationOptions {
             client,
             litestream,
@@ -566,18 +580,18 @@ dbs:
         let region = region.to_owned();
         let credentials = credentials.cloned();
         let restore_started = Instant::now();
-        let path = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+        let (path, restored) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(PathBuf, bool)> {
             std::fs::create_dir_all(dst.parent().unwrap())?;
             if let Some(hibernated) = local_hibernated {
                 std::fs::rename(&hibernated, &dst)?;
-                crate::advisory_activity().record_restore();
                 info!(
                     cell,
                     epoch,
                     source = %hibernated.display(),
                     "restored local hibernation snapshot + activated"
                 );
-                return Ok(dst);
+                return Ok((dst, true));
             }
             if let Some(local) = local
                 .as_ref()
@@ -587,7 +601,6 @@ dbs:
                 match sqlite_snapshot(&local.path, &tmp) {
                     Ok(()) => {
                         std::fs::rename(&tmp, &dst)?;
-                        crate::advisory_activity().record_restore();
                         info!(
                             cell,
                             from = local.epoch,
@@ -595,7 +608,7 @@ dbs:
                             source = %local.path.display(),
                             "restored local crash epoch + activated"
                         );
-                        return Ok(dst);
+                        return Ok((dst, true));
                     }
                     Err(error) if remote.is_some() => {
                         let _ = std::fs::remove_file(&tmp);
@@ -627,8 +640,8 @@ dbs:
                 let out = command.output()?;
                 if out.status.success() {
                     std::fs::rename(&tmp, &dst)?;
-                    crate::advisory_activity().record_restore();
                     info!(cell, from = src, to = epoch, "restored + activated");
+                    Ok((dst, true))
                 } else {
                     let _ = std::fs::remove_file(&tmp);
                     anyhow::bail!(
@@ -639,13 +652,14 @@ dbs:
             } else {
                 Connection::open(&dst)?; // no prior LTX: fresh db in place
                 info!(cell, epoch, "fresh cell activated");
+                Ok((dst, false))
             }
-            Ok(dst)
         })
         .await
         .map_err(|error| anyhow::anyhow!("activation restore task failed: {error}"))??;
         Ok(ActivationResult {
             path,
+            restored,
             replica_discovery_us,
             restore_us: restore_started.elapsed().as_micros() as u64,
         })
@@ -671,7 +685,9 @@ dbs:
         let mut entries = Vec::new();
         let mut stack = vec![self.watch.clone()];
         while let Some(dir) = stack.pop() {
-            let Ok(read) = std::fs::read_dir(&dir) else { continue };
+            let Ok(read) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for item in read.flatten() {
                 let path = item.path();
                 let Ok(meta) = item.metadata() else { continue };
@@ -684,7 +700,10 @@ dbs:
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
-                    entries.push(CacheEntry { last_used_ms, bytes: meta.len() });
+                    entries.push(CacheEntry {
+                        last_used_ms,
+                        bytes: meta.len(),
+                    });
                     paths.push(path);
                 }
             }
@@ -719,13 +738,17 @@ dbs:
                 let cache_tmp = snapshot_db.with_extension("hibernating");
                 let _ = std::fs::remove_file(&cache_tmp);
                 let _ = std::fs::remove_file(&cache);
-                sqlite_snapshot(&snapshot_db, &cache_tmp).and_then(|()| {
-                    std::fs::rename(&cache_tmp, &cache)?;
-                    Ok(())
-                }).inspect_err(|_| {
-                    let _ = std::fs::remove_file(&cache_tmp);
-                })
-            }).await {
+                sqlite_snapshot(&snapshot_db, &cache_tmp)
+                    .and_then(|()| {
+                        std::fs::rename(&cache_tmp, &cache)?;
+                        Ok(())
+                    })
+                    .inspect_err(|_| {
+                        let _ = std::fs::remove_file(&cache_tmp);
+                    })
+            })
+            .await
+            {
                 Ok(Ok(())) => local_cache = true,
                 Ok(Err(error)) => {
                     warn!(%error, cell, epoch, "could not preserve local hibernation snapshot");
@@ -738,7 +761,10 @@ dbs:
         for suf in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suf}", db.display()));
         }
-        info!(cell, epoch, local_cache, "hibernated (replication released)");
+        info!(
+            cell,
+            epoch, local_cache, "hibernated (replication released)"
+        );
     }
 }
 
@@ -807,8 +833,7 @@ fn apply_credentials(command: &mut Command, credentials: Option<&StorageCredenti
 fn apply_litestream_memory_limit(command: &mut Command) {
     command.env(
         "GOMEMLIMIT",
-        std::env::var_os("GOMEMLIMIT")
-            .unwrap_or_else(|| DEFAULT_LITESTREAM_GOMEMLIMIT.into()),
+        std::env::var_os("GOMEMLIMIT").unwrap_or_else(|| DEFAULT_LITESTREAM_GOMEMLIMIT.into()),
     );
 }
 
@@ -822,9 +847,18 @@ fn pipe_litestream_logs(command: &mut Command) {
 
 fn forward_litestream_logs(child: &mut Child) {
     for pipe in [
-        child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
-        child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
-    ].into_iter().flatten() {
+        child
+            .stdout
+            .take()
+            .map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
         std::thread::spawn(move || {
             use std::io::BufRead;
             for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
@@ -997,126 +1031,5 @@ pub fn run_litestream_supervisor() -> anyhow::Result<()> {
             Err(mpsc::TryRecvError::Empty) => {}
         }
         thread::sleep(Duration::from_millis(25));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_root(name: &str) -> PathBuf {
-        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "cells-replication-{name}-{}-{sequence}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    fn create_db(watch: &std::path::Path, cell: &str, epoch: u64, value: i64) -> PathBuf {
-        let path = watch
-            .join(cell)
-            .join("ltx")
-            .join(format!("e{epoch}"))
-            .join("db.sqlite");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let connection = Connection::open(&path).unwrap();
-        connection
-            .execute("CREATE TABLE state (value INTEGER NOT NULL)", [])
-            .unwrap();
-        connection
-            .execute("INSERT INTO state VALUES (?)", [value])
-            .unwrap();
-        path
-    }
-
-    fn lock_runtime(watch: &std::path::Path) -> File {
-        std::fs::create_dir_all(watch).unwrap();
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(watch.join(RUNTIME_LOCK))
-            .unwrap();
-        lock.try_lock_exclusive().unwrap();
-        lock
-    }
-
-    #[test]
-    fn newest_local_epoch_is_strictly_before_activation() {
-        let root = temp_root("epochs");
-        let watch = root.join("node");
-        create_db(&watch, "cell", 1, 1);
-        create_db(&watch, "cell", 3, 3);
-        create_db(&watch, "cell", 5, 5);
-        std::fs::create_dir_all(watch.join("cell/ltx/not-an-epoch")).unwrap();
-
-        assert_eq!(newest_epoch_in(&watch, "cell", 5).unwrap().0, 3);
-        assert_eq!(newest_epoch_in(&watch, "cell", 6).unwrap().0, 5);
-        assert!(newest_epoch_in(&watch, "cell", 1).is_none());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn local_recovery_ignores_a_live_runtime_directory() {
-        let root = temp_root("locks");
-        let current = root.join("current");
-        let dead = root.join("dead");
-        let live = root.join("live");
-        create_db(&current, "cell", 1, 1);
-        create_db(&dead, "cell", 2, 2);
-        create_db(&live, "cell", 3, 3);
-        let current_lock = lock_runtime(&current);
-        let dead_lock = lock_runtime(&dead);
-        dead_lock.unlock().unwrap();
-        drop(dead_lock);
-        let live_lock = lock_runtime(&live);
-        let repl = NodeRepl {
-            watch: current,
-            socket: root.join("no.sock"),
-            sync_unsupported_warned: AtomicBool::new(false),
-            child: Mutex::new(None),
-            supervisor_stdin: None,
-            _runtime_lock: current_lock,
-        };
-
-        let recovery = repl.local_recovery("cell", 4).unwrap();
-        assert_eq!(recovery.epoch, 2);
-        assert!(recovery.path.starts_with(&dead));
-        drop(recovery);
-        drop(repl);
-        drop(live_lock);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn sqlite_snapshot_includes_committed_wal_state() {
-        let root = temp_root("snapshot");
-        let source = root.join("source.sqlite");
-        let destination = root.join("destination.sqlite");
-        let connection = Connection::open(&source).unwrap();
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
-            .unwrap();
-        connection
-            .execute("CREATE TABLE state (value INTEGER NOT NULL)", [])
-            .unwrap();
-        connection
-            .execute("INSERT INTO state VALUES (42)", [])
-            .unwrap();
-
-        sqlite_snapshot(&source, &destination).unwrap();
-        let restored = Connection::open(destination)
-            .unwrap()
-            .query_row("SELECT value FROM state", [], |row| row.get::<_, i64>(0))
-            .unwrap();
-        assert_eq!(restored, 42);
-        drop(connection);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

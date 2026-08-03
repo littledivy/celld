@@ -271,23 +271,22 @@ loads it on every configured node in parallel, and records the image identity un
 `.state/dev-artifacts/`. `--build-only` prepares that exact cached image before any fleet node
 exists; rerunning without it reuses the archive and performs only the upload/install stage.
 
-The clean-sheet `celld2` experiment uses the same fleet, deploy commands, and workloads. Its helper
-stages the Linux executable and its pinned Litestream companion through the existing fast-loop
-binary lane:
+The binary-candidate helper stages celld and its pinned Litestream companion through the existing
+fast-loop binary lane:
 
 ```sh
-./fast-celld2.sh --build-only HEAD
-./fast-celld2.sh HEAD
+./fast-binary-candidate.sh --build-only HEAD
+./fast-binary-candidate.sh HEAD
 ./fleet.sh configure
 ./fleet.sh start-loaded
 ```
 
-To keep the Rust/V8 build off the operator laptop, copy an exact Linux celld2 binary and its pinned
+To keep the Rust/V8 build off the operator laptop, copy an exact Linux celld binary and its pinned
 Litestream companion from a builder, then use the same commit-scoped staging and upload lane:
 
 ```sh
-./fast-celld2.sh --build-only --from-binaries /path/to/celld2 /path/to/litestream HEAD
-./fast-celld2.sh --from-binaries /path/to/celld2 /path/to/litestream HEAD
+./fast-binary-candidate.sh --build-only --from-binaries /path/to/celld /path/to/litestream HEAD
+./fast-binary-candidate.sh --from-binaries /path/to/celld /path/to/litestream HEAD
 ```
 
 This is still an ungated fast-loop artifact. `--from-binaries` rejects non-Linux/amd64 executables

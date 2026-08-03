@@ -119,11 +119,17 @@ impl WakeCore {
                     // The entry is stale-early: keep it (it still covers) but
                     // re-assert at the wanted key so coverage is exact and the
                     // cancelled delete cannot strand a later postponement.
-                    Some(Op::Put { key: want, due_ms: next_alarm_ms })
+                    Some(Op::Put {
+                        key: want,
+                        due_ms: next_alarm_ms,
+                    })
                 }
             }
             Some(e) if e.verified && e.key <= want => None,
-            _ => Some(Op::Put { key: want, due_ms: next_alarm_ms }),
+            _ => Some(Op::Put {
+                key: want,
+                due_ms: next_alarm_ms,
+            }),
         }
     }
 
@@ -140,12 +146,7 @@ impl WakeCore {
     /// entry must outlive the local commit — deleting it and then losing the
     /// commit to the replication lag would leave replicated truth armed with
     /// no entry, the one unrecoverable state.
-    pub fn decide(
-        &mut self,
-        cell: &str,
-        next_alarm_ms: Ms,
-        consume_durable: bool,
-    ) -> Vec<Op> {
+    pub fn decide(&mut self, cell: &str, next_alarm_ms: Ms, consume_durable: bool) -> Vec<Op> {
         if next_alarm_ms < 0 {
             return match self.flushed.get_mut(cell) {
                 Some(e) if consume_durable => {
@@ -160,14 +161,23 @@ impl WakeCore {
         let held = self.flushed.get(cell);
         let want = entry_key(next_alarm_ms, cell);
         match held {
-            None => vec![Op::Put { key: want, due_ms: next_alarm_ms }],
+            None => vec![Op::Put {
+                key: want,
+                due_ms: next_alarm_ms,
+            }],
             Some(e) if e.key != want => vec![
-                Op::Put { key: want.clone(), due_ms: next_alarm_ms },
+                Op::Put {
+                    key: want.clone(),
+                    due_ms: next_alarm_ms,
+                },
                 Op::Delete { key: e.key.clone() },
             ],
             // adopted but never proven: assert it so the cell can hibernate
             Some(e) if !e.verified => {
-                vec![Op::Put { key: want, due_ms: next_alarm_ms }]
+                vec![Op::Put {
+                    key: want,
+                    due_ms: next_alarm_ms,
+                }]
             }
             Some(_) => vec![],
         }
@@ -181,12 +191,14 @@ impl WakeCore {
         if due_ms < 0 {
             return;
         }
-        self.flushed.entry(cell.to_string()).or_insert_with(|| Entry {
-            due_ms,
-            key: entry_key(due_ms, cell),
-            verified: false,
-            delete_pending: false,
-        });
+        self.flushed
+            .entry(cell.to_string())
+            .or_insert_with(|| Entry {
+                due_ms,
+                key: entry_key(due_ms, cell),
+                verified: false,
+                delete_pending: false,
+            });
     }
 
     /// Is this exact committed alarm durably covered by a proven entry? The
@@ -221,7 +233,12 @@ impl WakeCore {
     pub fn confirm_put(&mut self, cell: &str, due_ms: Ms, key: String) {
         self.flushed.insert(
             cell.to_string(),
-            Entry { due_ms, key, verified: true, delete_pending: false },
+            Entry {
+                due_ms,
+                key,
+                verified: true,
+                delete_pending: false,
+            },
         );
     }
 

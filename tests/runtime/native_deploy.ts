@@ -303,7 +303,7 @@ const changedVersion = changed.output.match(/Current Version ID: ([0-9a-f]{16})/
 assert.notEqual(changedVersion, version, "changed source must produce a new version");
 
 // Unsupported config keys are refused rather than silently dropped. Use
-// routes rather than vars: celld2 intentionally supports string vars, while
+// routes rather than vars: celld intentionally supports string vars, while
 // native route publication remains outside both engines.
 await Deno.writeTextFile(
   `${project}/wrangler.jsonc`,

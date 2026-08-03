@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build one exact celld2 commit for linux/amd64 and feed it into the lab's
+# Build one exact celld commit for linux/amd64 and feed it into the lab's
 # existing fast-loop binary lane. The lab still installs and invokes it as
 # /usr/local/bin/celld, preserving every workload and deployment contract.
 set -euo pipefail
@@ -12,7 +12,7 @@ prebuilt_binary=
 prebuilt_litestream=
 commitish=
 usage() {
-  echo "usage: ./fast-celld2.sh [--build-only] [--from-binaries CELLD LITESTREAM] [COMMITISH]" >&2
+  echo "usage: ./fast-binary-candidate.sh [--build-only] [--from-binaries CELLD LITESTREAM] [COMMITISH]" >&2
   exit 2
 }
 while (($#)); do
@@ -39,14 +39,14 @@ COMMITISH=${commitish:-HEAD}
 
 cd "$REPO"
 commit=$(git rev-parse "$COMMITISH^{commit}")
-git cat-file -e "$commit:celld2/crates/celld/Cargo.toml"
-artifact_dir="$STATE/celld2-artifacts/$commit"
-image="celld2-release-lab:$commit"
+git cat-file -e "$commit:celld/crates/celld/Cargo.toml"
+artifact_dir="$STATE/celld-binary-artifacts/$commit"
+image="celld-binary-release-lab:$commit"
 mkdir -p "$artifact_dir"
 artifact_dir=$(cd "$artifact_dir" && pwd)
 binary="$artifact_dir/celld"
 litestream="$artifact_dir/litestream"
-mode=celld2-ungated-fast-loop
+mode=celld-binary-ungated-fast-loop
 
 if [[ -n "$prebuilt_binary" ]]; then
   if ! command -v file >/dev/null; then
@@ -70,7 +70,7 @@ if [[ -n "$prebuilt_binary" ]]; then
   [[ "$prebuilt_litestream" == "$litestream" ]] || \
     install -m 755 "$prebuilt_litestream" "$litestream"
   image=
-  mode=celld2-prebuilt-fast-loop
+  mode=celld-prebuilt-fast-loop
 else
   if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1; then
     echo "Docker is required and its daemon must be running; use --from-binaries for a remote build" >&2
@@ -80,7 +80,7 @@ else
     echo "building $image locally for linux/amd64"
     context=$(mktemp -d)
     trap 'rm -rf "$context"' EXIT
-    git archive "$commit:celld2" | tar -xf - -C "$context"
+    git archive "$commit:celld" | tar -xf - -C "$context"
     docker buildx build \
       --platform linux/amd64 \
       --load \

@@ -4,10 +4,12 @@ use crate::deploy;
 use crate::js::WorkerConfigOptions;
 use crate::protocol::{DeployPointer, Manifest};
 use anyhow::{bail, Context};
+use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::Client;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
+use tracing::info;
 
 pub async fn s3_client(endpoint: Option<&str>, region: &str) -> Client {
     s3_client_with_credentials(endpoint, region, None).await
@@ -86,6 +88,53 @@ pub async fn validate_bucket(client: &Client, bucket: &str) -> anyhow::Result<()
         .await
         .with_context(|| format!("bucket unavailable or inaccessible: s3://{bucket}"))?;
     Ok(())
+}
+
+/// Validate storage issued by the Managed Control Plane and preserve the
+/// operator-visible failure vocabulary. Newly issued provider credentials can
+/// take a moment to propagate, so only the final rejection is authoritative.
+pub async fn validate_managed_bucket(client: &Client, bucket: &str) -> anyhow::Result<()> {
+    const RETRIES: u32 = 5;
+    for attempt in 1..=RETRIES {
+        match validate_managed_bucket_once(client, bucket, attempt == RETRIES).await {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt == RETRIES => return Err(error),
+            Err(_) => {
+                info!(bucket, attempt, "storage credential not accepted yet; retrying");
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+            }
+        }
+    }
+    unreachable!("loop returns on the final attempt")
+}
+
+async fn validate_managed_bucket_once(
+    client: &Client,
+    bucket: &str,
+    report: bool,
+) -> anyhow::Result<()> {
+    match client.head_bucket().bucket(bucket).send().await {
+        Ok(_) => Ok(()),
+        Err(SdkError::ServiceError(error))
+            if matches!(error.raw().status().as_u16(), 401 | 403) =>
+        {
+            if report {
+                crate::control_plane::report_managed_runtime_state(
+                    crate::control_plane::ManagedRuntimeState::CredentialRevoked,
+                );
+                bail!("managed storage credential was rejected or revoked for s3://{bucket}");
+            }
+            bail!("managed storage credential was not accepted yet for s3://{bucket}");
+        }
+        Err(error) => {
+            if report {
+                crate::control_plane::report_managed_runtime_state(
+                    crate::control_plane::ManagedRuntimeState::BucketUnavailable,
+                );
+            }
+            Err(error).with_context(|| format!("bucket unavailable or inaccessible: s3://{bucket}"))
+        }
+    }
 }
 
 #[derive(Deserialize)]

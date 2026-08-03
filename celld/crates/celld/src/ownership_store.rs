@@ -102,9 +102,7 @@ impl S3Ownership {
     }
 
     pub async fn from_environment(bucket: String, node: String) -> anyhow::Result<Self> {
-        let endpoint = std::env::var("CELLD2_S3_ENDPOINT")
-            .ok()
-            .or_else(|| std::env::var("S3_ENDPOINT").ok());
+        let endpoint = std::env::var("S3_ENDPOINT").ok();
         let region = std::env::var("AWS_REGION")
             .ok()
             .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())

@@ -50,7 +50,10 @@ pub fn init() {
         if r.borrow().is_none() {
             *r.borrow_mut() = Some(std::rc::Rc::new(
                 tokio::runtime::Builder::new_current_thread()
-                    .enable_all().build().unwrap()));
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            ));
         }
     });
 }

@@ -7,7 +7,7 @@
 
 /// Watermarks and ceilings. Built once from the environment by the caller;
 /// the core never reads the environment itself.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PressureConfig {
     pub resident_high: Option<usize>,
     pub resident_low: usize,

@@ -1,4 +1,5 @@
-//! Unit tests for celld_logic::pressure, kept private — celld/ ships verbatim.
+//! Unit tests for celld_logic::pressure, ported verbatim from the celld
+//! suite: the classifier is the same pure code, so its proof carries over.
 
 #[cfg(test)]
 mod tests {

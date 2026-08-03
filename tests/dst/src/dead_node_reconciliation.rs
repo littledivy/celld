@@ -1,42 +1,33 @@
-//! Dead-node reconciliation retry policy over the real sans-IO decision.
-
-use celld_logic::dead_node_reconciliation::retry_delay_ms;
+use celld_logic::dead_node_reconciliation::{
+    node_record_is_dead, parse_marker_key, retry_delay_ms,
+};
 
 #[test]
-fn incomplete_reconciliation_backs_off_and_saturates() {
-    let tick_ms = 1_000;
-    assert_eq!(retry_delay_ms(tick_ms, 1), 1_000);
-    assert_eq!(retry_delay_ms(tick_ms, 2), 2_000);
-    assert_eq!(retry_delay_ms(tick_ms, 3), 4_000);
-    assert_eq!(retry_delay_ms(tick_ms, 7), 64_000);
-    assert_eq!(retry_delay_ms(tick_ms, 100), 64_000);
+fn retries_back_off_and_saturate() {
+    assert_eq!(retry_delay_ms(1_000, 1), 1_000);
+    assert_eq!(retry_delay_ms(1_000, 2), 2_000);
+    assert_eq!(retry_delay_ms(1_000, 7), 64_000);
+    assert_eq!(retry_delay_ms(1_000, 100), 64_000);
     assert_eq!(retry_delay_ms(u64::MAX, 100), u64::MAX);
 }
 
 #[test]
-fn permanent_failure_cannot_consume_every_waker_tick() {
-    let tick_ms = 100;
-    let horizon_ms = 10_000;
-    let mut now_ms = 0;
-    let mut retry_at_ms = 0;
-    let mut failures = 0;
-    let mut attempts = 0;
-
-    while now_ms <= horizon_ms {
-        if now_ms >= retry_at_ms {
-            attempts += 1;
-            failures += 1;
-            retry_at_ms = now_ms + retry_delay_ms(tick_ms, failures);
-        }
-        now_ms += tick_ms;
-    }
-
+fn every_generation_under_a_dead_node_is_collectable() {
     assert_eq!(
-        attempts, 7,
-        "the schedule reaches the saturated 64-tick delay"
+        parse_marker_key("node-cells/node-a/old/Agent:cell/with/slashes"),
+        Some(("node-a", "Agent:cell/with/slashes")),
     );
-    assert!(
-        attempts * 10 < horizon_ms / tick_ms,
-        "backoff must rule out one reconciliation attempt per ordinary waker tick",
+    assert_eq!(
+        parse_marker_key("node-cells/node-a/current/Agent:cell"),
+        Some(("node-a", "Agent:cell")),
     );
+    assert_eq!(parse_marker_key("node-cells/node-a/current/"), None);
+    assert_eq!(parse_marker_key("cells/Agent:cell/own.json"), None);
+}
+
+#[test]
+fn only_the_expired_record_for_the_listed_identity_is_dead() {
+    assert!(node_record_is_dead("node-a", "node-a", 1_000, 1_000));
+    assert!(!node_record_is_dead("node-a", "node-a", 1_001, 1_000));
+    assert!(!node_record_is_dead("node-a", "node-b", 0, 1_000));
 }

@@ -1,13 +1,15 @@
-# celld2: clean-sheet core, reused adapters
+# celld: clean-sheet core, reused adapters
 
-> **Status: integrated lab candidate, 2026-08-03.**
+> **Status: promoted in-tree engine candidate, 2026-08-03.**
 > The deterministic activation/residency/ownership core now drives the real V8,
 > SQLite, Litestream, S3, peer, deployment, managed-control-plane, alarm, asset,
 > service-binding, Worker Loader, AI, HTTP, and WebSocket adapters. Private
 > deterministic and production-process corpora plus the existing release lab
 > exercise the same binary. Pressure, lazy owner release, and a few
 > fault/lifetime audits remain active work; this is not yet a release
-> candidate.
+> candidate. The unified private gate now stops at the real
+> `CELLD_ACTIVATIONS` parity gap rather than maintaining a separate experimental
+> lane.
 
 ## Hypothesis
 
@@ -26,9 +28,9 @@ The architectural contract is exact:
 State + Event -> State + Effects
 ```
 
-- `celld2/crates/logic` owns every behavioral transition.
-- `celld2/crates/celld` performs effects and turns completions into events.
-- `tests/celld2-dst` performs the same effects with virtual, faulted adapters.
+- `celld/crates/logic` owns every behavioral transition.
+- `celld/crates/celld` performs effects and turns completions into events.
+- `tests/dst` performs the same effects with virtual, faulted adapters.
 - adapter state may represent concrete resources, but may not independently
   decide lifecycle policy.
 
@@ -61,10 +63,10 @@ State + Event -> State + Effects
 The public-shaped workspace mirrors `celld/`:
 
 ```text
-celld2/
+celld/
   crates/logic/   zero dependencies; the real state machine
   crates/celld/   thin Runtime + EffectSink shell
-tests/celld2-dst/ private deterministic executor and invariants
+tests/dst/ private deterministic executor and invariants
 ```
 
 The first vertical slice owns:
@@ -135,7 +137,7 @@ core owns whether those resources should exist and which generation they serve.
    does not allocate a Tokio task per effect or request.
 3. **V8, deployments and bindings — in progress.** The production V8,
    bindings, SQLite, async-runtime, and wake modules now compile in the normal
-   celld2 build. A stateless pool loads a supplied module and serves a real JS
+   celld build. A stateless pool loads a supplied module and serves a real JS
    response without a per-request core hop. Per-cell V8/SQLite handles now sit
    behind `Restore`, `StartRuntime`, `Publish`, and `StopRuntime`: starting
    retains a non-routable exact-epoch handle, publication exposes it, and stop

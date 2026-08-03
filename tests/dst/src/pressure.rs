@@ -13,7 +13,7 @@
 //! as an ordinary event and every decision that follows is a transition, so a
 //! sequence of samples is a test case.
 //!
-//! What celld2 had before this was a cell count and nothing else. A node
+//! What celld had before this was a cell count and nothing else. A node
 //! could be at four cells and out of memory and would keep admitting, because
 //! the only question it knew how to ask was whether it had used its slots.
 
@@ -103,7 +103,7 @@ mod tests {
     }
 
     /// A node at its ceiling gives a cell back without being asked. This is
-    /// the capability celld2 did not have: shedding here is driven by measured
+    /// the capability celld did not have: shedding here is driven by measured
     /// load, not by another request wanting the slot, so a node that is out of
     /// memory with no queue still recovers.
     #[test]

@@ -35,4 +35,3 @@ pub fn local_epoch_wins(local_epoch: Epoch, remote_epoch: Option<Epoch>) -> bool
 pub fn recoverable(candidate: Epoch, activating: Epoch) -> bool {
     candidate < activating
 }
-

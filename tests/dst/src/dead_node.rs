@@ -3,7 +3,7 @@
 //! A hibernated cell with an armed alarm has nobody watching it. Its owner
 //! wrote a wake entry at arm time, so the alarm is discoverable from the
 //! bucket without activating anything -- but only if some process actually
-//! looks. celld2 looked exactly once, at boot, which covers alarms that came
+//! looks. celld looked exactly once, at boot, which covers alarms that came
 //! due before this node started and nothing after. A node that dies while
 //! this one is already running leaves cells whose alarms simply never fire,
 //! and an alarm that silently does not fire is the one thing a Durable Object
@@ -17,7 +17,7 @@
 //!
 //! Wake entries plus lazy takeover are the serving-safety mechanism these
 //! tests pin. The shell separately garbage-collects `node-cells/` markers:
-//! celld2 does not create them, but it must coexist with celld and historical
+//! celld does not create them, but it must coexist with celld and historical
 //! process generations in the same fleet bucket.
 
 use celld_logic::{on_event, Effect, Event, NodeLeaseRecord, OwnerRecord, Phase, State};

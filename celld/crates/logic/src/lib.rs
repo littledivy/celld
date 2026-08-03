@@ -1,27 +1,14 @@
-//! `celld-logic`: the sans-IO coordination core — a pure library the celld
-//! binary drives in production.
+//! Clean-sheet celld decision core.
 //!
-//! Coordination logic is a pure function of `(state, event) -> effects`: no
-//! async, no I/O, no clock reads, no rng, no locks. All nondeterminism is
-//! confined to the PORTS below — `Clock`, `Rand`, `ObjectStore`, `Replicator`,
-//! `CellRuntime`. Production supplies tokio + real S3 + a Litestream subprocess
-//! behind them; because the core reads only the ports, an executor that
-//! supplies seeded, deterministic models can replay it exactly. That
-//! replayability is the whole point.
-//!
-//! Grown one subsystem at a time. Landed: the pure `wake`/`pressure` transitions,
-//! the node-lease `lease` decision, and the per-cell `cell` acquisition. The
-//! full ownership lifecycle (`on_event`) reifies `ownership.rs` as the single
-//! source of the coordination decision — see the design pass in the doc.
-#![allow(dead_code)] // interface module: ports and variants wire in per subsystem
+//! [`on_event`] is the only way behavioral state advances. The production
+//! executor and deterministic simulator both feed it events and perform the
+//! returned effects. No adapter may mutate [`State`] directly.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod alarm;
 pub mod cache;
-pub mod cell;
 pub mod dead_node_reconciliation;
-pub mod evict;
-pub mod lease;
-pub mod lifecycle;
 pub mod peer;
 pub mod pressure;
 pub mod restore;
@@ -30,91 +17,2583 @@ pub mod schedule;
 pub mod sqlite;
 pub mod wake;
 
-/// S3 entity tag. Opaque to the core; equality is the only operation it needs.
-pub type Etag = String;
-
-/// Milliseconds. Signed to carry wake's `-1 = no alarm` sentinel and to make
-/// monotonic deltas subtractable without underflow ceremony.
 pub type Ms = i64;
 
-/// Why a conditional store op did not take effect — the core branches on this
-/// exactly as `ownership.rs` branches on a 412 versus a network error.
+/// Opaque object version used by the copied wake-entry reconciler.
+pub type Etag = String;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
-    /// 412: an `if-none-match` / `if-match` precondition failed — someone else
-    /// moved first. A *correct* refusal, not a fault.
     Precondition,
-    /// Network / timeout / 5xx: the outcome is unknown. Retry; never assume it
-    /// failed (an assumed-failed PUT that actually landed is a lost fence).
     Transient,
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// Compare-and-swap object store — the widest port. Every `aws_sdk_s3` call in
-/// `ownership.rs` / `wake.rs` is one of these, with etag/412 semantics any
-/// executor must reproduce exactly. Sync because the core is single-threaded;
-/// production's async executor performs the same operations off-core.
+/// Synchronous decision port used only by pure reconciliation helpers. The
+/// celld executor still performs actual object-store I/O as explicit effects.
 pub trait ObjectStore {
-    /// Body + etag, or `None` if absent.
     fn get(&mut self, key: &str) -> StoreResult<Option<(Vec<u8>, Etag)>>;
-    /// `if-none-match: *` — create iff absent. `Err(Precondition)` if present.
     fn put_if_absent(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag>;
-    /// `if-match: etag` — replace iff unchanged. `Err(Precondition)` on drift.
-    fn put_if_match(
-        &mut self,
-        key: &str,
-        etag: &Etag,
-        body: &[u8],
-    ) -> StoreResult<Etag>;
-    /// Unconditional PUT (wake entries need no CAS).
+    fn put_if_match(&mut self, key: &str, etag: &Etag, body: &[u8]) -> StoreResult<Etag>;
     fn put(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag>;
-    /// Keys under `prefix`, lexicographically ascending — S3 list order, which
-    /// the wake scan relies on to stop at the first future bucket.
     fn list(&mut self, prefix: &str) -> StoreResult<Vec<(String, Etag)>>;
-    /// Unconditional DELETE; deleting an absent key is not an error.
     fn delete(&mut self, key: &str) -> StoreResult<()>;
 }
 
-/// Time, split by trust. Wall is `SystemTime`: advisory, skewable, used only
-/// for lease-expiry hints. Mono is `Instant`: the fence is monotonic by design
-/// (`ownership.rs`), so a backward wall step can never suppress it.
-pub trait Clock {
-    fn wall_ms(&self) -> Ms;
-    fn mono_ms(&self) -> Ms;
-}
+pub type CellId = String;
+pub type NodeId = String;
+pub type RequestId = u64;
+pub type WebSocketId = u64;
+pub type OpId = u64;
+pub type Epoch = u64;
 
-/// Seeded randomness. The load-bearing draw is the node-session id
-/// (`main.rs`, `OsRng` in production); alarm-generation ids route here too so a
-/// seeded executor can replay them.
-pub trait Rand {
-    fn next_u64(&mut self) -> u64;
-}
-
-/// Durability, kept a subprocess in production (Litestream). Pinned here; wired
-/// in step 4. Behind this port an executor can apply replication lag, torn-write,
-/// and stale-restore faults — proving coordination correctness given a
-/// durability oracle.
-pub trait Replicator {
-    /// Begin replicating this cell at `epoch` (a new owner restores then serves).
-    fn activate(&mut self, cell: &str, epoch: u64);
-    /// Stop replicating (hibernate or release).
-    fn hibernate(&mut self, cell: &str);
-    /// Highest epoch whose writes are durably in the bucket — the lag oracle a
-    /// stale-restore fault perturbs.
-    fn epoch_replicated(&self, cell: &str) -> Option<u64>;
-}
-
-/// The V8 isolate, kept OUTSIDE the core (cells become scripted event sources).
-/// The boundary already exists as the `CellJob` channel plus the
-/// `next_alarm_ms` atomic, so this is minimal surgery; wired in step 5.
-pub trait CellRuntime {
-    fn dispatch(&mut self, cell: &str, job: CellJob);
-}
-
-/// Placeholder for the cell-runtime job vocabulary (fleshed out in step 5).
+/// One runtime that this node can currently serve locally.
+///
+/// Presence is a read-only projection of the decision core, not a second
+/// inventory maintained by an adapter. Keeping the epoch beside the cell ID
+/// lets management and inspection traffic identify the exact fenced runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CellJob {
-    Fetch,
-    Alarm { gen: u64 },
+pub struct PresenceCell {
+    pub id: CellId,
+    pub epoch: Epoch,
+}
+
+/// Cumulative lifecycle decisions exposed to management from the same state
+/// machine that made them. These are advisory counters, but they are not a
+/// second shell-owned model and replay to the same values for the same events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActivitySnapshot {
+    pub acquired: u64,
+    pub proxied: u64,
+    pub expired_owner_leases: u64,
+    pub restored: u64,
+    pub advanced_epochs: u64,
+}
+
+/// Management-facing lifecycle state derived atomically from [`State`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresenceSnapshot {
+    pub serving: bool,
+    pub cells: Vec<PresenceCell>,
+    pub activity: ActivitySnapshot,
+}
+
+impl PresenceSnapshot {
+    pub fn owned_cells(&self) -> usize {
+        self.cells.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Resident cells plus activation reservations may never exceed this.
+    pub max_resident: usize,
+    /// Production executors require a live self-node lease before serving.
+    /// Deterministic unit slices which do not exercise node authority can
+    /// disable this explicitly.
+    pub require_node_lease: bool,
+    /// Exact cross-node request protocol this process can authenticate and
+    /// understand. A live owner speaking another version is unavailable, not
+    /// stale: incompatibility never authorizes takeover.
+    pub peer_protocol: u16,
+    /// How long an activation effect may remain outstanding before the core
+    /// stops waiting for it.
+    ///
+    /// Without this a swallowed effect is invisible: no event ever arrives, no
+    /// timer is watching, and the request waits forever while every piece of
+    /// state remains perfectly consistent. celld shipped that and parked
+    /// requests past ninety seconds. `None` restores the old behaviour, which
+    /// only a test that wants to observe an indefinite wait should ask for.
+    pub operation_deadline_ms: Option<u64>,
+    /// How long a cell may sit unused before the node gives it back, with no
+    /// pressure involved. `None` keeps every cell resident until something
+    /// needs the room.
+    pub idle_evict_ms: Option<u64>,
+    /// Ceilings and low watermarks for load shedding.
+    ///
+    /// `max_resident` is a hard cap on reservations; this is the softer,
+    /// resource-aware question of whether the node is overloaded at all.
+    /// Without it a node has only a cell count to reason about, so it meets
+    /// memory or CPU exhaustion by running into it rather than shedding.
+    pub pressure: pressure::PressureConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerRecord {
+    /// `None` is a deliberately released, fenced record. Epochs never reset.
+    pub node: Option<NodeId>,
+    pub epoch: Epoch,
+    pub etag: String,
+}
+
+/// The routing and authority fields read from `nodes/<node>.json`.
+///
+/// The executor samples wall time and returns the verbatim record. The core,
+/// not the storage adapter, decides whether it is live and routable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeLeaseRecord {
+    pub node: NodeId,
+    pub addr: String,
+    pub expires_ms: u64,
+    pub peer_protocol: u16,
+    /// Per-process generation; production stores this in
+    /// `ownership_index_generation`.
+    pub generation: String,
+    /// Object version observed by the read. Empty only in synthetic events.
+    pub etag: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeLeaseSpec {
+    pub addr: String,
+    pub peer_protocol: u16,
+    pub generation: String,
+    pub ttl_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CasGuard {
+    Absent,
+    Match(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CasOutcome {
+    Applied,
+    Rejected,
+}
+
+/// Observable result of a successful restore effect. A non-fresh activation
+/// may still discover that no local or replicated database exists; the
+/// adapter reports what happened instead of making the core infer I/O truth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    pub restored: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseCasOutcome {
+    Applied { etag: String },
+    Rejected,
+}
+
+/// Deterministic timers are versioned effects, not implicit clock reads. A
+/// stale firing from a replaced lease generation is harmless.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Timer {
+    NodeLeaseRenew { generation: u64 },
+    NodeLeaseFence { generation: u64 },
+    CellAlarm { cell: CellId, generation: u64 },
+    /// Fires if `op` is still outstanding. Identified by operation rather than
+    /// by cell, so a completion that lands first simply leaves a stale timer
+    /// that finds nothing to expire.
+    OperationDeadline { op: OpId },
+}
+
+/// Whether a failed operation definitely did not commit or may have committed
+/// before its caller lost the response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Definite,
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebSocketKind {
+    Hibernatable,
+    Regular,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    StartNodeLease {
+        now_ms: u64,
+        spec: NodeLeaseSpec,
+    },
+    SelfNodeLeaseRead {
+        op: OpId,
+        now_ms: u64,
+        now_mono_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+    },
+    NodeLeaseCasCompleted {
+        op: OpId,
+        now_mono_ms: u64,
+        result: Result<LeaseCasOutcome, Failure>,
+    },
+    TimerFired {
+        timer: Timer,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
+    Request {
+        request: RequestId,
+        cell: CellId,
+    },
+    /// Reserve an idle resident isolate for a top-level Worker request. The
+    /// shell falls back to the stateless pool when no resident is available;
+    /// choosing and pinning a resident is lifecycle policy and therefore
+    /// belongs in the replayable core.
+    WorkerRequest {
+        request: RequestId,
+    },
+    Cancel {
+        request: RequestId,
+    },
+    ActivityFinished {
+        request: RequestId,
+    },
+    WebSocketOpened {
+        cell: CellId,
+        websocket: WebSocketId,
+        kind: WebSocketKind,
+    },
+    WebSocketClosed {
+        cell: CellId,
+        websocket: WebSocketId,
+    },
+    AlarmObserved {
+        cell: CellId,
+        at_ms: Option<i64>,
+        covered: bool,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
+    AlarmFinished {
+        op: OpId,
+        now_ms: u64,
+        now_mono_ms: u64,
+        result: Result<(Option<i64>, bool), Failure>,
+    },
+    WakeHint {
+        cell: CellId,
+    },
+    OwnerRead {
+        op: OpId,
+        result: Result<Option<OwnerRecord>, Failure>,
+    },
+    NodeLeaseRead {
+        op: OpId,
+        now_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+    },
+    OwnerCasCompleted {
+        op: OpId,
+        result: Result<CasOutcome, Failure>,
+    },
+    RestoreCompleted {
+        op: OpId,
+        result: Result<RestoreOutcome, Failure>,
+    },
+    RuntimeStarted {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
+    Published {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
+    DurabilityChecked {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
+    RuntimeStopped {
+        op: OpId,
+    },
+    /// Policy input for this first slice. Later eviction selection emits this
+    /// from the same core rather than an external caller choosing a victim.
+    Evict {
+        cell: CellId,
+    },
+    /// A periodic resource sample from the edge.
+    ///
+    /// The core never reads a clock or a proc file; the shell measures and
+    /// hands the numbers over, and every decision that follows -- whether the
+    /// node is overloaded, whether the latch stays hot, how far to shed --
+    /// happens here where a schedule can replay it.
+    LoadSampled {
+        load: pressure::Load,
+        now_mono_ms: u64,
+    },
+    /// Retire an exact cached remote route after a dispatch failure which is
+    /// known not to have executed the request. Newer route generations are
+    /// unaffected by delayed failure reports.
+    InvalidateRemote {
+        cell: CellId,
+        node: NodeId,
+        epoch: Epoch,
+    },
+    NodeFenced,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    Local,
+    Remote {
+        node: NodeId,
+        addr: String,
+        epoch: Epoch,
+        peer_protocol: u16,
+    },
+}
+
+/// Exact resident isolate reserved for a top-level Worker request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerRoute {
+    pub cell: CellId,
+    pub epoch: Epoch,
+    /// A pending durability proof made stale by selecting this still-routable
+    /// resident. The executor uses the ID only to release its effect waiter;
+    /// a late completion is ignored by the core's phase check.
+    pub retired_durability: Option<OpId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestError {
+    NodeUnavailable,
+    ResolveFailed,
+    AcquireFailed,
+    RestoreFailed,
+    RuntimeFailed,
+    PublishFailed,
+    NodeFenced,
+    PeerIncompatible,
+}
+
+/// Work performed outside the core. Every asynchronous effect is versioned;
+/// completion events with an obsolete `op` are ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    ScheduleTimer {
+        timer: Timer,
+        at_mono_ms: u64,
+    },
+    ReadSelfNodeLease {
+        op: OpId,
+    },
+    CasNodeLease {
+        op: OpId,
+        guard: CasGuard,
+        record: NodeLeaseRecord,
+    },
+    ReadOwner {
+        op: OpId,
+        cell: CellId,
+    },
+    ReadNodeLease {
+        op: OpId,
+        cell: CellId,
+        owner: NodeId,
+    },
+    CasOwner {
+        op: OpId,
+        cell: CellId,
+        guard: CasGuard,
+        epoch: Epoch,
+        takeover: bool,
+    },
+    Restore {
+        op: OpId,
+        cell: CellId,
+        spec: RestoreSpec,
+    },
+    StartRuntime {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+    },
+    Publish {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+    },
+    /// Prove that every commit made before this effect is recoverable from
+    /// replica authority. Voluntary eviction cannot begin until this succeeds.
+    EnsureDurable {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+    },
+    StopRuntime {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+        cause: StopCause,
+    },
+    FireAlarm {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+        scheduled_ms: i64,
+    },
+    Complete {
+        request: RequestId,
+        result: Result<Route, RequestError>,
+    },
+    /// Complete the synchronous resident-selection decision. `None` means
+    /// the executor must use the ordinary stateless Worker pool.
+    CompleteWorker {
+        request: RequestId,
+        route: Option<WorkerRoute>,
+    },
+    Halt {
+        code: i32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopCause {
+    Cleanup,
+    Evict,
+    Fence,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Activation {
+    Claim(Claim),
+    Restore(RestoreSpec),
+}
+
+/// Facts already decided by ownership resolution that select a safe restore
+/// source. The effect adapter must not rediscover or guess these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreSpec {
+    pub epoch: Epoch,
+    /// This activation conditionally created epoch one, so no replica can
+    /// precede it.
+    pub fresh: bool,
+    /// Ownership was seized from a different node (or a released record), so
+    /// a previous local hibernation cache is not authoritative.
+    pub took_over: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub guard: CasGuard,
+    pub epoch: Epoch,
+    pub takeover: bool,
+    /// Ambiguous acquires already reconciled for this claim.
+    ///
+    /// An ambiguous compare-and-swap is re-read rather than retried blindly,
+    /// which is correct — it may have applied. But the re-read leads to
+    /// another acquire, and if that is ambiguous too the cycle repeats. With
+    /// no bound a persistently unanswered store turns a request that used to
+    /// hang into one that spins, which is worse: it burns a slot and an
+    /// object-store budget forever instead of merely waiting.
+    pub reconciles: u32,
+}
+
+/// How many times one claim may reconcile an ambiguous acquire before the
+/// request is failed and the caller left to decide. Small: each pass is a full
+/// read plus a write, and a store answering ambiguously three times running is
+/// not about to start answering.
+pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Dormant,
+    ReadingOwner {
+        op: OpId,
+    },
+    ReadingNodeLease {
+        op: OpId,
+        owner: OwnerRecord,
+    },
+    WaitingCapacity,
+    Acquiring {
+        op: OpId,
+        claim: Claim,
+    },
+    ReconcilingAcquire {
+        op: OpId,
+        claim: Claim,
+    },
+    Restoring {
+        op: OpId,
+        spec: RestoreSpec,
+    },
+    Starting {
+        op: OpId,
+        epoch: Epoch,
+    },
+    Publishing {
+        op: OpId,
+        epoch: Epoch,
+    },
+    /// The runtime remains published and routable while replica durability is
+    /// being proved. A failed or ambiguous proof returns to `Resident`.
+    EnsuringDurability {
+        op: OpId,
+        epoch: Epoch,
+    },
+    Cleaning {
+        op: OpId,
+        epoch: Epoch,
+        cause: StopCause,
+    },
+    OwnedDormant {
+        epoch: Epoch,
+    },
+    Resident {
+        epoch: Epoch,
+    },
+    Remote {
+        node: NodeId,
+        addr: String,
+        epoch: Epoch,
+        peer_protocol: u16,
+    },
+    Fenced,
+}
+
+#[derive(Clone, Debug)]
+struct Cell {
+    phase: Phase,
+    requests: BTreeSet<RequestId>,
+    websockets: BTreeMap<WebSocketId, WebSocketKind>,
+    waiting_for: Option<Activation>,
+    alarm: Option<AlarmState>,
+    alarm_wake: bool,
+    /// When this cell last did something, on the remembered monotonic clock.
+    ///
+    /// Eviction order is the whole reason this exists. Without it the shed
+    /// candidate is whichever cell sorts first by id, so a node under
+    /// sustained pressure evicts its alphabetically-first cell over and over
+    /// -- restoring and shedding the busiest cell on the node while an idle
+    /// one further down the alphabet is never touched.
+    last_used_mono_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AlarmState {
+    Armed {
+        at_ms: i64,
+        generation: u64,
+        covered: bool,
+    },
+    Firing {
+        op: OpId,
+        at_ms: i64,
+        generation: u64,
+        covered: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct HeldNodeLease {
+    spec: NodeLeaseSpec,
+    record: NodeLeaseRecord,
+    last_ok_mono_ms: u64,
+    last_attempt_mono_ms: u64,
+    timer_generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PendingNodeLease {
+    spec: NodeLeaseSpec,
+    desired: NodeLeaseRecord,
+    prior: Option<HeldNodeLease>,
+}
+
+#[derive(Clone, Debug)]
+enum NodeAuthority {
+    Unstarted,
+    Reading { op: OpId, pending: PendingNodeLease },
+    Writing { op: OpId, pending: PendingNodeLease },
+    Held(HeldNodeLease),
+    Failed,
+    Fenced,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Dormant,
+            requests: BTreeSet::new(),
+            websockets: BTreeMap::new(),
+            waiting_for: None,
+            alarm: None,
+            alarm_wake: false,
+            last_used_mono_ms: 0,
+        }
+    }
+}
+
+/// All authoritative coordination state for the first vertical slice.
+pub struct State {
+    node: NodeId,
+    config: Config,
+    fenced: bool,
+    next_op: OpId,
+    next_timer_generation: u64,
+    cells: BTreeMap<CellId, Cell>,
+    request_cells: BTreeMap<RequestId, CellId>,
+    /// Local routes handed to the executor but not yet reported complete.
+    /// These are eviction pins: the adapter may still be running user code.
+    active_requests: BTreeMap<RequestId, CellId>,
+    /// Last resident selected for top-level Worker execution. Cell IDs are
+    /// ordered, so this is enough to replay a fair round-robin without shell
+    /// atomics or registry iteration order leaking into behavior.
+    worker_cursor: Option<CellId>,
+    activity: ActivitySnapshot,
+    capacity_waiters: VecDeque<CellId>,
+    /// Start/publish effects invalidated by fencing may still commit. Their
+    /// late completion must trigger compensating cleanup, not be ignored.
+    retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
+    node_authority: NodeAuthority,
+    /// The most recent monotonic instant any event carried. Not a clock read:
+    /// the core never asks what time it is, it remembers what it was told, so
+    /// a handler that was not handed a timestamp can still arm a deadline
+    /// relative to the event being processed.
+    now_mono_ms: u64,
+    /// The shedding latch. celld kept this in the executor, which meant the
+    /// hysteresis -- the part with actual behaviour -- was the one piece the
+    /// deterministic suite could not reach. It is carried here so a sample
+    /// sequence is replayable.
+    shedding: bool,
+    /// Which resource is holding the latch, for the effect the shell logs.
+    shed_reason: Option<&'static str>,
+}
+
+impl State {
+    pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
+        Self {
+            node: node.into(),
+            config,
+            fenced: false,
+            next_op: 1,
+            next_timer_generation: 1,
+            cells: BTreeMap::new(),
+            request_cells: BTreeMap::new(),
+            active_requests: BTreeMap::new(),
+            worker_cursor: None,
+            activity: ActivitySnapshot::default(),
+            capacity_waiters: VecDeque::new(),
+            retired_runtime_ops: BTreeMap::new(),
+            node_authority: NodeAuthority::Unstarted,
+            now_mono_ms: 0,
+            shedding: false,
+            shed_reason: None,
+        }
+    }
+
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub fn is_fenced(&self) -> bool {
+        self.fenced
+    }
+
+    pub fn node_authoritative(&self) -> bool {
+        if !self.config.require_node_lease {
+            return !self.fenced;
+        }
+        match &self.node_authority {
+            NodeAuthority::Held(_) => true,
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
+                pending.prior.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn phase(&self, cell: &str) -> Option<&Phase> {
+        self.cells.get(cell).map(|cell| &cell.phase)
+    }
+
+    /// Which resource is currently holding the shedding latch, if any.
+    ///
+    /// A node that is refusing work should be able to say why; without this
+    /// the operator sees only that admissions stopped.
+    pub fn shed_reason(&self) -> Option<&'static str> {
+        self.shed_reason
+    }
+
+    pub fn occupied(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| phase_occupies_capacity(&cell.phase))
+            .count()
+    }
+
+    pub fn residents(&self) -> Vec<CellId> {
+        self.cells
+            .iter()
+            .filter(|(_, cell)| {
+                matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Return the exact management projection for the current event boundary.
+    /// Activations are not visible until publication; a runtime being held for
+    /// durability remains visible because it is still published and routable.
+    pub fn presence_snapshot(&self) -> PresenceSnapshot {
+        let cells = self
+            .cells
+            .iter()
+            .filter_map(|(id, cell)| match cell.phase {
+                Phase::Resident { epoch } | Phase::EnsuringDurability { epoch, .. } => {
+                    Some(PresenceCell {
+                        id: id.clone(),
+                        epoch,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        PresenceSnapshot {
+            serving: self.node_authoritative(),
+            cells,
+            activity: self.activity,
+        }
+    }
+
+    pub fn waiting(&self) -> Vec<CellId> {
+        self.capacity_waiters.iter().cloned().collect()
+    }
+
+    /// Cheap internal consistency gate run by both executors after every event.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.occupied() > self.config.max_resident {
+            return Err(format!(
+                "occupied {} exceeds ceiling {}",
+                self.occupied(),
+                self.config.max_resident
+            ));
+        }
+
+        let mut queued = BTreeSet::new();
+        for id in &self.capacity_waiters {
+            if !queued.insert(id) {
+                return Err(format!("capacity waiter {id:?} is queued twice"));
+            }
+            let Some(cell) = self.cells.get(id) else {
+                return Err(format!("capacity waiter {id:?} has no cell state"));
+            };
+            if cell.phase != Phase::WaitingCapacity || cell.waiting_for.is_none() {
+                return Err(format!("capacity waiter {id:?} is not waiting"));
+            }
+        }
+        for (id, cell) in &self.cells {
+            let is_queued = queued.contains(id);
+            if (cell.phase == Phase::WaitingCapacity) != is_queued {
+                return Err(format!("cell {id:?} queue and phase disagree"));
+            }
+            for request in &cell.requests {
+                if self.request_cells.get(request) != Some(id) {
+                    return Err(format!(
+                        "request {request} index disagrees with cell {id:?}"
+                    ));
+                }
+            }
+        }
+        for (request, id) in &self.request_cells {
+            if !self
+                .cells
+                .get(id)
+                .is_some_and(|cell| cell.requests.contains(request))
+            {
+                return Err(format!("request index {request} has no matching waiter"));
+            }
+        }
+        for (request, id) in &self.active_requests {
+            if self.request_cells.contains_key(request) {
+                return Err(format!("request {request} is both pending and active"));
+            }
+            if !self.cells.get(id).is_some_and(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                )
+            }) {
+                return Err(format!(
+                    "active request {request} has no resident cell {id:?}"
+                ));
+            }
+        }
+        for (id, cell) in &self.cells {
+            if matches!(cell.alarm, Some(AlarmState::Firing { .. }))
+                && !matches!(cell.phase, Phase::Resident { .. })
+            {
+                return Err(format!("cell {id:?} is firing an alarm while not resident"));
+            }
+            if cell
+                .websockets
+                .values()
+                .any(|kind| *kind == WebSocketKind::Regular)
+                && !matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                )
+            {
+                return Err(format!(
+                    "cell {id:?} has a regular WebSocket while not resident"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn op(&mut self) -> OpId {
+        let op = self.next_op;
+        self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
+        op
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.occupied() < self.config.max_resident
+            && pressure::may_admit(
+                self.occupied(),
+                0,
+                self.config.pressure.resident_high,
+                self.shedding,
+            )
+    }
+
+    pub fn is_active(&self, id: &str) -> bool {
+        self.active_requests.values().any(|cell| cell == id)
+            || self.cells.get(id).is_some_and(|cell| {
+                cell.websockets
+                    .values()
+                    .any(|kind| *kind == WebSocketKind::Regular)
+            })
+    }
+
+    pub fn websocket_count(&self, id: &str) -> usize {
+        self.cells.get(id).map_or(0, |cell| cell.websockets.len())
+    }
+
+    fn complete_request(
+        &mut self,
+        id: &str,
+        request: RequestId,
+        result: Result<Route, RequestError>,
+        effects: &mut Vec<Effect>,
+    ) {
+        match &result {
+            Ok(Route::Local) => {
+                self.active_requests.insert(request, id.to_string());
+                let now = self.now_mono_ms;
+                if let Some(cell) = self.cells.get_mut(id) {
+                    cell.last_used_mono_ms = now;
+                }
+            }
+            Ok(Route::Remote { .. }) => {
+                self.activity.proxied = self.activity.proxied.saturating_add(1);
+            }
+            Err(_) => {}
+        }
+        effects.push(Effect::Complete { request, result });
+    }
+
+    fn record_acquisition(&mut self, spec: &RestoreSpec) {
+        self.activity.acquired = self.activity.acquired.saturating_add(1);
+        if spec.took_over {
+            self.activity.expired_owner_leases =
+                self.activity.expired_owner_leases.saturating_add(1);
+        }
+        if spec.epoch > 1 {
+            self.activity.advanced_epochs = self.activity.advanced_epochs.saturating_add(1);
+        }
+    }
+
+    fn worker_request(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
+        let route = self
+            .cells
+            .iter()
+            .filter_map(|(id, cell)| {
+                let (epoch, retired_durability) = match cell.phase {
+                    Phase::Resident { epoch } => (epoch, None),
+                    Phase::EnsuringDurability { op, epoch } => (epoch, Some(op)),
+                    _ => return None,
+                };
+                if self.is_active(id) || matches!(cell.alarm, Some(AlarmState::Firing { .. })) {
+                    return None;
+                }
+                Some((id.clone(), epoch, retired_durability))
+            })
+            .find(|(id, _, _)| self.worker_cursor.as_ref().is_none_or(|cursor| id > cursor))
+            .or_else(|| {
+                self.cells.iter().find_map(|(id, cell)| {
+                    let (epoch, retired_durability) = match cell.phase {
+                        Phase::Resident { epoch } => (epoch, None),
+                        Phase::EnsuringDurability { op, epoch } => (epoch, Some(op)),
+                        _ => return None,
+                    };
+                    (!self.is_active(id) && !matches!(cell.alarm, Some(AlarmState::Firing { .. })))
+                        .then(|| (id.clone(), epoch, retired_durability))
+                })
+            })
+            .map(|(cell, epoch, retired_durability)| WorkerRoute {
+                cell,
+                epoch,
+                retired_durability,
+            });
+
+        if let Some(route) = &route {
+            self.worker_cursor = Some(route.cell.clone());
+            self.active_requests.insert(request, route.cell.clone());
+            if let Some(cell) = self.cells.get_mut(&route.cell) {
+                if matches!(cell.phase, Phase::EnsuringDurability { .. }) {
+                    cell.phase = Phase::Resident { epoch: route.epoch };
+                }
+                cell.last_used_mono_ms = self.now_mono_ms;
+            }
+        }
+        effects.push(Effect::CompleteWorker { request, route });
+    }
+
+    fn finish_requests(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        result: Result<Route, RequestError>,
+        effects: &mut Vec<Effect>,
+    ) {
+        for request in std::mem::take(&mut cell.requests) {
+            self.request_cells.remove(&request);
+            self.complete_request(id, request, result.clone(), effects);
+        }
+    }
+
+    fn begin_activation(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        activation: Activation,
+        effects: &mut Vec<Effect>,
+    ) {
+        debug_assert!(self.has_capacity());
+        cell.waiting_for = None;
+        let op = self.op();
+        match activation {
+            Activation::Claim(claim) => {
+                cell.phase = Phase::Acquiring {
+                    op,
+                    claim: claim.clone(),
+                };
+                effects.push(Effect::CasOwner {
+                    op,
+                    cell: id.to_string(),
+                    guard: claim.guard,
+                    epoch: claim.epoch,
+                    takeover: claim.takeover,
+                });
+            }
+            Activation::Restore(spec) => {
+                cell.phase = Phase::Restoring {
+                    op,
+                    spec: spec.clone(),
+                };
+                effects.push(Effect::Restore {
+                    op,
+                    cell: id.to_string(),
+                    spec,
+                });
+            }
+        }
+    }
+
+    fn activate_or_wait(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        activation: Activation,
+        effects: &mut Vec<Effect>,
+    ) {
+        if cell.requests.is_empty() && !cell.alarm_wake {
+            cell.phase = match activation {
+                Activation::Claim(_) => Phase::Dormant,
+                Activation::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
+            };
+        } else if self.has_capacity() {
+            self.begin_activation(id, cell, activation, effects);
+        } else {
+            cell.phase = Phase::WaitingCapacity;
+            cell.waiting_for = Some(activation);
+            self.capacity_waiters.push_back(id.to_string());
+            self.shed_one(effects);
+        }
+    }
+
+    fn pump_capacity(&mut self, effects: &mut Vec<Effect>) {
+        while self.has_capacity() {
+            let Some(id) = self.capacity_waiters.pop_front() else {
+                break;
+            };
+            let Some(mut cell) = self.cells.remove(&id) else {
+                continue;
+            };
+            if cell.phase != Phase::WaitingCapacity {
+                self.cells.insert(id, cell);
+                continue;
+            }
+            let Some(activation) = cell.waiting_for.take() else {
+                self.cells.insert(id, cell);
+                continue;
+            };
+            if cell.requests.is_empty() && !cell.alarm_wake {
+                cell.phase = match activation {
+                    Activation::Claim(_) => Phase::Dormant,
+                    Activation::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
+                };
+            } else {
+                self.begin_activation(&id, &mut cell, activation, effects);
+            }
+            self.cells.insert(id, cell);
+        }
+        self.shed_one(effects);
+    }
+
+    fn start_node_lease(&mut self, now_ms: u64, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
+        if !matches!(
+            self.node_authority,
+            NodeAuthority::Unstarted | NodeAuthority::Failed
+        ) {
+            return;
+        }
+        let desired = NodeLeaseRecord {
+            node: self.node.clone(),
+            addr: spec.addr.clone(),
+            expires_ms: now_ms.saturating_add(spec.ttl_ms),
+            peer_protocol: spec.peer_protocol,
+            generation: spec.generation.clone(),
+            etag: String::new(),
+        };
+        let pending = PendingNodeLease {
+            spec,
+            desired,
+            prior: None,
+        };
+        let op = self.op();
+        self.node_authority = NodeAuthority::Reading { op, pending };
+        effects.push(Effect::ReadSelfNodeLease { op });
+    }
+
+    fn hold_node_lease(
+        &mut self,
+        spec: NodeLeaseSpec,
+        record: NodeLeaseRecord,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let generation = self.next_timer_generation;
+        self.next_timer_generation = self
+            .next_timer_generation
+            .checked_add(1)
+            .expect("timer generation exhausted");
+        let renew_after = (spec.ttl_ms / 3).max(1);
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::NodeLeaseRenew { generation },
+            at_mono_ms: now_mono_ms.saturating_add(renew_after),
+        });
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::NodeLeaseFence { generation },
+            at_mono_ms: now_mono_ms.saturating_add(spec.ttl_ms).saturating_add(1),
+        });
+        self.node_authority = NodeAuthority::Held(HeldNodeLease {
+            spec,
+            record,
+            last_ok_mono_ms: now_mono_ms,
+            last_attempt_mono_ms: now_mono_ms,
+            timer_generation: generation,
+        });
+    }
+
+    fn resume_node_lease_after_failure(
+        &mut self,
+        prior: HeldNodeLease,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let retry_after = (prior.spec.ttl_ms / 3).max(1);
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::NodeLeaseRenew {
+                generation: prior.timer_generation,
+            },
+            at_mono_ms: now_mono_ms.saturating_add(retry_after),
+        });
+        self.node_authority = NodeAuthority::Held(prior);
+    }
+
+    fn begin_node_lease_write(
+        &mut self,
+        pending: PendingNodeLease,
+        guard: CasGuard,
+        effects: &mut Vec<Effect>,
+    ) {
+        let op = self.op();
+        let record = pending.desired.clone();
+        self.node_authority = NodeAuthority::Writing { op, pending };
+        effects.push(Effect::CasNodeLease { op, guard, record });
+    }
+
+    fn read_self_node_lease(
+        &mut self,
+        op: OpId,
+        now_ms: u64,
+        now_mono_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let authority = std::mem::replace(&mut self.node_authority, NodeAuthority::Failed);
+        let NodeAuthority::Reading {
+            op: current,
+            pending,
+        } = authority
+        else {
+            self.node_authority = authority;
+            return;
+        };
+        if current != op {
+            self.node_authority = NodeAuthority::Reading {
+                op: current,
+                pending,
+            };
+            return;
+        }
+        match result {
+            Err(_) => {
+                if let Some(prior) = pending.prior {
+                    self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
+                } else {
+                    self.node_authority = NodeAuthority::Failed;
+                }
+            }
+            Ok(Some(record)) if same_node_lease(&record, &pending.desired) => {
+                self.hold_node_lease(pending.spec, record, now_mono_ms, effects);
+            }
+            Ok(Some(record))
+                if pending
+                    .prior
+                    .as_ref()
+                    .is_some_and(|prior| same_node_lease(&record, &prior.record)) =>
+            {
+                let mut prior = pending.prior.expect("checked above");
+                prior.record.etag = record.etag;
+                self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
+            }
+            Ok(record) if pending.prior.is_some() => {
+                // A renewal was ambiguous and read-back no longer names our
+                // exact generation, or the record vanished. Authority is lost.
+                let _ = record;
+                self.fence_node(effects);
+            }
+            Ok(Some(record))
+                if record.expires_ms > now_ms
+                    && record.generation != pending.desired.generation =>
+            {
+                // A live process already owns this explicitly configured node
+                // id. Never steal its session merely because we can match the
+                // object's ETag.
+                self.node_authority = NodeAuthority::Failed;
+            }
+            Ok(Some(record)) => {
+                self.begin_node_lease_write(pending, CasGuard::Match(record.etag), effects);
+            }
+            Ok(None) => self.begin_node_lease_write(pending, CasGuard::Absent, effects),
+        }
+    }
+
+    fn node_lease_cas_completed(
+        &mut self,
+        op: OpId,
+        now_mono_ms: u64,
+        result: Result<LeaseCasOutcome, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let authority = std::mem::replace(&mut self.node_authority, NodeAuthority::Failed);
+        let NodeAuthority::Writing {
+            op: current,
+            pending,
+        } = authority
+        else {
+            self.node_authority = authority;
+            return;
+        };
+        if current != op {
+            self.node_authority = NodeAuthority::Writing {
+                op: current,
+                pending,
+            };
+            return;
+        }
+        match result {
+            Ok(LeaseCasOutcome::Applied { etag }) => {
+                let mut record = pending.desired;
+                record.etag = etag;
+                self.hold_node_lease(pending.spec, record, now_mono_ms, effects);
+            }
+            Ok(LeaseCasOutcome::Rejected) if pending.prior.is_some() => {
+                self.fence_node(effects);
+            }
+            Ok(LeaseCasOutcome::Rejected) | Err(Failure::Ambiguous) => {
+                let read = self.op();
+                self.node_authority = NodeAuthority::Reading { op: read, pending };
+                effects.push(Effect::ReadSelfNodeLease { op: read });
+            }
+            Err(Failure::Definite) => {
+                if let Some(prior) = pending.prior {
+                    self.resume_node_lease_after_failure(prior, now_mono_ms, effects);
+                } else {
+                    self.node_authority = NodeAuthority::Failed;
+                }
+            }
+        }
+    }
+
+    /// Arm a deadline for every activation effect this event produced.
+    ///
+    /// Done once, centrally, rather than at each of the eleven sites that emit
+    /// one: those are eleven chances to forget, and a forgotten deadline is
+    /// invisible until something hangs. The effect list already names every
+    /// operation the executor is about to start, so it is the natural place to
+    /// decide which of them are worth watching.
+    fn arm_operation_deadlines(&mut self, effects: &mut Vec<Effect>) {
+        let Some(deadline_ms) = self.config.operation_deadline_ms else {
+            return;
+        };
+        let watched: Vec<OpId> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                // Every operation that holds something back. The activation
+                // stages hold a caller; a durability proof holds an eviction;
+                // a firing alarm holds the cell out of dormancy. All three
+                // keep the ownership record claimed while they wait.
+                //
+                // `StopRuntime` is the deliberate exception. It has no failure
+                // handling to reuse -- a stop cannot fail, it can only not
+                // finish -- so abandoning one would mean declaring a runtime
+                // gone while it may still be running. That needs a decision,
+                // not a timer.
+                Effect::ReadOwner { op, .. }
+                | Effect::ReadNodeLease { op, .. }
+                | Effect::CasOwner { op, .. }
+                | Effect::Restore { op, .. }
+                | Effect::StartRuntime { op, .. }
+                | Effect::Publish { op, .. }
+                | Effect::EnsureDurable { op, .. }
+                | Effect::FireAlarm { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect();
+        let at_mono_ms = self.now_mono_ms.saturating_add(deadline_ms);
+        for op in watched {
+            effects.push(Effect::ScheduleTimer {
+                timer: Timer::OperationDeadline { op },
+                at_mono_ms,
+            });
+        }
+    }
+
+    /// An activation effect outlived its deadline.
+    ///
+    /// Expiry deliberately reuses each stage's own failure handling rather
+    /// than introducing a second way to abandon work: the core already knows
+    /// how to reconcile an ambiguous acquire and how to fail a read, and a
+    /// deadline is only a different reason for reaching those paths.
+    ///
+    /// The classification is the whole substance. A read cannot have committed
+    /// anything, so it is definite. Everything past it may have taken effect
+    /// on the far side while the answer was lost, so it is ambiguous — the
+    /// same distinction that decides whether a retry is safe. Calling a
+    /// timed-out compare-and-swap definite would let a second attempt
+    /// overwrite an epoch that had in fact been applied.
+    fn expire_operation(&mut self, op: OpId, now_ms: u64, effects: &mut Vec<Effect>) {
+        // A firing alarm is tracked on the cell rather than in its phase, so
+        // it is looked for first. Expiry re-arms it exactly as a failed
+        // handler would, which keeps alarms at-least-once instead of turning
+        // a stuck handler into a lost one.
+        if self.cells.values().any(|cell| {
+            matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op)
+        }) {
+            let now_mono_ms = self.now_mono_ms;
+            self.alarm_finished(op, now_ms, now_mono_ms, Err(Failure::Ambiguous), effects);
+            return;
+        }
+        let Some(id) = self.find_cell(|phase| match phase {
+            Phase::ReadingOwner { op: current }
+            | Phase::ReadingNodeLease { op: current, .. }
+            | Phase::Acquiring { op: current, .. }
+            | Phase::ReconcilingAcquire { op: current, .. }
+            | Phase::Restoring { op: current, .. }
+            | Phase::Starting { op: current, .. }
+            | Phase::Publishing { op: current, .. }
+            | Phase::EnsuringDurability { op: current, .. } => *current == op,
+            _ => false,
+        }) else {
+            // Already answered, superseded, or fenced. A stale deadline has
+            // nothing to expire, which is the ordinary case.
+            return;
+        };
+        let phase = self.cells.get(&id).map(|cell| cell.phase.clone());
+        match phase {
+            Some(Phase::ReadingOwner { .. }) => {
+                self.owner_read(op, Err(Failure::Definite), effects)
+            }
+            Some(Phase::ReadingNodeLease { .. }) => {
+                self.node_lease_read(op, now_ms, Err(Failure::Definite), effects)
+            }
+            Some(Phase::Acquiring { .. }) | Some(Phase::ReconcilingAcquire { .. }) => {
+                self.owner_cas_completed(op, Err(Failure::Ambiguous), effects)
+            }
+            Some(Phase::Restoring { .. }) => {
+                self.restore_completed(op, Err(Failure::Ambiguous), effects)
+            }
+            Some(Phase::Starting { .. }) => {
+                self.runtime_started(op, Err(Failure::Ambiguous), effects)
+            }
+            Some(Phase::Publishing { .. }) => {
+                self.published(op, Err(Failure::Ambiguous), effects)
+            }
+            // An unprovable snapshot leaves the cell resident. Evicting on a
+            // proof that never arrived is the one outcome that loses data.
+            Some(Phase::EnsuringDurability { .. }) => {
+                self.durability_checked(op, Err(Failure::Ambiguous), effects)
+            }
+            _ => {}
+        }
+    }
+
+    fn timer_fired(
+        &mut self,
+        timer: Timer,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let timer = match timer {
+            Timer::CellAlarm { cell, generation } => {
+                self.cell_alarm_timer(&cell, generation, now_ms, now_mono_ms, effects);
+                return;
+            }
+            // An activation deadline is not conditional on node authority: a
+            // request stalled behind a swallowed effect must be released
+            // whatever the lease is doing.
+            Timer::OperationDeadline { op } => {
+                self.expire_operation(op, now_ms, effects);
+                return;
+            }
+            timer => timer,
+        };
+        let active = match &self.node_authority {
+            NodeAuthority::Held(held) => Some(held.clone()),
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
+                pending.prior.clone()
+            }
+            _ => None,
+        };
+        let Some(held) = active else {
+            return;
+        };
+        match timer {
+            Timer::NodeLeaseFence { generation }
+                if generation == held.timer_generation
+                    && now_mono_ms.saturating_sub(held.last_ok_mono_ms) > held.spec.ttl_ms =>
+            {
+                self.fence_node(effects);
+            }
+            Timer::NodeLeaseRenew { generation }
+                if generation == held.timer_generation
+                    && matches!(self.node_authority, NodeAuthority::Held(_)) =>
+            {
+                let NodeAuthority::Held(mut prior) =
+                    std::mem::replace(&mut self.node_authority, NodeAuthority::Failed)
+                else {
+                    unreachable!("held checked above")
+                };
+                prior.last_attempt_mono_ms = now_mono_ms;
+                let spec = prior.spec.clone();
+                let desired = NodeLeaseRecord {
+                    node: self.node.clone(),
+                    addr: spec.addr.clone(),
+                    expires_ms: now_ms.saturating_add(spec.ttl_ms),
+                    peer_protocol: spec.peer_protocol,
+                    generation: spec.generation.clone(),
+                    etag: String::new(),
+                };
+                let guard = CasGuard::Match(prior.record.etag.clone());
+                self.begin_node_lease_write(
+                    PendingNodeLease {
+                        spec,
+                        desired,
+                        prior: Some(prior),
+                    },
+                    guard,
+                    effects,
+                );
+            }
+            Timer::CellAlarm { .. } => unreachable!("cell timers returned above"),
+            _ => {}
+        }
+    }
+
+    fn schedule_alarm_timer(
+        &self,
+        cell: &str,
+        generation: u64,
+        at_ms: i64,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let at_ms = u64::try_from(at_ms).unwrap_or(0);
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::CellAlarm {
+                cell: cell.to_string(),
+                generation,
+            },
+            at_mono_ms: now_mono_ms.saturating_add(at_ms.saturating_sub(now_ms)),
+        });
+    }
+
+    fn alarm_observed(
+        &mut self,
+        id: &str,
+        at_ms: Option<i64>,
+        covered: bool,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(mut cell) = self.cells.remove(id) else {
+            return;
+        };
+        if matches!(cell.phase, Phase::Fenced) {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        if let Phase::EnsuringDurability { epoch, .. } = cell.phase {
+            cell.phase = Phase::Resident { epoch };
+        }
+        cell.alarm = at_ms.filter(|at_ms| *at_ms >= 0).map(|at_ms| {
+            let generation = self.next_timer_generation;
+            self.next_timer_generation = self
+                .next_timer_generation
+                .checked_add(1)
+                .expect("timer generation exhausted");
+            self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
+            AlarmState::Armed {
+                at_ms,
+                generation,
+                covered,
+            }
+        });
+        if cell.alarm.is_none() {
+            cell.alarm_wake = false;
+        }
+        self.cells.insert(id.to_string(), cell);
+    }
+
+    fn cell_alarm_timer(
+        &mut self,
+        id: &str,
+        generation: u64,
+        now_ms: u64,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(mut cell) = self.cells.remove(id) else {
+            return;
+        };
+        let Some(AlarmState::Armed {
+            at_ms,
+            generation: current,
+            covered,
+        }) = cell.alarm
+        else {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        };
+        if current != generation {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        if i64::try_from(now_ms).unwrap_or(i64::MAX) < at_ms {
+            self.schedule_alarm_timer(id, generation, at_ms, now_ms, now_mono_ms, effects);
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        let epoch = match cell.phase {
+            Phase::Resident { epoch } => epoch,
+            Phase::EnsuringDurability { epoch, .. } => {
+                cell.phase = Phase::Resident { epoch };
+                epoch
+            }
+            Phase::Fenced => {
+                cell.alarm = None;
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+            Phase::OwnedDormant { epoch } => {
+                cell.alarm_wake = true;
+                self.activate_or_wait(
+                    id,
+                    &mut cell,
+                    Activation::Restore(RestoreSpec {
+                        epoch,
+                        fresh: false,
+                        took_over: false,
+                    }),
+                    effects,
+                );
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+            Phase::Dormant => {
+                cell.alarm_wake = true;
+                let op = self.op();
+                cell.phase = Phase::ReadingOwner { op };
+                effects.push(Effect::ReadOwner {
+                    op,
+                    cell: id.to_string(),
+                });
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+            _ => {
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id.to_string(),
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(100),
+                });
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+        };
+        let op = self.op();
+        cell.alarm = Some(AlarmState::Firing {
+            op,
+            at_ms,
+            generation,
+            covered,
+        });
+        cell.alarm_wake = false;
+        self.cells.insert(id.to_string(), cell);
+        effects.push(Effect::FireAlarm {
+            op,
+            cell: id.to_string(),
+            epoch,
+            scheduled_ms: at_ms,
+        });
+    }
+
+    fn alarm_finished(
+        &mut self,
+        op: OpId,
+        now_ms: u64,
+        now_mono_ms: u64,
+        result: Result<(Option<i64>, bool), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.cells.iter().find_map(|(id, cell)| {
+            matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op)
+                .then(|| id.clone())
+        }) else {
+            return;
+        };
+        let Some(mut cell) = self.cells.remove(&id) else {
+            return;
+        };
+        let Some(AlarmState::Firing {
+            at_ms,
+            generation,
+            covered,
+            ..
+        }) = cell.alarm
+        else {
+            self.cells.insert(id, cell);
+            return;
+        };
+        match result {
+            Ok((at_ms, covered)) => {
+                cell.alarm = None;
+                self.cells.insert(id.clone(), cell);
+                self.alarm_observed(&id, at_ms, covered, now_ms, now_mono_ms, effects);
+            }
+            Err(_) => {
+                cell.alarm = Some(AlarmState::Armed {
+                    at_ms,
+                    generation,
+                    covered,
+                });
+                self.cells.insert(id.clone(), cell);
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::CellAlarm {
+                        cell: id,
+                        generation,
+                    },
+                    at_mono_ms: now_mono_ms.saturating_add(500),
+                });
+            }
+        }
+    }
+
+    fn fence_node(&mut self, effects: &mut Vec<Effect>) {
+        self.node_authority = NodeAuthority::Fenced;
+        self.fence(effects);
+        effects.push(Effect::Halt { code: 3 });
+    }
+
+    fn request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
+        if self.request_cells.contains_key(&request) {
+            return;
+        }
+        if self.fenced {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeFenced),
+            });
+            return;
+        }
+        if !self.node_authoritative() {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeUnavailable),
+            });
+            return;
+        }
+
+        let mut cell = self.cells.remove(&id).unwrap_or_default();
+        match &cell.phase {
+            Phase::Resident { .. } => {
+                self.complete_request(&id, request, Ok(Route::Local), effects)
+            }
+            Phase::EnsuringDurability { epoch, .. } => {
+                // The runtime is still published, so a new request wins the
+                // race with voluntary eviction. Retiring the operation makes
+                // its eventual durability completion harmless.
+                let epoch = *epoch;
+                cell.phase = Phase::Resident { epoch };
+                self.complete_request(&id, request, Ok(Route::Local), effects);
+            }
+            Phase::Remote {
+                node,
+                addr,
+                epoch,
+                peer_protocol,
+            } => effects.push(Effect::Complete {
+                request,
+                result: Ok(Route::Remote {
+                    node: node.clone(),
+                    addr: addr.clone(),
+                    epoch: *epoch,
+                    peer_protocol: *peer_protocol,
+                }),
+            }),
+            Phase::Fenced => effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeFenced),
+            }),
+            phase => {
+                cell.requests.insert(request);
+                self.request_cells.insert(request, id.clone());
+                match phase {
+                    Phase::Dormant => {
+                        let op = self.op();
+                        cell.phase = Phase::ReadingOwner { op };
+                        effects.push(Effect::ReadOwner {
+                            op,
+                            cell: id.clone(),
+                        });
+                    }
+                    Phase::OwnedDormant { epoch } => {
+                        let epoch = *epoch;
+                        self.activate_or_wait(
+                            &id,
+                            &mut cell,
+                            Activation::Restore(RestoreSpec {
+                                epoch,
+                                fresh: false,
+                                took_over: false,
+                            }),
+                            effects,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.cells.insert(id, cell);
+    }
+
+    fn wake_hint(&mut self, id: CellId, effects: &mut Vec<Effect>) {
+        if self.fenced || !self.node_authoritative() {
+            return;
+        }
+        let mut cell = self.cells.remove(&id).unwrap_or_default();
+        cell.alarm_wake = true;
+        match cell.phase {
+            Phase::Dormant | Phase::Remote { .. } => {
+                let op = self.op();
+                cell.phase = Phase::ReadingOwner { op };
+                effects.push(Effect::ReadOwner {
+                    op,
+                    cell: id.clone(),
+                });
+            }
+            Phase::OwnedDormant { epoch } => self.activate_or_wait(
+                &id,
+                &mut cell,
+                Activation::Restore(RestoreSpec {
+                    epoch,
+                    fresh: false,
+                    took_over: false,
+                }),
+                effects,
+            ),
+            _ => {}
+        }
+        self.cells.insert(id, cell);
+    }
+
+    fn cancel(&mut self, request: RequestId) {
+        let Some(id) = self.request_cells.remove(&request) else {
+            return;
+        };
+        let Some(cell) = self.cells.get_mut(&id) else {
+            return;
+        };
+        cell.requests.remove(&request);
+        if cell.requests.is_empty() && cell.phase == Phase::WaitingCapacity {
+            let activation = cell.waiting_for.take();
+            cell.phase = match activation {
+                Some(Activation::Restore(spec)) => Phase::OwnedDormant { epoch: spec.epoch },
+                _ => Phase::Dormant,
+            };
+            self.capacity_waiters.retain(|queued| queued != &id);
+        }
+    }
+
+    fn owner_read(
+        &mut self,
+        op: OpId,
+        result: Result<Option<OwnerRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.cells.iter().find_map(|(id, cell)| {
+            matches!(
+                cell.phase,
+                Phase::ReadingOwner { op: current }
+                    | Phase::ReconcilingAcquire { op: current, .. }
+                    if current == op
+            )
+            .then(|| id.clone())
+        }) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let reconciling_claim = match &cell.phase {
+            Phase::ReconcilingAcquire { claim, .. } => Some(claim.clone()),
+            _ => None,
+        };
+        // A reconcile re-reads and then acquires again: one attempt
+        // continuing, not a new one. The count has to survive the round trip
+        // or the bound below can never be reached.
+        let reconciles = reconciling_claim
+            .as_ref()
+            .map_or(0, |claim| claim.reconciles);
+        match result {
+            Ok(Some(record))
+                if reconciling_claim.as_ref().is_some_and(|claim| {
+                    record.node.as_deref() == Some(self.node.as_str())
+                        && record.epoch == claim.epoch
+                }) =>
+            {
+                let spec = RestoreSpec {
+                    epoch: record.epoch,
+                    fresh: matches!(
+                        reconciling_claim.as_ref().map(|claim| &claim.guard),
+                        Some(CasGuard::Absent)
+                    ),
+                    took_over: reconciling_claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.takeover),
+                };
+                self.record_acquisition(&spec);
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Restore(spec),
+                    effects,
+                );
+            }
+            Ok(Some(record)) if record.node.as_deref() == Some(self.node.as_str()) => {
+                let epoch = record.epoch.saturating_add(1);
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Match(record.etag),
+                        epoch,
+                        takeover: false,
+                        reconciles,
+                    }),
+                    effects,
+                );
+            }
+            Ok(Some(record)) if record.node.is_none() => {
+                let epoch = record.epoch.saturating_add(1);
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Match(record.etag),
+                        epoch,
+                        takeover: true,
+                        reconciles,
+                    }),
+                    effects,
+                );
+            }
+            Ok(Some(record)) => {
+                let owner = record.node.clone().expect("foreign owner checked above");
+                let next = self.op();
+                cell.phase = Phase::ReadingNodeLease {
+                    op: next,
+                    owner: record,
+                };
+                effects.push(Effect::ReadNodeLease {
+                    op: next,
+                    cell: id.clone(),
+                    owner,
+                });
+            }
+            Ok(None) => {
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Absent,
+                        epoch: 1,
+                        takeover: false,
+                        reconciles,
+                    }),
+                    effects,
+                );
+            }
+            Err(_) => {
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+        if reconciling_claim.is_some() {
+            self.pump_capacity(effects);
+        }
+    }
+
+    fn node_lease_read(
+        &mut self,
+        op: OpId,
+        now_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::ReadingNodeLease { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::ReadingNodeLease { owner: record, .. } = &cell.phase else {
+            unreachable!()
+        };
+        let record = record.clone();
+        match result {
+            Ok(Some(lease))
+                if lease.expires_ms > now_ms
+                    && !lease.addr.is_empty()
+                    && record.node.as_deref() == Some(lease.node.as_str())
+                    && lease.peer_protocol != self.config.peer_protocol =>
+            {
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&id, &mut cell, Err(RequestError::PeerIncompatible), effects);
+            }
+            Ok(Some(lease))
+                if lease.expires_ms > now_ms
+                    && !lease.addr.is_empty()
+                    && record.node.as_deref() == Some(lease.node.as_str())
+                    && lease.peer_protocol == self.config.peer_protocol =>
+            {
+                let node = lease.node;
+                let addr = lease.addr;
+                let epoch = record.epoch;
+                cell.phase = Phase::Remote {
+                    node: node.clone(),
+                    addr: addr.clone(),
+                    epoch,
+                    peer_protocol: lease.peer_protocol,
+                };
+                self.finish_requests(
+                    &id,
+                    &mut cell,
+                    Ok(Route::Remote {
+                        node,
+                        addr,
+                        epoch,
+                        peer_protocol: lease.peer_protocol,
+                    }),
+                    effects,
+                );
+            }
+            Ok(_) => {
+                let epoch = record.epoch.saturating_add(1);
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Match(record.etag),
+                        epoch,
+                        takeover: true,
+                        reconciles: 0,
+                    }),
+                    effects,
+                );
+            }
+            Err(_) => {
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+    }
+
+    fn owner_cas_completed(
+        &mut self,
+        op: OpId,
+        result: Result<CasOutcome, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Acquiring { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Acquiring { claim, .. } = &cell.phase else {
+            unreachable!()
+        };
+        let claim = claim.clone();
+        match result {
+            Ok(CasOutcome::Applied) => {
+                let next = self.op();
+                let spec = RestoreSpec {
+                    epoch: claim.epoch,
+                    fresh: matches!(claim.guard, CasGuard::Absent),
+                    took_over: claim.takeover,
+                };
+                self.record_acquisition(&spec);
+                cell.phase = Phase::Restoring {
+                    op: next,
+                    spec: spec.clone(),
+                };
+                effects.push(Effect::Restore {
+                    op: next,
+                    cell: id.clone(),
+                    spec,
+                });
+            }
+            Ok(CasOutcome::Rejected) => {
+                let next = self.op();
+                cell.phase = Phase::ReadingOwner { op: next };
+                effects.push(Effect::ReadOwner {
+                    op: next,
+                    cell: id.clone(),
+                });
+            }
+            Err(Failure::Ambiguous) if claim.reconciles < MAX_ACQUIRE_RECONCILES => {
+                let next = self.op();
+                let claim = Claim {
+                    reconciles: claim.reconciles + 1,
+                    ..claim
+                };
+                cell.phase = Phase::ReconcilingAcquire { op: next, claim };
+                effects.push(Effect::ReadOwner {
+                    op: next,
+                    cell: id.clone(),
+                });
+            }
+            Err(Failure::Ambiguous) => {
+                // Out of reconciles. The claim may or may not have applied, so
+                // this cell is left dormant for a later request to resolve
+                // from the record rather than guessed at here.
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&id, &mut cell, Err(RequestError::AcquireFailed), effects);
+            }
+            Err(Failure::Definite) => {
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&id, &mut cell, Err(RequestError::AcquireFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+        self.pump_capacity(effects);
+    }
+
+    fn restore_completed(
+        &mut self,
+        op: OpId,
+        result: Result<RestoreOutcome, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Restoring { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Restoring { spec, .. } = cell.phase else {
+            unreachable!()
+        };
+        let epoch = spec.epoch;
+        match result {
+            Ok(outcome) => {
+                if outcome.restored {
+                    self.activity.restored = self.activity.restored.saturating_add(1);
+                }
+                let next = self.op();
+                cell.phase = Phase::Starting { op: next, epoch };
+                effects.push(Effect::StartRuntime {
+                    op: next,
+                    cell: id.clone(),
+                    epoch,
+                });
+            }
+            Err(_) => {
+                cell.phase = Phase::OwnedDormant { epoch };
+                self.finish_requests(&id, &mut cell, Err(RequestError::RestoreFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+        self.pump_capacity(effects);
+    }
+
+    fn runtime_started(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Starting { op: current, .. } if *current == op),
+        ) else {
+            self.compensate_retired_runtime(op, result, effects);
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Starting { epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        match result {
+            Ok(()) => {
+                let next = self.op();
+                cell.phase = Phase::Publishing { op: next, epoch };
+                effects.push(Effect::Publish {
+                    op: next,
+                    cell: id.clone(),
+                    epoch,
+                });
+            }
+            Err(_) => {
+                cell.phase = Phase::OwnedDormant { epoch };
+                self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
+        self.pump_capacity(effects);
+    }
+
+    fn published(&mut self, op: OpId, result: Result<(), Failure>, effects: &mut Vec<Effect>) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Publishing { op: current, .. } if *current == op),
+        ) else {
+            self.compensate_retired_runtime(op, result, effects);
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Publishing { epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        match result {
+            Ok(()) => {
+                cell.phase = Phase::Resident { epoch };
+                self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
+            }
+            Err(_) => {
+                let next = self.op();
+                cell.phase = Phase::Cleaning {
+                    op: next,
+                    epoch,
+                    cause: StopCause::Cleanup,
+                };
+                effects.push(Effect::StopRuntime {
+                    op: next,
+                    cell: id.clone(),
+                    epoch,
+                    cause: StopCause::Cleanup,
+                });
+            }
+        }
+        self.cells.insert(id, cell);
+    }
+
+    fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+        let Some(id) = self.find_cell(
+            |phase| matches!(phase, Phase::Cleaning { op: current, .. } if *current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
+            unreachable!()
+        };
+        match cause {
+            StopCause::Cleanup => {
+                cell.phase = Phase::OwnedDormant { epoch };
+                self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
+            }
+            StopCause::Evict if cell.requests.is_empty() => {
+                cell.phase = Phase::OwnedDormant { epoch };
+            }
+            StopCause::Evict => self.activate_or_wait(
+                &id,
+                &mut cell,
+                Activation::Restore(RestoreSpec {
+                    epoch,
+                    fresh: false,
+                    took_over: false,
+                }),
+                effects,
+            ),
+            StopCause::Fence => unreachable!("fenced cells do not wait for runtime shutdown"),
+        }
+        self.cells.insert(id, cell);
+        self.pump_capacity(effects);
+    }
+
+    fn durability_checked(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.find_cell(|phase| {
+            matches!(phase, Phase::EnsuringDurability { op: current, .. } if *current == op)
+        }) else {
+            return;
+        };
+        let cell = self.cells.get_mut(&id).expect("cell found above");
+        let Phase::EnsuringDurability { epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        match result {
+            Ok(()) => {
+                let stop = self.next_op;
+                self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
+                cell.phase = Phase::Cleaning {
+                    op: stop,
+                    epoch,
+                    cause: StopCause::Evict,
+                };
+                effects.push(Effect::StopRuntime {
+                    op: stop,
+                    cell: id,
+                    epoch,
+                    cause: StopCause::Evict,
+                });
+            }
+            Err(_) => cell.phase = Phase::Resident { epoch },
+        }
+    }
+
+    fn evict(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        self.begin_eviction(id, effects);
+    }
+
+    fn begin_eviction(&mut self, id: &str, effects: &mut Vec<Effect>) -> bool {
+        let alarm_is_safe = self.cells.get(id).is_some_and(|cell| {
+            cell.alarm
+                .as_ref()
+                .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
+        });
+        if self.is_active(id) || !alarm_is_safe {
+            return false;
+        }
+        let Some(Phase::Resident { epoch }) = self.cells.get(id).map(|cell| &cell.phase) else {
+            return false;
+        };
+        let epoch = *epoch;
+        let op = self.op();
+        let Some(cell) = self.cells.get_mut(id) else {
+            return false;
+        };
+        cell.phase = Phase::EnsuringDurability { op, epoch };
+        effects.push(Effect::EnsureDurable {
+            op,
+            cell: id.to_string(),
+            epoch,
+        });
+        true
+    }
+
+    fn shed_one(&mut self, effects: &mut Vec<Effect>) {
+        if self.capacity_waiters.is_empty()
+            || self.cells.values().any(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::EnsuringDurability { .. }
+                        | Phase::Cleaning {
+                            cause: StopCause::Evict,
+                            ..
+                        }
+                )
+            })
+        {
+            return;
+        }
+        if let Some(victim) = self.shed_candidate() {
+            self.begin_eviction(&victim, effects);
+        }
+    }
+
+    /// The cell to shed right now: resident, idle, not holding an alarm the
+    /// node still owes, and the least recently used of those. Demand shedding
+    /// and pressure shedding both come through here, so they cannot disagree
+    /// about what is safe to take or which one to take first.
+    fn shed_candidate(&self) -> Option<CellId> {
+        self.cells
+            .iter()
+            .filter(|(id, cell)| {
+                matches!(cell.phase, Phase::Resident { .. })
+                    && cell.alarm.as_ref().is_none_or(|alarm| {
+                        matches!(alarm, AlarmState::Armed { covered: true, .. })
+                    })
+                    && !self.is_active(id)
+            })
+            // Least recently used, with the id as a tiebreak so the choice
+            // stays a function of the state and not of map iteration order.
+            .min_by_key(|(id, cell)| (cell.last_used_mono_ms, (*id).clone()))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Release one cell that has gone cold, with nothing asking for the room.
+    ///
+    /// Shedding answers "this node is in trouble"; this answers the ordinary
+    /// question of a cell nobody has touched in a long time. Without it a node
+    /// only ever gives a cell back under pressure or when another cell wants
+    /// the slot, so a quiet node holds every cell it ever served until it
+    /// reaches a watermark -- paying to keep runtimes alive for traffic that
+    /// stopped hours ago.
+    fn evict_idle(&mut self, now_mono_ms: u64, effects: &mut Vec<Effect>) {
+        let Some(idle_ms) = self.config.idle_evict_ms else {
+            return;
+        };
+        let Some(candidate) = self.shed_candidate() else {
+            return;
+        };
+        let cold = self
+            .cells
+            .get(&candidate)
+            .is_some_and(|cell| now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms);
+        if cold {
+            self.begin_eviction(&candidate, effects);
+        }
+    }
+
+    /// Fold a resource sample into the shedding latch, then act on it.
+    ///
+    /// The latch is the whole point. Shedding on the instantaneous crossing
+    /// alone flaps: the eviction relieves the pressure, admission resumes, the
+    /// ceiling is crossed again. `PressureConfig` holds the node in shedding
+    /// until every configured low watermark clears, so the node walks down to
+    /// its target instead of oscillating around its ceiling.
+    fn load_sampled(
+        &mut self,
+        load: pressure::Load,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let state = self.config.pressure.state(load, self.shedding);
+        self.shedding = state.shedding;
+        self.shed_reason = self
+            .config
+            .pressure
+            .shedding_trigger(load, state.shedding)
+            .or(state.trigger);
+        if !state.shedding {
+            // Relieved. Whatever was queued for capacity may proceed.
+            self.pump_capacity(effects);
+            self.evict_idle(now_mono_ms, effects);
+            return;
+        }
+        // One cell per sample, and the latch alone decides when to stop.
+        //
+        // celld computed a `release_target` and shed toward it in a batch,
+        // because its loop only ran once a tick and could not see the effect
+        // of its own evictions. Re-evaluating each sample makes that target
+        // redundant -- and worse than redundant, unreachable: shedding is only
+        // held while residency is above the low watermark, and the target is
+        // never above the current count, so a guard on it can never fire.
+        // The walk down is therefore proportional to the measured load rather
+        // than to a count taken before any eviction landed.
+        if let Some(victim) = self.shed_candidate() {
+            self.begin_eviction(&victim, effects);
+        }
+    }
+
+    fn activity_finished(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
+        if let Some(id) = self.active_requests.remove(&request) {
+            let now = self.now_mono_ms;
+            if let Some(cell) = self.cells.get_mut(&id) {
+                cell.last_used_mono_ms = now;
+            }
+        }
+        self.shed_one(effects);
+    }
+
+    fn websocket_opened(&mut self, id: &str, websocket: WebSocketId, kind: WebSocketKind) {
+        if self.fenced {
+            return;
+        }
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        cell.websockets.insert(websocket, kind);
+    }
+
+    fn websocket_closed(&mut self, id: &str, websocket: WebSocketId, effects: &mut Vec<Effect>) {
+        if let Some(cell) = self.cells.get_mut(id) {
+            cell.websockets.remove(&websocket);
+        }
+        self.shed_one(effects);
+    }
+
+    fn invalidate_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        if matches!(
+            &cell.phase,
+            Phase::Remote {
+                node: current,
+                epoch: current_epoch,
+                ..
+            } if current == node && *current_epoch == epoch
+        ) {
+            cell.phase = Phase::Dormant;
+        }
+    }
+
+    fn fence(&mut self, effects: &mut Vec<Effect>) {
+        if self.fenced {
+            return;
+        }
+        self.fenced = true;
+        self.capacity_waiters.clear();
+        self.active_requests.clear();
+        let ids: Vec<CellId> = self.cells.keys().cloned().collect();
+        for id in ids {
+            let mut cell = self.cells.remove(&id).expect("id came from map");
+            match &cell.phase {
+                Phase::Starting { op, epoch } | Phase::Publishing { op, epoch } => {
+                    self.retired_runtime_ops.insert(*op, (id.clone(), *epoch));
+                }
+                _ => {}
+            }
+            if let Some(epoch) = runtime_epoch(&cell.phase) {
+                let op = self.op();
+                effects.push(Effect::StopRuntime {
+                    op,
+                    cell: id.clone(),
+                    epoch,
+                    cause: StopCause::Fence,
+                });
+            }
+            self.finish_requests(&id, &mut cell, Err(RequestError::NodeFenced), effects);
+            cell.phase = Phase::Fenced;
+            cell.waiting_for = None;
+            cell.alarm = None;
+            cell.alarm_wake = false;
+            cell.websockets.clear();
+            self.cells.insert(id, cell);
+        }
+    }
+
+    fn find_cell(&self, predicate: impl Fn(&Phase) -> bool) -> Option<CellId> {
+        self.cells
+            .iter()
+            .find_map(|(id, cell)| predicate(&cell.phase).then(|| id.clone()))
+    }
+
+    fn compensate_retired_runtime(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some((cell, epoch)) = self.retired_runtime_ops.remove(&op) else {
+            return;
+        };
+        // Definite failure created nothing. Success or ambiguity may have
+        // created/published a runtime after authority was revoked, so cleanup
+        // is mandatory and idempotent.
+        if result != Err(Failure::Definite) {
+            let cleanup = self.op();
+            effects.push(Effect::StopRuntime {
+                op: cleanup,
+                cell,
+                epoch,
+                cause: StopCause::Cleanup,
+            });
+        }
+    }
+}
+
+/// The sole state transition entry point.
+/// The monotonic instant an event carries, if it carries one. Events without
+/// a timestamp leave the remembered instant alone rather than resetting it.
+fn event_mono_ms(event: &Event) -> Option<u64> {
+    match event {
+        Event::SelfNodeLeaseRead { now_mono_ms, .. }
+        | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
+        | Event::TimerFired { now_mono_ms, .. }
+        | Event::AlarmObserved { now_mono_ms, .. }
+        | Event::AlarmFinished { now_mono_ms, .. }
+        | Event::LoadSampled { now_mono_ms, .. } => Some(*now_mono_ms),
+        _ => None,
+    }
+}
+
+pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    if let Some(now_mono_ms) = event_mono_ms(&event) {
+        state.now_mono_ms = state.now_mono_ms.max(now_mono_ms);
+    }
+    match event {
+        Event::StartNodeLease { now_ms, spec } => {
+            state.start_node_lease(now_ms, spec, &mut effects)
+        }
+        Event::SelfNodeLeaseRead {
+            op,
+            now_ms,
+            now_mono_ms,
+            result,
+        } => state.read_self_node_lease(op, now_ms, now_mono_ms, result, &mut effects),
+        Event::NodeLeaseCasCompleted {
+            op,
+            now_mono_ms,
+            result,
+        } => state.node_lease_cas_completed(op, now_mono_ms, result, &mut effects),
+        Event::TimerFired {
+            timer,
+            now_ms,
+            now_mono_ms,
+        } => state.timer_fired(timer, now_ms, now_mono_ms, &mut effects),
+        Event::Request { request, cell } => state.request(request, cell, &mut effects),
+        Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
+        Event::Cancel { request } => state.cancel(request),
+        Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
+        Event::WebSocketOpened {
+            cell,
+            websocket,
+            kind,
+        } => state.websocket_opened(&cell, websocket, kind),
+        Event::WebSocketClosed { cell, websocket } => {
+            state.websocket_closed(&cell, websocket, &mut effects)
+        }
+        Event::AlarmObserved {
+            cell,
+            at_ms,
+            covered,
+            now_ms,
+            now_mono_ms,
+        } => state.alarm_observed(&cell, at_ms, covered, now_ms, now_mono_ms, &mut effects),
+        Event::AlarmFinished {
+            op,
+            now_ms,
+            now_mono_ms,
+            result,
+        } => state.alarm_finished(op, now_ms, now_mono_ms, result, &mut effects),
+        Event::WakeHint { cell } => state.wake_hint(cell, &mut effects),
+        Event::OwnerRead { op, result } => state.owner_read(op, result, &mut effects),
+        Event::NodeLeaseRead { op, now_ms, result } => {
+            state.node_lease_read(op, now_ms, result, &mut effects)
+        }
+        Event::OwnerCasCompleted { op, result } => {
+            state.owner_cas_completed(op, result, &mut effects)
+        }
+        Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
+        Event::RuntimeStarted { op, result } => state.runtime_started(op, result, &mut effects),
+        Event::Published { op, result } => state.published(op, result, &mut effects),
+        Event::DurabilityChecked { op, result } => {
+            state.durability_checked(op, result, &mut effects)
+        }
+        Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
+        Event::Evict { cell } => state.evict(&cell, &mut effects),
+        Event::LoadSampled { load, now_mono_ms } => {
+            state.load_sampled(load, now_mono_ms, &mut effects)
+        }
+        Event::InvalidateRemote { cell, node, epoch } => {
+            state.invalidate_remote(&cell, &node, epoch)
+        }
+        Event::NodeFenced => state.fence_node(&mut effects),
+    }
+    debug_assert!(state.validate().is_ok());
+    state.arm_operation_deadlines(&mut effects);
+    effects
+}
+
+fn same_node_lease(left: &NodeLeaseRecord, right: &NodeLeaseRecord) -> bool {
+    left.node == right.node
+        && left.addr == right.addr
+        && left.expires_ms == right.expires_ms
+        && left.peer_protocol == right.peer_protocol
+        && left.generation == right.generation
+}
+
+fn phase_occupies_capacity(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Acquiring { .. }
+            | Phase::ReconcilingAcquire { .. }
+            | Phase::Restoring { .. }
+            | Phase::Starting { .. }
+            | Phase::Publishing { .. }
+            | Phase::EnsuringDurability { .. }
+            | Phase::Cleaning { .. }
+            | Phase::Resident { .. }
+    )
+}
+
+fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
+    match phase {
+        Phase::Publishing { epoch, .. }
+        | Phase::EnsuringDurability { epoch, .. }
+        | Phase::Cleaning { epoch, .. }
+        | Phase::Resident { epoch } => Some(*epoch),
+        _ => None,
+    }
 }

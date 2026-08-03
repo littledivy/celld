@@ -33,4 +33,3 @@ pub fn within_clock_window(now: Ms, timestamp: Ms, window: Ms) -> bool {
 pub fn replay_entry_expired(now: Ms, seen_ms: Ms, retention: Ms) -> bool {
     now.saturating_sub(seen_ms) > retention
 }
-

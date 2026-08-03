@@ -1,9 +1,0 @@
-[package]
-name = "celld-logic"
-version = "0.0.1"
-edition = "2021"
-rust-version = "1.94.1"
-license = "MIT"
-
-# Pure decision core: no async, I/O, clocks, randomness, locks, or dependencies.
-[lib]

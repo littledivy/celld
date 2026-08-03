@@ -478,7 +478,7 @@ impl RuntimeManager {
             epoch,
         };
         std::thread::Builder::new()
-            .name(format!("celld2-cell-{cell}"))
+            .name(format!("celld-cell-{cell}"))
             .spawn(move || {
                 run_cell(
                     db_path,
@@ -858,7 +858,7 @@ impl StatelessRuntime {
             let jobs = rx.clone();
             let ready = ready_tx.clone();
             std::thread::Builder::new()
-                .name(format!("celld2-worker-{worker_index}"))
+                .name(format!("celld-worker-{worker_index}"))
                 .spawn(move || {
                     asyncrt::init();
                     let mut worker = match Worker::load_config(config, &[]) {
@@ -1204,5 +1204,5 @@ fn run_cell(
 }
 
 fn path_text(path: &Path) -> &str {
-    path.to_str().expect("celld2 data path must be UTF-8")
+    path.to_str().expect("celld data path must be UTF-8")
 }

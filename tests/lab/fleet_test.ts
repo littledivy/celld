@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
-Deno.test("celld2 lab stages remote builder artifacts without Docker", async () => {
-  const state = await Deno.makeTempDir({ prefix: "celld2-prebuilt-" });
+Deno.test("celld lab stages remote builder artifacts without Docker", async () => {
+  const state = await Deno.makeTempDir({ prefix: "celld-prebuilt-" });
   const script = fileURLToPath(
-    new URL("./fast-celld2.sh", import.meta.url),
+    new URL("./fast-binary-candidate.sh", import.meta.url),
   );
   const repo = fileURLToPath(new URL("../../", import.meta.url));
   const candidate = new TextDecoder().decode(
@@ -28,7 +28,7 @@ Deno.test("celld2 lab stages remote builder artifacts without Docker", async () 
     assert.equal(incomplete.code, 2);
     assert.match(
       new TextDecoder().decode(incomplete.stderr),
-      /usage: \.\/fast-celld2\.sh/,
+      /usage: \.\/fast-binary-candidate\.sh/,
     );
 
     await Deno.writeTextFile(
@@ -74,7 +74,7 @@ Deno.test("celld2 lab stages remote builder artifacts without Docker", async () 
     }).output();
     assert.equal(result.code, 0, new TextDecoder().decode(result.stderr));
 
-    const artifactDir = `${state}/celld2-artifacts/${candidate}`;
+    const artifactDir = `${state}/celld-binary-artifacts/${candidate}`;
     const inventory = JSON.parse(
       await Deno.readTextFile(`${artifactDir}/inventory.json`),
     );
@@ -88,7 +88,7 @@ Deno.test("celld2 lab stages remote builder artifacts without Docker", async () 
       },
       {
         schema: 1,
-        mode: "celld2-prebuilt-fast-loop",
+        mode: "celld-prebuilt-fast-loop",
         candidate_commit: candidate,
         target: "x86_64-unknown-linux-gnu",
         image: null,

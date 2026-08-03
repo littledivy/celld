@@ -14,6 +14,8 @@ if (
     "workerd",
     "byo",
     "credentials",
+    "managed-startup",
+    "managed-failover",
     "origins",
     "explorer",
     "activation-startup",
@@ -43,7 +45,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|origins|explorer|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|origins|explorer|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 
@@ -10636,6 +10638,10 @@ if (selectedSuite === "replication") {
   await simultaneousFirstEnrollment();
   await secondMachineEnrollment();
   await credentialLifecycleCommands();
+} else if (selectedSuite === "managed-startup") {
+  await managedStartupFailureStatesAreSpecific();
+} else if (selectedSuite === "managed-failover") {
+  await twoBareManagedNodesProxyAndFailOver();
 } else if (selectedSuite === "wake-entries") {
   await wakeEntriesMirrorCommittedAlarms();
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
@@ -10686,6 +10692,8 @@ if (selectedSuite === "replication") {
 if (
   selectedSuite !== "byo" &&
   selectedSuite !== "credentials" &&
+  selectedSuite !== "managed-startup" &&
+  selectedSuite !== "managed-failover" &&
   selectedSuite !== "explorer" &&
   selectedSuite !== "activation-startup" &&
   selectedSuite !== "lease-authority" &&

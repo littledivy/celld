@@ -257,7 +257,7 @@ model production does not execute.
 ## Acceptance rule for future DST work
 
 The clean-sheet experiment applying these rules is
-[`designs/celld2.md`](designs/celld2.md).
+[`designs/celld.md`](designs/celld.md).
 
 A new deterministic test should state all four of these in its header or
 adjacent design record:

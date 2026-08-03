@@ -1,16 +1,18 @@
+use crate::protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
 use anyhow::{anyhow, Context};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
-use crate::protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
+use celld_logic::PresenceSnapshot;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::fs::File;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -25,6 +27,8 @@ const MAX_EXPLORER_COLUMNS: usize = 32;
 const MAX_EXPLORER_ROWS: usize = 25;
 const MAX_EXPLORER_VALUE_BYTES: usize = 2 * 1024;
 const MAX_EXPLORER_RESPONSE_BYTES: usize = 96 * 1024;
+const MAX_MANAGED_MODULES: usize = 64;
+const MAX_MANAGED_MODULE_BYTES: usize = 25 * 1024 * 1024;
 
 fn restart_on_deployment_enabled() -> bool {
     !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
@@ -32,7 +36,7 @@ fn restart_on_deployment_enabled() -> bool {
 }
 
 #[cfg(unix)]
-fn restart_for_deployment() -> ! {
+fn restart_process(trigger: &'static str) -> ! {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
@@ -41,26 +45,57 @@ fn restart_for_deployment() -> ! {
         Err(error) => {
             warn!(
                 event = "control_plane_restart_exec_failed",
+                trigger,
                 %error,
-                "could not locate celld for deployment reload; exiting for an external supervisor"
+                "could not locate celld for process reload; exiting for an external supervisor"
             );
             std::process::exit(75);
         }
     };
-    let error = Command::new(executable)
+    let signer = match crate::peer_probe::reexec_signer_secret() {
+        Ok(signer) => signer,
+        Err(error) => {
+            warn!(
+                event = "control_plane_restart_exec_failed",
+                trigger,
+                %error,
+                "could not preserve process probe identity; exiting for an external supervisor"
+            );
+            std::process::exit(75);
+        }
+    };
+    let mut command = Command::new(executable);
+    command
         .args(std::env::args_os().skip(1))
-        .exec();
+        .env(crate::peer_probe::REEXEC_SIGNER_ENV, signer);
+    if let Some(node) = REEXEC_NODE_SESSION_ID.get() {
+        command.env("CELLD_NODE", node);
+    }
+    let error = command.exec();
     warn!(
         event = "control_plane_restart_exec_failed",
+        trigger,
         %error,
-        "could not re-exec celld for deployment reload; exiting for an external supervisor"
+        "could not re-exec celld for process reload; exiting for an external supervisor"
     );
     std::process::exit(75);
 }
 
 #[cfg(not(unix))]
-fn restart_for_deployment() -> ! {
+fn restart_process(_trigger: &'static str) -> ! {
     std::process::exit(75);
+}
+
+fn restart_for_deployment() -> ! {
+    restart_process("deployment")
+}
+
+static REEXEC_NODE_SESSION_ID: OnceLock<String> = OnceLock::new();
+
+pub fn install_reexec_node_session_id(node: &str) -> anyhow::Result<()> {
+    REEXEC_NODE_SESSION_ID
+        .set(node.to_string())
+        .map_err(|_| anyhow!("re-exec node-session identity is already installed"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,18 +133,15 @@ pub fn report_managed_runtime_state(state: ManagedRuntimeState) {
     match state {
         ManagedRuntimeState::Connected => info!(
             event = "managed_runtime_state",
-            managed_state,
-            "Managed Control Plane connected"
+            managed_state, "Managed Control Plane connected"
         ),
         ManagedRuntimeState::ControlPlaneUnavailable => info!(
             event = "managed_runtime_state",
-            managed_state,
-            "Managed Control Plane unavailable; bucket-backed serving continues"
+            managed_state, "Managed Control Plane unavailable; bucket-backed serving continues"
         ),
         ManagedRuntimeState::BucketUnavailable => warn!(
             event = "managed_runtime_state",
-            managed_state,
-            "fleet bucket unavailable; serving cannot start"
+            managed_state, "fleet bucket unavailable; serving cannot start"
         ),
         // Name the remedy: this condition can be cleared by a restart or an
         // explicit credential refresh.
@@ -416,8 +448,7 @@ pub async fn handle_token_command(
         account_id: String,
         api_base_url: String,
     }
-    let issued: DeployTokenResponse =
-        response.json().await.context("decode deploy token")?;
+    let issued: DeployTokenResponse = response.json().await.context("decode deploy token")?;
     print!(
         "{}",
         render_deploy_token(
@@ -698,32 +729,45 @@ pub async fn connect_on_startup_with_storage(
 }
 
 pub fn installation_storage() -> anyhow::Result<InstallationStorageConfig> {
-    let config = connected_config()?.context("managed installation is not connected")?;
-    match (config.storage, config.byo_storage) {
-        (Some(storage), None) => Ok(InstallationStorageConfig::Managed(storage)),
-        (None, Some(storage)) => Ok(InstallationStorageConfig::Byo(storage)),
-        (None, None) => Err(anyhow!("managed installation record has no storage target")),
-        (Some(_), Some(_)) => Err(anyhow!(
-            "managed installation record contains conflicting storage targets"
-        )),
-    }
+    installation_storage_with_version().map(|(storage, _)| storage)
 }
 
+pub fn installation_storage_with_version() -> anyhow::Result<(InstallationStorageConfig, u64)> {
+    let config = connected_config()?.context("managed installation is not connected")?;
+    let credential_version = config.credential_version;
+    let storage = match (config.storage, config.byo_storage) {
+        (Some(storage), None) => InstallationStorageConfig::Managed(storage),
+        (None, Some(storage)) => InstallationStorageConfig::Byo(storage),
+        (None, None) => {
+            return Err(anyhow!("managed installation record has no storage target"));
+        }
+        (Some(_), Some(_)) => {
+            return Err(anyhow!(
+                "managed installation record contains conflicting storage targets"
+            ));
+        }
+    };
+    Ok((storage, credential_version))
+}
+
+pub type PresenceSnapshotFuture = Pin<Box<dyn Future<Output = Option<PresenceSnapshot>> + Send>>;
+pub type PresenceSnapshotSource = Arc<dyn Fn() -> PresenceSnapshotFuture + Send + Sync>;
+
+/// Production WebSocket transport around a read-only projection supplied by
+/// celld-logic. The control-plane adapter cannot mutate lifecycle state or
+/// maintain its own resident inventory.
 pub struct PresenceRuntime {
     pub s3: S3Client,
-    pub repl: Arc<crate::replication::NodeRepl>,
     pub bucket: String,
-    pub litestream: String,
-    pub endpoint: Option<String>,
-    pub region: String,
-    pub storage_credentials: Option<crate::replication::StorageCredentials>,
+    pub replication: Option<crate::runtime::Replication>,
     pub node_session_id: String,
     pub advertise: String,
     pub listen: String,
-    pub runtime_ready: Arc<AtomicBool>,
-    pub owned_cells: Arc<AtomicUsize>,
-    pub owned_cell_inventory: Arc<Mutex<HashMap<String, u64>>>,
-    pub lease_manager: Arc<crate::ownership::NodeLeaseManager>,
+    /// Credential version used to construct S3, lease, Litestream, explorer,
+    /// and deployment adapters. This intentionally comes from the same config
+    /// snapshot as those credentials, not from a later presence-agent read.
+    pub credential_version: u64,
+    pub snapshot: PresenceSnapshotSource,
 }
 
 pub fn start_presence_agent(runtime: PresenceRuntime) -> bool {
@@ -740,7 +784,12 @@ pub fn start_presence_agent(runtime: PresenceRuntime) -> bool {
         let mut consecutive_failures = 0_u32;
         loop {
             let started = Instant::now();
-            let result = presence_session(&config, &runtime, &hostname).await;
+            let result = tokio::select! {
+                result = presence_session(&config, &runtime, &hostname) => result,
+                credential_version = wait_for_credential_rotation(runtime.credential_version) => {
+                    restart_for_credential_rotation(runtime.credential_version, credential_version);
+                }
+            };
             if started.elapsed() >= Duration::from_secs(30) {
                 consecutive_failures = 0;
             }
@@ -766,10 +815,75 @@ pub fn start_presence_agent(runtime: PresenceRuntime) -> bool {
             let exponent = consecutive_failures.saturating_sub(1).min(5);
             let seconds = 2_u64.saturating_mul(1_u64 << exponent).min(60);
             let jitter_ms = (rand::random::<u16>() as u64) % 1000;
-            tokio::time::sleep(Duration::from_millis(seconds * 1000 + jitter_ms)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(seconds * 1000 + jitter_ms)) => {}
+                credential_version = wait_for_credential_rotation(runtime.credential_version) => {
+                    restart_for_credential_rotation(runtime.credential_version, credential_version);
+                }
+            }
         }
     });
     true
+}
+
+fn restart_for_credential_rotation(previous_version: u64, credential_version: u64) -> ! {
+    info!(
+        event = "control_plane_restart_for_credentials",
+        previous_credential_version = previous_version,
+        credential_version,
+        "managed credential changed; restarting celld to rebuild every credentialed adapter"
+    );
+    restart_process("credential_rotation")
+}
+
+/// Watch the durable installation record for the lifetime of the advisory
+/// presence agent. `celld credentials refresh` persists the replacement before
+/// acknowledging its handoff; seeing that version is therefore enough to
+/// rebuild the complete adapter graph. Replacing only one S3 client here would
+/// leave the lease pool, Litestream, explorer, or deploy agent on revoked
+/// credentials.
+async fn wait_for_credential_rotation(current_version: u64) -> u64 {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut unavailable = false;
+    loop {
+        tick.tick().await;
+        match connected_config() {
+            Ok(Some(config)) => {
+                if unavailable {
+                    info!(
+                        event = "control_plane_credential_watch_recovered",
+                        "managed installation record is readable again"
+                    );
+                    unavailable = false;
+                }
+                if config.credential_version != current_version {
+                    return config.credential_version;
+                }
+            }
+            Ok(None) => {
+                if !unavailable {
+                    warn!(
+                        event = "control_plane_credential_watch_unavailable",
+                        reason = "installation_not_connected",
+                        "cannot observe managed credential rotation"
+                    );
+                    unavailable = true;
+                }
+            }
+            Err(error) => {
+                if !unavailable {
+                    warn!(
+                        event = "control_plane_credential_watch_unavailable",
+                        reason = "installation_read_failed",
+                        %error,
+                        "cannot observe managed credential rotation"
+                    );
+                    unavailable = true;
+                }
+            }
+        }
+    }
 }
 
 async fn presence_session(
@@ -777,23 +891,11 @@ async fn presence_session(
     runtime: &PresenceRuntime,
     hostname: &str,
 ) -> anyhow::Result<()> {
-    let PresenceRuntime {
-        s3,
-        bucket,
-        node_session_id,
-        advertise,
-        listen,
-        runtime_ready,
-        owned_cells,
-        owned_cell_inventory,
-        lease_manager,
-        ..
-    } = runtime;
     let request = presence_request(
         config,
-        node_session_id,
-        advertise,
-        listen,
+        &runtime.node_session_id,
+        &runtime.advertise,
+        &runtime.listen,
         hostname,
     )?;
     let (mut socket, _) = match tokio_tungstenite::connect_async(request).await {
@@ -810,8 +912,8 @@ async fn presence_session(
     report_managed_runtime_state(ManagedRuntimeState::Connected);
     info!(
         event = "control_plane_presence_connected",
-        %node_session_id,
-        %advertise,
+        node_session_id = %runtime.node_session_id,
+        advertise = %runtime.advertise,
         "node session connected to the Managed Control Plane"
     );
     let heartbeat_period = std::env::var("CELLD_PRESENCE_HEARTBEAT_MS")
@@ -826,57 +928,45 @@ async fn presence_session(
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
+                let snapshot = (runtime.snapshot)()
+                    .await
+                    .context("celld core stopped before presence snapshot")?;
                 let lease_shadow = if shadow_presence {
-                    Some(lease_manager.shadow_observation().await)
+                    Some(lease_shadow_observation(runtime).await)
                 } else {
                     None
                 };
-                let lease = lease_manager.metrics().await;
-                let lifecycle_shadow = lease_manager.shadow_decisions();
-                let activity = crate::advisory_activity().snapshot();
-                let (cells, cells_truncated) = {
-                    let inventory = owned_cell_inventory.lock().unwrap();
-                    let mut cells = inventory
-                        .iter()
-                        .filter(|(id, _)| id.len() <= MAX_PRESENCE_CELL_ID_BYTES)
-                        .map(|(id, epoch)| serde_json::json!({
-                            "id": id,
-                            "epoch": epoch,
-                        }))
-                        .collect::<Vec<_>>();
-                    cells.sort_by(|left, right| {
-                        left["id"].as_str().cmp(&right["id"].as_str())
-                    });
-                    let truncated = cells.len() < inventory.len() ||
-                        cells.len() > MAX_PRESENCE_CELLS;
-                    cells.truncate(MAX_PRESENCE_CELLS);
-                    (cells, truncated)
-                };
+                let mut cells = snapshot
+                    .cells
+                    .iter()
+                    .filter(|cell| {
+                        !cell.id.is_empty()
+                            && cell.id.len() <= MAX_PRESENCE_CELL_ID_BYTES
+                            && !cell.id.chars().any(char::is_control)
+                    })
+                    .map(|cell| serde_json::json!({
+                        "id": cell.id,
+                        "epoch": cell.epoch,
+                    }))
+                    .collect::<Vec<_>>();
+                let cells_truncated = cells.len() < snapshot.cells.len()
+                    || cells.len() > MAX_PRESENCE_CELLS;
+                cells.truncate(MAX_PRESENCE_CELLS);
                 let mut message = serde_json::json!({
-                    "serving": runtime_ready.load(Ordering::Relaxed),
-                    "owned_cells": owned_cells.load(Ordering::Relaxed),
+                    "serving": snapshot.serving,
+                    "owned_cells": snapshot.owned_cells(),
                     "cells": cells,
                     "cells_truncated": cells_truncated,
-                    "lease": {
-                        "active": lease.active,
-                        "active_cells": lease.active_cells,
-                        "active_ms": lease.active_ms,
-                        "class_a_writes": lease.class_a_writes,
-                        "class_b_reads": lease.class_b_reads,
-                    },
                     "activity": {
-                        "acquired": activity.acquired,
-                        "proxied": activity.proxied,
-                        "expired_owner_leases": activity.expired_owner_leases,
-                        "restored": activity.restored,
-                        "advanced_epochs": activity.advanced_epochs,
+                        "acquired": snapshot.activity.acquired,
+                        "proxied": snapshot.activity.proxied,
+                        "expired_owner_leases": snapshot.activity.expired_owner_leases,
+                        "restored": snapshot.activity.restored,
+                        "advanced_epochs": snapshot.activity.advanced_epochs,
                     },
                 });
                 if let Some(observation) = lease_shadow {
-                    message["lease_shadow"] = serde_json::to_value(observation)?;
-                }
-                if !lifecycle_shadow.decisions.is_empty() || lifecycle_shadow.dropped > 0 {
-                    message["lazy_lease_shadow"] = serde_json::to_value(lifecycle_shadow)?;
+                    message["lease_shadow"] = observation;
                 }
                 socket
                     .send(tokio_tungstenite::tungstenite::Message::Text(
@@ -895,7 +985,7 @@ async fn presence_session(
                         let message = serde_json::from_str::<serde_json::Value>(&text).ok();
                         let message_type = message.as_ref()
                             .and_then(|value| value.get("type"))
-                            .and_then(|kind| kind.as_str())
+                            .and_then(|value| value.as_str())
                             .map(str::to_string);
                         match message_type.as_deref() {
                             Some("explorer_request") => {
@@ -913,17 +1003,16 @@ async fn presence_session(
                                 let client = reqwest::Client::builder()
                                     .timeout(Duration::from_secs(30))
                                     .build()?;
-                                if poll_and_apply(&client, config, s3, bucket).await?.is_some()
-                                    && runtime_ready.load(Ordering::SeqCst)
-                                    && restart_on_deployment_enabled()
-                                {
+                                if poll_and_apply(
+                                    &client,
+                                    config,
+                                    &runtime.s3,
+                                    &runtime.bucket,
+                                ).await?.is_some() && restart_on_deployment_enabled() {
                                     restart_for_deployment();
                                 }
                             }
-                            Some("deployment_current")
-                                if runtime_ready.load(Ordering::SeqCst)
-                                    && restart_on_deployment_enabled() =>
-                            {
+                            Some("deployment_current") if restart_on_deployment_enabled() => {
                                 restart_for_deployment();
                             }
                             _ => {}
@@ -940,21 +1029,45 @@ async fn presence_session(
     }
 }
 
+/// Independently observe bucket truth for rollout comparison. This is an
+/// off-by-default management diagnostic: it never feeds the lease record back
+/// into the core or changes whether the node serves.
+async fn lease_shadow_observation(runtime: &PresenceRuntime) -> serde_json::Value {
+    let checked_at_ms = crate::ownership_store::now_ms();
+    let ownership = crate::ownership_store::S3Ownership::new(
+        runtime.s3.clone(),
+        runtime.bucket.clone(),
+        runtime.node_session_id.clone(),
+    );
+    match ownership.read_node_lease(&runtime.node_session_id).await {
+        Ok(Some(record)) => serde_json::json!({
+            "bucket_status": if record.expires_ms > checked_at_ms { "live" } else { "expired" },
+            "node": record.node,
+            "advertise": record.addr,
+            "expires_ms": record.expires_ms,
+            "checked_at_ms": checked_at_ms,
+        }),
+        Ok(None) => serde_json::json!({
+            "bucket_status": "missing",
+            "node": null,
+            "advertise": null,
+            "expires_ms": null,
+            "checked_at_ms": checked_at_ms,
+        }),
+        Err(_) => serde_json::json!({
+            "bucket_status": "unavailable",
+            "node": null,
+            "advertise": null,
+            "expires_ms": null,
+            "checked_at_ms": checked_at_ms,
+        }),
+    }
+}
+
 async fn handle_explorer_request(
     message: &serde_json::Value,
     runtime: &PresenceRuntime,
 ) -> serde_json::Value {
-    let PresenceRuntime {
-        s3,
-        repl,
-        bucket,
-        litestream,
-        endpoint,
-        region,
-        storage_credentials,
-        owned_cell_inventory,
-        ..
-    } = runtime;
     let request_id = message
         .get("request_id")
         .and_then(|value| value.as_str())
@@ -976,7 +1089,7 @@ async fn handle_explorer_request(
                 }
                 _ => return explorer_error(request_id, "invalid_request"),
             };
-            list_durable_cells(s3, bucket, cursor).await
+            list_durable_cells(&runtime.s3, &runtime.bucket, cursor).await
         }
         Some("inspect_cell") => {
             let Some(cell) = message
@@ -995,12 +1108,21 @@ async fn handle_explorer_request(
                 }
                 _ => return explorer_error(request_id, "invalid_request"),
             };
-            let active_epoch = owned_cell_inventory.lock().unwrap().get(cell).copied();
+            let Some(replication) = runtime.replication.clone() else {
+                return explorer_error(request_id, "snapshot_not_found");
+            };
+            let Some(snapshot) = (runtime.snapshot)().await else {
+                return explorer_error(request_id, "node_transport_unavailable");
+            };
+            let active_epoch = snapshot
+                .cells
+                .iter()
+                .find(|candidate| candidate.id == cell)
+                .map(|candidate| candidate.epoch);
             if let Some(epoch) = active_epoch {
-                let repl = repl.clone();
                 let cell = cell.to_string();
                 match tokio::task::spawn_blocking(move || {
-                    let Some(snapshot) = repl.snapshot_active(&cell, epoch)? else {
+                    let Some(snapshot) = replication.snapshot_active(&cell, epoch)? else {
                         return Ok(None);
                     };
                     inspect_snapshot(snapshot, &cell, table.as_deref(), "active").map(Some)
@@ -1015,17 +1137,7 @@ async fn handle_explorer_request(
                     Err(error) => Err(anyhow!("active inspection task failed: {error}")),
                 }
             } else {
-                match crate::replication::restore_snapshot(
-                    s3,
-                    litestream,
-                    bucket,
-                    cell,
-                    endpoint.as_deref(),
-                    region,
-                    storage_credentials.as_ref(),
-                )
-                .await
-                {
+                match replication.restore_snapshot(cell).await {
                     Ok(Some(snapshot)) => {
                         let cell = cell.to_string();
                         match tokio::task::spawn_blocking(move || {
@@ -1052,7 +1164,10 @@ async fn handle_explorer_request(
             "result": result,
         }),
         Err(error) => {
-            let stable_error = if error.chain().any(|cause| cause.to_string() == "table_not_found") {
+            let stable_error = if error
+                .chain()
+                .any(|cause| cause.to_string() == "table_not_found")
+            {
                 "table_not_found"
             } else if error
                 .chain()
@@ -1374,9 +1489,7 @@ pub fn start_deploy_agent(s3: S3Client, bucket: String, runtime_ready: Arc<Atomi
                         );
                     }
                     consecutive_failures = 0;
-                    if runtime_ready.load(Ordering::SeqCst)
-                        && restart_on_deployment_enabled()
-                    {
+                    if runtime_ready.load(Ordering::SeqCst) && restart_on_deployment_enabled() {
                         info!(
                             event = "control_plane_restart_for_deploy",
                             deployment_id = %applied.id,
@@ -1434,7 +1547,10 @@ pub async fn wait_for_initial_deployment(s3: &S3Client, bucket: &str) -> anyhow:
         if deployment_exists(s3, bucket).await? {
             return Ok(());
         }
-        if poll_and_apply(&client, &config, s3, bucket).await?.is_some() {
+        if poll_and_apply(&client, &config, s3, bucket)
+            .await?
+            .is_some()
+        {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1563,6 +1679,8 @@ async fn apply_deployment(
     {
         return Err(anyhow!("control-plane deployment metadata is inconsistent"));
     }
+    validate_managed_module_envelope(deployment)?;
+    validate_managed_class_migrations(&deployment.manifest)?;
     for feature in &deployment.manifest.required_features {
         if feature != "assets-v1" {
             return Err(anyhow!("unsupported deployment feature: {feature}"));
@@ -1628,7 +1746,9 @@ async fn apply_deployment(
             let existing = s3.head_object().bucket(bucket).key(&key).send().await;
             if let Ok(existing) = existing {
                 if existing.content_length().unwrap_or(-1) == *bytes as i64
-                    && existing.metadata().and_then(|metadata| metadata.get("sha256"))
+                    && existing
+                        .metadata()
+                        .and_then(|metadata| metadata.get("sha256"))
                         == Some(sha256)
                 {
                     continue;
@@ -1697,6 +1817,16 @@ async fn apply_deployment(
             ));
         }
         let bytes = response.bytes().await?;
+        let expected_bytes = deployment
+            .manifest
+            .modules
+            .iter()
+            .find(|reference| reference.name == module.name)
+            .expect("managed module envelope validated above")
+            .bytes;
+        if bytes.len() != expected_bytes {
+            return Err(anyhow!("module {} size mismatch", module.name));
+        }
         let hash = format!("{:x}", Sha256::digest(&bytes));
         if hash != module.sha256 {
             return Err(anyhow!("module {} checksum mismatch", module.name));
@@ -1744,6 +1874,237 @@ async fn apply_deployment(
         bucket,
         "deployment artifacts written to fleet bucket"
     );
+    Ok(())
+}
+
+fn validate_managed_module_envelope(deployment: &AgentDeployment) -> anyhow::Result<()> {
+    let expected_prefix = format!("deploy/{}/{}", deployment.script_name, deployment.version);
+    if deployment.pointer.script_name.as_deref() != Some(deployment.script_name.as_str())
+        || deployment.pointer.prefix != expected_prefix
+        || deployment.pointer.rollout.percent != 100
+    {
+        return Err(anyhow!(
+            "control-plane deployment pointer is inconsistent with its identity"
+        ));
+    }
+    let expected_schema = if deployment.manifest.assets.is_some() {
+        2
+    } else {
+        1
+    };
+    if deployment.manifest.schema_version != expected_schema {
+        return Err(anyhow!(
+            "control-plane manifest schema does not match its features"
+        ));
+    }
+    if deployment.manifest.modules.len() > MAX_MANAGED_MODULES
+        || deployment.modules.len() > MAX_MANAGED_MODULES
+    {
+        return Err(anyhow!("control-plane deployment has too many modules"));
+    }
+
+    let mut manifest_modules = std::collections::BTreeMap::new();
+    let mut total_bytes = 0_usize;
+    for module in &deployment.manifest.modules {
+        if !valid_managed_module_name(&module.name) || !valid_lower_hex(&module.sha256, 16) {
+            return Err(anyhow!(
+                "control-plane manifest has an invalid module reference: {:?}",
+                module.name
+            ));
+        }
+        total_bytes = total_bytes
+            .checked_add(module.bytes)
+            .filter(|bytes| *bytes <= MAX_MANAGED_MODULE_BYTES)
+            .ok_or_else(|| anyhow!("control-plane deployment modules are too large"))?;
+        if manifest_modules
+            .insert(module.name.as_str(), module)
+            .is_some()
+        {
+            return Err(anyhow!(
+                "control-plane manifest repeats module {:?}",
+                module.name
+            ));
+        }
+    }
+    match deployment.manifest.main_module.as_deref() {
+        Some(main) if !manifest_modules.contains_key(main) => {
+            return Err(anyhow!(
+                "control-plane manifest main module is not in its module list"
+            ));
+        }
+        None if deployment.manifest.assets.is_none() => {
+            return Err(anyhow!(
+                "control-plane manifest has neither a main module nor assets"
+            ));
+        }
+        _ => {}
+    }
+
+    let mut transport_modules = std::collections::BTreeMap::new();
+    for module in &deployment.modules {
+        if !valid_managed_module_name(&module.name) || !valid_lower_hex(&module.sha256, 64) {
+            return Err(anyhow!(
+                "control-plane transport has an invalid module reference: {:?}",
+                module.name
+            ));
+        }
+        if transport_modules
+            .insert(module.name.as_str(), module)
+            .is_some()
+        {
+            return Err(anyhow!(
+                "control-plane transport repeats module {:?}",
+                module.name
+            ));
+        }
+    }
+    if manifest_modules.keys().ne(transport_modules.keys()) {
+        return Err(anyhow!(
+            "control-plane transport modules do not match the manifest"
+        ));
+    }
+    for (name, manifest) in manifest_modules {
+        let transport = transport_modules
+            .get(name)
+            .expect("module name sets compared above");
+        if !transport.sha256.starts_with(&manifest.sha256) {
+            return Err(anyhow!(
+                "control-plane transport checksum does not match manifest module {name:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_managed_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 240
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && name
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn valid_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_managed_class_migrations(manifest: &Manifest) -> anyhow::Result<()> {
+    let do_classes = manifest
+        .do_classes
+        .iter()
+        .map(|class| {
+            if class.is_empty() {
+                Err(anyhow!(
+                    "managed manifest has an empty Durable Object class"
+                ))
+            } else {
+                Ok(class.as_str())
+            }
+        })
+        .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
+    let mut declared_sqlite = std::collections::BTreeSet::new();
+    for class in &manifest.sqlite_classes {
+        if class.is_empty() {
+            return Err(anyhow!("managed manifest has an empty SQLite class"));
+        }
+        if !do_classes.contains(class.as_str()) {
+            return Err(anyhow!(
+                "managed manifest SQLite class {class:?} is not a Durable Object class"
+            ));
+        }
+        if !declared_sqlite.insert(class.as_str()) {
+            return Err(anyhow!(
+                "managed manifest declares SQLite class {class:?} more than once"
+            ));
+        }
+    }
+
+    let metadata = manifest
+        .raw_metadata
+        .as_object()
+        .context("managed manifest raw_metadata must be an object")?;
+    let Some(migrations) = metadata.get("migrations") else {
+        if declared_sqlite.is_empty() {
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "managed manifest SQLite classes do not match its migration metadata"
+        ));
+    };
+    let migrations = migrations
+        .as_object()
+        .context("managed manifest migrations must be an object")?;
+    let unsupported = migrations
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "old_tag" | "new_tag" | "steps"))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unsupported.is_empty() {
+        return Err(anyhow!(
+            "unsupported managed migration keys: {}. Class rename, delete, transfer, and non-SQLite migration semantics need an explicit persisted-state contract before deployment",
+            unsupported.join(", ")
+        ));
+    }
+    for tag in ["old_tag", "new_tag"] {
+        if let Some(value) = migrations.get(tag) {
+            if !value.is_null() && !value.as_str().is_some_and(|value| !value.is_empty()) {
+                return Err(anyhow!(
+                    "managed manifest migrations.{tag} must be null or a non-empty string"
+                ));
+            }
+        }
+    }
+    let steps = migrations
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+        .context("managed manifest migrations.steps must be an array")?;
+    let mut migrated_sqlite = std::collections::BTreeSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let step = step.as_object().with_context(|| {
+            format!("managed manifest migrations.steps[{index}] must be an object")
+        })?;
+        let unsupported = step
+            .keys()
+            .filter(|key| key.as_str() != "new_sqlite_classes")
+            .cloned()
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            return Err(anyhow!(
+                "unsupported managed migration keys: {}. Class rename, delete, transfer, and non-SQLite migration semantics need an explicit persisted-state contract before deployment",
+                unsupported.join(", ")
+            ));
+        }
+        let classes = step
+            .get("new_sqlite_classes")
+            .and_then(serde_json::Value::as_array)
+            .with_context(|| {
+                format!(
+                    "managed manifest migrations.steps[{index}].new_sqlite_classes must be an array"
+                )
+            })?;
+        for (class_index, class) in classes.iter().enumerate() {
+            let class = class.as_str().filter(|class| !class.is_empty()).with_context(|| {
+                format!(
+                    "managed manifest migrations.steps[{index}].new_sqlite_classes[{class_index}] must be a non-empty string"
+                )
+            })?;
+            if !migrated_sqlite.insert(class) {
+                return Err(anyhow!(
+                    "managed migration introduces SQLite class {class:?} more than once"
+                ));
+            }
+        }
+    }
+    if migrated_sqlite != declared_sqlite {
+        return Err(anyhow!(
+            "managed manifest SQLite classes do not match its migration metadata"
+        ));
+    }
     Ok(())
 }
 
@@ -2044,7 +2405,11 @@ async fn wait_for_approval(
                 config.byo_storage = Some(storage);
                 config.credential_handoff_id = None;
             }
-            origin => return Err(anyhow!("activation returned unknown storage origin: {origin}")),
+            origin => {
+                return Err(anyhow!(
+                    "activation returned unknown storage origin: {origin}"
+                ))
+            }
         }
         config.pending_claim = None;
         save_config(&path, &config)?;
@@ -2390,8 +2755,7 @@ fn validate_environment(value: &str) -> anyhow::Result<()> {
 }
 
 fn instance_name() -> String {
-    std::env::var("CELLD_INSTANCE_NAME")
-        .unwrap_or_else(|_| machine_hostname())
+    std::env::var("CELLD_INSTANCE_NAME").unwrap_or_else(|_| machine_hostname())
 }
 
 fn machine_hostname() -> String {
@@ -2407,10 +2771,10 @@ fn machine_hostname() -> String {
         })
         .map(|value| value.trim().to_string())
         .filter(|value| {
-            !value.is_empty() &&
-                value.len() <= 100 &&
-                value.is_ascii() &&
-                !value.chars().any(char::is_control)
+            !value.is_empty()
+                && value.len() <= 100
+                && value.is_ascii()
+                && !value.chars().any(char::is_control)
         })
         .unwrap_or_else(|| "celld".to_string())
 }
@@ -2423,7 +2787,7 @@ fn print_connect_help() {
 
 fn print_credentials_help() {
     println!(
-        "Refresh a staged Managed Control Plane credential.\n\nUSAGE:\n  celld credentials refresh\n\nStop every celld process sharing this installation before refreshing."
+        "Refresh a staged Managed Control Plane credential.\n\nUSAGE:\n  celld credentials refresh\n\nRunning celld processes sharing this installation automatically reload after the replacement is saved. Unix processes re-exec; other platforms exit 75 for their supervisor."
     );
 }
 
@@ -2431,515 +2795,4 @@ fn print_disconnect_help() {
     println!(
         "Revoke and disconnect this Managed Control Plane installation.\n\nUSAGE:\n  celld disconnect --yes\n\nStop every celld process sharing this installation first. Other installations in the fleet are unaffected."
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        disconnect_at_path, normalized_control_url, presence_request, refresh_credentials_at_path,
-        try_acquire_enrollment_lock, validate_environment, CloudConfig, ManagedRuntimeState,
-        ManagedStorageConfig,
-    };
-    use axum::http::{HeaderMap, StatusCode};
-    use axum::response::IntoResponse;
-    use axum::routing::post;
-    use axum::{Json, Router};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    #[test]
-    fn managed_runtime_state_vocabulary_is_stable() {
-        assert_eq!(ManagedRuntimeState::Connected.as_str(), "connected");
-        assert_eq!(
-            ManagedRuntimeState::ControlPlaneUnavailable.as_str(),
-            "control_plane_unavailable",
-        );
-        assert_eq!(
-            ManagedRuntimeState::BucketUnavailable.as_str(),
-            "bucket_unavailable",
-        );
-        assert_eq!(
-            ManagedRuntimeState::CredentialRevoked.as_str(),
-            "credential_revoked",
-        );
-    }
-
-    #[test]
-    fn environment_names_are_safe_slugs() {
-        assert!(validate_environment("prod").is_ok());
-        assert!(validate_environment("preview-12").is_ok());
-        assert!(validate_environment("Production").is_err());
-        assert!(validate_environment("../prod").is_err());
-    }
-
-    #[test]
-    fn deploy_token_shell_output_is_safe_to_eval() {
-        let output = super::render_deploy_token(
-            "header.payload'quoted",
-            "environment-123",
-            "https://celld.dev/client/v4",
-            true,
-        );
-        assert_eq!(
-            output,
-            "export CLOUDFLARE_API_TOKEN='header.payload'\"'\"'quoted'\n\
-             export CLOUDFLARE_ACCOUNT_ID='environment-123'\n\
-             export CLOUDFLARE_API_BASE_URL='https://celld.dev/client/v4'\n"
-        );
-        assert!(!output.contains("Deploy token for"));
-        assert!(!output.contains("wrangler deploy"));
-    }
-
-    #[test]
-    fn byo_claim_contains_only_a_storage_descriptor() {
-        let storage = super::ByoStorageConfig {
-            bucket: "customer-bucket".to_string(),
-            endpoint: Some("https://objects.example.com".to_string()),
-            region: "us-west-2".to_string(),
-        };
-        let request = super::CreateClaimRequest {
-            instance_id: "inst_byo_test",
-            instance_name: "laptop",
-            environment: "prod",
-            version: "test",
-            platform: "test-platform".to_string(),
-            storage_origin: "byo",
-            bucket: Some(&storage.bucket),
-            endpoint: storage.endpoint.as_deref(),
-            region: Some(&storage.region),
-        };
-        let value = serde_json::to_value(request).unwrap();
-        assert_eq!(value["storage_origin"], "byo");
-        assert_eq!(value["bucket"], "customer-bucket");
-        assert_eq!(value["endpoint"], "https://objects.example.com");
-        assert_eq!(value["region"], "us-west-2");
-        assert!(value.get("access_key_id").is_none());
-        assert!(value.get("secret_access_key").is_none());
-        assert!(value.get("session_token").is_none());
-    }
-
-    #[test]
-    fn enrolled_storage_origin_and_byo_target_cannot_change_implicitly() {
-        let byo = super::ByoStorageConfig {
-            bucket: "customer-bucket".to_string(),
-            endpoint: Some("https://objects.example.com".to_string()),
-            region: "us-west-2".to_string(),
-        };
-        let mut config = CloudConfig {
-            version: super::installation_schema_version(),
-            installation_id: "inst_byo_test".to_string(),
-            installation_token: Some("control-token".to_string()),
-            credential_version: 1,
-            fleet_id: Some("fleet-byo".to_string()),
-            environment_id: Some("environment-byo".to_string()),
-            control_url: "https://celld.dev".to_string(),
-            environment: "prod".to_string(),
-            storage: None,
-            byo_storage: Some(byo.clone()),
-            credential_handoff_id: None,
-            previous_credential: None,
-            pending_claim: None,
-        };
-        assert!(super::validate_requested_storage(&config, None).is_ok());
-        assert!(super::validate_requested_storage(&config, Some(&byo)).is_ok());
-        let other = super::ByoStorageConfig {
-            bucket: "other-bucket".to_string(),
-            ..byo
-        };
-        assert!(super::validate_requested_storage(&config, Some(&other)).is_err());
-
-        config.byo_storage = None;
-        config.storage = Some(ManagedStorageConfig {
-            bucket: "managed-bucket".to_string(),
-            endpoint: "https://managed.example.com".to_string(),
-            region: "auto".to_string(),
-            access_key_id: "managed-access".to_string(),
-            secret_access_key: "managed-secret".to_string(),
-            session_token: None,
-        });
-        assert!(super::validate_requested_storage(&config, Some(&other)).is_err());
-    }
-
-    #[test]
-    fn presence_request_contains_a_complete_websocket_handshake() {
-        use tokio_tungstenite::tungstenite::http::header::{
-            AUTHORIZATION, CONNECTION, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
-        };
-
-        let config = CloudConfig {
-            version: super::installation_schema_version(),
-            installation_id: "inst_presence_request".to_string(),
-            installation_token: Some("presence-control-token".to_string()),
-            credential_version: 1,
-            fleet_id: Some("fleet-presence".to_string()),
-            environment_id: Some("environment-presence".to_string()),
-            control_url: "https://celld.dev".to_string(),
-            environment: "prod".to_string(),
-            storage: None,
-            byo_storage: None,
-            credential_handoff_id: None,
-            previous_credential: None,
-            pending_claim: None,
-        };
-        let request = presence_request(
-            &config,
-            "node-session-123",
-            "127.0.0.1:8080",
-            "127.0.0.1:8080",
-            "host-one",
-        )
-        .unwrap();
-        assert_eq!(request.uri().scheme_str(), Some("wss"));
-        assert_eq!(request.uri().path(), "/api/agent/presence");
-        assert!(request
-            .uri()
-            .query()
-            .unwrap()
-            .contains("node_session_id=node-session-123"));
-        assert_eq!(request.headers()[HOST], "celld.dev");
-        assert_eq!(request.headers()[CONNECTION], "Upgrade");
-        assert_eq!(request.headers()[UPGRADE], "websocket");
-        assert_eq!(request.headers()[SEC_WEBSOCKET_VERSION], "13");
-        assert!(!request.headers()[SEC_WEBSOCKET_KEY].is_empty());
-        assert_eq!(
-            request.headers()[AUTHORIZATION],
-            "Bearer presence-control-token"
-        );
-        assert!(request.headers().contains_key("x-cells-version"));
-        assert_eq!(
-            request.headers()["x-cells-capabilities"],
-            "assets-v1,sqlite-explorer-v1,sqlite-explorer-v2"
-        );
-        assert_eq!(request.headers()["x-cells-hostname"], "host-one");
-        assert_eq!(request.headers()["x-cells-os"], std::env::consts::OS);
-        assert_eq!(request.headers()["x-cells-arch"], std::env::consts::ARCH);
-    }
-
-    #[test]
-    fn control_url_requires_https_except_local_development() {
-        assert_eq!(
-            normalized_control_url("https://celld.dev/").unwrap(),
-            "https://celld.dev"
-        );
-        assert!(normalized_control_url("http://localhost:5173").is_ok());
-        assert!(normalized_control_url("http://celld.dev").is_err());
-        assert!(normalized_control_url("https://celld.dev/path").is_err());
-    }
-
-    #[test]
-    fn legacy_instance_record_decodes_as_an_installation_record() {
-        let config: CloudConfig = serde_json::from_value(serde_json::json!({
-            "instance_id": "inst_12345678",
-            "instance_token": "token",
-            "fleet_id": "fleet",
-            "environment_id": "environment",
-            "control_url": "https://celld.dev",
-            "environment": "prod"
-        }))
-        .unwrap();
-        assert_eq!(config.version, 1);
-        assert_eq!(config.installation_id, "inst_12345678");
-        assert_eq!(config.installation_token.as_deref(), Some("token"));
-        assert!(config.storage.is_none());
-    }
-
-    #[tokio::test]
-    async fn enrollment_lock_serializes_processes_and_recovers_on_drop() {
-        let directory =
-            std::env::temp_dir().join(format!("celld-lock-test-{}", super::random_instance_id()));
-        let config = directory.join("cloud.json");
-        let first = try_acquire_enrollment_lock(&config)
-            .await
-            .unwrap()
-            .expect("first lock");
-        assert!(try_acquire_enrollment_lock(&config)
-            .await
-            .unwrap()
-            .is_none());
-        drop(first);
-        assert!(try_acquire_enrollment_lock(&config)
-            .await
-            .unwrap()
-            .is_some());
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[tokio::test]
-    async fn completed_installation_start_does_not_contact_control_plane() {
-        let directory = std::env::temp_dir().join(super::random_instance_id());
-        let path = directory.join("cloud.json");
-        let config = super::CloudConfig {
-            version: super::installation_schema_version(),
-            installation_id: "inst_offline_start".to_string(),
-            installation_token: Some("installation-secret".to_string()),
-            credential_version: 1,
-            fleet_id: Some("fleet-offline".to_string()),
-            environment_id: Some("environment-offline".to_string()),
-            control_url: "http://127.0.0.1:1".to_string(),
-            environment: "prod".to_string(),
-            storage: Some(super::ManagedStorageConfig {
-                bucket: "fleet-bucket".to_string(),
-                endpoint: "https://example.r2.cloudflarestorage.com".to_string(),
-                region: "auto".to_string(),
-                access_key_id: "access-key".to_string(),
-                secret_access_key: "storage-secret".to_string(),
-                session_token: None,
-            }),
-            byo_storage: None,
-            credential_handoff_id: Some("provision_pending_delivery".to_string()),
-            previous_credential: None,
-            pending_claim: None,
-        };
-        super::save_config(&path, &config).unwrap();
-
-        super::connect_at_path(
-            path.clone(),
-            super::ConnectOptions {
-                control_url: "http://127.0.0.1:1".to_string(),
-                environment: "prod".to_string(),
-                force: false,
-                byo_storage: None,
-            },
-            true,
-        )
-        .await
-        .expect("cached installation starts without contacting the unavailable endpoint");
-
-        let stored: super::CloudConfig =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            stored.installation_token.as_deref(),
-            Some("installation-secret")
-        );
-        assert_eq!(
-            stored.credential_handoff_id.as_deref(),
-            Some("provision_pending_delivery")
-        );
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[tokio::test]
-    async fn credential_refresh_saves_before_ack_and_retries_without_restaging() {
-        let next_calls = Arc::new(AtomicUsize::new(0));
-        let ack_calls = Arc::new(AtomicUsize::new(0));
-        let next_counter = next_calls.clone();
-        let ack_counter = ack_calls.clone();
-        let app = Router::new()
-            .route(
-                "/api/agent/credentials/next",
-                post(move |headers: HeaderMap| {
-                    let next_counter = next_counter.clone();
-                    async move {
-                        assert_eq!(
-                            headers
-                                .get("authorization")
-                                .and_then(|value| value.to_str().ok()),
-                            Some("Bearer old-control-token")
-                        );
-                        next_counter.fetch_add(1, Ordering::SeqCst);
-                        Json(serde_json::json!({
-                            "status": "rotation_pending",
-                            "credential_handoff_id": "rotate_installation_v2",
-                            "credential_version": 2,
-                            "instance_token": "new-control-token",
-                            "bucket": "fleet-bucket",
-                            "endpoint": "http://127.0.0.1:9000",
-                            "region": "auto",
-                            "access_key_id": "new-access-key",
-                            "secret_access_key": "new-storage-secret"
-                        }))
-                    }
-                }),
-            )
-            .route(
-                "/api/agent/credentials/ack",
-                post(move |headers: HeaderMap| {
-                    let ack_counter = ack_counter.clone();
-                    async move {
-                        assert_eq!(
-                            headers
-                                .get("authorization")
-                                .and_then(|value| value.to_str().ok()),
-                            Some("Bearer new-control-token")
-                        );
-                        if ack_counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                            StatusCode::SERVICE_UNAVAILABLE.into_response()
-                        } else {
-                            Json(serde_json::json!({ "ok": true })).into_response()
-                        }
-                    }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let directory = std::env::temp_dir().join(format!(
-            "celld-rotation-test-{}",
-            super::random_instance_id()
-        ));
-        let path = directory.join("cloud.json");
-        let config = CloudConfig {
-            version: super::installation_schema_version(),
-            installation_id: "inst_rotation_test".to_string(),
-            installation_token: Some("old-control-token".to_string()),
-            credential_version: 1,
-            fleet_id: Some("fleet-test".to_string()),
-            environment_id: Some("environment-test".to_string()),
-            control_url: format!("http://{address}"),
-            environment: "prod".to_string(),
-            storage: Some(ManagedStorageConfig {
-                bucket: "fleet-bucket".to_string(),
-                endpoint: "http://127.0.0.1:9000".to_string(),
-                region: "auto".to_string(),
-                access_key_id: "old-access-key".to_string(),
-                secret_access_key: "old-storage-secret".to_string(),
-                session_token: None,
-            }),
-            byo_storage: None,
-            credential_handoff_id: None,
-            previous_credential: None,
-            pending_claim: None,
-        };
-        super::save_config(&path, &config).unwrap();
-        let client = reqwest::Client::new();
-
-        let first = refresh_credentials_at_path(path.clone(), &client).await;
-        assert!(first
-            .unwrap_err()
-            .to_string()
-            .contains("acknowledgement is pending"));
-        let saved: CloudConfig =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved.credential_version, 2);
-        assert_eq!(
-            saved.installation_token.as_deref(),
-            Some("new-control-token")
-        );
-        assert_eq!(
-            saved.credential_handoff_id.as_deref(),
-            Some("rotate_installation_v2")
-        );
-        let previous = saved
-            .previous_credential
-            .as_ref()
-            .expect("old credential retained until acknowledgement");
-        assert_eq!(previous.installation_token, "old-control-token");
-        assert_eq!(previous.credential_version, 1);
-        assert_eq!(previous.storage.access_key_id, "old-access-key");
-        assert_eq!(
-            saved.storage.as_ref().unwrap().access_key_id,
-            "new-access-key".to_string()
-        );
-
-        refresh_credentials_at_path(path.clone(), &client)
-            .await
-            .unwrap();
-        let completed: CloudConfig =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(completed.credential_handoff_id, None);
-        assert!(completed.previous_credential.is_none());
-        assert_eq!(next_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[tokio::test]
-    async fn disconnect_revokes_before_archiving_the_local_record() {
-        let revoke_calls = Arc::new(AtomicUsize::new(0));
-        let calls = revoke_calls.clone();
-        let app = Router::new().route(
-            "/api/agent/credentials/revoke",
-            post(
-                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
-                    let calls = calls.clone();
-                    async move {
-                        assert_eq!(
-                            headers
-                                .get("authorization")
-                                .and_then(|value| value.to_str().ok()),
-                            Some("Bearer installation-control-token")
-                        );
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        match body["installation_id"].as_str() {
-                            Some("inst_disconnect_test") => {
-                                Json(serde_json::json!({ "ok": true })).into_response()
-                            }
-                            Some("inst_disconnect_unauthorized") => {
-                                StatusCode::UNAUTHORIZED.into_response()
-                            }
-                            other => panic!("unexpected installation ID: {other:?}"),
-                        }
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let directory = std::env::temp_dir().join(format!(
-            "celld-disconnect-test-{}",
-            super::random_instance_id()
-        ));
-        let path = directory.join("cloud.json");
-        let config = CloudConfig {
-            version: super::installation_schema_version(),
-            installation_id: "inst_disconnect_test".to_string(),
-            installation_token: Some("installation-control-token".to_string()),
-            credential_version: 4,
-            fleet_id: Some("fleet-test".to_string()),
-            environment_id: Some("environment-test".to_string()),
-            control_url: format!("http://{address}"),
-            environment: "prod".to_string(),
-            storage: Some(ManagedStorageConfig {
-                bucket: "fleet-bucket".to_string(),
-                endpoint: "http://127.0.0.1:9000".to_string(),
-                region: "auto".to_string(),
-                access_key_id: "access-key".to_string(),
-                secret_access_key: "storage-secret".to_string(),
-                session_token: None,
-            }),
-            byo_storage: None,
-            credential_handoff_id: None,
-            previous_credential: None,
-            pending_claim: None,
-        };
-        super::save_config(&path, &config).unwrap();
-
-        let archive = disconnect_at_path(path.clone(), &reqwest::Client::new())
-            .await
-            .unwrap();
-        assert!(!path.exists());
-        assert!(archive.exists());
-        assert!(archive
-            .file_name()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.starts_with("cloud.json.disconnected-")));
-        assert_eq!(revoke_calls.load(Ordering::SeqCst), 1);
-        let archived: CloudConfig =
-            serde_json::from_str(&std::fs::read_to_string(&archive).unwrap()).unwrap();
-        assert_eq!(archived.installation_id, "inst_disconnect_test");
-
-        let unauthorized_path = directory.join("cloud-unauthorized.json");
-        let mut unauthorized = config;
-        unauthorized.installation_id = "inst_disconnect_unauthorized".to_string();
-        super::save_config(&unauthorized_path, &unauthorized).unwrap();
-        let error = disconnect_at_path(unauthorized_path.clone(), &reqwest::Client::new())
-            .await
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("revocation returned 401 Unauthorized"));
-        assert!(unauthorized_path.exists());
-        assert_eq!(revoke_calls.load(Ordering::SeqCst), 2);
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(directory);
-    }
 }

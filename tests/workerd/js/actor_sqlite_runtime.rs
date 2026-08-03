@@ -2509,12 +2509,13 @@ fn workerd_canceling_inline_forwarded_response_aborts_each_request() {
     );
 }
 
-/// Built on celld's own cross-node proxy -- `crate::proxy`, `PeerClient`,
-/// `ownership::ResolvedOwner`. celld2 forwards through its dispatcher instead,
-/// so the mechanism this drives does not exist there under these names. Gated
-/// rather than deleted: it is the only case in this file that reaches for an
-/// engine internal, and the property it covers is worth re-expressing against
-/// celld2's forwarding path rather than losing.
+/// Built on the retired monolithic cross-node proxy -- `crate::proxy`,
+/// `PeerClient`, and `ownership::ResolvedOwner`. The decision-core engine
+/// forwards through its dispatcher instead, so the mechanism this drives does
+/// not exist under these names. Gated rather than deleted: it is the only case
+/// in this file that reaches for an engine internal, and the property it covers
+/// is worth re-expressing against the current forwarding path rather than
+/// losing.
 #[cfg(celld_proxy_internals)]
 #[test]
 fn cross_node_proxy_preserves_streaming_response_backpressure() {

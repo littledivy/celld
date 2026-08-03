@@ -105,6 +105,10 @@ impl PeerAuth {
         })
     }
 
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
     pub fn sign(
         &self,
         request: reqwest::RequestBuilder,
@@ -228,12 +232,7 @@ impl PeerAuth {
     }
 
     fn signature(&self, request: &CanonicalRequest<'_>) -> String {
-        encode_hex(
-            &self
-                .mac(request)
-                .finalize()
-                .into_bytes(),
-        )
+        encode_hex(&self.mac(request).finalize().into_bytes())
     }
 
     fn mac(&self, request: &CanonicalRequest<'_>) -> Hmac<Sha256> {

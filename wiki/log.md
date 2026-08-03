@@ -12485,3 +12485,42 @@ download, and reject a lying byte count after exactly one download while
 writing zero `deploy/` keys and preserving the previous current pointer. The
 four focused process tests, native incremental build, strict celld2 Clippy,
 and repository Deno check are green.
+
+## 2026-08-03 — the deterministic engine becomes celld
+
+The parallel experiment is over. The prior `celld/` and `tests/dst/` trees were
+copied to `/tmp/celld` and `/tmp/celld-tests-dst` and verified byte-for-byte
+with `diff -qr` before the repository paths moved. The decision-core-first
+`celld2/` tree is now `celld/`; `tests/celld2-dst/` is now `tests/dst/`. The
+old public release workflow, ignore rules, docs, and examples were restored
+from the validated backup because they are product packaging and fixtures, not
+the retired runtime implementation.
+
+The rename is semantic, not cosmetic. The Cargo package, library, and binary
+are `celld`; the deterministic package is `celld-dst-sim`; runtime fixtures,
+lab helpers, Deno tasks, the canonical design page, and `tests/run.ts` all
+target the promoted paths. There are no live `celld2` or `CELLD2_*` references
+outside dated evidence. Public settings use the existing `CELLD_*` contract;
+direct-fixture and fault hooks are explicitly named `CELLD_TEST_*`. In
+particular, pressure now reads `CELLD_MAX_RESIDENT_CELLS` and
+`CELLD_RESIDENT_LOW_WATER` directly, closing the environment split that made
+the retained ring lab respect the hard ceiling without running its low-water
+sweep.
+
+Retargeting the old process corpus found and fixed two adapter-parity gaps
+without weakening its assertions. Managed bucket startup again reports the
+stable `managed_state` vocabulary, including credential propagation retries,
+and peer connection/stale-owner failures again cross the V8 seam as
+`DurableObjectRoutingError { code: "owner_unreachable", retryable: true }`.
+Focused `managed-startup` and `managed-failover` selectors keep those edges
+cheap to reproduce.
+
+The promoted engine passes its ordinary Cargo build/tests, all 84 DST tests,
+all 45 decision-core process tests, 204 injected Workerd/storage conformance
+tests with one intentional ignore, strict conformance Clippy, the repository
+Deno check, and all 12 release-lab harness tests. The unified private runtime
+matrix now reaches its first honest behavioral red: with
+`CELLD_ACTIVATIONS=2`, it observes 16 simultaneous cold ownership operations
+instead of two. That gate remains blocking. It proves the remaining work is
+the already-known deterministic activation budget, not a stale path, package,
+binary, or environment alias.

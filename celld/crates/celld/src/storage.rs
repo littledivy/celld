@@ -146,10 +146,7 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
             [],
         )?;
     }
-    if !alarm_columns
-        .iter()
-        .any(|column| column == "counted_retry")
-    {
+    if !alarm_columns.iter().any(|column| column == "counted_retry") {
         c.execute(
             "ALTER TABLE alarms ADD COLUMN counted_retry INTEGER NOT NULL DEFAULT 0",
             [],
@@ -202,9 +199,9 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
         "table_info" | "table_xinfo" | "foreign_key_list" | "index_info" | "index_list"
         | "index_xinfo" => value.is_some_and(|name| !is_reserved_sql_name(name)),
         "foreign_key_check" => value.is_none_or(|name| !is_reserved_sql_name(name)),
-        "quick_check" => value.is_none_or(|value| {
-            value.parse::<u32>().is_ok() || !is_reserved_sql_name(value)
-        }),
+        "quick_check" => {
+            value.is_none_or(|value| value.parse::<u32>().is_ok() || !is_reserved_sql_name(value))
+        }
         "optimize" => value.is_none_or(valid_sql_i32),
         _ => false,
     }
@@ -313,9 +310,7 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
         } => is_reserved_sql_name(table_name),
         AuthAction::Reindex { index_name } => is_reserved_sql_name(index_name),
         _ => false,
-    } || context
-        .database_name
-        .is_some_and(is_reserved_sql_name)
+    } || context.database_name.is_some_and(is_reserved_sql_name)
         || context.accessor.is_some_and(is_reserved_sql_name);
 
     if reserved {
@@ -353,10 +348,7 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
 
 /// Open `scope` through the fault-injection VFS so tests can fail its writes.
 #[cfg(all(test, celld_internal_tests))]
-pub fn open_with_fault_vfs_for_test(
-    scope: &str,
-    path: &str,
-) -> anyhow::Result<()> {
+pub fn open_with_fault_vfs_for_test(scope: &str, path: &str) -> anyhow::Result<()> {
     finish_open(scope, crate::fault::open_database(path)?)
 }
 
@@ -433,8 +425,7 @@ fn with_batch_savepoint<T>(
                 Ok(value)
             }
             Err(error) => {
-                let _ =
-                    connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name};"));
+                let _ = connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name};"));
                 Err(error)
             }
         }
@@ -509,11 +500,7 @@ type SqlExec = (Vec<String>, Vec<Vec<serde_json::Value>>, u64);
 /// accepts schema batches in one `exec()` call, so execute multi-statement,
 /// parameter-free input as a batch. Queries and parameterized statements still
 /// use a prepared statement so their cursor rows are returned.
-pub fn sql_exec(
-    scope: &str,
-    query: &str,
-    binds: &[serde_json::Value],
-) -> Result<SqlExec, String> {
+pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result<SqlExec, String> {
     require_sql_healthy(scope)?;
     let run = with(scope, |c| {
         let changes_before = total_changes(c);
@@ -540,11 +527,7 @@ pub fn sql_exec(
         }
         drop(rows);
         drop(stmt);
-        Ok((
-            cols,
-            out,
-            total_changes(c).saturating_sub(changes_before),
-        ))
+        Ok((cols, out, total_changes(c).saturating_sub(changes_before)))
     });
     run.unwrap_or_else(|| Err(format!("no db for {scope}")))
 }
@@ -563,8 +546,7 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
         // the same NUL-terminated allocation.
         unsafe {
             let database = connection.handle();
-            let started_in_transaction =
-                rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
+            let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
             let start = sql.as_ptr();
             let mut source = start;
             let changes_before = total_changes_for_handle(database);
@@ -591,8 +573,7 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
                     if rusqlite::ffi::sqlite3_complete(source) == 0 {
                         return Ok((
                             remainder.to_string(),
-                            total_changes_for_handle(database)
-                                .saturating_sub(changes_before),
+                            total_changes_for_handle(database).saturating_sub(changes_before),
                             statement_count,
                         ));
                     }
@@ -659,9 +640,7 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
         .map_err(|error| error.to_string())
 }
 
-unsafe fn sql_cursor_columns(
-    statement: *mut rusqlite::ffi::sqlite3_stmt,
-) -> Vec<String> {
+unsafe fn sql_cursor_columns(statement: *mut rusqlite::ffi::sqlite3_stmt) -> Vec<String> {
     let count = rusqlite::ffi::sqlite3_column_count(statement);
     (0..count)
         .map(|index| {
@@ -675,44 +654,42 @@ unsafe fn sql_cursor_columns(
         .collect()
 }
 
-unsafe fn sql_cursor_row(
-    statement: *mut rusqlite::ffi::sqlite3_stmt,
-) -> Vec<serde_json::Value> {
+unsafe fn sql_cursor_row(statement: *mut rusqlite::ffi::sqlite3_stmt) -> Vec<serde_json::Value> {
     let count = rusqlite::ffi::sqlite3_column_count(statement);
     (0..count)
-        .map(|index| match rusqlite::ffi::sqlite3_column_type(statement, index) {
-            rusqlite::ffi::SQLITE_INTEGER => {
-                serde_json::json!(rusqlite::ffi::sqlite3_column_int64(statement, index))
-            }
-            rusqlite::ffi::SQLITE_FLOAT => {
-                serde_json::json!(rusqlite::ffi::sqlite3_column_double(statement, index))
-            }
-            rusqlite::ffi::SQLITE_TEXT => {
-                let length =
-                    rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
-                let pointer = rusqlite::ffi::sqlite3_column_text(statement, index);
-                let value = if length == 0 {
-                    String::new()
-                } else {
-                    String::from_utf8_lossy(std::slice::from_raw_parts(pointer, length))
-                        .into_owned()
-                };
-                serde_json::Value::String(value)
-            }
-            rusqlite::ffi::SQLITE_BLOB => {
-                let length =
-                    rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
-                let pointer: *const u8 =
-                    rusqlite::ffi::sqlite3_column_blob(statement, index).cast();
-                let bytes = if length == 0 {
-                    Vec::new()
-                } else {
-                    std::slice::from_raw_parts(pointer, length).to_vec()
-                };
-                serde_json::json!({ "__celld_bytes": bytes })
-            }
-            _ => serde_json::Value::Null,
-        })
+        .map(
+            |index| match rusqlite::ffi::sqlite3_column_type(statement, index) {
+                rusqlite::ffi::SQLITE_INTEGER => {
+                    serde_json::json!(rusqlite::ffi::sqlite3_column_int64(statement, index))
+                }
+                rusqlite::ffi::SQLITE_FLOAT => {
+                    serde_json::json!(rusqlite::ffi::sqlite3_column_double(statement, index))
+                }
+                rusqlite::ffi::SQLITE_TEXT => {
+                    let length = rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
+                    let pointer = rusqlite::ffi::sqlite3_column_text(statement, index);
+                    let value = if length == 0 {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(std::slice::from_raw_parts(pointer, length))
+                            .into_owned()
+                    };
+                    serde_json::Value::String(value)
+                }
+                rusqlite::ffi::SQLITE_BLOB => {
+                    let length = rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
+                    let pointer: *const u8 =
+                        rusqlite::ffi::sqlite3_column_blob(statement, index).cast();
+                    let bytes = if length == 0 {
+                        Vec::new()
+                    } else {
+                        std::slice::from_raw_parts(pointer, length).to_vec()
+                    };
+                    serde_json::json!({ "__celld_bytes": bytes })
+                }
+                _ => serde_json::Value::Null,
+            },
+        )
         .collect()
 }
 
@@ -792,10 +769,7 @@ fn register_cached_sql_statement(scope: &str, query: &str) -> Option<Arc<str>> {
                 cache.total_size = cache.total_size.saturating_sub(removed.size);
             }
         }
-        cache
-            .entries
-            .contains_key(query)
-            .then_some(cache_query)
+        cache.entries.contains_key(query).then_some(cache_query)
     })
 }
 
@@ -814,16 +788,11 @@ fn discard_cached_sql_statement(scope: &str, query: &str) {
     });
 }
 
-fn recycle_sql_statement(
-    scope: &str,
-    query: &str,
-    statement: *mut rusqlite::ffi::sqlite3_stmt,
-) {
+fn recycle_sql_statement(scope: &str, query: &str, statement: *mut rusqlite::ffi::sqlite3_stmt) {
     // SAFETY: the caller transfers exclusive ownership of a live statement.
     let reusable = unsafe {
         rusqlite::ffi::sqlite3_reset(statement) == rusqlite::ffi::SQLITE_OK
-            && rusqlite::ffi::sqlite3_clear_bindings(statement)
-                == rusqlite::ffi::SQLITE_OK
+            && rusqlite::ffi::sqlite3_clear_bindings(statement) == rusqlite::ffi::SQLITE_OK
     };
     let mut retained = false;
     if reusable {
@@ -875,8 +844,7 @@ fn discard_in_use_sql_statement(
 
 /// (cursor id, column names, first row, rows written, reused-cached-query)
 /// from starting a SQL cursor.
-type SqlCursorStart =
-    (u64, Vec<String>, Option<Vec<serde_json::Value>>, u64, bool);
+type SqlCursorStart = (u64, Vec<String>, Option<Vec<serde_json::Value>>, u64, bool);
 
 /// Prepare and step a SQL statement once. The returned cursor owns the native
 /// statement and yields at most one copied row per subsequent call.
@@ -888,12 +856,8 @@ pub fn sql_cursor_start(
     require_sql_healthy(scope)?;
     let (cached_statement, cached_query, cache_busy, reused_cached_query) =
         match take_cached_sql_statement(scope, query) {
-            SqlStatementCacheLookup::Miss => {
-                (std::ptr::null_mut(), None, false, false)
-            }
-            SqlStatementCacheLookup::Busy => {
-                (std::ptr::null_mut(), None, true, false)
-            }
+            SqlStatementCacheLookup::Miss => (std::ptr::null_mut(), None, false, false),
+            SqlStatementCacheLookup::Busy => (std::ptr::null_mut(), None, true, false),
             SqlStatementCacheLookup::Hit {
                 statement,
                 reused,
@@ -906,17 +870,15 @@ pub fn sql_cursor_start(
         // SQL cursors first. SQLite receives transient copies of every bind.
         unsafe {
             let database = connection.handle();
-            let started_in_transaction =
-                rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
+            let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
             let changes_before = total_changes_for_handle(database);
             let start = sql.as_ptr();
             let mut source = start;
             let mut saw_prefix = false;
             loop {
-                let using_cached =
-                    source == start && !cached_statement.is_null();
-                let mut cache_query = using_cached
-                    .then(|| cached_query.as_ref().expect("cached query key").clone());
+                let using_cached = source == start && !cached_statement.is_null();
+                let mut cache_query =
+                    using_cached.then(|| cached_query.as_ref().expect("cached query key").clone());
                 let mut statement = if using_cached {
                     cached_statement
                 } else {
@@ -932,11 +894,7 @@ pub fn sql_cursor_start(
                         &mut tail,
                     );
                     if prepare != rusqlite::ffi::SQLITE_OK {
-                        discard_in_use_sql_statement(
-                            scope,
-                            cache_query.as_deref(),
-                            statement,
-                        );
+                        discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
                         return Err(sqlite_operation_failure(
                             scope,
                             database,
@@ -987,14 +945,9 @@ pub fn sql_cursor_start(
                     continue;
                 }
 
-                let expected =
-                    rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
+                let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
                 if expected != binds.len() {
-                    discard_in_use_sql_statement(
-                        scope,
-                        cache_query.as_deref(),
-                        statement,
-                    );
+                    discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
                     return Err(anyhow::anyhow!(
                         "Wrong number of parameter bindings for SQL query."
                     ));
@@ -1003,18 +956,11 @@ pub fn sql_cursor_start(
                     if let Err(error) =
                         bind_cursor_value(database, statement, offset as i32 + 1, &value)
                     {
-                        discard_in_use_sql_statement(
-                            scope,
-                            cache_query.as_deref(),
-                            statement,
-                        );
+                        discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
                         return Err(error);
                     }
                 }
-                if cache_query.is_none()
-                    && !cache_busy
-                    && !saw_prefix
-                {
+                if cache_query.is_none() && !cache_busy && !saw_prefix {
                     cache_query = register_cached_sql_statement(scope, query);
                 }
                 let step = rusqlite::ffi::sqlite3_step(statement);
@@ -1056,29 +1002,17 @@ pub fn sql_cursor_start(
                             step,
                             "step SQL cursor",
                         );
-                        discard_in_use_sql_statement(
-                            scope,
-                            cache_query.as_deref(),
-                            statement,
-                        );
+                        discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
                         Err(error)
                     }
-                }
+                };
             }
         }
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
     .map_err(|error| error.to_string())?;
 
-    let (
-        database,
-        statement,
-        changes_before,
-        columns,
-        row,
-        rows_written,
-        cache_query,
-    ) = result;
+    let (database, statement, changes_before, columns, row, rows_written, cache_query) = result;
     if row.is_none() {
         if let Some(query) = cache_query.as_deref() {
             recycle_sql_statement(scope, query, statement);
@@ -1103,9 +1037,7 @@ pub fn sql_cursor_start(
     Ok((id, columns, row, rows_written, reused_cached_query))
 }
 
-pub fn sql_cursor_next(
-    cursor_id: u64,
-) -> Result<(Option<Vec<serde_json::Value>>, u64), String> {
+pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<serde_json::Value>>, u64), String> {
     SQL_CURSORS.with(|cursors| {
         let mut cursors = cursors.borrow_mut();
         let cursor = cursors
@@ -1127,8 +1059,7 @@ pub fn sql_cursor_next(
             }
             rusqlite::ffi::SQLITE_DONE => {
                 let rows_written = unsafe {
-                    total_changes_for_handle(cursor.database)
-                        .saturating_sub(cursor.changes_before)
+                    total_changes_for_handle(cursor.database).saturating_sub(cursor.changes_before)
                 };
                 cursors.remove(&cursor_id);
                 Ok((None, rows_written))
@@ -1247,10 +1178,7 @@ pub fn transaction_control(
     })
     .unwrap_or_else(|| Err(format!("no db for {scope}")));
     let result = result.map(|()| None);
-    if result.is_ok()
-        && !nested
-        && matches!(action, "commit" | "rollback" | "rollback_explicit")
-    {
+    if result.is_ok() && !nested && matches!(action, "commit" | "rollback" | "rollback_explicit") {
         let published = publish_alarm_if_transaction_dirty(scope);
         if action == "commit" {
             return Ok(published);
@@ -1307,13 +1235,8 @@ pub fn set_cache_size_for_test(scope: &str, pages: i32) -> anyhow::Result<()> {
 /// Interrupt the next statement on `scope` through SQLite's real interrupt
 /// machinery: a progress handler that aborts on its first callback.
 #[cfg(all(test, celld_internal_tests))]
-pub fn set_interrupt_fault_for_test(
-    scope: &str,
-    enabled: bool,
-) -> anyhow::Result<()> {
-    unsafe extern "C" fn interrupt(
-        _: *mut std::ffi::c_void,
-    ) -> std::ffi::c_int {
+pub fn set_interrupt_fault_for_test(scope: &str, enabled: bool) -> anyhow::Result<()> {
+    unsafe extern "C" fn interrupt(_: *mut std::ffi::c_void) -> std::ffi::c_int {
         1
     }
     with(scope, |connection| {
@@ -1328,12 +1251,7 @@ pub fn set_interrupt_fault_for_test(
                     std::ptr::null_mut(),
                 );
             } else {
-                rusqlite::ffi::sqlite3_progress_handler(
-                    database,
-                    0,
-                    None,
-                    std::ptr::null_mut(),
-                );
+                rusqlite::ffi::sqlite3_progress_handler(database, 0, None, std::ptr::null_mut());
             }
         }
         Ok(())
@@ -1447,10 +1365,7 @@ pub fn get_many(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, Str
         .collect()
 }
 
-pub fn get_many_stored(
-    scope: &str,
-    keys: &[String],
-) -> anyhow::Result<Vec<(String, StoredValue)>> {
+pub fn get_many_stored(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, StoredValue)>> {
     let mut keys = keys.to_vec();
     keys.sort();
     keys.dedup();
@@ -1500,65 +1415,66 @@ pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()
 #[cfg(all(test, celld_internal_tests))]
 pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()> {
     if entries.is_empty() {
-        return with(scope, |_| ())
-            .ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
+        return with(scope, |_| ()).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
     }
-    with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
-        if !c.is_autocommit() {
-            return with_batch_savepoint(c, |c| {
+    with_mut(scope, |c| {
+        without_sql_authorizer_mut(c, |c| {
+            if !c.is_autocommit() {
+                return with_batch_savepoint(c, |c| {
+                    let mut statement = c.prepare(
+                        "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+                     ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+                    )?;
+                    for (key, value) in entries {
+                        statement.execute(rusqlite::params![scope, key, value])?;
+                    }
+                    Ok(())
+                });
+            }
+            let transaction =
+                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut statement = transaction.prepare(
+                    "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+                 ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+                )?;
+                for (key, value) in entries {
+                    statement.execute(rusqlite::params![scope, key, value])?;
+                }
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+    })
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow::Result<()> {
+    if entries.is_empty() {
+        return with(scope, |_| ()).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
+    }
+    with_mut(scope, |c| {
+        without_sql_authorizer_mut(c, |c| {
+            let write = |c: &Connection| -> anyhow::Result<()> {
                 let mut statement = c.prepare(
                     "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
-                     ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
+                 ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
                 )?;
                 for (key, value) in entries {
                     statement.execute(rusqlite::params![scope, key, value])?;
                 }
                 Ok(())
-            });
-        }
-        let transaction = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut statement = transaction.prepare(
-                "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
-                 ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
-            )?;
-            for (key, value) in entries {
-                statement.execute(rusqlite::params![scope, key, value])?;
+            };
+            if !c.is_autocommit() {
+                return with_batch_savepoint(c, write);
             }
-        }
-        transaction.commit()?;
-        Ok(())
-    }))
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-pub fn put_many_serialized(
-    scope: &str,
-    entries: &[(String, Vec<u8>)],
-) -> anyhow::Result<()> {
-    if entries.is_empty() {
-        return with(scope, |_| ())
-            .ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
-    }
-    with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
-        let write = |c: &Connection| -> anyhow::Result<()> {
-            let mut statement = c.prepare(
-                "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
-                 ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
-            )?;
-            for (key, value) in entries {
-                statement.execute(rusqlite::params![scope, key, value])?;
-            }
+            let transaction =
+                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            write(&transaction)?;
+            transaction.commit()?;
             Ok(())
-        };
-        if !c.is_autocommit() {
-            return with_batch_savepoint(c, write);
-        }
-        let transaction = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        write(&transaction)?;
-        transaction.commit()?;
-        Ok(())
-    }))
+        })
+    })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
@@ -1574,31 +1490,34 @@ pub fn delete(scope: &str, key: &str) -> anyhow::Result<bool> {
 /// Atomically delete multiple keys and return the number that existed.
 pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
     if keys.is_empty() {
-        return with(scope, |_| 0)
-            .ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
+        return with(scope, |_| 0).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
     }
-    with_mut(scope, |c| without_sql_authorizer_mut(c, |c| {
-        if !c.is_autocommit() {
-            return with_batch_savepoint(c, |c| {
-                let mut statement = c.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
-                let mut deleted = 0;
+    with_mut(scope, |c| {
+        without_sql_authorizer_mut(c, |c| {
+            if !c.is_autocommit() {
+                return with_batch_savepoint(c, |c| {
+                    let mut statement = c.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
+                    let mut deleted = 0;
+                    for key in keys {
+                        deleted += statement.execute(rusqlite::params![scope, key])?;
+                    }
+                    Ok(deleted)
+                });
+            }
+            let transaction =
+                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut deleted = 0;
+            {
+                let mut statement =
+                    transaction.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
                 for key in keys {
                     deleted += statement.execute(rusqlite::params![scope, key])?;
                 }
-                Ok(deleted)
-            });
-        }
-        let transaction = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut deleted = 0;
-        {
-            let mut statement = transaction.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
-            for key in keys {
-                deleted += statement.execute(rusqlite::params![scope, key])?;
             }
-        }
-        transaction.commit()?;
-        Ok(deleted)
-    }))
+            transaction.commit()?;
+            Ok(deleted)
+        })
+    })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
@@ -1699,10 +1618,7 @@ fn list_query(
     (query, parameters)
 }
 
-fn sqlite_failure(
-    database: *mut rusqlite::ffi::sqlite3,
-    operation: &str,
-) -> anyhow::Error {
+fn sqlite_failure(database: *mut rusqlite::ffi::sqlite3, operation: &str) -> anyhow::Error {
     // SAFETY: database is the live handle owned by the scope's Connection.
     let detail = unsafe {
         CStr::from_ptr(rusqlite::ffi::sqlite3_errmsg(database))
@@ -1741,11 +1657,9 @@ fn sqlite_operation_failure(
             && celld_logic::sqlite::SQLITE_INTERRUPT == rusqlite::ffi::SQLITE_INTERRUPT,
     );
     let now_autocommit = unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
-    let poison = celld_logic::sqlite::classify_failure(
-        result_code,
-        started_in_transaction,
-        now_autocommit,
-    ) == celld_logic::sqlite::Disposition::Poison;
+    let poison =
+        celld_logic::sqlite::classify_failure(result_code, started_in_transaction, now_autocommit)
+            == celld_logic::sqlite::Disposition::Poison;
     if poison {
         SQL_CRITICAL_ERRORS.with(|errors| {
             errors
@@ -1766,9 +1680,7 @@ unsafe fn bind_cursor_value(
     use rusqlite::types::Value;
     let result = match value {
         Value::Null => rusqlite::ffi::sqlite3_bind_null(statement, index),
-        Value::Integer(value) => {
-            rusqlite::ffi::sqlite3_bind_int64(statement, index, *value)
-        }
+        Value::Integer(value) => rusqlite::ffi::sqlite3_bind_int64(statement, index, *value),
         Value::Real(value) => rusqlite::ffi::sqlite3_bind_double(statement, index, *value),
         Value::Text(value) => rusqlite::ffi::sqlite3_bind_text(
             statement,
@@ -1818,8 +1730,7 @@ pub fn sync_list_start(
     reverse: bool,
 ) -> anyhow::Result<u64> {
     close_sync_list_cursors(scope);
-    let (query, parameters) =
-        list_query(scope, begin, end, start_after, prefix, limit, reverse);
+    let (query, parameters) = list_query(scope, begin, end, start_after, prefix, limit, reverse);
     let query = CString::new(query)?;
     let cursor = with(scope, |connection| -> anyhow::Result<SyncListCursor> {
         // SAFETY: the connection remains resident in DBS for the cursor's
@@ -1838,8 +1749,7 @@ pub fn sync_list_start(
                 return Err(sqlite_failure(database, "prepare sync KV cursor"));
             }
             for (offset, value) in parameters.iter().enumerate() {
-                if let Err(error) =
-                    bind_cursor_value(database, statement, offset as i32 + 1, value)
+                if let Err(error) = bind_cursor_value(database, statement, offset as i32 + 1, value)
                 {
                     rusqlite::ffi::sqlite3_finalize(statement);
                     return Err(error);
@@ -1870,8 +1780,7 @@ pub fn sync_list_next(cursor_id: u64) -> anyhow::Result<Option<(String, StoredVa
         match result {
             rusqlite::ffi::SQLITE_ROW => {
                 let key = unsafe {
-                    let length =
-                        rusqlite::ffi::sqlite3_column_bytes(cursor.statement, 0) as usize;
+                    let length = rusqlite::ffi::sqlite3_column_bytes(cursor.statement, 0) as usize;
                     let pointer = rusqlite::ffi::sqlite3_column_text(cursor.statement, 0);
                     if length == 0 {
                         String::new()
@@ -1896,18 +1805,13 @@ pub fn sync_list_next(cursor_id: u64) -> anyhow::Result<Option<(String, StoredVa
                         rusqlite::ffi::SQLITE_TEXT => {
                             let length =
                                 rusqlite::ffi::sqlite3_column_bytes(cursor.statement, 1) as usize;
-                            let pointer =
-                                rusqlite::ffi::sqlite3_column_text(cursor.statement, 1);
-                            StoredValue::LegacyJson(
-                                if length == 0 {
-                                    String::new()
-                                } else {
-                                    String::from_utf8_lossy(std::slice::from_raw_parts(
-                                        pointer, length,
-                                    ))
+                            let pointer = rusqlite::ffi::sqlite3_column_text(cursor.statement, 1);
+                            StoredValue::LegacyJson(if length == 0 {
+                                String::new()
+                            } else {
+                                String::from_utf8_lossy(std::slice::from_raw_parts(pointer, length))
                                     .into_owned()
-                                },
-                            )
+                            })
                         }
                         rusqlite::ffi::SQLITE_INTEGER => StoredValue::LegacyJson(
                             rusqlite::ffi::sqlite3_column_int64(cursor.statement, 1).to_string(),
@@ -2086,17 +1990,19 @@ pub fn transaction<T>(
     scope: &str,
     callback: impl FnOnce(&KvTransaction<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    with_mut(scope, |connection| without_sql_authorizer_mut(connection, |connection| {
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let transaction = KvTransaction {
-            scope: scope.to_string(),
-            transaction,
-        };
-        let value = callback(&transaction)?;
-        transaction.transaction.commit()?;
-        Ok(value)
-    }))
+    with_mut(scope, |connection| {
+        without_sql_authorizer_mut(connection, |connection| {
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let transaction = KvTransaction {
+                scope: scope.to_string(),
+                transaction,
+            };
+            let value = callback(&transaction)?;
+            transaction.transaction.commit()?;
+            Ok(value)
+        })
+    })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
@@ -2261,11 +2167,9 @@ fn publish_alarm(scope: &str) -> Option<i64> {
     let state = with(scope, |connection| {
         if connection.is_autocommit() {
             Ok(connection
-                .query_row(
-                    "SELECT at_ms FROM alarms WHERE scope=?1",
-                    [scope],
-                    |row| row.get::<_, i64>(0),
-                )
+                .query_row("SELECT at_ms FROM alarms WHERE scope=?1", [scope], |row| {
+                    row.get::<_, i64>(0)
+                })
                 .ok()
                 .unwrap_or(-1))
         } else {
@@ -2340,11 +2244,9 @@ fn alarm_state(scope: &str) -> Option<(i64, i64)> {
 /// only; the connection is dropped before `spawn_cell` opens the same file.
 /// Returns (due_wall_ms, generation, retry, counted_retry); `None` if unarmed.
 pub fn persisted_alarm(db_path: &str, scope: &str) -> Option<(i64, i64, u32, u32)> {
-    let connection = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
+    let connection =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
     connection
         .query_row(
             "SELECT at_ms,generation,retry,counted_retry FROM alarms WHERE scope=?1",
@@ -2377,12 +2279,7 @@ pub fn begin_alarm_handler(scope: &str, fired_at_ms: i64) {
 }
 
 pub fn active_alarm_scheduled_time(scope: &str) -> Option<i64> {
-    ACTIVE_ALARMS.with(|alarms| {
-        alarms
-            .borrow()
-            .get(scope)
-            .map(|active| active.fired_at_ms)
-    })
+    ACTIVE_ALARMS.with(|alarms| alarms.borrow().get(scope).map(|active| active.fired_at_ms))
 }
 
 /// Finish an alarm handler. A successful handler consumes its original alarm;
@@ -2458,134 +2355,10 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
     publish_alarm(scope);
 }
 
-#[cfg(test)]
-mod smoke_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
-
-    #[test]
-    fn sqlite_storage_and_transactions_smoke() {
-        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
-        let scope = format!("public-storage-smoke-{sequence}");
-        let path = std::env::temp_dir().join(format!(
-            "cells-public-storage-smoke-{}-{sequence}.sqlite",
-            std::process::id(),
-        ));
-        open(&scope, path.to_str().expect("temporary path is UTF-8"))
-            .expect("open smoke database");
-
-        put(&scope, "committed", r#"{"value":1}"#);
-        assert_eq!(get(&scope, "committed").as_deref(), Some(r#"{"value":1}"#));
-
-        transaction_control(&scope, "start", false, "unused")
-            .expect("start transaction");
-        put(&scope, "rolled-back", r#"{"value":2}"#);
-        transaction_control(&scope, "rollback", false, "unused")
-            .expect("roll back transaction");
-        assert_eq!(get(&scope, "rolled-back"), None);
-
-        let (cursor, columns, row, _, _) =
-            sql_cursor_start(&scope, "SELECT 42 AS value", &[])
-                .expect("execute smoke query");
-        assert_eq!(columns, vec!["value"]);
-        assert_eq!(row, Some(vec![serde_json::json!(42)]));
-        assert_ne!(cursor, 0);
-        assert_eq!(sql_cursor_next(cursor).expect("finish cursor").0, None);
-
-        close(&scope);
-        let _ = std::fs::remove_file(&path);
-        let path = path.to_string_lossy();
-        let _ = std::fs::remove_file(format!("{path}-wal"));
-        let _ = std::fs::remove_file(format!("{path}-shm"));
-    }
-
-    #[test]
-    fn alarm_watcher_tracks_only_alarm_mutations() {
-        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
-        let scope = format!("public-alarm-watcher-{sequence}");
-        let path = std::env::temp_dir().join(format!(
-            "cells-public-alarm-watcher-{}-{sequence}.sqlite",
-            std::process::id(),
-        ));
-        open(&scope, path.to_str().expect("temporary path is UTF-8"))
-            .expect("open alarm watcher database");
-
-        let watcher = Arc::new(AtomicI64::new(i64::MIN));
-        watch_alarm(&scope, watcher.clone());
-        assert_eq!(watcher.load(Ordering::Acquire), -1);
-
-        watcher.store(i64::MIN, Ordering::Release);
-        transaction_control(&scope, "start", false, "").expect("start transaction");
-        put(&scope, "transaction-unrelated", r#"{"value":1}"#);
-        transaction_control(&scope, "commit", false, "").expect("commit transaction");
-        assert_eq!(watcher.load(Ordering::Acquire), i64::MIN);
-
-        set_alarm(&scope, 1234).unwrap();
-        assert_eq!(watcher.load(Ordering::Acquire), 1234);
-
-        put(&scope, "unrelated", r#"{"value":1}"#);
-        assert_eq!(watcher.load(Ordering::Acquire), 1234);
-
-        delete_alarm(&scope).unwrap();
-        assert_eq!(watcher.load(Ordering::Acquire), -1);
-
-        set_alarm(&scope, 5678).unwrap();
-        delete_all_with_alarm(&scope, true).expect("delete all with alarm");
-        assert_eq!(watcher.load(Ordering::Acquire), -1);
-
-        unwatch_alarm(&scope);
-        close(&scope);
-        let _ = std::fs::remove_file(&path);
-        let path = path.to_string_lossy();
-        let _ = std::fs::remove_file(format!("{path}-wal"));
-        let _ = std::fs::remove_file(format!("{path}-shm"));
-    }
-
-    #[test]
-    fn alarm_watcher_publishes_only_committed_transaction_state() {
-        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
-        let scope = format!("public-alarm-watcher-transaction-{sequence}");
-        let path = std::env::temp_dir().join(format!(
-            "cells-public-alarm-watcher-transaction-{}-{sequence}.sqlite",
-            std::process::id(),
-        ));
-        open(&scope, path.to_str().expect("temporary path is UTF-8"))
-            .expect("open alarm watcher database");
-
-        set_alarm(&scope, 100).unwrap();
-        let watcher = Arc::new(AtomicI64::new(i64::MIN));
-        watch_alarm(&scope, watcher.clone());
-        assert_eq!(watcher.load(Ordering::Acquire), 100);
-
-        transaction_control(&scope, "start", false, "").expect("start transaction");
-        delete_alarm(&scope).unwrap();
-        assert_eq!(watcher.load(Ordering::Acquire), 100);
-        transaction_control(&scope, "rollback", false, "").expect("roll back transaction");
-        assert_eq!(watcher.load(Ordering::Acquire), 100);
-
-        transaction_control(&scope, "start", false, "").expect("start transaction");
-        set_alarm(&scope, 200).unwrap();
-        assert_eq!(watcher.load(Ordering::Acquire), 100);
-        transaction_control(&scope, "commit", false, "").expect("commit transaction");
-        assert_eq!(watcher.load(Ordering::Acquire), 200);
-
-        transaction_control(&scope, "start", false, "").expect("start transaction");
-        delete_alarm(&scope).unwrap();
-        assert_eq!(watcher.load(Ordering::Acquire), 200);
-        transaction_control(&scope, "commit", false, "").expect("commit transaction");
-        assert_eq!(watcher.load(Ordering::Acquire), -1);
-
-        unwatch_alarm(&scope);
-        close(&scope);
-        let _ = std::fs::remove_file(&path);
-        let path = path.to_string_lossy();
-        let _ = std::fs::remove_file(format!("{path}-wal"));
-        let _ = std::fs::remove_file(format!("{path}-shm"));
-    }
-}
-
+/// An externally injected storage conformance corpus.
+///
+/// These cases drive this module's own functions, so unlike the Web-platform
+/// suites they say nothing about the shell around them.
 #[cfg(all(test, celld_internal_tests))]
 mod conformance_actor_cache_tests {
     include!(env!("CELLD_CONFORMANCE_ACTOR_CACHE_TESTS"));
