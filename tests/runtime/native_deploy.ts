@@ -302,7 +302,9 @@ assert.equal(changed.code, 0, changed.output);
 const changedVersion = changed.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];
 assert.notEqual(changedVersion, version, "changed source must produce a new version");
 
-// Unsupported config keys are refused rather than silently dropped.
+// Unsupported config keys are refused rather than silently dropped. Use
+// routes rather than vars: celld2 intentionally supports string vars, while
+// native route publication remains outside both engines.
 await Deno.writeTextFile(
   `${project}/wrangler.jsonc`,
   `{
@@ -310,13 +312,13 @@ await Deno.writeTextFile(
     "main": "./src/index.ts",
     "compatibility_date": "2026-07-27",
     "assets": { "directory": "./dist" },
-    "vars": { "MODE": "production" }
+    "routes": ["example.com/*"]
   }`,
 );
 const refused = await deploy(project, esbuild, s3.origin());
 assert.equal(refused.code, 1);
 assert.match(refused.output, /does not support these config keys/);
-assert.match(refused.output, /vars/);
+assert.match(refused.output, /routes/);
 
 // --dry-run bundles and reports without touching the bucket.
 await Deno.writeTextFile(
