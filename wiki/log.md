@@ -11384,3 +11384,56 @@ managed explorer test in 168 ms, and in the repeated full sweep in 177 ms, so
 the trigger is not yet isolated. This is evidence for—not a substitute for—the
 request-progress deadline being developed in the timed lane: a live process
 must not permit one request to wait forever.
+
+## 2026-08-03 — celld2 reaches the actor and stateless lab paths
+
+The first actor-lab smoke failed before it reached a Durable Object: celld2's
+shell claimed the public `/health` path and returned its own `{"ok":true}`
+instead of letting the deployed Worker return the actor benchmark's health
+contract. The shell now has an explicit `/__celld/health` endpoint. Fleet and
+test readiness use that endpoint, while `/health` remains a compatibility
+alias only when no Worker runtime is loaded. The production managed test also
+holds a Litestream restore open and proves both internal health and an ordinary
+Worker-owned `/health` remain responsive, so this is a real V8 routing tooth
+rather than a path-match assertion.
+
+Exact Linux commit `98e10fbe17566b13f67928c7b168680ca8e44aa4` passed
+strict Clippy, the celld2 workspace tests, all 48 private DST tests, all 36
+production-process tests, and the repository format/lint/type-check gate. Its
+release SHA-256 was
+`439f277c5ac9c6e1e7d1d9518246a335bea741138c450f0095628ecd47cef2b0`;
+both `/usr/local/bin/celld` and `/proc/$pid/exe` matched after installation on
+the existing one-vCPU exe.dev lab node. Internal health returned the shell
+payload while the same process's public `/health` returned
+`{"ok":true,"workload":"actor-bench-v1"}`. Cold/hot self calls, a two-actor
+pair, and a reentrant A→B→A cycle all passed through the normal real-R2
+deployment.
+
+The first bounded actor run inherited five smoke residents and tried to add 64
+more. It reached `occupied=64`, attempted seven stops whose durability proofs
+did not complete, and produced 45 successes plus 16 client timeouts with a
+28.3-second drain. Restarting to an empty runtime separated capacity behavior
+from the base execution path. Sixteen concurrent two-actor groups (32 resident
+cells) completed 6,135/6,135 verified chains in ten seconds: 613.5 chains/s,
+p50 13.65 ms, p99 33.06 ms, and 9 ms drain. The same exact workload shape at
+32 groups and exactly 64 residents completed 710/710, but collapsed to 71
+chains/s with p50 55.93 ms and p99 7.82 s. That clean 8.6× throughput knee is
+direct lab evidence for the separate residency/watermark investigation; it is
+not a global state/effect executor slowdown.
+
+The adjacent WebSocket run stayed below the knee: 64/64 hibernatable sockets
+opened over 16 actors, completed 272,753 verified echoes in ten seconds with
+zero failures, and reported p50 1.06 ms, p99 2.94 ms, and max 9.58 ms echo RTT.
+The benchmark closed every client; after the subsequent stateless-deployment
+restart, fleet diagnosis reported zero WebSockets and zero residents.
+
+Finally, celld2 deployed the checked-in Worker-only benchmark through its
+native `deploy` command. A same-host Deno driver verified 108,492 responses at
+concurrency 16 and 130,267 at concurrency 64 over two ten-second runs, with no
+transport, status, version, or integrity failures. The latter was 13,023 RPS
+at p99 13.17 ms. A five-second body-consuming control on the same shared CPU
+measured 30,491 RPS for shell health and 16,405 RPS for the Worker route. The
+rough 1.9× route ratio is useful evidence that V8/request adaptation has a real
+cost but no pathological per-request scheduling cliff. Absolute throughput is
+not the 50–90k acceptance measurement: server and Deno driver contended for
+the VM's single CPU. That gate still needs a separate multi-core load driver.
