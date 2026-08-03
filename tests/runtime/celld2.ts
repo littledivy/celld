@@ -33,7 +33,7 @@ async function start(
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     try {
-      if ((await fetch(`${origin}/health`)).ok) return { child, origin };
+      if ((await fetch(`${origin}/__celld/health`)).ok) return { child, origin };
     } catch {
       // Still starting.
     }
@@ -585,6 +585,9 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
     }
     export default {
       fetch(request, env) {
+        if (new URL(request.url).pathname === "/health") {
+          return new Response("managed-worker-health");
+        }
         const id = env.COUNTER.idFromName("managed");
         return env.COUNTER.get(id).fetch(request);
       }
@@ -622,6 +625,7 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
       control.presenceMessages.some((message) => message.serving === true),
       "managed presence must report the core's established node authority",
     );
+    assertEquals(await (await fetch(`${managed.origin}/health`)).text(), "managed-worker-health");
     assertEquals(
       await (await fetch(`${managed.origin}/counter?name=managed`)).text(),
       "1",
@@ -737,6 +741,7 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
         signal: AbortSignal.timeout(1_000),
       });
       assert(health.ok, "a hung explorer restore must not block ordinary ingress");
+      assertEquals(await health.text(), "managed-worker-health");
       const failedInspection = await hungInspection;
       assertEquals(failedInspection.ok, false);
       assertEquals(failedInspection.error, "inspection_failed");

@@ -2311,8 +2311,14 @@ async fn handle(
                 ),
             }
         }
-        "/health" if app.healthy().await => response(StatusCode::OK, "{\"ok\":true}"),
-        "/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
+        "/__celld/health" if app.healthy().await => response(StatusCode::OK, "{\"ok\":true}"),
+        "/__celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
+        "/health" if app.runtime.is_none() && app.healthy().await => {
+            response(StatusCode::OK, "{\"ok\":true}")
+        }
+        "/health" if app.runtime.is_none() => {
+            response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}")
+        }
         "/state" => response(StatusCode::OK, app.snapshot().await),
         "/shutdown" => {
             let _ = shutdown.send(());

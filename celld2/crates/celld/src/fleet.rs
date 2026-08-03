@@ -92,7 +92,7 @@ pub async fn diagnose(client: &Client, bucket: &str) -> anyhow::Result<()> {
             continue;
         }
         let response = http
-            .get(format!("http://{}/health", node.addr))
+            .get(format!("http://{}/__celld/health", node.addr))
             .send()
             .await
             .with_context(|| format!("probe peer {} at {}", node.node, node.addr))?;

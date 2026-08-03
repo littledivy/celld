@@ -77,7 +77,7 @@ try {
   const readyDeadline = Date.now() + 10_000;
   while (true) {
     try {
-      const response = await fetch(`${origin}/health`);
+      const response = await fetch(`${origin}/__celld/health`);
       if (response.ok) break;
     } catch {
       // The listener has not started yet.
