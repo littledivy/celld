@@ -542,8 +542,11 @@ impl Actor {
                             .unwrap_or(DEFAULT_OPERATION_DEADLINE_MS),
                     ),
                     // celld's CELLD_IDLE_EVICT_S, in the same units.
-                    idle_evict_ms: positive_environment::<u64>("CELLD2_IDLE_EVICT_S")?
-                        .map(|seconds| seconds.saturating_mul(1_000)),
+                    idle_evict_ms: positive_environment_alias::<u64>(
+                        "CELLD2_IDLE_EVICT_S",
+                        "CELLD_IDLE_EVICT_S",
+                    )?
+                    .map(|seconds| seconds.saturating_mul(1_000)),
                     pressure: pressure_config_from_environment()?,
                 },
             ),
@@ -3744,4 +3747,15 @@ where
         anyhow::bail!("{name} must be greater than zero, not {parsed}");
     }
     Ok(Some(parsed))
+}
+
+fn positive_environment_alias<T>(preferred: &str, compatibility: &str) -> anyhow::Result<Option<T>>
+where
+    T: std::str::FromStr + Default + PartialOrd + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    match positive_environment(preferred)? {
+        Some(value) => Ok(Some(value)),
+        None => positive_environment(compatibility),
+    }
 }
