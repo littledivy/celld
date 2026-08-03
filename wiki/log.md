@@ -12400,3 +12400,34 @@ The exact semantic output is under
 Four oracle/fixture tests, all 12 fleet harness tests, the repository-wide Deno
 check, Bash syntax checks, and warning-or-higher ShellCheck on the new scripts
 are green.
+
+## 2026-08-03 — unsupported class migrations fail before publication
+
+Both native deploy modules began with the promise that unknown configuration
+is “refused, never silently dropped,” but their nested migration parser used
+`filter_map`: `renamed_classes`, `deleted_classes`, a non-array history, and
+malformed class values disappeared while the command reported a successful
+deployment. That was especially unsafe because neither engine has a persisted
+state contract for rename, delete, transfer, or non-SQLite migrations.
+
+Celld and celld2 now share the same strict migration parser. It accepts only a
+sequence of uniquely tagged `new_sqlite_classes`, validates every shape and
+class value, rejects duplicate class introductions, and names unsupported
+semantics in the error. A private production-process tooth presents an
+unsupported rename, an object where the history array belongs, and a numeric
+class name. Each must exit nonzero, and the fake S3 adapter must observe zero
+additional writes across all three refusals. Reverting to the former parser
+makes all three commands succeed and the tooth fail.
+
+The complete native-deploy suite passes against an exact `0cfeff7` Linux
+celld2 build, including successful bundle/upload, pointer CAS, assets, and
+runtime serving around the new negative cases. The same complete suite passes
+against the public celld engine after a native incremental build. Repository
+Deno checks and file-scoped Rust formatting for both changed deploy modules
+are green. The pre-existing workspace-wide Rust format diff remains outside
+this slice.
+
+This is a publication gate, not a migration implementation. Native deploy can
+no longer create the unsupported state transition, but CMCP-published
+manifests and historical bucket classes still need a named quarantine,
+rename, or deletion contract before the dirty-bucket lab item is complete.

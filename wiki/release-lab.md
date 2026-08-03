@@ -193,8 +193,12 @@ an evicted cell re-activated within one traversal's lifetime?
 The long-lived actor bucket contains replicas for `Counter` and `ChatRoom`
 while the active deployment exposes `BenchActor`. Reconciliation correctly
 restores durable truth and fails actor-name validation, retaining its markers,
-but the system has no class rename/delete migration contract. Backoff prevents
-a restore storm; it is not a migration policy.
+but the system has no class rename/delete migration contract. Native
+`celld deploy` now rejects rename, delete, transfer, non-SQLite, and malformed
+migration metadata before publishing any object; it no longer converts an
+unsupported requested transition into an ordinary deployment. CMCP-published
+manifests and already-historical classes still need an explicit quarantine or
+migration policy. Backoff prevents a restore storm; it is not that policy.
 
 ### Partition-shaped storage faults
 
