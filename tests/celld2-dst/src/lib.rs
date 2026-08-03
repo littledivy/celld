@@ -7,6 +7,14 @@ mod routing;
 #[cfg(test)]
 mod timed;
 #[cfg(test)]
+mod dead_node;
+#[cfg(test)]
+mod pressure;
+#[cfg(test)]
+mod pressure_units;
+#[cfg(test)]
+mod timed_release;
+#[cfg(test)]
 mod timed_request;
 
 use celld_logic::{
@@ -29,6 +37,22 @@ fn config(max_resident: usize) -> Config {
         max_resident,
         require_node_lease: false,
         peer_protocol: 2,
+        // Untimed slices drive completions by hand, so a deadline would only
+        // add timers they never fire. The timed modules opt in.
+        operation_deadline_ms: None,
+        // No watermarks: capacity slices reason about the hard cap alone.
+        // The pressure module opts in.
+        pressure: celld_logic::pressure::PressureConfig::default(),
+    }
+}
+
+/// A configuration whose activation effects are watched by a deadline, for
+/// slices that model an executor which can fail to answer.
+#[cfg(test)]
+fn deadline_config(max_resident: usize, operation_deadline_ms: u64) -> Config {
+    Config {
+        operation_deadline_ms: Some(operation_deadline_ms),
+        ..config(max_resident)
     }
 }
 
@@ -38,6 +62,8 @@ fn node_config(max_resident: usize) -> Config {
         max_resident,
         require_node_lease: true,
         peer_protocol: 2,
+        operation_deadline_ms: None,
+        pressure: celld_logic::pressure::PressureConfig::default(),
     }
 }
 

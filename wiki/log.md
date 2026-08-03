@@ -11437,3 +11437,38 @@ rough 1.9× route ratio is useful evidence that V8/request adaptation has a real
 cost but no pathological per-request scheduling cliff. Absolute throughput is
 not the 50–90k acceptance measurement: server and Deno driver contended for
 the VM's single CPU. That gate still needs a separate multi-core load driver.
+2026-08-02 celld2 hot-path cost, and the first celld-vs-celld2 head-to-head.
+
+The actor called `State::validate()` after every event. The check walks the
+whole cell table, so its cost scaled with residency while the decision it was
+checking did not:
+
+      cells   validate   route+finish   actor ceiling
+        100      5.6us          218ns        88k rps
+      1,000      112us          292ns       4.4k rps
+     10,000      902us          288ns         554 rps
+     50,000      6.1ms          263ns          82 rps
+
+The core's own decision work is about 290 nanoseconds per request and flat in
+residency -- three million decisions a second. All of the falloff was the
+assertion. It is now gated: debug builds keep it, release builds opt in with
+`CELLD2_VALIDATE=1`, and the deterministic suite runs it after every event,
+which is where it earns its keep. Stateless Workers never reached the actor
+and were never affected; the throttled path was `/do/`, which drives two
+events per request and so paid for two full scans.
+
+Measured end to end on one machine, same hello-world Worker and Durable
+Object, `oha`/`wrk` at 50 connections. celld ran against local minio with the
+fake Litestream; celld2 ran with memory ownership. Not a controlled
+comparison -- celld2 does less per activation and has no peer routing yet --
+but it bounds the question that prompted it.
+
+      workload                    celld     celld2
+      stateless hello            86,718     99,507
+      DO hello, one cell         54,030     70,305
+      DO hello, 5,000 cells       3,433     22,387
+
+At 5,000 resident cells the gate alone is worth 3.9x on celld2's DO path
+(5,695 -> 22,387 rps, 8.4ms -> 2.8ms). There is no evidence so far that the
+sans-IO core costs throughput: the decision layer is nanoseconds and the only
+measured penalty was an assertion that did not belong in production.

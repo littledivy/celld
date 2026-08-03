@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub mod alarm;
 pub mod cache;
 pub mod peer;
+pub mod pressure;
 pub mod restore;
 pub mod routing;
 pub mod schedule;
@@ -82,6 +83,22 @@ pub struct Config {
     /// understand. A live owner speaking another version is unavailable, not
     /// stale: incompatibility never authorizes takeover.
     pub peer_protocol: u16,
+    /// How long an activation effect may remain outstanding before the core
+    /// stops waiting for it.
+    ///
+    /// Without this a swallowed effect is invisible: no event ever arrives, no
+    /// timer is watching, and the request waits forever while every piece of
+    /// state remains perfectly consistent. celld shipped that and parked
+    /// requests past ninety seconds. `None` restores the old behaviour, which
+    /// only a test that wants to observe an indefinite wait should ask for.
+    pub operation_deadline_ms: Option<u64>,
+    /// Ceilings and low watermarks for load shedding.
+    ///
+    /// `max_resident` is a hard cap on reservations; this is the softer,
+    /// resource-aware question of whether the node is overloaded at all.
+    /// Without it a node has only a cell count to reason about, so it meets
+    /// memory or CPU exhaustion by running into it rather than shedding.
+    pub pressure: pressure::PressureConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +159,10 @@ pub enum Timer {
     NodeLeaseRenew { generation: u64 },
     NodeLeaseFence { generation: u64 },
     CellAlarm { cell: CellId, generation: u64 },
+    /// Fires if `op` is still outstanding. Identified by operation rather than
+    /// by cell, so a completion that lands first simply leaves a stale timer
+    /// that finds nothing to expire.
+    OperationDeadline { op: OpId },
 }
 
 /// Whether a failed operation definitely did not commit or may have committed
@@ -251,6 +272,15 @@ pub enum Event {
     /// from the same core rather than an external caller choosing a victim.
     Evict {
         cell: CellId,
+    },
+    /// A periodic resource sample from the edge.
+    ///
+    /// The core never reads a clock or a proc file; the shell measures and
+    /// hands the numbers over, and every decision that follows -- whether the
+    /// node is overloaded, whether the latch stays hot, how far to shed --
+    /// happens here where a schedule can replay it.
+    LoadSampled {
+        load: pressure::Load,
     },
     /// Retire an exact cached remote route after a dispatch failure which is
     /// known not to have executed the request. Newer route generations are
@@ -392,7 +422,22 @@ pub struct Claim {
     pub guard: CasGuard,
     pub epoch: Epoch,
     pub takeover: bool,
+    /// Ambiguous acquires already reconciled for this claim.
+    ///
+    /// An ambiguous compare-and-swap is re-read rather than retried blindly,
+    /// which is correct — it may have applied. But the re-read leads to
+    /// another acquire, and if that is ambiguous too the cycle repeats. With
+    /// no bound a persistently unanswered store turns a request that used to
+    /// hang into one that spins, which is worse: it burns a slot and an
+    /// object-store budget forever instead of merely waiting.
+    pub reconciles: u32,
 }
+
+/// How many times one claim may reconcile an ambiguous acquire before the
+/// request is failed and the caller left to decide. Small: each pass is a full
+/// read plus a write, and a store answering ambiguously three times running is
+/// not about to start answering.
+pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -532,6 +577,18 @@ pub struct State {
     /// late completion must trigger compensating cleanup, not be ignored.
     retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
     node_authority: NodeAuthority,
+    /// The most recent monotonic instant any event carried. Not a clock read:
+    /// the core never asks what time it is, it remembers what it was told, so
+    /// a handler that was not handed a timestamp can still arm a deadline
+    /// relative to the event being processed.
+    now_mono_ms: u64,
+    /// The shedding latch. celld kept this in the executor, which meant the
+    /// hysteresis -- the part with actual behaviour -- was the one piece the
+    /// deterministic suite could not reach. It is carried here so a sample
+    /// sequence is replayable.
+    shedding: bool,
+    /// Which resource is holding the latch, for the effect the shell logs.
+    shed_reason: Option<&'static str>,
 }
 
 impl State {
@@ -548,6 +605,9 @@ impl State {
             capacity_waiters: VecDeque::new(),
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
+            now_mono_ms: 0,
+            shedding: false,
+            shed_reason: None,
         }
     }
 
@@ -574,6 +634,14 @@ impl State {
 
     pub fn phase(&self, cell: &str) -> Option<&Phase> {
         self.cells.get(cell).map(|cell| &cell.phase)
+    }
+
+    /// Which resource is currently holding the shedding latch, if any.
+    ///
+    /// A node that is refusing work should be able to say why; without this
+    /// the operator sees only that admissions stopped.
+    pub fn shed_reason(&self) -> Option<&'static str> {
+        self.shed_reason
     }
 
     pub fn occupied(&self) -> usize {
@@ -713,6 +781,12 @@ impl State {
 
     fn has_capacity(&self) -> bool {
         self.occupied() < self.config.max_resident
+            && pressure::may_admit(
+                self.occupied(),
+                0,
+                self.config.pressure.resident_high,
+                self.shedding,
+            )
     }
 
     pub fn is_active(&self, id: &str) -> bool {
@@ -1040,6 +1114,119 @@ impl State {
         }
     }
 
+    /// Arm a deadline for every activation effect this event produced.
+    ///
+    /// Done once, centrally, rather than at each of the eleven sites that emit
+    /// one: those are eleven chances to forget, and a forgotten deadline is
+    /// invisible until something hangs. The effect list already names every
+    /// operation the executor is about to start, so it is the natural place to
+    /// decide which of them are worth watching.
+    fn arm_operation_deadlines(&mut self, effects: &mut Vec<Effect>) {
+        let Some(deadline_ms) = self.config.operation_deadline_ms else {
+            return;
+        };
+        let watched: Vec<OpId> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                // Every operation that holds something back. The activation
+                // stages hold a caller; a durability proof holds an eviction;
+                // a firing alarm holds the cell out of dormancy. All three
+                // keep the ownership record claimed while they wait.
+                //
+                // `StopRuntime` is the deliberate exception. It has no failure
+                // handling to reuse -- a stop cannot fail, it can only not
+                // finish -- so abandoning one would mean declaring a runtime
+                // gone while it may still be running. That needs a decision,
+                // not a timer.
+                Effect::ReadOwner { op, .. }
+                | Effect::ReadNodeLease { op, .. }
+                | Effect::CasOwner { op, .. }
+                | Effect::Restore { op, .. }
+                | Effect::StartRuntime { op, .. }
+                | Effect::Publish { op, .. }
+                | Effect::EnsureDurable { op, .. }
+                | Effect::FireAlarm { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect();
+        let at_mono_ms = self.now_mono_ms.saturating_add(deadline_ms);
+        for op in watched {
+            effects.push(Effect::ScheduleTimer {
+                timer: Timer::OperationDeadline { op },
+                at_mono_ms,
+            });
+        }
+    }
+
+    /// An activation effect outlived its deadline.
+    ///
+    /// Expiry deliberately reuses each stage's own failure handling rather
+    /// than introducing a second way to abandon work: the core already knows
+    /// how to reconcile an ambiguous acquire and how to fail a read, and a
+    /// deadline is only a different reason for reaching those paths.
+    ///
+    /// The classification is the whole substance. A read cannot have committed
+    /// anything, so it is definite. Everything past it may have taken effect
+    /// on the far side while the answer was lost, so it is ambiguous — the
+    /// same distinction that decides whether a retry is safe. Calling a
+    /// timed-out compare-and-swap definite would let a second attempt
+    /// overwrite an epoch that had in fact been applied.
+    fn expire_operation(&mut self, op: OpId, now_ms: u64, effects: &mut Vec<Effect>) {
+        // A firing alarm is tracked on the cell rather than in its phase, so
+        // it is looked for first. Expiry re-arms it exactly as a failed
+        // handler would, which keeps alarms at-least-once instead of turning
+        // a stuck handler into a lost one.
+        if self.cells.values().any(|cell| {
+            matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op)
+        }) {
+            let now_mono_ms = self.now_mono_ms;
+            self.alarm_finished(op, now_ms, now_mono_ms, Err(Failure::Ambiguous), effects);
+            return;
+        }
+        let Some(id) = self.find_cell(|phase| match phase {
+            Phase::ReadingOwner { op: current }
+            | Phase::ReadingNodeLease { op: current, .. }
+            | Phase::Acquiring { op: current, .. }
+            | Phase::ReconcilingAcquire { op: current, .. }
+            | Phase::Restoring { op: current, .. }
+            | Phase::Starting { op: current, .. }
+            | Phase::Publishing { op: current, .. }
+            | Phase::EnsuringDurability { op: current, .. } => *current == op,
+            _ => false,
+        }) else {
+            // Already answered, superseded, or fenced. A stale deadline has
+            // nothing to expire, which is the ordinary case.
+            return;
+        };
+        let phase = self.cells.get(&id).map(|cell| cell.phase.clone());
+        match phase {
+            Some(Phase::ReadingOwner { .. }) => {
+                self.owner_read(op, Err(Failure::Definite), effects)
+            }
+            Some(Phase::ReadingNodeLease { .. }) => {
+                self.node_lease_read(op, now_ms, Err(Failure::Definite), effects)
+            }
+            Some(Phase::Acquiring { .. }) | Some(Phase::ReconcilingAcquire { .. }) => {
+                self.owner_cas_completed(op, Err(Failure::Ambiguous), effects)
+            }
+            Some(Phase::Restoring { .. }) => {
+                self.restore_completed(op, Err(Failure::Ambiguous), effects)
+            }
+            Some(Phase::Starting { .. }) => {
+                self.runtime_started(op, Err(Failure::Ambiguous), effects)
+            }
+            Some(Phase::Publishing { .. }) => {
+                self.published(op, Err(Failure::Ambiguous), effects)
+            }
+            // An unprovable snapshot leaves the cell resident. Evicting on a
+            // proof that never arrived is the one outcome that loses data.
+            Some(Phase::EnsuringDurability { .. }) => {
+                self.durability_checked(op, Err(Failure::Ambiguous), effects)
+            }
+            _ => {}
+        }
+    }
+
     fn timer_fired(
         &mut self,
         timer: Timer,
@@ -1050,6 +1237,13 @@ impl State {
         let timer = match timer {
             Timer::CellAlarm { cell, generation } => {
                 self.cell_alarm_timer(&cell, generation, now_ms, now_mono_ms, effects);
+                return;
+            }
+            // An activation deadline is not conditional on node authority: a
+            // request stalled behind a swallowed effect must be released
+            // whatever the lease is doing.
+            Timer::OperationDeadline { op } => {
+                self.expire_operation(op, now_ms, effects);
                 return;
             }
             timer => timer,
@@ -1481,6 +1675,12 @@ impl State {
             Phase::ReconcilingAcquire { claim, .. } => Some(claim.clone()),
             _ => None,
         };
+        // A reconcile re-reads and then acquires again: one attempt
+        // continuing, not a new one. The count has to survive the round trip
+        // or the bound below can never be reached.
+        let reconciles = reconciling_claim
+            .as_ref()
+            .map_or(0, |claim| claim.reconciles);
         match result {
             Ok(Some(record))
                 if reconciling_claim.as_ref().is_some_and(|claim| {
@@ -1513,6 +1713,7 @@ impl State {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: false,
+                        reconciles,
                     }),
                     effects,
                 );
@@ -1526,6 +1727,7 @@ impl State {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: true,
+                        reconciles,
                     }),
                     effects,
                 );
@@ -1551,6 +1753,7 @@ impl State {
                         guard: CasGuard::Absent,
                         epoch: 1,
                         takeover: false,
+                        reconciles,
                     }),
                     effects,
                 );
@@ -1629,6 +1832,7 @@ impl State {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: true,
+                        reconciles: 0,
                     }),
                     effects,
                 );
@@ -1683,13 +1887,24 @@ impl State {
                     cell: id.clone(),
                 });
             }
-            Err(Failure::Ambiguous) => {
+            Err(Failure::Ambiguous) if claim.reconciles < MAX_ACQUIRE_RECONCILES => {
                 let next = self.op();
+                let claim = Claim {
+                    reconciles: claim.reconciles + 1,
+                    ..claim
+                };
                 cell.phase = Phase::ReconcilingAcquire { op: next, claim };
                 effects.push(Effect::ReadOwner {
                     op: next,
                     cell: id.clone(),
                 });
+            }
+            Err(Failure::Ambiguous) => {
+                // Out of reconciles. The claim may or may not have applied, so
+                // this cell is left dormant for a later request to resolve
+                // from the record rather than guessed at here.
+                cell.phase = Phase::Dormant;
+                self.finish_requests(&id, &mut cell, Err(RequestError::AcquireFailed), effects);
             }
             Err(Failure::Definite) => {
                 cell.phase = Phase::Dormant;
@@ -1932,6 +2147,57 @@ impl State {
         }
     }
 
+    /// A cell that may be shed right now: resident, idle, and not holding an
+    /// alarm the node still owes. Deliberately the same predicate `shed_one`
+    /// uses, so demand shedding and pressure shedding cannot disagree about
+    /// what is safe to take.
+    fn shed_candidate(&self) -> Option<CellId> {
+        self.cells.iter().find_map(|(id, cell)| {
+            (matches!(cell.phase, Phase::Resident { .. })
+                && cell
+                    .alarm
+                    .as_ref()
+                    .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
+                && !self.is_active(id))
+            .then(|| id.clone())
+        })
+    }
+
+    /// Fold a resource sample into the shedding latch, then act on it.
+    ///
+    /// The latch is the whole point. Shedding on the instantaneous crossing
+    /// alone flaps: the eviction relieves the pressure, admission resumes, the
+    /// ceiling is crossed again. `PressureConfig` holds the node in shedding
+    /// until every configured low watermark clears, so the node walks down to
+    /// its target instead of oscillating around its ceiling.
+    fn load_sampled(&mut self, load: pressure::Load, effects: &mut Vec<Effect>) {
+        let state = self.config.pressure.state(load, self.shedding);
+        self.shedding = state.shedding;
+        self.shed_reason = self
+            .config
+            .pressure
+            .shedding_trigger(load, state.shedding)
+            .or(state.trigger);
+        if !state.shedding {
+            // Relieved. Whatever was queued for capacity may proceed.
+            self.pump_capacity(effects);
+            return;
+        }
+        // One cell per sample, and the latch alone decides when to stop.
+        //
+        // celld computed a `release_target` and shed toward it in a batch,
+        // because its loop only ran once a tick and could not see the effect
+        // of its own evictions. Re-evaluating each sample makes that target
+        // redundant -- and worse than redundant, unreachable: shedding is only
+        // held while residency is above the low watermark, and the target is
+        // never above the current count, so a guard on it can never fire.
+        // The walk down is therefore proportional to the measured load rather
+        // than to a count taken before any eviction landed.
+        if let Some(victim) = self.shed_candidate() {
+            self.begin_eviction(&victim, effects);
+        }
+    }
+
     fn activity_finished(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
         self.active_requests.remove(&request);
         self.shed_one(effects);
@@ -2036,8 +2302,24 @@ impl State {
 }
 
 /// The sole state transition entry point.
+/// The monotonic instant an event carries, if it carries one. Events without
+/// a timestamp leave the remembered instant alone rather than resetting it.
+fn event_mono_ms(event: &Event) -> Option<u64> {
+    match event {
+        Event::SelfNodeLeaseRead { now_mono_ms, .. }
+        | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
+        | Event::TimerFired { now_mono_ms, .. }
+        | Event::AlarmObserved { now_mono_ms, .. }
+        | Event::AlarmFinished { now_mono_ms, .. } => Some(*now_mono_ms),
+        _ => None,
+    }
+}
+
 pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
     let mut effects = Vec::new();
+    if let Some(now_mono_ms) = event_mono_ms(&event) {
+        state.now_mono_ms = state.now_mono_ms.max(now_mono_ms);
+    }
     match event {
         Event::StartNodeLease { now_ms, spec } => {
             state.start_node_lease(now_ms, spec, &mut effects)
@@ -2098,12 +2380,14 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
+        Event::LoadSampled { load } => state.load_sampled(load, &mut effects),
         Event::InvalidateRemote { cell, node, epoch } => {
             state.invalidate_remote(&cell, &node, epoch)
         }
         Event::NodeFenced => state.fence_node(&mut effects),
     }
     debug_assert!(state.validate().is_ok());
+    state.arm_operation_deadlines(&mut effects);
     effects
 }
 

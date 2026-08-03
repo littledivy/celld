@@ -1,0 +1,221 @@
+//! Load shedding, end to end through the core.
+//!
+//! `pressure_units` next door proves the classifier: given a sample and a
+//! latch, what does the policy say? This asks the question the classifier
+//! cannot, because it is the wiring that decides whether any of it matters --
+//! does a node that is told it is overloaded actually stop admitting work and
+//! start giving cells back?
+//!
+//! celld answered yes, but the part with the behaviour lived in the executor:
+//! the latch was an `AtomicBool` in the shell, the sample came off a Tokio
+//! ticker, and shedding was a loop nobody could replay. The policy was
+//! deterministic and the thing built on it was not. Here the sample arrives
+//! as an ordinary event and every decision that follows is a transition, so a
+//! sequence of samples is a test case.
+//!
+//! What celld2 had before this was a cell count and nothing else. A node
+//! could be at four cells and out of memory and would keep admitting, because
+//! the only question it knew how to ask was whether it had used its slots.
+
+use celld_logic::pressure::{Load, PressureConfig};
+use celld_logic::{on_event, Config, Effect, Event, Phase, State};
+
+use crate::{begin, config, drive_to_publish, one, op};
+
+/// A node whose ceiling is `high` cells and whose latch releases at `low`.
+fn shedding_config(high: usize, low: usize) -> Config {
+    Config {
+        pressure: PressureConfig {
+            resident_high: Some(high),
+            resident_low: low,
+            rss_high_bytes: None,
+            cpu_high_x100: None,
+        },
+        ..config(high)
+    }
+}
+
+fn load(resident_cells: usize) -> Load {
+    Load {
+        resident_cells,
+        rss_bytes: 0,
+        cpu_percent_x100: 0,
+    }
+}
+
+/// Bring `cell` to resident and report the request as finished, so it is idle
+/// and therefore eligible to be shed.
+fn resident_and_idle(state: &mut State, request: u64, cell: &str) {
+    let publish = drive_to_publish(state, request, cell);
+    on_event(
+        state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(state, Event::ActivityFinished { request });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The baseline. A sample below every watermark asks for nothing, so the
+    /// tests below fail for the reason under test rather than because any
+    /// sample at all provokes an eviction.
+    #[test]
+    fn a_quiet_sample_sheds_nothing() {
+        let mut state = State::new("n1", shedding_config(4, 2));
+        resident_and_idle(&mut state, 1, "a");
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(1) });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "an unloaded node must not evict: {effects:?}"
+        );
+        assert!(matches!(state.phase("a"), Some(Phase::Resident { .. })));
+    }
+
+    /// A node at its ceiling gives a cell back without being asked. This is
+    /// the capability celld2 did not have: shedding here is driven by measured
+    /// load, not by another request wanting the slot, so a node that is out of
+    /// memory with no queue still recovers.
+    #[test]
+    fn a_node_at_its_ceiling_sheds_without_being_asked() {
+        let mut state = State::new("n1", shedding_config(2, 1));
+        resident_and_idle(&mut state, 1, "a");
+        assert!(state.waiting().is_empty(), "nothing is queued for capacity");
+
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(2) });
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "a node at its ceiling must start giving a cell back: {effects:?}"
+        );
+    }
+
+    /// Admission and the ceiling are two different facts. A node holding the
+    /// shedding latch refuses new residency even while it is under its hard
+    /// cap, because the latch is the only thing entitled to say the node is
+    /// overloaded -- and it says so from a measurement, not from a lost race.
+    #[test]
+    fn a_shedding_node_refuses_new_residency() {
+        let mut state = State::new("n1", shedding_config(4, 2));
+        resident_and_idle(&mut state, 1, "a");
+        on_event(&mut state, Event::LoadSampled { load: load(4) });
+
+        let resolve = begin(&mut state, 2, "b");
+        let effects = on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: op(&resolve),
+                result: Ok(None),
+            },
+        );
+        assert!(
+            effects.is_empty(),
+            "a shedding node must not begin another activation: {effects:?}"
+        );
+        assert_eq!(
+            state.waiting(),
+            vec!["b"],
+            "the request waits for the node to recover instead"
+        );
+    }
+
+    /// The latch is what stops the node chattering at its own boundary. One
+    /// sample below the ceiling is not relief; only reaching the low watermark
+    /// is. Without this a node evicts one cell, drops under the ceiling,
+    /// admits, crosses again, and spends its life oscillating.
+    #[test]
+    fn dropping_below_the_ceiling_is_not_yet_relief() {
+        let mut state = State::new("n1", shedding_config(10, 5));
+        resident_and_idle(&mut state, 1, "a");
+        on_event(&mut state, Event::LoadSampled { load: load(10) });
+
+        // Inside the hysteresis band: under the high mark, above the low one.
+        on_event(&mut state, Event::LoadSampled { load: load(9) });
+        let resolve = begin(&mut state, 2, "b");
+        assert!(
+            on_event(
+                &mut state,
+                Event::OwnerRead {
+                    op: op(&resolve),
+                    result: Ok(None),
+                },
+            )
+            .is_empty(),
+            "still shedding inside the band, so still not admitting"
+        );
+
+        // At the low watermark the latch releases and the waiter proceeds.
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(5) });
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CasOwner { .. })),
+            "relief must hand the capacity to whoever was waiting: {effects:?}"
+        );
+    }
+
+    /// Shedding never takes a cell that is serving a request. The pin is the
+    /// same one demand shedding uses; a node under memory pressure is exactly
+    /// when a wrongly evicted in-flight request would be hardest to explain.
+    #[test]
+    fn a_cell_serving_a_request_is_never_the_victim() {
+        let mut state = State::new("n1", shedding_config(2, 1));
+        let publish = drive_to_publish(&mut state, 1, "a");
+        one(on_event(
+            &mut state,
+            Event::Published {
+                op: op(&publish),
+                result: Ok(()),
+            },
+        ));
+        // Request 1 is still active: no ActivityFinished.
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(2) });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "the only resident cell is busy, so there is nothing safe to \
+             shed: {effects:?}"
+        );
+        assert!(matches!(state.phase("a"), Some(Phase::Resident { .. })));
+    }
+
+    /// Shedding stops when the node is relieved, not when it runs out of
+    /// cells. Reaching the low watermark releases the latch, and the next
+    /// sample takes nothing further even though a perfectly good candidate is
+    /// still sitting there.
+    ///
+    /// Two cells, deliberately: with only one the node runs out of candidates
+    /// after the first eviction and the test passes for the wrong reason.
+    #[test]
+    fn reaching_the_low_watermark_stops_shedding() {
+        let mut state = State::new("n1", shedding_config(10, 5));
+        resident_and_idle(&mut state, 1, "a");
+        resident_and_idle(&mut state, 2, "b");
+        let shed = on_event(&mut state, Event::LoadSampled { load: load(10) });
+        assert!(
+            shed.iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "the ceiling crossing sheds one: {shed:?}"
+        );
+
+        // Now report the node as down to its target. One cell is still
+        // resident and idle, so a candidate exists -- the only thing that can
+        // stop another eviction is the target itself.
+        let effects = on_event(&mut state, Event::LoadSampled { load: load(5) });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "a relieved node must stop shedding even though it still has \
+             something it could take: {effects:?}"
+        );
+    }
+}

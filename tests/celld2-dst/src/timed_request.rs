@@ -29,7 +29,11 @@
 use celld_logic::{CasOutcome, Effect, Event, RequestError, Route, State};
 use std::collections::BTreeMap;
 
-use crate::config;
+use crate::deadline_config;
+
+/// How long an activation effect may go unanswered before the core stops
+/// waiting for it.
+const DEADLINE_MS: u64 = 15_000;
 
 /// Where in the activation sequence the store stops answering.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +45,11 @@ enum Stall {
     Restore,
     StartRuntime,
     Publish,
+    /// Deliberately absent from `STAGES`. Stopping a runtime is local work,
+    /// not a store round trip, so stalling it would test the harness rather
+    /// than the store. It is answered here because the publish-failure path
+    /// cleans up through it before it can answer the caller.
+    StopRuntime,
 }
 
 const STAGES: [Stall; 5] = [
@@ -66,6 +75,7 @@ struct Sim {
     latency_ms: u64,
     seq: u64,
     pending: BTreeMap<(u64, u64), Pending>,
+    timers: BTreeMap<(u64, u64), celld_logic::Timer>,
     /// Terminal outcomes the core reported, by request.
     completed: BTreeMap<u64, Result<Route, RequestError>>,
 }
@@ -76,13 +86,14 @@ impl Sim {
     /// here.
     fn new(stall: Stall) -> Self {
         Sim {
-            state: State::new("timed-node", config(64)),
+            state: State::new("timed-node", deadline_config(64, DEADLINE_MS)),
             now_mono_ms: 0,
             now_ms: 1_000,
             stall,
             latency_ms: 5,
             seq: 0,
             pending: BTreeMap::new(),
+            timers: BTreeMap::new(),
             completed: BTreeMap::new(),
         }
     }
@@ -94,12 +105,18 @@ impl Sim {
 
     fn absorb(&mut self, effects: Vec<Effect>) {
         for effect in effects {
+            if let Effect::ScheduleTimer { timer, at_mono_ms } = effect {
+                let ticket = self.ticket();
+                self.timers.insert((at_mono_ms, ticket), timer);
+                continue;
+            }
             let staged = match effect {
                 Effect::ReadOwner { op, .. } => Some((op, Stall::ReadOwner)),
                 Effect::CasOwner { op, .. } => Some((op, Stall::CasOwner)),
                 Effect::Restore { op, .. } => Some((op, Stall::Restore)),
                 Effect::StartRuntime { op, .. } => Some((op, Stall::StartRuntime)),
                 Effect::Publish { op, .. } => Some((op, Stall::Publish)),
+                Effect::StopRuntime { op, .. } => Some((op, Stall::StopRuntime)),
                 Effect::Complete { request, result } => {
                     self.completed.insert(request, result);
                     None
@@ -119,12 +136,32 @@ impl Sim {
     }
 
     fn step(&mut self) -> bool {
-        let Some(key) = self.pending.keys().next().copied() else {
+        let io_at = self.pending.keys().next().map(|(at, _)| *at);
+        let timer_at = self.timers.keys().next().map(|(at, _)| *at);
+        let Some(at) = [io_at, timer_at].into_iter().flatten().min() else {
             return false;
         };
+        self.now_ms = self.now_ms.saturating_add(at.saturating_sub(self.now_mono_ms));
+        self.now_mono_ms = at;
+
+        // A completion that lands on the same instant as its own deadline wins:
+        // the answer arrived, so the deadline is stale.
+        if io_at != Some(at) {
+            let key = *self.timers.keys().next().expect("timer due");
+            let timer = self.timers.remove(&key).expect("timer present");
+            let effects = celld_logic::on_event(
+                &mut self.state,
+                Event::TimerFired {
+                    timer,
+                    now_ms: self.now_ms,
+                    now_mono_ms: self.now_mono_ms,
+                },
+            );
+            self.absorb(effects);
+            return true;
+        }
+        let key = *self.pending.keys().next().expect("io due");
         let pending = self.pending.remove(&key).expect("pending present");
-        self.now_ms = self.now_ms.saturating_add(key.0.saturating_sub(self.now_mono_ms));
-        self.now_mono_ms = key.0;
 
         let op = pending.op;
         let effects = match pending.stage {
@@ -154,8 +191,12 @@ impl Sim {
                 &mut self.state,
                 Event::Published { op, result: Ok(()) },
             ),
+            Stall::StopRuntime => {
+                celld_logic::on_event(&mut self.state, Event::RuntimeStopped { op })
+            }
             Stall::Never => Vec::new(),
         };
+        self.state.validate().expect("core invariant");
         self.absorb(effects);
         true
     }
@@ -197,8 +238,8 @@ mod tests {
     const BUDGET_MS: u64 = 120_000;
 
     /// The baseline. With every effect answering, a request completes — so the
-    /// stalled cases below fail for the reason under test and not because the
-    /// harness cannot drive an activation at all.
+    /// stalled cases below fail for the reason under test rather than because
+    /// the harness cannot drive an activation at all.
     #[test]
     fn a_request_completes_when_every_effect_answers() {
         let mut sim = Sim::new(Stall::Never);
@@ -208,38 +249,63 @@ mod tests {
         assert!(outcome.is_ok(), "and it must succeed, got {outcome:?}");
     }
 
-    /// INV-REQUEST-TERMINATES, as it stands today: a request whose effect is
-    /// swallowed never reaches an outcome, at any stage of activation.
+    /// INV-REQUEST-TERMINATES. A request whose effect is never answered still
+    /// reaches an outcome, at every stage of activation.
     ///
-    /// This is asserted in the direction the core actually behaves, because
-    /// asserting the property we want would simply fail and tell nobody
-    /// anything they could act on. Written this way it is a tripwire: when
-    /// effects gain deadlines, this test breaks, and whoever added them can
-    /// flip it to the assertion everyone wants.
+    /// This is the property celld could not state. It had no storage timeouts,
+    /// so a black-holed object store parked requests past ninety seconds with
+    /// every piece of state perfectly consistent and nothing watching. Here the
+    /// deadline is armed from the same effect list the executor is handed, so
+    /// an operation cannot be started without something waiting on it.
     #[test]
-    fn a_swallowed_effect_leaves_the_request_outstanding_forever() {
+    fn a_swallowed_effect_still_reaches_an_outcome() {
         for stage in STAGES {
             let mut sim = Sim::new(stage);
             let outcome = sim.run_request(1, "cell-a", BUDGET_MS);
-            assert_eq!(
-                outcome, None,
-                "{stage:?}: the core has no operation deadline, so nothing \
-                 completes this request. If this now fails, effects have \
-                 gained deadlines and this test should become the positive \
-                 assertion that a request always terminates."
+            assert!(
+                outcome.is_some(),
+                "{stage:?}: the request must terminate rather than wait forever"
+            );
+            assert!(
+                sim.now_mono_ms <= DEADLINE_MS * 4,
+                "{stage:?}: it must terminate on the deadline, not eventually;                  took {}ms",
+                sim.now_mono_ms,
             );
         }
     }
 
-    /// The cost is not confined to the one unlucky caller. A second request
-    /// for the same cell joins the stalled activation and is stranded with it,
-    /// which is how a single swallowed effect becomes a queue.
+    /// TOOTH. Without a deadline the same schedules hang, which is what the
+    /// core did until deadlines existed. This keeps the property above honest:
+    /// it passes because of the deadline and not because a swallowed effect
+    /// somehow resolves itself.
     #[test]
-    fn a_stalled_activation_strands_every_later_request_for_that_cell() {
-        let mut sim = Sim::new(Stall::Restore);
-        let first = sim.run_request(1, "cell-a", BUDGET_MS);
-        assert_eq!(first, None, "the first request stalls on restore");
+    fn without_a_deadline_a_swallowed_effect_hangs_forever() {
+        for stage in STAGES {
+            let mut sim = Sim::new(stage);
+            sim.state = State::new("timed-node", crate::config(64));
+            let outcome = sim.run_request(1, "cell-a", BUDGET_MS);
+            assert_eq!(
+                outcome, None,
+                "{stage:?}: with no deadline nothing completes this request"
+            );
+        }
+    }
 
+    /// A second request for the same cell coalesces onto the stalled
+    /// activation, so it must be released by the same deadline rather than
+    /// inheriting an unbounded wait from the request it joined.
+    #[test]
+    fn a_request_coalesced_onto_a_stalled_activation_is_released_too() {
+        let mut sim = Sim::new(Stall::Restore);
+        let effects = celld_logic::on_event(
+            &mut sim.state,
+            Event::Request {
+                request: 1,
+                cell: "cell-a".into(),
+            },
+        );
+        sim.absorb(effects);
+        // Join before the first request's effect has been abandoned.
         let effects = celld_logic::on_event(
             &mut sim.state,
             Event::Request {
@@ -249,27 +315,31 @@ mod tests {
         );
         sim.absorb(effects);
         while sim.step() {}
-        assert_eq!(
-            sim.completed.get(&2),
-            None,
-            "a later request coalesces onto the stalled activation"
+
+        assert!(
+            sim.completed.contains_key(&1),
+            "the first request must terminate"
+        );
+        assert!(
+            sim.completed.contains_key(&2),
+            "and so must the one that coalesced onto it"
         );
     }
 
-    /// A different cell is unaffected. Without this, the stall above could be
-    /// a node-wide freeze rather than a per-cell one, and the distinction
+    /// The damage stays inside the cell. Without this, a stall could be a
+    /// node-wide freeze rather than a per-cell one, and that distinction
     /// decides whether one bad object key can take out a node.
     #[test]
     fn a_stalled_cell_does_not_block_a_different_cell() {
         let mut sim = Sim::new(Stall::Restore);
-        assert_eq!(
-            sim.run_request(1, "stalled-cell", BUDGET_MS),
-            None,
-            "the first cell stalls"
+        let effects = celld_logic::on_event(
+            &mut sim.state,
+            Event::Request {
+                request: 1,
+                cell: "stalled-cell".into(),
+            },
         );
-        // The stall is keyed by stage, so the second cell stalls too; what is
-        // being checked is that it is not blocked *behind* the first, which
-        // would show up as never reaching its own restore.
+        sim.absorb(effects);
         let effects = celld_logic::on_event(
             &mut sim.state,
             Event::Request {

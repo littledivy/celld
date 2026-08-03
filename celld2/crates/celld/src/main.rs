@@ -17,7 +17,7 @@ use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::peer_auth::{self, PeerAuth};
 use celld2::runtime::{CohostedWorker, Replication, RuntimeManager, RuntimeOptions};
 use celld_logic::{
-    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
+    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome, OpId,
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
     Timer, WebSocketKind,
 };
@@ -45,6 +45,12 @@ enum TimerSlot {
     NodeLeaseRenew,
     NodeLeaseFence,
     CellAlarm(String),
+    /// Keyed by operation, deliberately. Every other timer here coalesces
+    /// because only its newest arming matters; a deadline is the opposite --
+    /// each watches a different outstanding operation, and a shared slot
+    /// would let arming one silently cancel another, leaving every activation
+    /// but the most recent with nothing watching it.
+    OperationDeadline(OpId),
 }
 
 impl TimerSlot {
@@ -53,6 +59,7 @@ impl TimerSlot {
             Timer::NodeLeaseRenew { .. } => Self::NodeLeaseRenew,
             Timer::NodeLeaseFence { .. } => Self::NodeLeaseFence,
             Timer::CellAlarm { cell, .. } => Self::CellAlarm(cell.clone()),
+            Timer::OperationDeadline { op } => Self::OperationDeadline(*op),
         }
     }
 }
@@ -175,6 +182,9 @@ impl Ownership {
 }
 
 enum Message {
+    /// A periodic resource sample. The measuring is the shell's job; every
+    /// decision that follows belongs to the core.
+    SampleLoad,
     Request {
         cell: String,
         reply: oneshot::Sender<Result<Routed, RequestError>>,
@@ -375,6 +385,18 @@ struct Actor {
     publishes: u64,
     stops: u64,
     lease_spec: NodeLeaseSpec,
+    /// Whether to re-check every core invariant after every event.
+    ///
+    /// The check is a full scan of the cell table, so its cost grows with
+    /// residency: roughly 800us per event at ten thousand resident cells,
+    /// which would cap a busy node at about a thousand events a second in
+    /// assertion code alone. It is a model-checking assertion, and the place
+    /// it earns its keep is the deterministic suite, which runs it after
+    /// every event over far more schedules than production will ever see.
+    /// Debug builds keep it; release builds opt in with CELLD2_VALIDATE=1.
+    validate_invariants: bool,
+    /// Carries the previous CPU tick reading; a rate needs two samples.
+    load_sampler: ProcessLoadSampler,
     started_at: Instant,
     fence: mpsc::UnboundedSender<i32>,
     timers: DelayQueue<Timer>,
@@ -423,6 +445,13 @@ impl Actor {
                     max_resident,
                     require_node_lease: true,
                     peer_protocol: celld2::peer_auth::PROTOCOL_VERSION,
+                    operation_deadline_ms: Some(
+                        std::env::var("CELLD2_OPERATION_DEADLINE_MS")
+                            .ok()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(DEFAULT_OPERATION_DEADLINE_MS),
+                    ),
+                    pressure: pressure_config_from_environment()?,
                 },
             ),
             ownership,
@@ -437,6 +466,9 @@ impl Actor {
             publishes: 0,
             stops: 0,
             lease_spec,
+            load_sampler: ProcessLoadSampler::default(),
+            validate_invariants: cfg!(debug_assertions)
+                || std::env::var("CELLD2_VALIDATE").is_ok_and(|value| value != "0"),
             started_at: Instant::now(),
             fence,
             timers: DelayQueue::new(),
@@ -479,7 +511,16 @@ impl Actor {
 
     fn schedule_timer(&mut self, timer: Timer, at_mono_ms: u64) {
         let slot = TimerSlot::of(&timer);
-        if let Some(key) = self.timer_keys.remove(&slot) {
+        let displaced = self.timer_keys.remove(&slot);
+        // Displacing is the point for the coalescing slots and a bug for the
+        // per-operation ones: two live deadlines sharing a slot means one
+        // operation is no longer watched, which is invisible until something
+        // hangs forever in production.
+        debug_assert!(
+            displaced.is_none() || !matches!(slot, TimerSlot::OperationDeadline(_)),
+            "an operation deadline displaced another: {slot:?}"
+        );
+        if let Some(key) = displaced {
             self.timers.remove(&key);
         }
         let delay = std::time::Duration::from_millis(
@@ -507,6 +548,14 @@ impl Actor {
                         }
                     }
                 }
+            }
+            Message::SampleLoad => {
+                let load = celld_logic::pressure::Load {
+                    resident_cells: self.state.occupied(),
+                    rss_bytes: resident_memory_bytes(),
+                    cpu_percent_x100: self.load_sampler.sample_cpu_percent_x100(),
+                };
+                self.drive(Event::LoadSampled { load }, in_flight);
             }
             Message::ActivityFinished { request } => {
                 self.drive(Event::ActivityFinished { request }, in_flight);
@@ -615,6 +664,14 @@ impl Actor {
         while let Some(event) = events.pop_front() {
             let durability = match &event {
                 Event::DurabilityChecked { op, .. } => Some(*op),
+                // A deadline resolves the same operation the proof would
+                // have, so it has to release the same waiters. Without this
+                // the core abandons the eviction and the caller that asked
+                // for it stays blocked on a proof that is no longer coming.
+                Event::TimerFired {
+                    timer: Timer::OperationDeadline { op },
+                    ..
+                } => Some(*op),
                 _ => None,
             };
             let stopped = match &event {
@@ -651,7 +708,9 @@ impl Actor {
                     }
                 }
             }
-            self.state.validate().expect("celld2 core invariant");
+            if self.validate_invariants {
+                self.state.validate().expect("celld2 core invariant");
+            }
         }
     }
 
@@ -873,9 +932,12 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"occupied\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"occupied\":{},\"shedding\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.occupied(),
+            self.state
+                .shed_reason()
+                .map_or_else(|| "null".to_string(), |reason| format!("{reason:?}")),
             residents,
             published,
             self.publishes,
@@ -2572,6 +2634,11 @@ OPTIONS:\n  --control-plane\n  --bucket s3://NAME\n  --endpoint URL\n  --region 
     );
 }
 
+/// An activation effect that has not answered by now is not going to help the
+/// request that is waiting on it. celld had no such bound and parked requests
+/// past ninety seconds.
+const DEFAULT_OPERATION_DEADLINE_MS: u64 = 15_000;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     celld2::asyncrt::set_host_handle(tokio::runtime::Handle::current());
@@ -2700,6 +2767,7 @@ async fn main() -> anyhow::Result<()> {
                 session_token: storage.session_token.clone(),
             });
     let (tx, rx) = mpsc::unbounded_channel();
+    let sample_tx = tx.clone();
     let alarm_tx = tx.clone();
     let alarm_observer: celld2::runtime::AlarmObserver = Arc::new(move |cell, at_ms| {
         let _ = alarm_tx.send(Message::AlarmObserved {
@@ -2973,6 +3041,28 @@ async fn main() -> anyhow::Result<()> {
     celld2::js::set_outbound_ws_tx(outbound_ws_tx);
     tokio::spawn(actor.run(rx));
 
+    // The sampler is a plain ticker: it measures and posts, and decides
+    // nothing. Everything downstream of the numbers -- the latch, the target,
+    // which cell goes -- is in the core, so a sample sequence replays.
+    {
+        let period = std::time::Duration::from_millis(
+            std::env::var("CELLD2_LOAD_SAMPLE_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1_000),
+        );
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if sample_tx.send(Message::SampleLoad).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
     if let Some((client, bucket, wake)) = wake_scan {
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         while !app.healthy().await {
@@ -2985,6 +3075,43 @@ async fn main() -> anyhow::Result<()> {
             wake.adopt(&cell, due_ms);
             let _ = app.tx.send(Message::WakeHint { cell });
         }
+
+        // And again, on a timer, for the rest of the process's life.
+        //
+        // The boot scan alone only covers alarms that came due while nothing
+        // was watching *before this node started*. A node that dies while
+        // this one is already running leaves its cells with armed alarms and
+        // no owner, and nothing would look at them again until this process
+        // restarted -- an alarm silently not firing, which is the one thing a
+        // Durable Object is not allowed to do.
+        //
+        // Every decision about a due entry stays in the core: a hint for a
+        // cell this node already serves is ignored, and one for a cell with a
+        // live owner elsewhere resolves to that owner rather than stealing
+        // it. The scan only reports what the bucket says is due.
+        let scan_app = app.clone();
+        let period = std::time::Duration::from_millis(
+            std::env::var("CELLD2_WAKE_SCAN_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(60_000),
+        );
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                for (cell, due_ms) in
+                    celld2::wake::due_scan(&client, &bucket, now_ms() as i64).await
+                {
+                    wake.adopt(&cell, due_ms);
+                    if scan_app.tx.send(Message::WakeHint { cell }).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     if let Some((client, bucket)) = deploy_agent {
@@ -3128,4 +3255,129 @@ fn random_peer_key() -> [u8; 32] {
     let mut key = [0_u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut key);
     key
+}
+
+/// Host resource sampling, ported from celld unchanged.
+///
+/// These are the only measurements the pressure decision reads, and they stay
+/// here rather than in the core for the obvious reason: `/proc` is I/O, and a
+/// core that reads it cannot be replayed.
+#[derive(Default)]
+struct ProcessLoadSampler {
+    previous_cpu_ticks: Option<u64>,
+    previous_sample: Option<std::time::Instant>,
+}
+
+impl ProcessLoadSampler {
+    fn sample_cpu_percent_x100(&mut self) -> u64 {
+        let Some(ticks) = process_cpu_ticks() else {
+            return 0;
+        };
+        let now = std::time::Instant::now();
+        let value = match (self.previous_cpu_ticks, self.previous_sample) {
+            (Some(previous_ticks), Some(previous_sample)) => {
+                let elapsed = previous_sample.elapsed().as_secs_f64();
+                let ticks_per_second = clock_ticks_per_second() as f64;
+                if elapsed > 0.0 && ticks_per_second > 0.0 {
+                    (((ticks.saturating_sub(previous_ticks)) as f64 / ticks_per_second / elapsed)
+                        * 10_000.0) as u64
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        self.previous_cpu_ticks = Some(ticks);
+        self.previous_sample = Some(now);
+        value
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_ticks() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let fields = stat.get(stat.rfind(')')? + 2..)?.split_whitespace().collect::<Vec<_>>();
+    Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_cpu_ticks() -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn clock_ticks_per_second() -> u64 {
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks).ok().filter(|ticks| *ticks > 0).unwrap_or(100)
+}
+
+#[cfg(not(unix))]
+fn clock_ticks_per_second() -> u64 {
+    100
+}
+
+#[cfg(target_os = "linux")]
+fn resident_memory_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|stat| stat.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map(|pages| pages.saturating_mul(page_size()))
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident_memory_bytes() -> u64 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn page_size() -> u64 {
+    let bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(bytes).ok().filter(|bytes| *bytes > 0).unwrap_or(4096)
+}
+
+/// Watermarks from the environment, using celld's names and defaults so an
+/// operator moving between the two does not have to relearn them.
+fn pressure_config_from_environment() -> anyhow::Result<celld_logic::pressure::PressureConfig> {
+    let resident_high = positive_environment::<usize>("CELLD2_MAX_RESIDENT")?;
+    let resident_low = match (
+        resident_high,
+        positive_environment::<usize>("CELLD2_RESIDENT_LOW_WATER")?,
+    ) {
+        (Some(high), Some(low)) if low < high => low,
+        (Some(high), Some(low)) => anyhow::bail!(
+            "CELLD2_RESIDENT_LOW_WATER ({low}) must be below CELLD2_MAX_RESIDENT ({high})"
+        ),
+        (Some(high), None) => high.saturating_mul(4) / 5,
+        (None, Some(_)) => {
+            anyhow::bail!("CELLD2_RESIDENT_LOW_WATER requires CELLD2_MAX_RESIDENT")
+        }
+        (None, None) => 0,
+    };
+    Ok(celld_logic::pressure::PressureConfig {
+        resident_high,
+        resident_low,
+        rss_high_bytes: positive_environment::<u64>("CELLD2_MAX_RSS_MB")?
+            .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
+        cpu_high_x100: positive_environment::<u64>("CELLD2_MAX_CPU_PERCENT")?
+            .map(|percent| percent.saturating_mul(100)),
+    })
+}
+
+fn positive_environment<T>(name: &str) -> anyhow::Result<Option<T>>
+where
+    T: std::str::FromStr + Default + PartialOrd + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    let Ok(value) = std::env::var(name) else {
+        return Ok(None);
+    };
+    let parsed = value
+        .trim()
+        .parse::<T>()
+        .map_err(|error| anyhow::anyhow!("{name} must be a positive number: {error}"))?;
+    if parsed <= T::default() {
+        anyhow::bail!("{name} must be greater than zero, not {parsed}");
+    }
+    Ok(Some(parsed))
 }
