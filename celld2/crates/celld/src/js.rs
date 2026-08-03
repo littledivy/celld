@@ -97,6 +97,14 @@ pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) {
     let _ = DO_CALL_TX.set(tx);
 }
 
+/// Hand a Durable Object call to the dispatcher. Public HTTP ingress uses the
+/// same queue a Worker's `env.NAME.get(id).fetch()` does, so both resolve
+/// ownership, forward, and redispatch by one policy rather than two.
+#[must_use]
+pub fn submit_do_call(call: DoCallReq) -> bool {
+    DO_CALL_TX.get().is_some_and(|tx| tx.send(call).is_ok())
+}
+
 /// The arm-time wake-entry gate, output-gate style (matching Durable
 /// Objects): `setAlarm()` resolves optimistically on the committed local
 /// write — it never yields the cell's event scheduling to remote I/O — and

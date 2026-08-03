@@ -2646,52 +2646,46 @@ async fn handle(
                 Ok(payload) => payload,
                 Err(response) => return Ok(response),
             };
-            match app.request(cell.clone()).await {
-                Ok(Routed {
-                    request,
-                    route: Route::Local,
-                }) => {
-                    let _activity = app.activity(request, cell.clone());
-                    match runtime
-                        .fetch_cell(
-                            cell,
-                            None,
-                            RuntimeFetch {
-                                url,
-                                method,
-                                body,
-                                headers,
-                                request_id: None,
-                            },
-                            None,
-                        )
-                        .await
-                    {
-                        Ok(worker_response) => runtime_response(worker_response),
-                        Err(error) => response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("cell Worker failed: {error:#}"),
-                        ),
-                    }
-                }
-                Ok(Routed {
-                    route:
-                        Route::Remote {
-                            node,
-                            addr,
-                            epoch,
-                            peer_protocol,
-                        },
-                    ..
-                }) => response(
-                    StatusCode::TEMPORARY_REDIRECT,
-                    format!(
-                        "{{\"route\":\"remote\",\"node\":{node:?},\"addr\":{addr:?},\"epoch\":{epoch},\"peer_protocol\":{peer_protocol}}}"
-                    ),
-                ),
-                Err(error) => response(
+            // The same dispatcher a Durable Object call from inside a Worker
+            // goes through. Public ingress used to resolve the route itself
+            // and, on finding another owner, answer with a 307 and a JSON
+            // description of where the cell lived -- with no Location header,
+            // so nothing could follow it. A fleet behind a load balancer
+            // serves a cell only from the node that happens to own it, which
+            // is to say it does not serve a fleet at all.
+            //
+            // Going through `dispatch_do_call` also inherits the redispatch
+            // policy and the cancellation channel, so a client that hangs up
+            // reaches the owner rather than only the node it connected to.
+            let (reply, receive) = oneshot::channel();
+            let (cancel_tx, cancel) = oneshot::channel();
+            let accepted = celld2::js::submit_do_call(celld2::js::DoCallReq {
+                request_id: None,
+                cancel: Some(cancel),
+                scope: cell,
+                name: None,
+                url,
+                method,
+                body,
+                headers,
+                reply,
+            });
+            if !accepted {
+                return Ok(response(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    format!("{{\"error\":\"{error:?}\"}}"),
+                    "{\"error\":\"dispatcher unavailable\"}",
+                ));
+            }
+            let _hangup = HangUp(Some(cancel_tx));
+            match receive.await {
+                Ok(Ok(worker_response)) => runtime_response(worker_response),
+                Ok(Err(error)) => response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("cell Worker failed: {error:#}"),
+                ),
+                Err(_) => response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{\"error\":\"dispatcher dropped the call\"}",
                 ),
             }
         }
@@ -3757,5 +3751,16 @@ where
     match positive_environment(preferred)? {
         Some(value) => Ok(Some(value)),
         None => positive_environment(compatibility),
+    }
+}
+
+/// Signals cancellation when the connection handling this request goes away.
+struct HangUp(Option<oneshot::Sender<()>>);
+
+impl Drop for HangUp {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
     }
 }
