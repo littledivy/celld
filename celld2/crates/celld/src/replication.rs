@@ -214,6 +214,8 @@ pub async fn restore_snapshot(
     region: &str,
     credentials: Option<&StorageCredentials>,
 ) -> anyhow::Result<Option<RestoredSnapshot>> {
+    use anyhow::Context;
+
     let Some(epoch) = highest_nonempty_epoch(c, bucket, cell).await? else {
         return Ok(None);
     };
@@ -243,7 +245,11 @@ pub async fn restore_snapshot(
         path,
         directory,
     };
-    let output = command.output()?;
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(7), command.output())
+        .await
+        .context("restore replicated snapshot timed out")??;
     if !output.status.success() {
         anyhow::bail!(
             "restore replicated snapshot failed: {}",

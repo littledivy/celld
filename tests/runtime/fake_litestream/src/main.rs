@@ -178,6 +178,12 @@ fn answer_sync(mut stream: UnixStream) {
 }
 
 fn restore(output: &Path, source: &str) -> Result<(), String> {
+    if std::env::var_os("CELLD_FAKE_LITESTREAM_RESTORE_MODE_FILE")
+        .and_then(|path| fs::read_to_string(path).ok())
+        .is_some_and(|mode| mode.trim() == "hang")
+    {
+        thread::sleep(Duration::from_secs(3600));
+    }
     let source = format!(
         "{}/snapshot.sqlite",
         http_url(source)?.trim_end_matches('/')

@@ -593,6 +593,7 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
   const configDir = await Deno.makeTempDir({ prefix: "celld2-managed-config-" });
   const dataDir = await Deno.makeTempDir({ prefix: "celld2-managed-data-" });
   const litestreamEnv = `${dataDir}/litestream.env`;
+  const restoreMode = `${dataDir}/restore.mode`;
   const managed = await start({
     CELLD_CONTROL_URL: control.origin(),
     CELLD_CONFIG_DIR: configDir,
@@ -600,6 +601,7 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
     CELLD2_NODE: "node-managed",
     LITESTREAM_BIN: fakeLitestream,
     CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
+    CELLD_FAKE_LITESTREAM_RESTORE_MODE_FILE: restoreMode,
     CELLD_PRESENCE_HEARTBEAT_MS: "50",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
@@ -723,6 +725,24 @@ Deno.test("celld2 enrolls and serves with managed storage credentials", async ()
       (replicatedInspection.result as { preview: { rows: unknown[] } }).preview.rows[0],
       activeResult.preview.rows[0],
     );
+    await Deno.writeTextFile(restoreMode, "hang");
+    const hungInspection = control.explorer({
+      operation: "inspect_cell",
+      cell_id: resident.id,
+      table: "notes",
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const health = await fetch(`${managed.origin}/health`, {
+        signal: AbortSignal.timeout(1_000),
+      });
+      assert(health.ok, "a hung explorer restore must not block ordinary ingress");
+      const failedInspection = await hungInspection;
+      assertEquals(failedInspection.ok, false);
+      assertEquals(failedInspection.error, "inspection_failed");
+    } finally {
+      await Deno.remove(restoreMode).catch(() => {});
+    }
     assertEquals(
       await (await fetch(`${managed.origin}/counter?name=managed`)).text(),
       "2",
