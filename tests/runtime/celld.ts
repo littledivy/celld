@@ -208,9 +208,13 @@ class S3Fixture {
   failAfterCommitKey: string | null = null;
   delayedGet: { key: string; milliseconds: number } | null = null;
   stallNodeLeaseWrites = false;
+  /// Hold wake-entry writes open so a caller waiting on one can be observed
+  /// waiting. Released writes go on to succeed normally.
+  stallWakeWrites = false;
   requiredSignedAccessKey: string | null = null;
   requiredSignedSessionToken: string | null = null;
   readonly stalledNodeLeaseWrites: Array<() => void> = [];
+  readonly stalledWakeWrites: Array<() => void> = [];
   #etag = 1;
 
   constructor() {
@@ -339,6 +343,9 @@ class S3Fixture {
       });
     }
     if (request.method === "PUT") {
+      if (this.stallWakeWrites && key.startsWith("wake/")) {
+        await new Promise<void>((resolve) => this.stalledWakeWrites.push(resolve));
+      }
       if (this.stallNodeLeaseWrites && key.startsWith("nodes/")) {
         await new Promise<void>((resolve) => this.stalledNodeLeaseWrites.push(resolve));
         return new Response("<Error><Code>ServiceUnavailable</Code></Error>", {
@@ -2427,6 +2434,85 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
     }
     assert(fired);
   } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld withholds the alarm acknowledgement until the wake entry lands", async () => {
+  // The kill test next door shows an acknowledged alarm surviving, but a kill
+  // a few milliseconds later cannot distinguish "durable before the answer"
+  // from "durable very shortly after it". Only one of those is a guarantee.
+  //
+  // So hold the wake write open and watch the caller. If the acknowledgement
+  // is a promise of durability it cannot arrive while the write is still in
+  // the air; if it arrives anyway, the promise is a guess that usually wins a
+  // race.
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(
+    new URL("../lab/chatroom", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-arm-gate-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  const { child, origin } = await start({
+    ...credentials,
+    CELLD_NODE: "arm-gate",
+    CELLD_TEST_DATA_DIR: dataDir,
+  }, args);
+  try {
+    s3.stallWakeWrites = true;
+    let answered = false;
+    const arming = fetch(`${origin}/rooms/gated/alarm`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        message_id: "gated",
+        body: "fired",
+        scheduled_at_ms: Date.now() + 60_000,
+      }),
+    }).then((response) => {
+      answered = true;
+      return response;
+    });
+
+    // Long enough that an ungated answer would certainly have arrived: the
+    // same request answers in single-digit milliseconds when nothing is held.
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline && s3.stalledWakeWrites.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert(s3.stalledWakeWrites.length > 0, "no wake write was attempted at all");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert(
+      !answered,
+      "the arm was acknowledged while its wake entry was still in flight, so \
+       the acknowledgement promises nothing",
+    );
+
+    // Release it and the answer arrives.
+    s3.stallWakeWrites = false;
+    for (const release of s3.stalledWakeWrites.splice(0)) release();
+    assertEquals((await arming).status, 202);
+  } finally {
+    s3.stallWakeWrites = false;
+    for (const release of s3.stalledWakeWrites.splice(0)) release();
     await stop(child, origin);
     await s3.server.shutdown();
     await Deno.remove(dataDir, { recursive: true });
