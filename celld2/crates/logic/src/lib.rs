@@ -209,6 +209,13 @@ pub enum Event {
         request: RequestId,
         cell: CellId,
     },
+    /// Reserve an idle resident isolate for a top-level Worker request. The
+    /// shell falls back to the stateless pool when no resident is available;
+    /// choosing and pinning a resident is lifecycle policy and therefore
+    /// belongs in the replayable core.
+    WorkerRequest {
+        request: RequestId,
+    },
     Cancel {
         request: RequestId,
     },
@@ -309,6 +316,17 @@ pub enum Route {
     },
 }
 
+/// Exact resident isolate reserved for a top-level Worker request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerRoute {
+    pub cell: CellId,
+    pub epoch: Epoch,
+    /// A pending durability proof made stale by selecting this still-routable
+    /// resident. The executor uses the ID only to release its effect waiter;
+    /// a late completion is ignored by the core's phase check.
+    pub retired_durability: Option<OpId>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {
     NodeUnavailable,
@@ -390,6 +408,12 @@ pub enum Effect {
     Complete {
         request: RequestId,
         result: Result<Route, RequestError>,
+    },
+    /// Complete the synchronous resident-selection decision. `None` means
+    /// the executor must use the ordinary stateless Worker pool.
+    CompleteWorker {
+        request: RequestId,
+        route: Option<WorkerRoute>,
     },
     Halt {
         code: i32,
@@ -586,6 +610,10 @@ pub struct State {
     /// Local routes handed to the executor but not yet reported complete.
     /// These are eviction pins: the adapter may still be running user code.
     active_requests: BTreeMap<RequestId, CellId>,
+    /// Last resident selected for top-level Worker execution. Cell IDs are
+    /// ordered, so this is enough to replay a fair round-robin without shell
+    /// atomics or registry iteration order leaking into behavior.
+    worker_cursor: Option<CellId>,
     capacity_waiters: VecDeque<CellId>,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
@@ -616,6 +644,7 @@ impl State {
             cells: BTreeMap::new(),
             request_cells: BTreeMap::new(),
             active_requests: BTreeMap::new(),
+            worker_cursor: None,
             capacity_waiters: VecDeque::new(),
             retired_runtime_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
@@ -831,6 +860,52 @@ impl State {
             }
         }
         effects.push(Effect::Complete { request, result });
+    }
+
+    fn worker_request(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
+        let route = self
+            .cells
+            .iter()
+            .filter_map(|(id, cell)| {
+                let (epoch, retired_durability) = match cell.phase {
+                    Phase::Resident { epoch } => (epoch, None),
+                    Phase::EnsuringDurability { op, epoch } => (epoch, Some(op)),
+                    _ => return None,
+                };
+                if self.is_active(id) || matches!(cell.alarm, Some(AlarmState::Firing { .. })) {
+                    return None;
+                }
+                Some((id.clone(), epoch, retired_durability))
+            })
+            .find(|(id, _, _)| self.worker_cursor.as_ref().is_none_or(|cursor| id > cursor))
+            .or_else(|| {
+                self.cells.iter().find_map(|(id, cell)| {
+                    let (epoch, retired_durability) = match cell.phase {
+                        Phase::Resident { epoch } => (epoch, None),
+                        Phase::EnsuringDurability { op, epoch } => (epoch, Some(op)),
+                        _ => return None,
+                    };
+                    (!self.is_active(id) && !matches!(cell.alarm, Some(AlarmState::Firing { .. })))
+                        .then(|| (id.clone(), epoch, retired_durability))
+                })
+            })
+            .map(|(cell, epoch, retired_durability)| WorkerRoute {
+                cell,
+                epoch,
+                retired_durability,
+            });
+
+        if let Some(route) = &route {
+            self.worker_cursor = Some(route.cell.clone());
+            self.active_requests.insert(request, route.cell.clone());
+            if let Some(cell) = self.cells.get_mut(&route.cell) {
+                if matches!(cell.phase, Phase::EnsuringDurability { .. }) {
+                    cell.phase = Phase::Resident { epoch: route.epoch };
+                }
+                cell.last_used_mono_ms = self.now_mono_ms;
+            }
+        }
+        effects.push(Effect::CompleteWorker { request, route });
     }
 
     fn finish_requests(
@@ -2390,6 +2465,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             now_mono_ms,
         } => state.timer_fired(timer, now_ms, now_mono_ms, &mut effects),
         Event::Request { request, cell } => state.request(request, cell, &mut effects),
+        Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
         Event::WebSocketOpened {

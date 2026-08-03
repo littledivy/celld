@@ -19,7 +19,28 @@ pub mod startup;
 pub mod storage;
 pub mod wake;
 
-pub struct CellActivityGuard;
+/// Completion token for a resident-isolate reservation made by the decision
+/// core. Dropping the queued/running job reports that the cell is idle again;
+/// the token contains no selection or lifecycle policy of its own.
+pub struct CellActivityGuard {
+    finish: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl CellActivityGuard {
+    pub fn new(finish: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            finish: Some(Box::new(finish)),
+        }
+    }
+}
+
+impl Drop for CellActivityGuard {
+    fn drop(&mut self) {
+        if let Some(finish) = self.finish.take() {
+            finish();
+        }
+    }
+}
 
 pub enum WorkerJob {
     Fetch {
@@ -30,6 +51,12 @@ pub enum WorkerJob {
         headers: Vec<(String, String)>,
         request_id: Option<js::RequestId>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>>,
+    },
+    Rpc {
+        entrypoint: String,
+        method: String,
+        args: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
     },
 }
 
@@ -43,6 +70,10 @@ pub struct WorkerPool {
 pub struct WorkerPoolStopped;
 
 impl WorkerPool {
+    pub(crate) fn new(tx: std::sync::mpsc::Sender<WorkerJob>) -> Self {
+        Self { tx }
+    }
+
     pub fn send(&self, job: WorkerJob) -> Result<(), WorkerPoolStopped> {
         self.tx.send(job).map_err(|_| WorkerPoolStopped)
     }

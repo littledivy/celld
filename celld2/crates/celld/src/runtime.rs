@@ -17,28 +17,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
-use std::time::Duration;
-
-enum WorkerJob {
-    Fetch {
-        url: String,
-        method: String,
-        body: Vec<u8>,
-        headers: Vec<(String, String)>,
-        request_id: Option<js::RequestId>,
-        reply: tokio::sync::oneshot::Sender<anyhow::Result<HttpResponse>>,
-    },
-    Rpc {
-        entrypoint: String,
-        method: String,
-        args: Vec<u8>,
-        reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
-    },
-}
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct StatelessRuntime {
-    tx: mpsc::Sender<WorkerJob>,
+    pool: Arc<crate::WorkerPool>,
 }
 
 struct CellHandle {
@@ -86,6 +69,15 @@ pub struct RuntimeOptions {
     pub replication: Option<Replication>,
     pub wake: Option<Arc<WakeFlusher>>,
     pub alarm_observer: AlarmObserver,
+}
+
+/// Owned HTTP request crossing from the async shell into a V8 executor.
+pub struct RuntimeFetch {
+    pub url: String,
+    pub method: String,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+    pub request_id: Option<js::RequestId>,
 }
 
 #[derive(Clone)]
@@ -294,6 +286,64 @@ impl RuntimeManager {
         headers: Vec<(String, String)>,
     ) -> anyhow::Result<HttpResponse> {
         self.stateless.fetch(url, method, body, headers, None).await
+    }
+
+    /// Dispatch a cancellable top-level Worker request to the stateless pool.
+    pub async fn fetch_worker_pool(
+        &self,
+        url: String,
+        method: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+        request_id: js::RequestId,
+    ) -> anyhow::Result<HttpResponse> {
+        self.stateless
+            .fetch(url, method, body, headers, Some(request_id))
+            .await
+    }
+
+    /// Dispatch a top-level Worker request on the exact resident runtime the
+    /// decision core reserved. The activity token pins that lifecycle choice
+    /// until the queued event has completely left the isolate loop.
+    pub async fn fetch_worker_on_cell(
+        &self,
+        cell: String,
+        epoch: u64,
+        request: RuntimeFetch,
+        inline_activity: crate::CellActivityGuard,
+    ) -> anyhow::Result<HttpResponse> {
+        let RuntimeFetch {
+            url,
+            method,
+            body,
+            headers,
+            request_id,
+        } = request;
+        let request_id = request_id.context("resident Worker fetch requires a request id")?;
+        let tx = self
+            .cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(&cell)
+            .filter(|handle| handle.epoch == epoch)
+            .map(|handle| handle.tx.clone())
+            .ok_or_else(|| anyhow!("cell runtime is not published at epoch {epoch}: {cell}"))?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tx.send(CellJob::WorkerFetch {
+            request_id,
+            url,
+            method,
+            body,
+            headers,
+            inline_activity,
+            fallback_workers: self.stateless.pool.clone(),
+            reply,
+        })
+        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        receive
+            .await
+            .context("cell isolate dropped Worker response")?
     }
 
     pub async fn fetch_service(
@@ -507,11 +557,16 @@ impl RuntimeManager {
         &self,
         cell: String,
         name: Option<String>,
-        url: String,
-        method: String,
-        body: Vec<u8>,
-        headers: Vec<(String, String)>,
+        request: RuntimeFetch,
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> anyhow::Result<HttpResponse> {
+        let RuntimeFetch {
+            url,
+            method,
+            body,
+            headers,
+            request_id,
+        } = request;
         let tx = self
             .cells
             .lock()
@@ -520,10 +575,10 @@ impl RuntimeManager {
             .get(&cell)
             .map(|handle| handle.tx.clone())
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
-        let (reply, receive) = tokio::sync::oneshot::channel();
+        let (reply, mut receive) = tokio::sync::oneshot::channel();
         let scope = cell.clone();
         tx.send(CellJob::Fetch {
-            request_id: None,
+            request_id,
             scope: cell,
             name,
             url,
@@ -533,7 +588,19 @@ impl RuntimeManager {
             reply,
         })
         .map_err(|_| anyhow!("cell isolate stopped"))?;
-        let result = receive.await.context("cell isolate dropped response")?;
+        let result = match (request_id, cancel) {
+            (Some(request_id), Some(mut cancel)) => tokio::select! {
+                result = &mut receive => result,
+                cancelled = &mut cancel => {
+                    if cancelled.is_ok() {
+                        let _ = tx.send(CellJob::AbortFetch { request_id });
+                    }
+                    receive.await
+                }
+            },
+            _ => receive.await,
+        }
+        .context("cell isolate dropped response")?;
         js::drain_arm_gates(&scope)
             .await
             .map_err(|error| anyhow!(error))?;
@@ -711,7 +778,8 @@ impl RuntimeManager {
 
 impl StatelessRuntime {
     fn start(config: Arc<WorkerConfig>, workers: usize) -> anyhow::Result<Self> {
-        let (tx, rx) = mpsc::channel::<WorkerJob>();
+        let (tx, rx) = mpsc::channel::<crate::WorkerJob>();
+        let pool = Arc::new(crate::WorkerPool::new(tx));
         let rx = Arc::new(Mutex::new(rx));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
@@ -742,7 +810,8 @@ impl StatelessRuntime {
                             break;
                         };
                         match job {
-                            WorkerJob::Fetch {
+                            crate::WorkerJob::Fetch {
+                                queued_at: _,
                                 url,
                                 method,
                                 body,
@@ -761,7 +830,7 @@ impl StatelessRuntime {
                                     tracing::warn!(%error, worker_index, "stateless Worker reload failed");
                                 }
                             }
-                            WorkerJob::Rpc {
+                            crate::WorkerJob::Rpc {
                                 entrypoint,
                                 method,
                                 args,
@@ -786,7 +855,7 @@ impl StatelessRuntime {
                 Err(error) => return Err(anyhow!("stateless Worker failed to load: {error}")),
             }
         }
-        Ok(Self { tx })
+        Ok(Self { pool })
     }
 
     async fn fetch(
@@ -798,8 +867,9 @@ impl StatelessRuntime {
         request_id: Option<js::RequestId>,
     ) -> anyhow::Result<HttpResponse> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(WorkerJob::Fetch {
+        self.pool
+            .send(crate::WorkerJob::Fetch {
+                queued_at: Instant::now(),
                 url,
                 method,
                 body,
@@ -818,8 +888,8 @@ impl StatelessRuntime {
         args: Vec<u8>,
     ) -> anyhow::Result<Vec<u8>> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(WorkerJob::Rpc {
+        self.pool
+            .send(crate::WorkerJob::Rpc {
                 entrypoint,
                 method,
                 args,
@@ -909,6 +979,35 @@ fn run_cell(
                     reply,
                 );
             }
+            CellJob::WorkerFetch {
+                request_id,
+                url,
+                method,
+                body,
+                headers,
+                inline_activity: _inline_activity,
+                fallback_workers: _fallback_workers,
+                reply,
+            } => {
+                if let Err(error) = worker.worker_fetch_and_reply(
+                    FetchRequest {
+                        url: &url,
+                        method: &method,
+                        body: &body,
+                        headers: &headers,
+                        request_id: Some(request_id),
+                    },
+                    &rx,
+                    reply,
+                ) {
+                    tracing::warn!(%error, cell, "cell Worker isolate reload failed");
+                    break;
+                }
+            }
+            // An abort observed by the outer loop arrived after the request
+            // stopped pumping. The cross-thread pending-abort registry has
+            // already made it visible while the handler was live.
+            CellJob::AbortFetch { .. } => {}
             CellJob::Alarm {
                 scope,
                 scheduled_ms,
@@ -981,13 +1080,6 @@ fn run_cell(
                 let _ = reply.send(result);
             }
             CellJob::Shutdown => break,
-            unsupported => {
-                tracing::warn!(
-                    kind = cell_job_kind(&unsupported),
-                    cell,
-                    "unsupported top-level cell job"
-                );
-            }
         }
     }
     storage::unwatch_alarm(&cell);
@@ -996,18 +1088,4 @@ fn run_cell(
 
 fn path_text(path: &Path) -> &str {
     path.to_str().expect("celld2 data path must be UTF-8")
-}
-
-fn cell_job_kind(job: &CellJob) -> &'static str {
-    match job {
-        CellJob::Fetch { .. } => "fetch",
-        CellJob::WorkerFetch { .. } => "worker_fetch",
-        CellJob::AbortFetch { .. } => "abort_fetch",
-        CellJob::Alarm { .. } => "alarm",
-        CellJob::Rpc { .. } => "rpc",
-        CellJob::WsOpen { .. } => "ws_open",
-        CellJob::WsMessage { .. } => "ws_message",
-        CellJob::WsClosed { .. } => "ws_closed",
-        CellJob::Shutdown => "shutdown",
-    }
 }

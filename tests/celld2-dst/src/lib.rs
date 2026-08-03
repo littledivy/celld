@@ -16,6 +16,8 @@ mod pressure_units;
 mod timed_release;
 #[cfg(test)]
 mod timed_request;
+#[cfg(test)]
+mod worker_routing;
 
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
@@ -147,7 +149,10 @@ fn op(effect: &Effect) -> OpId {
         | Effect::EnsureDurable { op, .. }
         | Effect::StopRuntime { op, .. }
         | Effect::FireAlarm { op, .. } => *op,
-        Effect::ScheduleTimer { .. } | Effect::Complete { .. } | Effect::Halt { .. } => {
+        Effect::ScheduleTimer { .. }
+        | Effect::Complete { .. }
+        | Effect::CompleteWorker { .. }
+        | Effect::Halt { .. } => {
             panic!("effect has no operation id")
         }
     }
@@ -1444,6 +1449,7 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             Effect::ScheduleTimer { .. }
             | Effect::ReadSelfNodeLease { .. }
             | Effect::CasNodeLease { .. }
+            | Effect::CompleteWorker { .. }
             | Effect::Halt { .. } => {
                 return Err("unexpected node-authority effect in lease-disabled simulation".into());
             }

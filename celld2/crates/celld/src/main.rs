@@ -15,11 +15,13 @@ use celld2::js::{
 };
 use celld2::ownership_store::{now_ms, S3Ownership};
 use celld2::peer_auth::{self, PeerAuth};
-use celld2::runtime::{CohostedWorker, Replication, RuntimeManager, RuntimeOptions};
+use celld2::runtime::{
+    CohostedWorker, Replication, RuntimeFetch, RuntimeManager, RuntimeOptions,
+};
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome, OpId,
     NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State, StopCause,
-    Timer, WebSocketKind,
+    Timer, WebSocketKind, WorkerRoute,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -189,6 +191,9 @@ enum Message {
         cell: String,
         reply: oneshot::Sender<Result<Routed, RequestError>>,
     },
+    WorkerRequest {
+        reply: oneshot::Sender<WorkerRouted>,
+    },
     ActivityFinished {
         request: u64,
     },
@@ -234,6 +239,34 @@ enum Message {
 struct Routed {
     request: u64,
     route: Route,
+}
+
+struct WorkerRouted {
+    request: u64,
+    route: Option<WorkerRoute>,
+}
+
+/// Cancels a Worker request when Hyper drops the ingress future before the
+/// response is published. The isolate observes this through its existing
+/// event-loop poll, so cancellation adds no task to the request path.
+struct IngressAbortGuard(Option<celld2::js::RequestId>);
+
+impl IngressAbortGuard {
+    fn new(request: celld2::js::RequestId) -> Self {
+        Self(Some(request))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for IngressAbortGuard {
+    fn drop(&mut self) {
+        if let Some(request) = self.0 {
+            celld2::js::abort_request(request);
+        }
+    }
 }
 
 struct ActivityGuard {
@@ -288,6 +321,61 @@ impl AppHandle {
             return Err(RequestError::NodeFenced);
         }
         receive.await.unwrap_or(Err(RequestError::NodeFenced))
+    }
+
+    async fn worker_route(&self) -> anyhow::Result<WorkerRouted> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .send(Message::WorkerRequest { reply })
+            .map_err(|_| anyhow::anyhow!("core stopped before Worker routing"))?;
+        receive
+            .await
+            .context("core stopped while routing Worker request")
+    }
+
+    async fn fetch_worker(
+        &self,
+        url: String,
+        method: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) -> anyhow::Result<HttpResponse> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Worker runtime unavailable"))?;
+        let js_request = celld2::js::next_request_id();
+        let routed = self.worker_route().await?;
+        // No V8 request exists while the core is choosing a landing cell. Arm
+        // only at the dispatch boundary so dropping a pre-dispatch future does
+        // not leave an unconsumable cancellation tombstone.
+        let mut abort = IngressAbortGuard::new(js_request);
+        let result = match routed.route {
+            Some(route) => {
+                let activity = self.activity(routed.request, route.cell.clone());
+                runtime
+                    .fetch_worker_on_cell(
+                        route.cell,
+                        route.epoch,
+                        RuntimeFetch {
+                            url,
+                            method,
+                            body,
+                            headers,
+                            request_id: Some(js_request),
+                        },
+                        celld2::CellActivityGuard::new(move || drop(activity)),
+                    )
+                    .await
+            }
+            None => {
+                runtime
+                    .fetch_worker_pool(url, method, body, headers, js_request)
+                    .await
+            }
+        };
+        abort.disarm();
+        result
     }
 
     fn activity(&self, request: u64, cell: String) -> ActivityGuard {
@@ -376,6 +464,7 @@ struct Actor {
     ownership: Ownership,
     runtime: Option<RuntimeManager>,
     pending: BTreeMap<u64, oneshot::Sender<Result<Routed, RequestError>>>,
+    pending_workers: BTreeMap<u64, oneshot::Sender<WorkerRouted>>,
     eviction_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
     durability_waiters: BTreeMap<u64, (String, Vec<oneshot::Sender<()>>)>,
     eviction_stops: BTreeMap<u64, Vec<oneshot::Sender<()>>>,
@@ -460,6 +549,7 @@ impl Actor {
             ownership,
             runtime,
             pending: BTreeMap::new(),
+            pending_workers: BTreeMap::new(),
             eviction_waiters: BTreeMap::new(),
             durability_waiters: BTreeMap::new(),
             eviction_stops: BTreeMap::new(),
@@ -551,6 +641,12 @@ impl Actor {
                         }
                     }
                 }
+            }
+            Message::WorkerRequest { reply } => {
+                let request = self.next_request;
+                self.next_request += 1;
+                self.pending_workers.insert(request, reply);
+                self.drive(Event::WorkerRequest { request }, in_flight);
             }
             Message::SampleLoad => {
                 let load = celld_logic::pressure::Load {
@@ -915,6 +1011,21 @@ impl Actor {
                     }
                 }
             }
+            Effect::CompleteWorker { request, route } => {
+                if let Some(op) = route.as_ref().and_then(|route| route.retired_durability) {
+                    if let Some((_, waiters)) = self.durability_waiters.remove(&op) {
+                        for waiter in waiters {
+                            let _ = waiter.send(());
+                        }
+                    }
+                }
+                if let Some(reply) = self.pending_workers.remove(&request) {
+                    let reserved = route.is_some();
+                    if reply.send(WorkerRouted { request, route }).is_err() && reserved {
+                        immediate.push_back(Event::ActivityFinished { request });
+                    }
+                }
+            }
             Effect::Halt { code } => {
                 let _ = self.fence.send(code);
             }
@@ -1092,9 +1203,14 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
         headers,
         reply,
     } = call;
+    let mut cancel = cancel;
     let operation = async {
         let mut dispatcher = celld_logic::routing::Dispatcher::default();
         loop {
+            // Resolve ownership even if a cancellable caller has already
+            // disconnected. Once a local route is definite, queue Fetch then
+            // AbortFetch in order so a cold actor observes an incoming Request
+            // whose signal is already aborted instead of never running at all.
             let routed = app
                 .request(scope.clone())
                 .await
@@ -1105,7 +1221,18 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     let _activity = app.activity(request, scope.clone());
                     let runtime = app.runtime.as_ref().context("no cell runtime")?;
                     let response = runtime
-                        .fetch_cell(scope, name, url, method, body, headers)
+                        .fetch_cell(
+                            scope,
+                            name,
+                            RuntimeFetch {
+                                url,
+                                method,
+                                body,
+                                headers,
+                                request_id,
+                            },
+                            cancel.take(),
+                        )
                         .await?;
                     if let Some(target) = &response.ws {
                         let kind = if celld2::js::ws_hibernatable(target.id).unwrap_or(false) {
@@ -1125,7 +1252,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     peer_protocol,
                 } => (node, addr, epoch, peer_protocol),
             };
-            let remote = async {
+            let remote_call = async {
                 anyhow::ensure!(
                     peer_protocol == peer_auth::PROTOCOL_VERSION,
                     "peer {node} speaks incompatible protocol {peer_protocol}"
@@ -1194,8 +1321,14 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     ws: websocket,
                     stream,
                 })
-            }
-            .await;
+            };
+            let remote = match cancel.as_mut() {
+                Some(cancel) => tokio::select! {
+                    remote = remote_call => remote,
+                    _ = cancel => break Err(anyhow::anyhow!("Durable Object call cancelled")),
+                },
+                None => remote_call.await,
+            };
             match remote {
                 Ok(response) => break Ok(response),
                 Err(error) => {
@@ -1212,13 +1345,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             }
         }
     };
-    let result = match cancel {
-        Some(mut cancel) => tokio::select! {
-            result = operation => result,
-            _ = &mut cancel => Err(anyhow::anyhow!("Durable Object call cancelled")),
-        },
-        None => operation.await,
-    };
+    let result = operation.await;
     let _ = reply.send(result);
 }
 
@@ -1422,6 +1549,10 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
             .unwrap_or_else(|| serde_json::json!([])),
     )
     .unwrap_or_default();
+    let request_id = value
+        .get("requestId")
+        .and_then(serde_json::Value::as_str)
+        .and_then(celld2::js::parse_request_id);
     let result = match app.request(scope.clone()).await {
         Ok(Routed {
             request,
@@ -1432,7 +1563,18 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                 return response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime");
             };
             match runtime
-                .fetch_cell(scope, name, url, method, request_body, headers)
+                .fetch_cell(
+                    scope,
+                    name,
+                    RuntimeFetch {
+                        url,
+                        method,
+                        body: request_body,
+                        headers,
+                        request_id,
+                    },
+                    None,
+                )
                 .await
             {
                 Ok(worker_response) => {
@@ -2290,12 +2432,11 @@ async fn handle_ingress(request: Request<Incoming>, app: AppHandle) -> HttpReply
         }
     }
 
-    let runtime = app.runtime.as_ref().expect("ingress runtime checked");
     let (url, method, body, headers) = match request_payload(request).await {
         Ok(payload) => payload,
         Err(response) => return response,
     };
-    match runtime.fetch_worker(url, method, body, headers).await {
+    match app.fetch_worker(url, method, body, headers).await {
         Ok(worker_response) => runtime_response(worker_response),
         Err(error) => response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2415,7 +2556,18 @@ async fn handle(
                 }) => {
                     let _activity = app.activity(request, cell.clone());
                     match runtime
-                        .fetch_cell(cell, None, url, method, body, headers)
+                        .fetch_cell(
+                            cell,
+                            None,
+                            RuntimeFetch {
+                                url,
+                                method,
+                                body,
+                                headers,
+                                request_id: None,
+                            },
+                            None,
+                        )
                         .await
                     {
                         Ok(worker_response) => runtime_response(worker_response),
@@ -2722,7 +2874,11 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .or_else(|| std::env::var("CELLD_MAX_RESIDENT_CELLS").ok())
         .and_then(|value| value.parse().ok())
-        .unwrap_or(8);
+        // celld has no resident ceiling unless the operator configures one.
+        // The clean-sheet prototype originally defaulted to eight, which
+        // introduced eviction churn in otherwise unconstrained workloads and
+        // made cancellation semantics depend on cold-reactivation latency.
+        .unwrap_or(usize::MAX);
     let fail_publish_once = std::env::var_os("CELLD2_FAIL_PUBLISH_ONCE").is_some();
     let bound = celld2::startup::bind_listener(&celld2::startup::RuntimeSettings {
         listen: settings.listen.clone(),
