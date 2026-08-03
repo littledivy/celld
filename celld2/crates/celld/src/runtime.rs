@@ -127,7 +127,7 @@ impl Replication {
     async fn ensure_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         match self
             .node
-            .sync_wait(cell, epoch, Duration::from_secs(5))
+            .sync_wait(cell, epoch, Duration::from_secs(10))
             .await
         {
             SyncWait::Durable => Ok(()),

@@ -418,6 +418,44 @@ Deno.test("celld2 serves a response from the production V8 adapter", async () =>
   }
 });
 
+Deno.test("celld2 runs the existing actor lab self and cycle paths", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../lab/actor-bench/index.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld2-actor-lab-" });
+  const { child, origin } = await start({
+    CELLD2_SCRIPT_PATH: scriptPath,
+    CELLD2_DO_CLASSES: "BenchActor",
+    CELLD2_DO_BINDINGS: "ACTOR=BenchActor",
+    CELLD2_DATA_DIR: dataDir,
+    CELLD2_MAX_RESIDENT: "16",
+  });
+  try {
+    for (
+      const [path, hops, finalIndex] of [
+        ["/self?prefix=self", 1, 0],
+        ["/pair?prefix=pair", 1, 1],
+        ["/cycle?prefix=cycle", 2, 0],
+        ["/waterfall?prefix=waterfall&hops=4", 4, 4],
+      ] as const
+    ) {
+      const result = await fetch(`${origin}${path}`, {
+        signal: AbortSignal.timeout(5_000),
+      }).catch((error) => {
+        throw new Error(`${path}: ${error}`);
+      });
+      assert(result.ok, `${path} returned ${result.status}`);
+      const body = await result.json();
+      assertEquals(body.ok, true);
+      assertEquals(body.hops, hops);
+      assertEquals(body.final_index, finalIndex);
+    }
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld2 materializes and evicts a SQLite-backed cell runtime", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld2/counter.js", import.meta.url).pathname,
