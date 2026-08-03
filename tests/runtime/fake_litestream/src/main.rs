@@ -1,11 +1,24 @@
 use rusqlite::{backup::Backup, Connection, OpenFlags};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileVersion {
+    len: u64,
+    modified_ns: u128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DatabaseVersion {
+    database: FileVersion,
+    wal: Option<FileVersion>,
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -83,6 +96,7 @@ fn replicate(config_path: &Path) -> Result<(), String> {
     let pause_file = std::env::var_os("CELLD_FAKE_LITESTREAM_PAUSE_FILE").map(PathBuf::from);
     let exit_file = std::env::var_os("CELLD_FAKE_LITESTREAM_EXIT_FILE").map(PathBuf::from);
     let mut sequence = 0_u64;
+    let mut replicated = HashMap::<PathBuf, DatabaseVersion>::new();
 
     while ignore_parent || unsafe { libc::getppid() } == parent {
         if exit_file.as_ref().is_some_and(|path| path.exists()) {
@@ -101,7 +115,15 @@ fn replicate(config_path: &Path) -> Result<(), String> {
             }
             Err(error) => return Err(error.to_string()),
         }
+        let present = databases.iter().cloned().collect::<HashSet<_>>();
+        replicated.retain(|database, _| present.contains(database));
         for database in databases {
+            let Some(version) = database_version(&database) else {
+                continue;
+            };
+            if replicated.get(&database) == Some(&version) {
+                continue;
+            }
             sequence += 1;
             let snapshot = std::env::temp_dir().join(format!(
                 "cells-fake-litestream-{}-{sequence}.snapshot",
@@ -114,7 +136,9 @@ fn replicate(config_path: &Path) -> Result<(), String> {
                         "{}/{relative}/snapshot.sqlite",
                         destination.trim_end_matches('/')
                     );
-                    let _ = curl_upload(&snapshot, &target);
+                    if curl_upload(&snapshot, &target).is_ok() {
+                        replicated.insert(database.clone(), version);
+                    }
                 }
             }
             let _ = fs::remove_file(snapshot);
@@ -122,6 +146,27 @@ fn replicate(config_path: &Path) -> Result<(), String> {
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+fn database_version(database: &Path) -> Option<DatabaseVersion> {
+    Some(DatabaseVersion {
+        database: file_version(database)?,
+        wal: file_version(Path::new(&format!("{}-wal", database.display()))),
+    })
+}
+
+fn file_version(path: &Path) -> Option<FileVersion> {
+    let metadata = path.metadata().ok()?;
+    let modified_ns = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(FileVersion {
+        len: metadata.len(),
+        modified_ns,
+    })
 }
 
 /// Answer `POST /sync` the way litestream's control socket does. The reply is
