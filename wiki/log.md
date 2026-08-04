@@ -13030,3 +13030,29 @@ The Litestream path is byte-for-byte unchanged (49/50 runtime conformance green,
 the one miss a known parallel-load flake that passes alone). Next: run the RPO
 kill test with `CELLD_REPLICATOR=ltx` and confirm 0 lost writes *and* no
 cold-start refusals, then flip the default.
+
+## 2026-08-04 — celld-ltx proves RPO=0 on the fleet; it is now the default
+
+Ran the output-gate RPO kill test on a live node with `CELLD_REPLICATOR=ltx`
+against real R2. Three production-wiring bugs surfaced, each caught because the
+gate refused to ack (500) rather than losing data — never a false ack:
+
+- object_store fell back to the instance credential provider (empty static
+  keys) and sent unsigned requests; R2 answered "404 page not found". Thread the
+  node's `AWS_*` credentials through.
+- the lab's R2 credentials are temporary — a scoped API token with a session
+  token. object_store signed without it (`SignatureDoesNotMatch`). Added
+  `session_token` to `ObjectStoreConfig`, `with_token` in `build_store`, and an
+  `AWS_SESSION_TOKEN` read in `from_url`.
+- a custom endpoint needs path-style addressing (fixed alongside).
+
+With those, the result matches Litestream: 8 cells, 156 acknowledged writes,
+mid-stream SIGKILL, `/var/lib/celld` moved aside to force a cold restore — **0
+lost acknowledged writes**, every cell's high-water recovered from R2. And the
+cold-start gap is gone: a just-created cell's first write proves durable
+immediately (~0.5s for the first upload, then coalesced), no 500s, because the
+managed `Db` registers in-process the instant the cell activates.
+
+`celld-ltx` is now the default replicator; `CELLD_REPLICATOR=litestream` keeps
+the external process. The Litestream-backend conformance tests set it explicitly
+(the fake speaks the control socket) — 50/50 green on the flipped default.

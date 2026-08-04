@@ -28,6 +28,10 @@ async function start(
       // production. Individual tests may add fault controls, but none should
       // accidentally search PATH for a real `litestream` binary.
       LITESTREAM_BIN: fakeLitestream,
+      // These are Litestream-backend conformance tests (the fake speaks the
+      // control socket); the engine now defaults to the in-process ltx backend,
+      // so select Litestream explicitly.
+      CELLD_REPLICATOR: "litestream",
       ...extraEnv,
     },
     stdout: "null",

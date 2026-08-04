@@ -126,11 +126,11 @@ impl Replication {
         credentials: Option<StorageCredentials>,
     ) -> anyhow::Result<Self> {
         let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
-        // `CELLD_REPLICATOR=ltx` selects the in-process `celld-ltx` replicator;
-        // Litestream remains the default until ltx is proved on the fleet, after
-        // which the default flips and Litestream stays reachable behind the flag.
+        // The in-process `celld-ltx` replicator is the default (RPO=0 proved on
+        // the fleet, no cold-start window). `CELLD_REPLICATOR=litestream` keeps
+        // the external process reachable for comparison and fallback.
         let use_litestream =
-            std::env::var("CELLD_REPLICATOR").as_deref() != Ok("ltx");
+            std::env::var("CELLD_REPLICATOR").as_deref() == Ok("litestream");
         let backend = if use_litestream {
             let version = std::process::Command::new(&litestream)
                 .arg("version")
