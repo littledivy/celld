@@ -321,6 +321,9 @@ struct Routed {
     route: Route,
 }
 
+// Read only by the orphaned `worker_route`; removed with the landing-cell
+// machinery in the DO-dispatch refactor ([[designs/do-fast-path]]).
+#[allow(dead_code)]
 struct WorkerRouted {
     request: u64,
     route: Option<WorkerRoute>,
@@ -542,6 +545,13 @@ impl AppHandle {
         receive.await.unwrap_or(Err(RequestError::NodeFenced))
     }
 
+    // Orphaned by the always-pool Worker entry below. The whole landing-cell
+    // machinery (this, `Message::WorkerRequest`, `WorkerRouted`,
+    // `fetch_worker_on_cell`, `CellJob::WorkerFetch`, the logic `worker_request`,
+    // and the inline co-hosted-write gate) is removed together in the DO-dispatch
+    // refactor ([[designs/do-fast-path]]) so the RPO=0 co-hosted path is reworked
+    // coherently rather than unpicked here.
+    #[allow(dead_code)]
     async fn worker_route(&self) -> anyhow::Result<WorkerRouted> {
         let (reply, receive) = oneshot::channel();
         self.tx
@@ -564,46 +574,17 @@ impl AppHandle {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Worker runtime unavailable"))?;
         let js_request = celld::js::next_request_id();
-        // A stateless deployment (no DO classes) never lands on a cell, so the
-        // core's routing round-trip is pure overhead — and it serializes every
-        // request through the single core loop. Dispatch straight to the pool.
-        if !runtime.has_cell_classes() {
-            let mut abort = IngressAbortGuard::new(js_request);
-            let result = runtime
-                .fetch_worker_pool(url, method, body, headers, js_request)
-                .await;
-            abort.disarm();
-            return result;
-        }
-        let routed = self.worker_route().await?;
-        // No V8 request exists while the core is choosing a landing cell. Arm
-        // only at the dispatch boundary so dropping a pre-dispatch future does
-        // not leave an unconsumable cancellation tombstone.
+        // The Worker entry is stateless — run it in the pool, always. Routing it
+        // to a "landing cell" existed only to make an `env.NS.get(id)` call
+        // resolve inline; but a cell runs one fetch at a time, so under any real
+        // concurrency the entry can't be on the cell it calls, and the routing
+        // round-trip is paid for nothing — on top of the DO call's own routing.
+        // A DO call reaches its owning cell (with fencing and the output gate) on
+        // the host path, so one routing round-trip per request, never two.
         let mut abort = IngressAbortGuard::new(js_request);
-        let result = match routed.route {
-            Some(route) => {
-                let activity = self.activity(routed.request, route.cell.clone());
-                runtime
-                    .fetch_worker_on_cell(
-                        route.cell,
-                        route.epoch,
-                        RuntimeFetch {
-                            url,
-                            method,
-                            body,
-                            headers,
-                            request_id: Some(js_request),
-                        },
-                        celld::CellActivityGuard::new(move || drop(activity)),
-                    )
-                    .await
-            }
-            None => {
-                runtime
-                    .fetch_worker_pool(url, method, body, headers, js_request)
-                    .await
-            }
-        };
+        let result = runtime
+            .fetch_worker_pool(url, method, body, headers, js_request)
+            .await;
         abort.disarm();
         result
     }

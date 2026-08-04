@@ -13712,3 +13712,27 @@ Result: **~94k rps flat across W=1/4/8 and c50–200, p50 0.2 ms / p99 0.3 ms** 
 off, neither the JS workers, the `Mutex<Receiver>` job queue, nor the core loop is
 the ceiling; it's HTTP ingress/loopback. Per-request info logging was the whole
 parasitic tax. (OTel later; per-request logging stays off by default.)
+
+## 2026-08-04 — the Worker entry always runs in the pool (no landing cell)
+
+`fetch_worker` routed every request's Worker entry to a round-robined "landing
+cell" so an `env.NS.get(id)` call could resolve inline. But a cell runs one fetch
+at a time, so under any real concurrency the entry can't be on the cell it calls —
+the inline path misses, and the request pays the entry's core round-trip *and* the
+DO call's. Classic rarely-executed hot-path optimization with a per-request cost.
+
+The entry is stateless, so it now dispatches straight to the pool, always — one
+routing round-trip per request (the DO call's), never two. Measured DO hello-world
+(worker→DO→"hello", no DB, mac): W=4 26k→30k; W=1 13k→11k (the inline case that
+only ever helped at low concurrency). RPO=0 and fencing preserved — co-hosted DO
+writes now gate on the host path; 171 DST / 205 conformance green including the
+co-hosted service-binding test.
+
+This orphans the landing-cell machinery (`worker_route`, `Message::WorkerRequest`,
+`WorkerRouted`, `fetch_worker_on_cell`, `CellJob::WorkerFetch`, logic
+`worker_request`, and the inline co-hosted-write gate). It is `#[allow(dead_code)]`
+for now and removed as a set in the DO-dispatch refactor ([[designs/do-fast-path]])
+so the RPO=0 co-hosted path is reworked coherently. That refactor is the real
+prize: the diagnostic — 100 DOs across 100 isolates still cap at ~30k, no better
+than one DO — shows the remaining ceiling is the single main event loop
+serializing every DO-call route, not the cells.
