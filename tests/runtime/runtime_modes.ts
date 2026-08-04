@@ -9848,6 +9848,8 @@ async function replicationGateHoldsConsumeDelete(
       }],
     },
   });
+  const syncModeFile = await Deno.makeTempFile({ prefix: "celld-sync-mode-" });
+  await Deno.writeTextFile(syncModeFile, "ok");
   const runtimeDirectory = await Deno.makeTempDir({
     prefix: `celld-replication-gate-${sync}-`,
   });
@@ -9865,7 +9867,11 @@ async function replicationGateHoldsConsumeDelete(
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
       CELLD_REPLICATOR: "litestream",
-      CELLD_FAKE_LITESTREAM_SYNC: sync,
+      // Start healthy so the arm can be acknowledged -- setAlarm is a write,
+      // and the output gate will not ack one the replica cannot prove. The
+      // mode this test is named for is applied after arming, which is the
+      // state whose behaviour it exists to observe.
+      CELLD_FAKE_LITESTREAM_SYNC_MODE_FILE: syncModeFile,
       // Without this the delayed activation-time register would repair the
       // registration before the consume runs, and the "unregistered" case
       // would never exercise sync_wait's own 404 repair.
@@ -9912,6 +9918,10 @@ async function replicationGateHoldsConsumeDelete(
       }
     }
     assert.ok(armed, "the fixture must arm its alarm");
+    // Armed and durable. Now break replication the way this case is named
+    // for, so what follows observes the consume-delete gate rather than an
+    // arm that never landed.
+    await Deno.writeTextFile(syncModeFile, sync);
 
     const putDeadline = Date.now() + 15_000;
     while (wakePuts().length === 0 && Date.now() < putDeadline) {

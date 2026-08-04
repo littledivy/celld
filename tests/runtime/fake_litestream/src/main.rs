@@ -208,8 +208,21 @@ fn json_string_value(body: &str, key: &str) -> Option<String> {
     Some(body[start..start + body[start..].find('"')?].to_string())
 }
 
+/// The sync mode, re-read per request so a test can arm an alarm against a
+/// working replica and only then degrade it. A write cannot be acknowledged
+/// while sync is broken, so a fixture that starts broken can never reach the
+/// state whose behaviour it wants to observe.
+fn sync_mode() -> String {
+    if let Some(path) = std::env::var_os("CELLD_FAKE_LITESTREAM_SYNC_MODE_FILE") {
+        if let Ok(mode) = fs::read_to_string(path) {
+            return mode.trim().to_string();
+        }
+    }
+    std::env::var("CELLD_FAKE_LITESTREAM_SYNC").unwrap_or_default()
+}
+
 fn answer_sync(mut stream: UnixStream) {
-    let mode = std::env::var("CELLD_FAKE_LITESTREAM_SYNC").unwrap_or_default();
+    let mode = sync_mode();
     if mode == "hang" {
         thread::sleep(Duration::from_secs(3600));
         return;

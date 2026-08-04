@@ -83,6 +83,13 @@ pub struct Config {
     /// concurrency is what makes the walk down finish in a time anyone can
     /// reason about.
     pub max_hibernations: usize,
+    /// Concurrent outbound WebSockets one cell may hold.
+    ///
+    /// Distinct from the node-wide pin budget, which counts *cells* held
+    /// resident: one socket is enough to pin a cell, so that budget says
+    /// nothing about how many a single cell may open. This bounds what one
+    /// application can consume on its own behalf.
+    pub max_outbound_websockets: usize,
     /// What an evicted cell's ownership record should say.
     ///
     /// Releasing it lets any node take the cell next, which is what makes a
@@ -1147,6 +1154,14 @@ impl State {
     /// even when its residency looks unremarkable.
     pub fn host_websockets(&self) -> usize {
         self.cells.values().map(|cell| cell.websockets.len()).sum()
+    }
+
+    /// Does this cell still hold that socket? False when the core declined
+    /// it, so the shell can answer the opener instead of closing underneath.
+    pub fn holds_websocket(&self, id: &str, websocket: WebSocketId) -> bool {
+        self.cells
+            .get(id)
+            .is_some_and(|cell| cell.websockets.contains_key(&websocket))
     }
 
     pub fn occupied(&self) -> usize {
@@ -3675,9 +3690,19 @@ impl State {
                 .values()
                 .any(|kind| *kind == WebSocketKind::Outbound)
         });
+        let cell_outbound = self.cells.get(id).map_or(0, |cell| {
+            cell.websockets
+                .values()
+                .filter(|kind| **kind == WebSocketKind::Outbound)
+                .count()
+        });
         if kind == WebSocketKind::Outbound
-            && !already_pinned
-            && !pressure::may_pin_outbound(self.outbound_pinned(), self.config.pressure.resident_high)
+            && (cell_outbound >= self.config.max_outbound_websockets
+                || (!already_pinned
+                    && !pressure::may_pin_outbound(
+                        self.outbound_pinned(),
+                        self.config.pressure.resident_high,
+                    )))
         {
             effects.push(Effect::CloseWebSocket {
                 cell: id.to_string(),

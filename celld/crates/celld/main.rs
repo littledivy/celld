@@ -281,7 +281,7 @@ enum Message {
         cell: String,
         websocket: u64,
         kind: WebSocketKind,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<bool>,
     },
     WebSocketClosed {
         cell: String,
@@ -508,6 +508,9 @@ struct AppHandle {
     /// to acknowledge writes without proving them durable. The core and its DST
     /// are unconditional.
     output_gate: bool,
+    /// Concurrent outbound WebSockets one cell may hold, for the refusal
+    /// message; the core enforces it.
+    max_outbound_websockets: usize,
 }
 
 impl AppHandle {
@@ -666,9 +669,17 @@ impl AppHandle {
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("core stopped before WebSocket opened"))?;
-        receive
+        let held = receive
             .await
-            .context("core stopped while opening WebSocket")
+            .context("core stopped while opening WebSocket")?;
+        anyhow::ensure!(
+            held,
+            "outbound WebSocket refused: a cell may hold at most {}, and a node \
+             may pin at most {}% of its residency ceiling",
+            self.max_outbound_websockets,
+            celld_logic::pressure::MAX_OUTBOUND_PIN_PERCENT,
+        );
+        Ok(())
     }
 
     fn websocket_closed(&self, cell: String, websocket: u64) {
@@ -879,6 +890,10 @@ impl Actor {
                     idle_evict_ms: positive_environment::<u64>("CELLD_IDLE_EVICT_S")?
                         .map(|seconds| seconds.saturating_mul(1_000)),
                     pressure: pressure_config_from_environment()?,
+                    max_outbound_websockets: std::env::var("CELLD_MAX_OUTBOUND_WEBSOCKETS")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(DEFAULT_MAX_OUTBOUND_WEBSOCKETS),
                     ownership_on_evict: match &ownership {
                         // Releasing a cell says "any node may take this
                         // one", which is only true if some other node could
@@ -1097,13 +1112,22 @@ impl Actor {
             } => {
                 self.drive(
                     Event::WebSocketOpened {
-                        cell,
+                        cell: cell.clone(),
                         websocket,
                         kind,
                     },
                     in_flight,
                 );
-                let _ = reply.send(());
+                // The core may decline to hold the transport. Say so, rather
+                // than acknowledging an open and closing the socket a moment
+                // later: an application that hit a ceiling deserves to be
+                // told which one, not left watching a socket disappear.
+                // Only an outbound socket can be declined, and only for a
+                // cell the core knows: an inbound transport is never refused,
+                // and reporting one as refused fails opens that succeeded.
+                let refused = kind == WebSocketKind::Outbound
+                    && !self.state.holds_websocket(&cell, websocket);
+                let _ = reply.send(!refused);
             }
             Message::WebSocketClosed { cell, websocket } => {
                 self.drive(Event::WebSocketClosed { cell, websocket }, in_flight);
@@ -4737,6 +4761,10 @@ async fn async_main() -> anyhow::Result<()> {
         // fails on the not-yet-replicated fresh epoch. The signal must become
         // the per-request delta of committed app writes before default-on.
         output_gate: std::env::var("CELLD_OUTPUT_GATE").as_deref() != Ok("0"),
+        max_outbound_websockets: std::env::var("CELLD_MAX_OUTBOUND_WEBSOCKETS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_MAX_OUTBOUND_WEBSOCKETS),
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);
@@ -5107,6 +5135,10 @@ fn page_size() -> u64 {
 /// The lease lifetime, as the capacity listing needs it to decide which node
 /// records are stale enough to skip reading. Same variable and default the
 /// lease itself uses.
+/// Concurrent outbound WebSockets one cell may hold
+/// (`CELLD_MAX_OUTBOUND_WEBSOCKETS`).
+const DEFAULT_MAX_OUTBOUND_WEBSOCKETS: usize = 32;
+
 fn lease_ttl_ms_from_environment() -> u64 {
     std::env::var("CELLD_TTL_MS")
         .ok()
