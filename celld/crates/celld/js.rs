@@ -730,25 +730,6 @@ fn ws_emit(id: u64, out: WsOut) {
     ws_registry().lock().unwrap().emit(id, out);
 }
 
-/// Last-touch per cell (any storage op or dispatch), read by the eviction
-/// sweep. A resident cell idle past the threshold is hibernated.
-static LAST_USE: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = OnceLock::new();
-fn last_use() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
-    LAST_USE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-pub fn touch(scope: &str) {
-    last_use()
-        .lock()
-        .unwrap()
-        .insert(scope.to_string(), Instant::now());
-}
-pub fn idle_secs(scope: &str) -> Option<u64> {
-    last_use()
-        .lock()
-        .unwrap()
-        .get(scope)
-        .map(|t| t.elapsed().as_secs())
-}
 
 thread_local! {
     // JS promise resolvers awaiting an async op, keyed by the op's id.
@@ -2256,7 +2237,6 @@ impl Worker {
         rx: &std::sync::mpsc::Receiver<CellJob>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
-        touch(scope); // host guarantees residency before dispatching here
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -2326,7 +2306,6 @@ impl Worker {
         args: RpcData,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<RpcData> {
-        touch(scope);
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -2416,7 +2395,6 @@ impl Worker {
         protocol: &str,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<()> {
-        touch(scope);
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -2437,7 +2415,6 @@ impl Worker {
         data: WsIn,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<()> {
-        touch(scope);
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -2456,7 +2433,6 @@ impl Worker {
         was_clean: bool,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<()> {
-        touch(scope);
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -5135,7 +5111,6 @@ fn op_storage_get(
 ) {
     let scope_s = args.get(0).to_rust_string_lossy(scope);
     let key = args.get(1).to_rust_string_lossy(scope);
-    touch(&scope_s);
     match storage::get_stored(&scope_s, &key) {
         Ok(Some(value)) => {
             if let Some((value, _)) = deserialize_stored(scope, value, args.get(2)) {
@@ -5159,7 +5134,6 @@ fn op_storage_get_many(
             return;
         }
     };
-    touch(&cell);
     match storage::get_many_stored(&cell, &keys) {
         Ok(entries) => {
             let sentinel = args.get(2);
@@ -5184,7 +5158,6 @@ fn op_storage_put(
     let Some(value) = serialize_storage_value(scope, args.get(2)) else {
         return;
     };
-    touch(&s);
     if let Err(error) = storage::put_serialized(&s, &k, &value) {
         throw_storage_error(scope, "put", error);
     }
@@ -5219,7 +5192,6 @@ fn op_storage_put_many(
         };
         serialized.push((key.to_rust_string_lossy(scope), value));
     }
-    touch(&cell);
     if let Err(error) = storage::put_many_serialized(&cell, &serialized) {
         throw_storage_error(scope, "put", error);
     }
@@ -5240,7 +5212,6 @@ fn op_storage_put_serialized(
         throw_storage_error(scope, "put", "serialized row must be bytes");
         return;
     };
-    touch(&cell);
     if let Err(error) = storage::put_serialized(&cell, &key, &bytes) {
         throw_storage_error(scope, "put", error);
     }
@@ -5340,7 +5311,6 @@ fn op_storage_flush_pending_puts(
     if entries.is_empty() {
         return;
     }
-    touch(&cell);
     if let Err(error) = storage::put_many_serialized(&cell, &entries) {
         throw_storage_error(scope, "put", error);
     }
@@ -5455,7 +5425,6 @@ fn op_sql_exec(
     let query = args.get(1).to_rust_string_lossy(scope);
     let binds: Vec<serde_json::Value> =
         serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
-    touch(&sc);
     let out = match storage::sql_exec(&sc, &query, &binds) {
         Ok((columns, rows, rows_written)) => serde_json::json!({
             "columns": columns, "rows": rows, "rowsWritten": rows_written,
@@ -5471,7 +5440,6 @@ fn op_sql_ingest(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let input = args.get(1).to_rust_string_lossy(scope);
-    touch(&cell);
     let out = match storage::sql_ingest(&cell, &input) {
         Ok((remainder, rows_written, statement_count)) => serde_json::json!({
             "remainder": remainder,
@@ -5491,7 +5459,6 @@ fn op_sql_cursor_start(
     let query = args.get(1).to_rust_string_lossy(scope);
     let binds: Vec<serde_json::Value> =
         serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
-    touch(&cell);
     let out = match storage::sql_cursor_start(&cell, &query, &binds) {
         Ok((cursor, columns, row, rows_written, reused_cached_query)) => serde_json::json!({
             "native": true,
@@ -5534,7 +5501,6 @@ fn op_sql_database_size(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    touch(&cell);
     match storage::sql_database_size(&cell) {
         Ok(bytes) => rv.set(v8::Number::new(scope, bytes as f64).into()),
         Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
@@ -5548,7 +5514,6 @@ fn op_sql_set_max_page_count_for_test(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let pages = args.get(1).uint32_value(scope).unwrap_or(0);
-    touch(&cell);
     if let Err(error) = storage::set_max_page_count_for_test(&cell, pages) {
         throw_storage_error(scope, "sql.setMaxPageCountForTest", error);
     }
@@ -5569,7 +5534,6 @@ fn op_sql_set_cache_size_for_test(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let pages = args.get(1).int32_value(scope).unwrap_or(0);
-    touch(&cell);
     if let Err(error) = storage::set_cache_size_for_test(&cell, pages) {
         throw_storage_error(scope, "sql.setCacheSizeForTest", error);
     }
@@ -5582,7 +5546,6 @@ fn op_sql_set_interrupt_fault_for_test(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let enabled = args.get(1).boolean_value(scope);
-    touch(&cell);
     if let Err(error) = storage::set_interrupt_fault_for_test(&cell, enabled) {
         throw_storage_error(scope, "sql.setInterruptFaultForTest", error);
     }
@@ -5594,7 +5557,6 @@ fn op_sql_register_nomem_function_for_test(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    touch(&cell);
     if let Err(error) = storage::register_nomem_function_for_test(&cell) {
         throw_storage_error(scope, "sql.registerNomemFunctionForTest", error);
     }
@@ -5608,7 +5570,6 @@ fn op_storage_transaction_control(
     let action = args.get(1).to_rust_string_lossy(scope);
     let nested = args.get(2).boolean_value(scope);
     let savepoint = args.get(3).to_rust_string_lossy(scope);
-    touch(&cell);
     match storage::transaction_control(&cell, &action, nested, &savepoint) {
         Err(error) => throw_storage_error(scope, "transaction", error),
         // An outermost commit published a dirty alarm: register its
@@ -5624,7 +5585,6 @@ fn op_storage_delete(
 ) {
     let s = args.get(0).to_rust_string_lossy(scope);
     let k = args.get(1).to_rust_string_lossy(scope);
-    touch(&s);
     match storage::delete(&s, &k) {
         Ok(deleted) => rv.set(v8::Boolean::new(scope, deleted).into()),
         Err(error) => throw_storage_error(scope, "delete", error),
@@ -5643,7 +5603,6 @@ fn op_storage_delete_many(
             return;
         }
     };
-    touch(&cell);
     match storage::delete_many(&cell, &keys) {
         Ok(deleted) => rv.set(v8::Number::new(scope, deleted as f64).into()),
         Err(error) => throw_storage_error(scope, "delete", error),
@@ -5676,7 +5635,6 @@ fn op_storage_list(
             return;
         }
     };
-    touch(&cell);
     match storage::list_stored_with_options(
         &cell,
         options.start.as_deref(),
@@ -5715,7 +5673,6 @@ fn op_storage_sync_list_start(
             return;
         }
     };
-    touch(&cell);
     match storage::sync_list_start(
         &cell,
         options.start.as_deref(),
@@ -5920,7 +5877,6 @@ fn op_storage_delete_all(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let delete_alarm = args.get(1).boolean_value(scope);
-    touch(&cell);
     if let Err(error) = storage::delete_all_with_alarm(&cell, delete_alarm) {
         let message = v8::String::new(scope, &format!("deleteAll: {error}")).unwrap();
         let exception = v8::Exception::error(scope, message);

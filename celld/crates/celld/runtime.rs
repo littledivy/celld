@@ -509,6 +509,10 @@ impl RuntimeManager {
         })
     }
 
+    pub fn replication(&self) -> Option<Replication> {
+        self.replication.clone()
+    }
+
     pub fn replication_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match &self.replication {
             Some(replication) => replication.process_status(),
@@ -516,9 +520,6 @@ impl RuntimeManager {
         }
     }
 
-    pub fn replication(&self) -> Option<Replication> {
-        self.replication.clone()
-    }
 
     /// Did the replicator refuse to prove this commit durable? Distinct from
     /// `ensure_durable`: an absent control socket is not a refusal here, it is
@@ -1183,7 +1184,6 @@ fn run_cell(
     }
     storage::watch_alarm(&cell, next_alarm_ms);
     alarm_observer(cell.clone(), storage::get_alarm(&cell));
-    js::touch(&cell);
     let mut worker = match Worker::load_config(config, std::slice::from_ref(&cell)) {
         Ok(worker) => worker,
         Err(error) => {

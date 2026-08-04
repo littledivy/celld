@@ -17,9 +17,8 @@ use aws_sdk_s3::Client;
 use celld_logic::wake::parse_entry_key;
 use celld_logic::wake::Op;
 use celld_logic::wake::WakeCore;
-use std::collections::HashMap;
 use std::sync::Mutex;
-use tracing::{info, warn};
+use tracing::warn;
 
 /// Stay-resident threshold: alarms due sooner than this keep their cell
 /// resident when residency is cheaper than a wake cycle. Alarms further out
@@ -137,8 +136,6 @@ pub async fn try_hold_waker(
 /// executor, and the shadow-pin log.
 pub struct WakeFlusher {
     core: Mutex<WakeCore>,
-    /// cells whose alarm pin was already shadow-logged this arming
-    logged: Mutex<HashMap<String, i64>>,
 }
 
 impl Default for WakeFlusher {
@@ -151,7 +148,6 @@ impl WakeFlusher {
     pub fn new() -> Self {
         WakeFlusher {
             core: Mutex::new(WakeCore::new()),
-            logged: Mutex::new(HashMap::new()),
         }
     }
 
@@ -251,19 +247,6 @@ impl WakeFlusher {
     /// this node's to track.
     pub fn forget(&self, cell: &str) {
         self.core.lock().unwrap().forget(cell);
-        self.logged.lock().unwrap().remove(cell);
     }
 
-    /// Shadow log, once per (cell, arming): the pin held a cell resident that
-    /// hibernation would otherwise have taken.
-    pub fn log_pinned(&self, cell: &str, next_alarm_ms: i64, idle_s: u64) {
-        let mut logged = self.logged.lock().unwrap();
-        if logged.get(cell) == Some(&next_alarm_ms) {
-            return;
-        }
-        logged.insert(cell.to_string(), next_alarm_ms);
-        let covered = self.covered(cell, next_alarm_ms);
-        info!(%cell, next_alarm_ms, idle_s, covered,
-            "alarm pin held cell resident (shadow: would hibernate)");
-    }
 }
