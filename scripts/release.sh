@@ -157,15 +157,13 @@ promote() {
   gzip -dc "$assets/celld-$target.gz" > "$assets/celld"
   chmod 755 "$assets/celld"
 
+  # Drive the suites exactly as tests/run.ts does, so a change there cannot
+  # leave this verifying something else. The fake litestream is gone: the
+  # suites run the production in-process replicator.
   echo "release: running black-box verification against the exact bytes"
-  local fake="tests/runtime/fake_litestream"
-  cargo build --quiet --locked --manifest-path "$fake/Cargo.toml"
-  CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
-    deno run -A tests/runtime/assets_runtime.ts "$assets/celld"
-  CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
-    deno run -A tests/runtime/runtime_modes.ts "$assets/celld"
-  CELLD_TEST_LITESTREAM_BIN="$fake/target/debug/cells-fake-litestream" \
-    deno run -A tests/runtime/native_deploy.ts "$assets/celld"
+  deno run -A tests/runtime/assets_runtime.ts "$assets/celld"
+  deno run -A tests/runtime/runtime_modes.ts "$assets/celld"
+  deno run -A tests/runtime/native_deploy.ts "$assets/celld"
   "$assets/celld" --version | grep -F "$version"
 
   local candidate
