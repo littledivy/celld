@@ -5106,9 +5106,8 @@ async function sameWorkerServesAcrossRuntimeModes(
     // never calls the control plane at all, so attributing an agent retry to
     // it measures the node's schedule rather than diagnose's behaviour.
     const controlRequests = () =>
-      onlineRequests.filter((request) =>
-        !request.pathname.endsWith("/api/agent/commands/next")
-      ).length;
+      onlineRequests.filter((request) => !request.pathname.endsWith("/api/agent/commands/next"))
+        .length;
     const controlRequestsBeforeDiagnostic = controlRequests();
     const diagnosed = await new Deno.Command(binary, {
       args: [
