@@ -14114,3 +14114,41 @@ This is the third stale-assumption failure of the day and the third distinct
 cause: entry capacity, a log target, and now activation timing. All three were
 hidden behind each other because the suite exits on first failure and the
 nightly has been red since 2026-08-02.
+
+## 2026-08-04 — the capacity red is the output gate, not capacity
+
+Followed the `ea41761` bisect through to the mechanism, and the assertion that
+named the failure was pointing at a symptom.
+
+Instrumenting the ownership map shows target A **does** reach four cells — the
+watermark logic is fine. Removing the probe and re-running surfaces the real
+error underneath, consistently across four runs:
+
+```
+Worker failed: rejected: Error: route failed: DurabilityUnproven
+```
+
+Both burst requests answer **500**. That is the RPO=0 output gate refusing to
+acknowledge a write whose durability the node cannot prove — and it explains the
+original `3 !== 4` exactly: with both burst writes refused, target A gains no
+burst cell and stays at its three seeds. The two failure modes seen across runs
+(`3 !== 4` and `0 !== 2`) are the same fault reaching different assertions
+depending on ordering.
+
+So this is not a capacity regression and not a stale watermark expectation. It
+is: **under the in-process ltx replicator, writes in this test cannot prove
+durability.** `ea41761` made ltx the default, which is why the bisect landed
+there on a four-line commit that touches no capacity code.
+
+The open question is which side is wrong, and it is worth being careful here
+because the two readings have opposite fixes. Either the suite's in-process fake
+bucket does not offer what ltx needs to complete a replication (in which case
+the fake needs extending, and the gate is correctly refusing), or ltx genuinely
+fails to prove durability for this workload (in which case the gate is correctly
+refusing something real, and this is an engine bug that a fleet test with real
+R2 would also hit). `ea41761` reported an 8-cell RPO=0 kill test green against
+real R2, which points at the fake — but that run did not exercise this test's
+concurrent-handoff shape, so it does not settle it.
+
+Next: check whether the ltx replicator reports a replication error against the
+suite's fake bucket, which separates the two readings directly.
