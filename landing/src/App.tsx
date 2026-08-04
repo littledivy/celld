@@ -240,7 +240,7 @@ function SchBucket({ v, x, y, w, cols, rows }: {
   rows: number;
 }) {
   const cx = x + w / 2;
-  const gx = x + 20, gy = y + 88; // both must land on multiples of 8, or the
+  const gx = x + 20, gy = y + 64; // both must land on multiples of 8, or the
   //                                 pattern slices the outer row of cells
   return (
     <g>
@@ -249,16 +249,13 @@ function SchBucket({ v, x, y, w, cols, rows }: {
         x={x}
         y={y}
         width={w}
-        height={rows * CELL + 118}
+        height={rows * CELL + 94}
         rx="8"
       />
       <text className="sch-lbl" x={cx} y={y + 28} textAnchor="middle">
         YOUR S3 BUCKET
       </text>
-      <text className="sch-sub" x={cx} y={y + 52} textAnchor="middle">
-        who owns each cell
-      </text>
-      <text className="sch-sub" x={cx} y={y + 70} textAnchor="middle">
+      <text className="sch-sub" x={cx} y={y + 48} textAnchor="middle">
         cell state · SQLite
       </text>
       <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} idle />
@@ -310,7 +307,7 @@ function SchLandscape() {
       />
       <text className="sch-wlbl" x="606" y="26">requests</text>
       <text className="sch-wlbl" x="718" y="26">responses</text>
-      <SchBucket v="l" x={70} y={112} w={280} cols={30} rows={10} />
+      <SchBucket v="l" x={70} y={112} w={360} cols={40} rows={15} />
       {
         /* the stack recedes down-left, leaving the top edge clear for traffic
           and request/response lines */
@@ -326,14 +323,14 @@ function SchLandscape() {
       />
       <line
         className="sch-wire"
-        x1="350"
+        x1="430"
         y1="212"
         x2="516"
         y2="212"
         markerStart="url(#ah-l)"
         markerEnd="url(#ah-l)"
       />
-      <text className="sch-wlbl" x="433" y="202" textAnchor="middle">
+      <text className="sch-wlbl" x="473" y="202" textAnchor="middle">
         Litestream
       </text>
     </svg>
@@ -344,7 +341,7 @@ function SchPortrait() {
   return (
     <svg
       className="sch-p"
-      viewBox="0 0 420 384"
+      viewBox="0 0 420 416"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -354,7 +351,7 @@ function SchPortrait() {
         x="10"
         y="62"
         width="400"
-        height="316"
+        height="348"
         rx="10"
       />
       <text className="sch-lbl" x="24" y="86">
@@ -414,7 +411,7 @@ function SchPortrait() {
         x="30"
         y="256"
         width="360"
-        height="112"
+        height="144"
         rx="8"
       />
       <text className="sch-lbl" x="210" y="282" textAnchor="middle">
@@ -423,8 +420,8 @@ function SchPortrait() {
       <text className="sch-sub" x="210" y="302" textAnchor="middle">
         ownership lease · SQLite + LTX
       </text>
-      <Grid v="p" x={50} y={310} cols={40} rows={4} idle />
-      <text className="sch-sub" x="210" y="356" textAnchor="middle">
+      <Grid v="p" x={50} y={310} cols={40} rows={8} idle />
+      <text className="sch-sub" x="210" y="388" textAnchor="middle">
         10,000s of hibernated cells
       </text>
     </svg>

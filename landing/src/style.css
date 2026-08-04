@@ -737,7 +737,7 @@ section {
 .sch-dot.idle {
   fill: none;
   stroke: var(--acc);
-  stroke-width: .7;
+  stroke-width: 1;
 }
 .sch-lbl {
   fill: var(--ink);
