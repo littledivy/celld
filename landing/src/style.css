@@ -1026,6 +1026,7 @@ section {
   text-decoration: underline;
   text-underline-offset: 2px;
   text-decoration-color: #9a9a8e;
+  white-space: nowrap;
 }
 /* same titled-band header as the spec sheet's .keychar-h, so the two datasheet
    cards read as one system. */

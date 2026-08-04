@@ -1015,7 +1015,7 @@ const KEYCHAR: {
       ["Writers per cell (epoch-fenced)", "1", ""],
       ["Acknowledged writes lost on kill", "0", "RPO=0"],
       [
-        "Durable write latency (to region-local bucket)",
+        "Durable write latency (region-local)",
         `~${SPEC.durableWriteMs}`,
         "ms",
       ],
