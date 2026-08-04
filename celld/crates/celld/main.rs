@@ -2297,10 +2297,19 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 } else {
                     response.status().as_u16()
                 };
+                // The owner says whether it streamed. Only a streamed body may
+                // be handed on unread.
+                let streamed = response
+                    .headers()
+                    .get("x-celld-body-stream")
+                    .is_some_and(|value| value == "1");
                 let headers = response
                     .headers()
                     .iter()
-                    .filter(|(name, _)| name.as_str() != "x-celld-ws-target")
+                    .filter(|(name, _)| {
+                        name.as_str() != "x-celld-ws-target"
+                            && name.as_str() != "x-celld-body-stream"
+                    })
                     .filter_map(|(name, value)| {
                         value
                             .to_str()
@@ -2308,13 +2317,28 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .map(|value| (name.to_string(), value.to_string()))
                     })
                     .collect();
-                let stream = websocket
-                    .is_none()
-                    .then(|| celld::js::reqwest_response_stream(response));
+                let (body, stream) = if websocket.is_some() {
+                    (Vec::new(), None)
+                } else if streamed {
+                    (Vec::new(), Some(celld::js::reqwest_response_stream(response)))
+                } else {
+                    // A body that fails mid-read is a truncated response, not
+                    // an empty one. Reading it here is what tells those apart:
+                    // handing the caller a 200 with no content leaves it no way
+                    // to know the difference from a cell that returned nothing,
+                    // which is silent corruption on the ordinary proxy path.
+                    // The owner already ran the request, so the failure is
+                    // ambiguous -- it must surface, and classify_remote_attempt
+                    // must never redispatch it.
+                    let bytes = response.bytes().await.map_err(|error| {
+                        owner_unreachable(&scope, &addr, anyhow::Error::new(error))
+                    })?;
+                    (bytes.to_vec(), None)
+                };
                 Ok(HttpResponse {
                     status,
                     headers,
-                    body: Vec::new(),
+                    body,
                     ws: websocket,
                     stream,
                     // A proxied remote response wrote on the owner, not here.
