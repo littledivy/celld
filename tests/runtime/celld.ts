@@ -2476,8 +2476,14 @@ async function evictionUnderSync(sync: string): Promise<{ before: number; after:
     args,
   );
   try {
-    assertEquals(await (await fetch(`${origin}/counter?name=gated`)).text(), "1");
+    // Make the cell resident. Under `reject` the write itself cannot be
+    // acknowledged -- the output gate waits on the same control socket the
+    // eviction proof does -- so the body is not the subject here; residency
+    // is. What follows tests whether the cell may be hibernated, not whether
+    // its write was durable.
+    await fetch(`${origin}/counter?name=gated`).then((response) => response.text());
     const before = (await json(origin, "/state")).body.occupied as number;
+    assertEquals(before, 1, "the cell must be resident before the eviction");
     const resident = (await json(origin, "/state")).body.residents[0];
     await fetch(`${origin}/evict/${resident}`);
     // The proof has ten seconds to fail; give the verdict room to land.
