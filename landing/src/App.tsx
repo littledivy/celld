@@ -275,7 +275,7 @@ function SchLandscape() {
   return (
     <svg
       className="sch-l"
-      viewBox="0 0 880 478"
+      viewBox="0 0 880 518"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -285,7 +285,7 @@ function SchLandscape() {
         x="14"
         y="46"
         width="852"
-        height="416"
+        height="456"
         rx="10"
       />
       <text className="sch-lbl" x="30" y="72">YOUR INFRASTRUCTURE</text>
@@ -314,7 +314,7 @@ function SchLandscape() {
       }
       <SchNodes
         v="l"
-        x={538}
+        x={498}
         y={160}
         w={312}
         cols={34}
@@ -325,12 +325,12 @@ function SchLandscape() {
         className="sch-wire"
         x1="382"
         y1="212"
-        x2="516"
+        x2="476"
         y2="212"
         markerStart="url(#ah-l)"
         markerEnd="url(#ah-l)"
       />
-      <text className="sch-wlbl" x="449" y="202" textAnchor="middle">
+      <text className="sch-wlbl" x="429" y="202" textAnchor="middle">
         Litestream
       </text>
     </svg>
@@ -341,7 +341,7 @@ function SchPortrait() {
   return (
     <svg
       className="sch-p"
-      viewBox="0 0 420 502"
+      viewBox="0 0 420 510"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -351,7 +351,7 @@ function SchPortrait() {
         x="10"
         y="62"
         width="400"
-        height="428"
+        height="436"
         rx="10"
       />
       <text className="sch-lbl" x="24" y="86">
@@ -1211,15 +1211,6 @@ export default function App() {
           <Chalkboard />
         </div>
       </section>
-
-      <footer>
-        <div className="wrap">
-          <span className="mono">celld · open source · MIT</span>
-          <span className="mono">
-            <a href={DOCS}>celld.dev/docs</a>
-          </span>
-        </div>
-      </footer>
     </>
   );
 }
