@@ -8649,9 +8649,7 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
     assert.equal(result.epoch, 1);
     assert.equal(result.source, "replicated");
     assert.match(
-      result.tables.find((table) =>
-        table.name === "notes"
-      )?.sql ?? "",
+      result.tables.find((table) => table.name === "notes")?.sql ?? "",
       /CREATE TABLE notes/,
     );
     assert.deepEqual(result.preview.columns, ["id", "body"]);
