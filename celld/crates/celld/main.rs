@@ -564,6 +564,17 @@ impl AppHandle {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Worker runtime unavailable"))?;
         let js_request = celld::js::next_request_id();
+        // A stateless deployment (no DO classes) never lands on a cell, so the
+        // core's routing round-trip is pure overhead — and it serializes every
+        // request through the single core loop. Dispatch straight to the pool.
+        if !runtime.has_cell_classes() {
+            let mut abort = IngressAbortGuard::new(js_request);
+            let result = runtime
+                .fetch_worker_pool(url, method, body, headers, js_request)
+                .await;
+            abort.disarm();
+            return result;
+        }
         let routed = self.worker_route().await?;
         // No V8 request exists while the core is choosing a landing cell. Arm
         // only at the dispatch boundary so dropping a pre-dispatch future does
@@ -1836,7 +1847,8 @@ impl Actor {
                 .saturating_add(started.elapsed().as_micros() as u64);
         }
         let (owner_node, epoch) = owner.unwrap_or(("", 0));
-        tracing::info!(
+        tracing::debug!(
+            target: "timing",
             event = "cell_route_timing",
             outcome,
             failure_phase,
@@ -2080,7 +2092,8 @@ impl WebSocketRouteTiming {
             .runtime
             .as_ref()
             .map_or(("", ""), |runtime| (runtime.node(), runtime.region()));
-        tracing::info!(
+        tracing::debug!(
+            target: "timing",
             event = "websocket_route_timing",
             outcome,
             route,
@@ -3767,7 +3780,8 @@ fn emit_websocket_connection_timing(
         scope,
         status,
     } = event_outcome;
-    tracing::info!(
+    tracing::debug!(
+        target: "timing",
         event = "websocket_connection_timing",
         outcome,
         route,

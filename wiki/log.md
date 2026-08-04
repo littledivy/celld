@@ -13686,3 +13686,29 @@ committed the notes agent's own commentary verbatim — preamble, code
 fence, and a closing note with `file:line` references. The leak greps
 missed it because none of those words are private. The word limit now
 doubles as the check, since commentary is what makes a body run long.
+
+## 2026-08-04 — stateless hello-world throughput: the tax was per-request logging
+
+Probing parasitic overhead in the stateless Worker path (worker-bench
+`/worker/noop`, mac localhost, oha). Baseline current build: 54k rps at
+`CELLD_WORKERS=1`, 72k at 4, p50 0.4 ms — and throughput that *didn't* scale with
+workers, one thread pegged at 98%.
+
+Two changes, measured independently:
+- **Skip the core routing round-trip for stateless deployments.** `fetch_worker`
+  called `worker_route()` — an mpsc→core-loop→oneshot hop — on every request, only
+  to learn a zero-DO deployment has `route: None` (the core's round-robin needs a
+  resident cell to land on). Gated on `RuntimeManager::has_cell_classes()`, it now
+  dispatches straight to the pool. Worth +6–8% where the core loop was the ceiling;
+  never fires for deployments with cells, so mixed deploys are unchanged.
+- **Per-request timing logs off by default.** `worker_fetch_timing` (and the three
+  other `*_timing` events) fired a `tracing::info!` *per request*. Moving them to an
+  off-by-default `timing` target at debug — with an `enabled!` guard that skips the
+  elapsed math too — was the real win. The lab keeps its analysis via
+  `RUST_LOG=info,timing=debug` (fleet.sh).
+
+Result: **~94k rps flat across W=1/4/8 and c50–200, p50 0.2 ms / p99 0.3 ms** — a
+~70% lift, and the mac now exceeds the old 90,357 fixed-host figure. With logging
+off, neither the JS workers, the `Mutex<Receiver>` job queue, nor the core loop is
+the ceiling; it's HTTP ingress/loopback. Per-request info logging was the whole
+parasitic tax. (OTel later; per-request logging stays off by default.)

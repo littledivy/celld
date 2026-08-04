@@ -323,6 +323,13 @@ impl RuntimeManager {
         &self.region
     }
 
+    /// A deployment with no Durable Object classes can never land a Worker fetch
+    /// on a cell, so the core's round-robin routing always returns `None`. Lets
+    /// the request path skip the core round-trip entirely for stateless workers.
+    pub fn has_cell_classes(&self) -> bool {
+        !self.cell_configs.is_empty()
+    }
+
     pub fn start(options: RuntimeOptions) -> anyhow::Result<Self> {
         let RuntimeOptions {
             worker,
@@ -1083,7 +1090,6 @@ impl StatelessRuntime {
                                 request_id,
                                 reply,
                             } => {
-                                let queue_wait_us = queued_at.elapsed().as_micros() as u64;
                                 let execution_started = Instant::now();
                                 let result = worker.fetch_and_reply_id(
                                     &url,
@@ -1093,9 +1099,20 @@ impl StatelessRuntime {
                                     request_id,
                                     reply,
                                 );
-                                let execution_us = execution_started.elapsed().as_micros() as u64;
-                                if let Some(request_id) = request_id {
-                                    tracing::info!(
+                                // Per-request timing rides the off-by-default
+                                // `timing` target: an info!-per-request costs real
+                                // throughput on the hot path, and the `enabled!`
+                                // guard skips the elapsed math and formatting when
+                                // the target is off. The lab turns it on with
+                                // RUST_LOG=info,timing=debug.
+                                if let Some(request_id) = request_id.filter(|_| {
+                                    tracing::enabled!(target: "timing", tracing::Level::DEBUG)
+                                }) {
+                                    let queue_wait_us = queued_at.elapsed().as_micros() as u64;
+                                    let execution_us =
+                                        execution_started.elapsed().as_micros() as u64;
+                                    tracing::debug!(
+                                        target: "timing",
                                         event = "worker_fetch_timing",
                                         outcome = if result.is_ok() {
                                             "completed"

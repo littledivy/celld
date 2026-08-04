@@ -2227,7 +2227,7 @@ configure() {
         "CELLD_ACTIVATIONS=$LAB_ACTIVATIONS" \
         "CELLD_HIBERNATIONS=$LAB_HIBERNATIONS" \
         "CELLD_PRESSURE_OWNERSHIP=$LAB_PRESSURE_OWNERSHIP" \
-        "RUST_LOG=info" \
+        "RUST_LOG=info,timing=debug" \
         "LITESTREAM_BIN=/usr/local/bin/litestream"
       if [[ "$LAB_LITESTREAM_GOMEMLIMIT" != runtime-default ]]; then
         printf '%s\n' "GOMEMLIMIT=$LAB_LITESTREAM_GOMEMLIMIT"
