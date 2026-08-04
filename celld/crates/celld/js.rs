@@ -689,6 +689,10 @@ impl WsRegistry {
         } else if let Some(meta) = self.metadata.get_mut(&id) {
             tracing::debug!(ws_id = id, "buffered pre-upgrade WebSocket frame");
             meta.pending.push(out);
+        } else {
+            // The socket is gone and the frame has nowhere to go. Silence here
+            // is what made a held frame indistinguishable from a sent one.
+            tracing::warn!(ws_id = id, "dropped a frame for a closed WebSocket");
         }
     }
 }
@@ -768,9 +772,14 @@ pub fn ws_unregister(id: u64) {
 thread_local! {
     // Output-gate capture. While a `webSocketMessage` runs, its outbound frames
     // are collected here instead of hitting the wire, so the shell can hold them
-    // until the message's write is durable. A stack: a reentrant event pushes its
-    // own frame; frames from any event nested inside a capturing one land on the
-    // top buffer, which at worst over-gates them (a delay, never an early send).
+    // until the message's write is durable. A stack: a reentrant event pushes
+    // its own buffer, and frames nested inside a capturing event land on top.
+    //
+    // What may be captured is decided per socket, by `ws_gate_may_hold`, and
+    // that check is what keeps this from deadlocking. Delivering a message runs
+    // the isolate's event loop, which drives every ready task on this thread,
+    // not just this handler -- so anything captured here is withheld for as
+    // long as that loop runs.
     static WS_CAPTURE: RefCell<Vec<Vec<(u64, WsOut)>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -782,17 +791,26 @@ fn ws_capture_take() -> Vec<(u64, WsOut)> {
     WS_CAPTURE.with(|c| c.borrow_mut().pop().unwrap_or_default())
 }
 
+/// Whether a socket is one the output gate may hold frames for: a hibernatable
+/// transport, whose messages the host pushes into the cell.
+///
+/// A socket the isolate opened and polls itself is not. Its handler runs inside
+/// the isolate's event loop, and that loop is what a held frame would be
+/// waiting on: the reply to a frame the gate is withholding never arrives, so
+/// the loop never finishes, so the frame is never released. Frames from those
+/// sockets go straight out, as they did before the gate existed.
+fn ws_gate_may_hold(id: u64) -> bool {
+    let registry = ws_registry().lock().unwrap();
+    registry.metadata.get(&id).is_some_and(|meta| meta.hibernatable)
+}
+
 fn ws_emit(id: u64, out: WsOut) {
-    let out = WS_CAPTURE.with(|c| match c.borrow_mut().last_mut() {
-        Some(buf) => {
-            buf.push((id, out));
-            None
-        }
-        None => Some(out),
-    });
-    if let Some(out) = out {
-        ws_registry().lock().unwrap().emit(id, out);
+    let capturing = WS_CAPTURE.with(|c| !c.borrow().is_empty());
+    if capturing && ws_gate_may_hold(id) {
+        WS_CAPTURE.with(|c| c.borrow_mut().last_mut().unwrap().push((id, out)));
+        return;
     }
+    ws_registry().lock().unwrap().emit(id, out);
 }
 
 /// Flush frames the output gate held: send each to its socket's task. Called
@@ -808,6 +826,7 @@ pub fn ws_emit_batch(frames: Vec<(u64, WsOut)>) {
 /// close every socket the cell owns rather than let a client keep a connection
 /// whose acknowledged effects may not have persisted (a reset DO).
 pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
+    tracing::warn!(scope, code, "PROBE close_scope");
     let mut registry = ws_registry().lock().unwrap();
     let ids: Vec<u64> = registry
         .metadata
@@ -1700,6 +1719,18 @@ fn call_dispatch_ws(
         (Some(before), Some(after)) if after > before => Some(after),
         _ => None,
     };
+    // A handler that did not write has nothing to hold its frames behind, so
+    // send them here rather than shipping them to the actor and back. That
+    // detour is not free: it races the socket's own teardown, and a frame that
+    // arrives after `ws_unregister` is discarded -- the handler's send silently
+    // never happens. Only a write's frames take the barrier path.
+    if write_position.is_none() {
+        ws_emit_batch(frames);
+        return Ok(WsDispatch {
+            frames: Vec::new(),
+            write_position,
+        });
+    }
     Ok(WsDispatch {
         frames,
         write_position,

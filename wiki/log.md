@@ -13401,7 +13401,7 @@ section — warm resident request p50 ~1.1 ms / zero bucket ops, the
 one-round-trip durable-write floor, and the 10k-cell / 20k-WebSocket
 ten-node fleet — each carried with its conditions, nothing from the noisy
 laptop throughput.
-=======
+
 ## 2026-08-04 — the rapid-kill conformance test lands
 
 The open item from the durability-position entry ("a real-IO conformance
@@ -13517,3 +13517,68 @@ pressure, deployment, density, self-fence, alarms). The standing optimization
 leads are unchanged: co-locate bucket/compute (the ~2x latency tax, config-level),
 and the workerd isolate is the resident-density floor (~3.7 MB/cell), not
 replication. Full ledger in the run's scratchpad FINDINGS.md.
+
+## 2026-08-04 — the WebSocket output gate deadlocked on its own frames
+
+`ws-stress` (`outboundWebSocketsSurviveConcurrentLoad`) went red when the
+output gate was extended to WebSocket broadcasts. A bisect named the
+commit, but every bad revision showed the same total collapse — a second
+defect masking the first.
+
+The masking defect: `activity_finished` dropped a request from
+`active_requests` without checking for an open gate, while `wrote`'s own
+doc and `validate`'s invariant both say a held write keeps its request
+pinned so the cell cannot be evicted under it. A WebSocket-dispatched
+write ends its activity before `DurableReached` arrives, so the pin
+vanished mid-gate — an RPO=0 hole, and a node panic. The unpin now defers
+to whichever path drains the last gate for that request. The assertion
+that caught it was a bare `debug_assert!` printing nothing; it names the
+broken invariant now, which is the only reason the rest was findable.
+
+The real defect: frames are captured in a thread-local buffer for the
+length of a message dispatch, and that dispatch includes
+`run_event_value` — the isolate's whole event loop. A frame sent from an
+async continuation is withheld while the loop that would consume its
+reply keeps running, so the loop waits on a reply to a frame the gate is
+holding. Nothing errors. Every affected request simply sat until a
+timeout, which is why the failures landed on the 20s and 30s timers to
+the millisecond and why no log line ever named it.
+
+What established that, after several wrong guesses: capture off ->
+240/240; capture on -> ~200 whether the gate was on or off (only the
+holding checks `output_gate`, the capture is unconditional); held ==
+taken with nothing dropped inside the buffer; 203 of 203 lost frames
+emitted after their socket was unregistered; flushing before the pump ->
+208, leaving the async sends as the remainder.
+
+The fix is a distinction the data already carried: `WsMeta.hibernatable`.
+The gate may hold frames only for hibernatable transports — the
+host-pushed `webSocketMessage` sockets the feature was built for. A
+socket the isolate opened and polls itself is exactly the deadlock case,
+and its frames go straight out as they did before the gate existed.
+
+Two smaller things fell out. `WsRegistry::emit` silently discarded a
+frame for a closed socket, which is what made a held frame
+indistinguishable from a sent one; it warns now. And `peer_http` was the
+only HTTP client in the process without a connect timeout, so a stale
+owner address held a request for the kernel's own timeout rather than
+failing fast and re-resolving — `peer-retry` was red for that alone.
+
+`242672e` gated proxy streaming on an `x-celld-body-stream` header that
+nothing ever set — read in two places, written in none, the no-writer
+defect class described in `finding-parallel-implementations.md` and
+shipped two commits after writing it down. Every response therefore
+looked buffered and streaming was off across the peer hop. The header is
+now written by `peer_runtime_response`, where the peer reads it.
+
+Its stated premise was still wrong: `celld never redispatches a truncated
+peer response` already specifies a 200 whose body read rejects, so a
+caller could always tell a truncation from an empty body. But reverting
+the commit outright breaks `exerciseBatchAtomicityInsideTransaction` with
+an empty body, so the buffering is load-bearing for a reason the commit
+message does not give — a streamed proxied body arrives empty on some
+path. That test stays red (500 where it wants a 200 with a failing body):
+delivering partial-bytes-then-error needs the stream, and `.bytes()`
+discards the partial data on failure. Worth chasing separately; the
+question is why a streamed proxied body is ever empty, which is the bug
+the buffering hides.
