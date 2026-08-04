@@ -12938,3 +12938,34 @@ handler (which excludes activation-time internal writes), not the absolute
 opt-in (`CELLD_OUTPUT_GATE=1`); the deterministic core and its nine DST tests
 are unchanged and correct — the defect is entirely in the shell's write
 signal. RPO=0-by-default follows the corrected signal and a green fleet run.
+
+## 2026-08-04 — the corrected gate is RPO=0-by-default; validated on a node
+
+Landed the delta write-detection fix and flipped the gate on by default
+(`CELLD_OUTPUT_GATE=0` opts out). `write_position` is now the committed-write
+count sampled *before* the handler versus *after*, reported only when it
+advanced — activation-time internal writes fall outside the window, so a fresh
+cell's first request is never falsely gated. The per-cell high-water map is
+gone. 167 DST green.
+
+Validated on a single live node (the 10-node fleet was reaped) with real
+Litestream and R2, via the new `rpo-writer` fixture:
+
+- Regression gone: a fresh cell's first request being a read returns 200 in
+  0.28s (previously it tripped the gate on activation writes).
+- RPO=0 holds: warmed 8 cells, drove sequenced gated writes (each 200 held
+  ~160ms until R2-durable), SIGKILLed celld mid-stream, moved `/var/lib/celld`
+  aside to force a cold restore, restarted. All 8 cells recovered their exact
+  acked high-water from R2 — **0 lost acknowledged writes**.
+
+Two findings, both outside the fix:
+
+- Cold-start durability gap. A write to a just-created cell — before
+  Litestream's directory watcher registers its db (~10-14s) — cannot be proved
+  durable; the on-demand register+`/sync` returns 500 and the gate fail-safes
+  (refuses to ack) rather than losing data. RPO-safe but an availability hole
+  on cold cells. This is exactly the Litestream-integration fragility
+  celld-ltx removes ([[designs/rpo-zero]]).
+- Stale ownership. Orphaned ledger entries from the reaped fleet route cells to
+  dead peer IPs, costing a 5s timeout before local re-acquisition. Lab-state
+  cleanup, unrelated to the gate.
