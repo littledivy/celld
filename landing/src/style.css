@@ -266,6 +266,12 @@ a {
   height: 1.5px;
   background: var(--acc);
 }
+/* parenthetical pointer after a claim — quiet, but visibly a link */
+.points .aside {
+  color: var(--ink-faint);
+  font-size: 14px;
+  white-space: nowrap;
+}
 .points b {
   color: var(--ink);
   font-weight: 650;
@@ -466,6 +472,9 @@ section {
   border: 1px solid #b3a06e;
   border-radius: 6px;
   background: #cebd91;
+  box-shadow:
+    0 18px 26px -14px rgba(60,48,18,.5),
+    0 6px 10px -4px rgba(60,48,18,.28);
 }
 .folder-tab {
   position: absolute;
@@ -570,8 +579,10 @@ section {
   .exhibit.b {
     transform: rotate(0);
   }
+  /* stacked: show the whole screenshot — cover-cropping at phone widths cut
+     the left edge of the evidence */
   .exhibit img {
-    height: 230px;
+    height: auto;
   }
 }
 .exhibit img {
@@ -581,21 +592,6 @@ section {
   object-fit: cover;
   object-position: top center;
 }
-/* badge flush to the screenshot's top-right corner, no shadow */
-.pin {
-  position: absolute;
-  top: 0;
-  right: 0;
-  font-family: ui-monospace,Menlo,monospace;
-  font-size: 10.5px;
-  font-weight: 800;
-  letter-spacing: .08em;
-  color: #04140b;
-  background: #57e089;
-  padding: 4px 9px;
-  border-radius: 0 0 0 2px;
-}
-
 /* ---- datasheet cost plot (log–log line chart) ------------------- */
 /* The plot is a WHITE datasheet in both themes (like a printed component sheet);
    it pops against the dark page and stays crisp on the light one. Colours below
@@ -800,59 +796,62 @@ section {
   }
 }
 
-/* the one deliberately playful beat: celld = Rust + V8 + SQLite + Litestream,
-   hand-lettered in coloured chalk on a tilted framed board. */
+/* the one deliberately playful beat: celld = V8 + SQLite + Litestream on a
+   whiteboard. Same panel language as the block diagram (white, thin ink
+   border, rounded corners, sized to its content); fixed colours so it reads
+   as the same physical object in both themes. */
 .chalkboard-wrap {
   display: flex;
   justify-content: center;
   margin-top: 14px;
 }
-.chalk-filter {
-  position: absolute;
-}
+/* like the diagram's system boundary: only as wide as its content needs,
+   centered by the wrap */
 .chalkboard {
   position: relative;
-  width: 100%;
-  border: 16px solid #6b4a2e;
+  width: fit-content;
+  border: 1.5px solid #47564a;
   border-radius: 10px;
-  background: #2b3a31 radial-gradient(120% 90% at 30% 22%,#37473c,#243029 82%);
-  box-shadow:
-    0 44px 70px -12px rgba(16,26,18,.55),
-    0 18px 30px -8px rgba(16,26,18,.4),
-    inset 0 0 70px rgba(0,0,0,.34),
-    inset 0 0 0 2px rgba(0,0,0,.22);
-  padding: 116px 40px 108px;
+  background: #fff;
+  /* vertical rhythm comes from the children's margins, which collapse to one
+     even gap between each element and the border */
+  padding: 0 40px;
   overflow: hidden;
   text-align: center;
-  font-family: "Chalkboard SE","Comic Sans MS","Comic Neue","Segoe Print",cursive;
-  color: #eef3ea;
+  font-family: "DIN Alternate","Bahnschrift","Futura",sans-serif;
+  font-weight: 700;
+  color: #20261f;
 }
-/* dusty chalkboard: faint eraser smudges over the slate */
+/* ghost of half-erased marker: faint gray smudges on the white */
 .chalkboard::after {
   content: "";
   position: absolute;
   inset: 0;
   pointer-events: none;
   background:
-    radial-gradient(58% 42% at 24% 30%,rgba(255,255,255,.06),transparent 70%),
-    radial-gradient(48% 44% at 80% 66%,rgba(255,255,255,.05),transparent 72%),
-    radial-gradient(40% 60% at 55% 90%,rgba(255,255,255,.035),transparent 70%);
-  mix-blend-mode: screen;
-  opacity: .7;
+    radial-gradient(58% 42% at 24% 30%,rgba(40,52,44,.045),transparent 70%),
+    radial-gradient(48% 44% at 80% 66%,rgba(40,52,44,.04),transparent 72%),
+    radial-gradient(40% 60% at 55% 90%,rgba(40,52,44,.03),transparent 70%);
+  mix-blend-mode: multiply;
 }
-/* the writing sits above the dust and picks up the roughen filter */
+/* dry-erase ink is smooth: no roughen filter, no per-glyph jitter — the
+   face carries the whole effect */
 .chalk-body {
   position: relative;
-  filter: url(#chalk-rough);
 }
-/* the board hangs level; every glyph is scrawled at its own angle, baseline,
-   and size (see Scrawl in App.tsx) so it reads hand-written, not patterned. */
+/* the speed-lines mark, drawn on the board above the equation */
+.chalk-mark {
+  display: block;
+  margin: 72px auto;
+  width: 168px;
+  aspect-ratio: 600/450;
+}
 .chalk-eq {
   display: block;
+  margin: 72px 0;
   white-space: nowrap;
   font-size: clamp(16px,4vw,38px);
   line-height: 1.35;
-  text-shadow: 0 0 1.4px rgba(255,255,255,.35);
 }
 .chalk-eq > span,
 .chalk-eq > a,
@@ -865,65 +864,44 @@ section {
 .chalk-term .c-op {
   margin-right: .28em;
 }
-.gl {
-  display: inline-block;
-}
-/* white default chalk: celld, the operators, and the note below */
+/* black dry-erase default: celld, the operators, and the note below */
 .c-op {
-  display: inline-block;
-  color: #eef3ea;
-  transform: rotate(1.5deg);
+  color: #20261f;
 }
 .c-brand {
-  color: #eef3ea;
+  color: #20261f;
 }
-/* coloured chalk, one per technology */
-.c-rust {
-  color: #f2c48c;
-}
+/* coloured markers, one per technology; no green — it would blur into the
+   logomark above */
 .c-v8 {
-  color: #f0a0a0;
+  color: #b8433f;
 }
 .c-sqlite {
-  color: #a9cef2;
+  color: #2a5fa8;
 }
 .c-lite {
-  color: #bfe8c9;
+  color: #c2611f;
 }
-.c-tokio {
-  color: #8fd2c9;
-}
-.c-esbuild {
-  color: #f0d886;
-}
-/* each part links to its project; on hover the chalk just brightens and
-   glows a touch — no underline, so it stays chalk on a board */
+/* each part links to its project; on hover the marker just lightens a touch —
+   no underline, so it stays ink on a board */
 .chalk-link {
   text-decoration: none;
   color: inherit;
-  transition: filter .12s, text-shadow .12s;
+  transition: filter .12s;
 }
 .chalk-link:hover {
-  filter: brightness(1.2);
-  text-shadow: 0 0 6px rgba(255,255,255,.4);
-}
-/* supporting cast, a size down on the next line */
-.chalk-eq-more {
-  margin-top: 14px;
-  font-size: clamp(13px,2.7vw,24px);
+  filter: brightness(1.45);
 }
 .chalk-note {
-  margin-top: 30px;
-  font-size: clamp(14px,2.5vw,20px);
-  color: #eef3ea;
-  text-shadow: 0 0 1.2px rgba(255,255,255,.26);
+  margin: 72px 0;
+  font-size: clamp(13px,2.2vw,20px);
+  color: #20261f;
 }
-/* the chalkboard block floats — no divider rule beneath it */
+/* the whiteboard block floats — no divider rule beneath it */
 .constructed {
   border-bottom: 0;
 }
-/* mobile: the board runs to the screen edges, like the reliability folder —
-   reclaim the wrap gutters, drop the side frame, radius, and heavy padding */
+/* mobile: the board runs to the screen edges, like the reliability folder */
 @media (max-width:640px) {
   .chalkboard-wrap {
     margin-left: -24px;
@@ -933,7 +911,15 @@ section {
     border-left-width: 0;
     border-right-width: 0;
     border-radius: 0;
-    padding: 62px 14px 56px;
+    padding: 0 14px;
+  }
+  .chalk-mark {
+    margin: 44px auto;
+    width: 120px;
+  }
+  .chalk-eq,
+  .chalk-note {
+    margin: 44px 0;
   }
   .chalk-eq {
     font-size: clamp(14px,4.4vw,30px);
@@ -1156,11 +1142,15 @@ section {
 }
 
 /* ---- pricing ----------------------------------------------------- */
+/* sized to its cards and centered: one card reads as the whole story, not
+   as a grid missing its paid column */
 .tiers {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 480px));
+  justify-content: center;
   gap: 20px;
-  margin-top: 18px;
+  /* headroom for the sticker, which overhangs the card top by 22px */
+  margin-top: 44px;
 }
 .tier {
   position: relative;

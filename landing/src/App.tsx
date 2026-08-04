@@ -214,19 +214,31 @@ function SchDefs({ v }: { v: string }) {
 }
 
 // One node: celld on its own VM, dense with live cells. A fleet is however
-// many you run; the bucket below is what ties them together.
-function SchNodes({ v, x, y, w, cols, rows }: {
+// many you run — `stack` cards recede behind the box to say so.
+function SchNodes({ v, x, y, w, cols, rows, stack = 0 }: {
   v: string;
   x: number;
   y: number;
   w: number;
   cols: number;
   rows: number;
+  stack?: number;
 }) {
   const gx = x + 20, gy = y + 40; // gx, gy multiples of 8
   const h = rows * CELL + 64;
   return (
     <g>
+      {Array.from({ length: stack }, (_, i) => stack - i).map((d) => (
+        <rect
+          key={d}
+          className="sch-box"
+          x={x - d * 10}
+          y={y + d * 10}
+          width={w}
+          height={h}
+          rx="6"
+        />
+      ))}
       <rect className="sch-box" x={x} y={y} width={w} height={h} rx="6" />
       <text className="sch-lbl" x={gx} y={y + 24}>celld on its own VM</text>
       <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} />
@@ -328,6 +340,7 @@ function SchLandscape() {
         w={252}
         cols={27}
         rows={5}
+        stack={2}
       />
       <line
         className="sch-wire"
@@ -884,32 +897,31 @@ function CostChart() {
 
 // Hero claims, one line each — the whole pitch, scannable, no paragraph.
 const points = [
-  "A programmable database",
-  "Your Workers and Durable Objects code runs unchanged",
+  // The boldest claim on the page carries its own evidence: a pointer to
+  // the compat matrix that scopes it.
+  <>
+    Your Workers and Durable Objects code runs unchanged{" "}
+    <a className="aside" href={`${DOCS}/cloudflare-compat`}>
+      (see differences)
+    </a>
+  </>,
   "Your data lives in a bucket you own",
-  "One MIT-licensed binary, no account or hosted service required",
   "Orders of magnitude cheaper at scale",
 ];
 
 const exhibits = [
   {
     cls: "a",
-    tag: "Exhibit A",
     img: "/evidence/orangecloud.webp",
     href: "https://orangecloud.report/products/durable-objects/",
     alt: "The Orange Cloud Report — Durable Objects review, scored 2 out of 10",
-    src: "orangecloud.report",
-    note: "Durable Objects · 2/10",
   },
   {
     cls: "b",
-    tag: "Exhibit B",
     img: "/evidence/cf-status.webp",
     href: "https://new.cloudflarestatus.com/incidents/kdnfshk5vs51",
     alt:
       "Cloudflare status page — Durable Objects Increased Errors, Major Impact",
-    src: "cloudflarestatus.com",
-    note: "“Increased Errors” · 7 products",
   },
 ];
 
@@ -952,124 +964,23 @@ const receipts = [
   },
 ];
 
-// Which Cloudflare services run here. The scope rule (docs/cloudflare-compat,
-// wiki/scope-beyond-do): built on Durable Objects → in reach; a fundamentally
-// different primitive → out.
-const compat = [
-  {
-    n: "SUPPORTED",
-    h: "Workers & Durable Objects",
-    p: (
-      <>
-        Module Workers and the full Durable Objects model: SQLite storage,
-        alarms, hibernatable WebSockets, service bindings, objects addressed
-        by name.
-      </>
-    ),
-  },
-  {
-    n: "COMING",
-    h: "D1 · Workflows · Queues",
-    p: (
-      <>
-        Cloudflare builds these on Durable Objects, and celld already has the
-        hard part. A D1 database is a DO with a SQL API — that binding lands
-        soon.
-      </>
-    ),
-  },
-  {
-    n: "NOT PLANNED",
-    h: "KV · R2 · AI · Cache",
-    p: (
-      <>
-        Global edge caches, blob storage, and GPU inference are different
-        primitives, not Durable Objects in disguise. Unsupported bindings fail
-        loudly, never silently.
-      </>
-    ),
-  },
-];
-
-// The lock-in argument as one equation on a chalkboard: every load-bearing
+// The lock-in argument as one equation on a whiteboard: every load-bearing
 // piece is open infrastructure someone else already maintains, and the whole
-// thing rests on S3. Tilted, hand-lettered — the one deliberately playful beat.
+// thing rests on S3. Hand-lettered — the one deliberately playful beat.
 const CHALK_PARTS = [
   { n: "V8", c: "c-v8", href: "https://v8.dev" },
   { n: "SQLite", c: "c-sqlite", href: "https://www.sqlite.org" },
   { n: "Litestream", c: "c-lite", href: "https://litestream.io" },
 ];
 
-// The supporting cast, a size down on the next line. Rust is the
-// implementation language, not a load-bearing component, so it sits here.
-const CHALK_MORE = [
-  { n: "Rust", c: "c-rust", href: "https://www.rust-lang.org" },
-  { n: "tokio", c: "c-tokio", href: "https://tokio.rs" },
-  { n: "esbuild", c: "c-esbuild", href: "https://esbuild.github.io" },
-];
-
-// Deterministic per-glyph jitter: a stable hash keeps the prerendered HTML
-// reproducible while each letter gets its own slight angle, baseline drift,
-// and size — so the equation reads hand-lettered, not typeset or patterned.
-function hash(s: string) {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0) / 4294967295;
-}
-
-function Scrawl({ text, className }: { text: string; className: string }) {
-  return (
-    <span className={className}>
-      {[...text].map((ch, i) => {
-        const rot = (hash(`${text}:${i}:r`) * 4.4 - 2.2).toFixed(2);
-        const dy = (hash(`${text}:${i}:y`) * 3 - 1.5).toFixed(2);
-        const scale = (0.965 + hash(`${text}:${i}:s`) * 0.07).toFixed(3);
-        return (
-          <span
-            key={i}
-            className="gl"
-            style={{
-              transform:
-                `translateY(${dy}px) rotate(${rot}deg) scale(${scale})`,
-            }}
-          >
-            {ch}
-          </span>
-        );
-      })}
-    </span>
-  );
-}
-
 function Chalkboard() {
   return (
     <div className="chalkboard-wrap">
-      {/* roughens the chalk edges so the writing looks dusty, not printed */}
-      <svg width="0" height="0" aria-hidden="true" className="chalk-filter">
-        <filter id="chalk-rough" x="-3%" y="-3%" width="106%" height="106%">
-          <feTurbulence
-            type="fractalNoise"
-            baseFrequency="0.9"
-            numOctaves="2"
-            seed="7"
-            result="noise"
-          />
-          <feDisplacementMap
-            in="SourceGraphic"
-            in2="noise"
-            scale="1.6"
-            xChannelSelector="R"
-            yChannelSelector="G"
-          />
-        </filter>
-      </svg>
       <div className="chalkboard">
         <div className="chalk-body">
+          <span className="mark chalk-mark" aria-hidden="true" />
           <div className="chalk-eq">
-            <Scrawl text="celld" className="c-brand" />
+            <span className="c-brand">celld</span>
             <span className="c-op">=</span>
             {CHALK_PARTS.map((p, i) => (
               <span key={p.n} className="chalk-term">
@@ -1080,22 +991,7 @@ function Chalkboard() {
                   target="_blank"
                   rel="noopener"
                 >
-                  <Scrawl text={p.n} className={p.c} />
-                </a>
-              </span>
-            ))}
-          </div>
-          <div className="chalk-eq chalk-eq-more">
-            {CHALK_MORE.map((p) => (
-              <span key={p.n} className="chalk-term">
-                <span className="c-op">+</span>
-                <a
-                  className="chalk-link"
-                  href={p.href}
-                  target="_blank"
-                  rel="noopener"
-                >
-                  <Scrawl text={p.n} className={p.c} />
+                  <span className={p.c}>{p.n}</span>
                 </a>
               </span>
             ))}
@@ -1134,7 +1030,6 @@ const tiers: {
       <>Unlimited nodes and cells</>,
       <>Serving, ownership, hibernation, alarms, and WebSockets</>,
       <>SQLite + LTX state in your own S3-compatible bucket</>,
-      <>No celld.dev account or hosted dependency</>,
     ],
     cta: <a className="btn" href={DOCS}>Read the docs →</a>,
   },
@@ -1262,23 +1157,6 @@ export default function App() {
         <BlockDiagram />
       </Section>
 
-      <Section id="compat" title="Cloudflare compatibility">
-        <p className="lead mb24">
-          celld runs the Workers and Durable Objects programming model, not
-          the whole Cloudflare platform.{" "}
-          <a href={`${DOCS}/cloudflare-compat/`}>Full service matrix →</a>
-        </p>
-        <div className="cards">
-          {compat.map((c) => (
-            <div className="card" key={c.n}>
-              <div className="n mono">{c.n}</div>
-              <h4>{c.h}</h4>
-              <p>{c.p}</p>
-            </div>
-          ))}
-        </div>
-      </Section>
-
       <section id="reliable">
         <div className="wrap">
           <div className="dossier casefile">
@@ -1292,12 +1170,11 @@ export default function App() {
               {exhibits.map((e) => (
                 <a
                   className={`exhibit ${e.cls}`}
-                  key={e.tag}
+                  key={e.cls}
                   href={e.href}
                   target="_blank"
                   rel="noreferrer"
                 >
-                  <span className="pin">{e.tag}</span>
                   <img
                     src={e.img}
                     alt={e.alt}
@@ -1358,10 +1235,6 @@ export default function App() {
           <div className="shead">
             <h2 className="stitle">Pricing</h2>
           </div>
-          <p className="lead mb8">
-            The engine is free and complete. You supply the machines and an
-            S3-compatible bucket.
-          </p>
           <div className="tiers">
             {tiers.map((tier) => (
               <div
@@ -1389,9 +1262,6 @@ export default function App() {
       <footer>
         <div className="wrap">
           <span className="mono">celld · open source · MIT</span>
-          <span className="mono">
-            Figures measured 2026-07 on 2 vCPU / 8 GB, single tenant
-          </span>
           <span className="mono">
             <a href={DOCS}>celld.dev/docs</a>
           </span>

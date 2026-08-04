@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- Template for the OG/Twitter card image. Not shipped: rendered once to
+     public/og.png via headless Chrome against the dev server:
+
+       chrome --headless --screenshot=public/og.png \
+         --window-size=1200,630 --force-device-scale-factor=2 \
+         --hide-scrollbars http://127.0.0.1:5173/og.html
+
+     Re-render after any redesign that touches the hero. -->
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <title>celld og image</title>
+  <link rel="stylesheet" href="/src/style.css" />
+  <style>
+    html, body { width: 1200px; height: 630px; overflow: hidden; }
+    .og {
+      box-sizing: border-box;
+      width: 1200px;
+      height: 630px;
+      padding: 72px 88px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 28px;
+      position: relative;
+    }
+    .og::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(180deg, var(--scan) 0 1px,
+        transparent 1px 3px);
+    }
+    .og .brand-row { display: flex; align-items: center; gap: 28px; }
+    .og .partno { font-size: 128px; margin: 0; }
+    .og .mark { width: 128px; height: 94px; }
+    .og .tagline { font-size: 40px; margin: 0; }
+  </style>
+</head>
+<body>
+  <div class="og">
+    <div class="brand-row">
+      <span class="mark" aria-hidden="true"></span>
+      <h1 class="partno mono">celld</h1>
+    </div>
+    <h2 class="tagline">self-hosted, distributed <b>Durable Objects</b></h2>
+  </div>
+</body>
+</html>
