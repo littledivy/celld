@@ -1042,7 +1042,11 @@ async fn valid_cached_file(
 
 fn touch_cache_file(path: PathBuf) {
     tokio::task::spawn_blocking(move || {
-        let _ = filetime::set_file_mtime(path, filetime::FileTime::now());
+        let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_times(times));
     });
 }
 

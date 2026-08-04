@@ -13871,3 +13871,50 @@ loop, fleet_test inventory) now packages celld alone. uninstall.sh
 keeps removing the litestream link older installs created. The engine
 escape hatch (`CELLD_REPLICATOR=litestream`) and the deeper lab
 helpers are queued as their own decision in the design doc.
+
+## 2026-08-04 — dependency audit: what is left is load-bearing
+
+Swept the workspace for unnecessary and duplicated dependencies after the
+day's two big cuts (aws-sdk → object_store, aws-lc-rs → ring). What came
+off: `futures` (the facade, for two `futures::stream::*` uses in ltx that
+`futures-util` already provides — drops futures-executor) and `filetime`
+(one `set_file_mtime` call, now `std::fs::File::set_times`, stable since
+1.75). celld-ltx also stopped restating the reqwest features object_store
+already forces, which is what its own comment claimed it did. Zero bytes:
+LTO had already pruned both. The value is dependency surface, not size.
+
+Everything else was measured and declined, which is the useful half:
+
+- **v8 is 64% of .text (20.8 of 32.4 MiB).** No dependency change to the
+  Rust side can move the needle; the remaining 254 crates together are a
+  rounding error against it.
+- **regex (489 KiB across regex_automata/regex_syntax/aho_corasick) is not
+  removable.** `urlpattern` depends on it, so rewriting the asset routing
+  rules to hand-rolled globs would save nothing.
+- **The double CA root store costs 65 KiB and is not worth it.**
+  object_store hardcodes reqwest's `rustls-tls-native-roots`, celld adds
+  `rustls-tls` (webpki-roots), and reqwest merges both into one store.
+  Dropping webpki was measured at 50949760 → 50883248 bytes, and it trades
+  that for a binary whose TLS silently fails on any host without a system
+  cert store. Declined; the direction we would want (webpki only) is not
+  available while object_store forces native.
+- **Two WebSocket stacks cost 25 KiB, so size is not the argument.**
+  fastwebsockets (12.4 KiB) serves the ingress upgrade, tokio-tungstenite
+  (tungstenite 15.7 + 9.4 KiB) is the client for the control-plane channel
+  and the peer hop. See below.
+
+Manual HTTP: the only hand-rolled HTTP left in the engine is
+`replication.rs:control_post` — a `Connection: close` POST over the
+litestream control socket, ~40 lines, matched with `starts_with("HTTP/1.1
+200")`. It is not on the request path and hyper would be *more* code there
+(a UDS connector plus body plumbing to check a status line). Every other
+hand-rolled HTTP/1.1 in the repo is in test fakes, which is where it
+belongs.
+
+The real weight is upstream of all this: `replication.rs` is 1,132 lines
+of a backend that e6eb0fb just declared test-only and dropped from the
+image, yet it still ships inside the public MIT engine because the private
+runtime suites drive it through `CELLD_REPLICATOR=litestream`. That is one
+removal worth two orders of magnitude more than everything above, and it is
+a test-migration decision — already scoped in
+`designs/retire-fake-litestream.md`, not a dependency one.
