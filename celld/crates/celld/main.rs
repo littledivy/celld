@@ -4560,10 +4560,14 @@ async fn async_main() -> anyhow::Result<()> {
         peer_auth,
         advertise: advertise.clone(),
         websockets: websocket_tx,
-        // RPO=0 is the default: a write is not acknowledged until durable.
-        // `CELLD_OUTPUT_GATE=0` opts out for the degraded case where no
-        // replication is configured.
-        output_gate: std::env::var("CELLD_OUTPUT_GATE").as_deref() != Ok("0"),
+        // Opt-in while the write-detection signal is corrected. A fleet run
+        // (2026-08-04) showed `write_position` over-reports: it is
+        // `sqlite3_total_changes` on the connection, which counts celld's own
+        // internal writes (the DO actor name in `kv`, alarm bookkeeping) on
+        // activation, so the first request after a takeover trips the gate and
+        // fails on the not-yet-replicated fresh epoch. The signal must become
+        // the per-request delta of committed app writes before default-on.
+        output_gate: std::env::var_os("CELLD_OUTPUT_GATE").is_some(),
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);

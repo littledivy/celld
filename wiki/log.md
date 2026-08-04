@@ -12908,3 +12908,33 @@ its nine DST tests are unconditional. Flipping the default to on — RPO=0 for
 every write by default — follows a fleet run measuring the gated write latency.
 Next it moves onto celld-ltx's in-process replicated-position await, replacing
 `sync_wait` without touching the core ([[designs/rpo-zero]]).
+
+## 2026-08-04 — fleet run: the output gate's write-detection over-reports
+
+Deployed the gated engine (gate default-on) to the live fleet and ran an
+HTTP-write RPO kill test. It did NOT achieve RPO=0: of 9,244 acknowledged
+writes across 40 cells on a killed node, ~4,000 were lost and reads on
+survivors failed with `DurabilityUnproven`. The lab run caught a real bug the
+local suite could not.
+
+Root cause: the write-detection signal is wrong. `storage::write_position` is
+`sqlite3_total_changes` on the cell's SQLite connection, which counts celld's
+OWN internal writes — the DO actor name written into `kv` on activation
+(`set_actor_name`), alarm bookkeeping — not only the app handler's writes. On a
+fresh activation (including every takeover) the counter is already nonzero
+while the actor's per-cell high-water mark resets to zero, so the first request
+— even a read — sees `position > 0`, trips the gate, and then fails because the
+just-acquired epoch has no replica objects yet. That both failed reads on
+takeover and corrupted the RPO measurement.
+
+Crucially, the fake replicator masked this: its `sync_wait` always answers
+durable, so a spurious gate still released and the local modes passed. Only
+real Litestream — where a fresh epoch genuinely is not yet replicated — exposed
+it.
+
+The fix is to gate on the per-request DELTA of committed app writes across the
+handler (which excludes activation-time internal writes), not the absolute
+`total_changes` versus a high-water mark. Until then the gate is reverted to
+opt-in (`CELLD_OUTPUT_GATE=1`); the deterministic core and its nine DST tests
+are unchanged and correct — the defect is entirely in the shell's write
+signal. RPO=0-by-default follows the corrected signal and a green fleet run.
