@@ -19,28 +19,6 @@ pub mod wake;
 
 pub type Ms = i64;
 
-/// Opaque object version used by the copied wake-entry reconciler.
-pub type Etag = String;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoreError {
-    Precondition,
-    Transient,
-}
-
-pub type StoreResult<T> = Result<T, StoreError>;
-
-/// Synchronous decision port used only by pure reconciliation helpers. The
-/// celld executor still performs actual object-store I/O as explicit effects.
-pub trait ObjectStore {
-    fn get(&mut self, key: &str) -> StoreResult<Option<(Vec<u8>, Etag)>>;
-    fn put_if_absent(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag>;
-    fn put_if_match(&mut self, key: &str, etag: &Etag, body: &[u8]) -> StoreResult<Etag>;
-    fn put(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag>;
-    fn list(&mut self, prefix: &str) -> StoreResult<Vec<(String, Etag)>>;
-    fn delete(&mut self, key: &str) -> StoreResult<()>;
-}
-
 pub type CellId = String;
 pub type NodeId = String;
 pub type RequestId = u64;

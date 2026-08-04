@@ -3,21 +3,16 @@
 #[cfg(test)]
 mod tests {
     use celld_logic::wake::*;
-    use celld_logic::Etag;
     use celld_logic::Ms;
-    use celld_logic::ObjectStore;
-    use celld_logic::StoreError;
-    use celld_logic::StoreResult;
-    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
 
-    /// Deterministic in-memory object store. `BTreeMap` gives S3's
+    /// Deterministic in-memory object store. `BTreeSet` gives S3's
     /// lexicographic list order for free; `fail_next` scripts transient errors
     /// on the next N mutating ops. A richer fault-injecting store can replace
     /// it; this is the PoC oracle.
     #[derive(Default)]
     struct MemStore {
-        objects: BTreeMap<String, (Vec<u8>, u64)>,
-        next_etag: u64,
+        objects: BTreeSet<String>,
         fail_next: u32,
         mutations: u32,
         /// A tripped op APPLIES its mutation and then reports the error —
@@ -28,13 +23,6 @@ mod tests {
     }
 
     impl MemStore {
-        fn tag(n: u64) -> Etag {
-            format!("\"{n:016x}\"")
-        }
-        fn bump(&mut self) -> u64 {
-            self.next_etag += 1;
-            self.next_etag
-        }
         fn tripped(&mut self) -> bool {
             if self.fail_next > 0 {
                 self.fail_next -= 1;
@@ -44,74 +32,89 @@ mod tests {
             }
         }
         fn has(&self, key: &str) -> bool {
-            self.objects.contains_key(key)
+            self.objects.contains(key)
         }
-    }
-
-    impl ObjectStore for MemStore {
-        fn get(&mut self, key: &str) -> StoreResult<Option<(Vec<u8>, Etag)>> {
-            Ok(self
-                .objects
-                .get(key)
-                .map(|(b, e)| (b.clone(), Self::tag(*e))))
-        }
-        fn put_if_absent(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag> {
-            if self.tripped() {
-                return Err(StoreError::Transient);
-            }
-            if self.objects.contains_key(key) {
-                return Err(StoreError::Precondition);
-            }
-            let e = self.bump();
-            self.objects.insert(key.to_string(), (body.to_vec(), e));
-            Ok(Self::tag(e))
-        }
-        fn put_if_match(&mut self, key: &str, etag: &Etag, body: &[u8]) -> StoreResult<Etag> {
-            if self.tripped() {
-                return Err(StoreError::Transient);
-            }
-            match self.objects.get(key) {
-                Some((_, e)) if &Self::tag(*e) == etag => {
-                    let n = self.bump();
-                    self.objects.insert(key.to_string(), (body.to_vec(), n));
-                    Ok(Self::tag(n))
-                }
-                _ => Err(StoreError::Precondition),
-            }
-        }
-        fn put(&mut self, key: &str, body: &[u8]) -> StoreResult<Etag> {
+        fn put(&mut self, key: &str, _body: &[u8]) -> Result<(), ()> {
             if self.tripped() {
                 if self.ambiguous {
                     self.mutations += 1;
-                    let e = self.bump();
-                    self.objects.insert(key.to_string(), (body.to_vec(), e));
+                    self.objects.insert(key.to_string());
                 }
-                return Err(StoreError::Transient);
+                return Err(());
             }
             self.mutations += 1;
-            let e = self.bump();
-            self.objects.insert(key.to_string(), (body.to_vec(), e));
-            Ok(Self::tag(e))
+            self.objects.insert(key.to_string());
+            Ok(())
         }
-        fn list(&mut self, prefix: &str) -> StoreResult<Vec<(String, Etag)>> {
-            Ok(self
-                .objects
+        fn list(&self, prefix: &str) -> Vec<String> {
+            self.objects
                 .range(prefix.to_string()..)
-                .take_while(|(k, _)| k.starts_with(prefix))
-                .map(|(k, (_, e))| (k.clone(), Self::tag(*e)))
-                .collect())
+                .take_while(|k| k.starts_with(prefix))
+                .cloned()
+                .collect()
         }
-        fn delete(&mut self, key: &str) -> StoreResult<()> {
+        fn delete(&mut self, key: &str) -> Result<(), ()> {
             if self.tripped() {
                 if self.ambiguous {
                     self.mutations += 1;
                     self.objects.remove(key);
                 }
-                return Err(StoreError::Transient);
+                return Err(());
             }
             self.mutations += 1;
             self.objects.remove(key);
             Ok(())
+        }
+    }
+
+    /// Drive one cell's plan to completion — the test executor for
+    /// `WakeCore::reconcile_plan`, with `WakeFlusher::reconcile`'s outcome
+    /// rules: a failed PUT keeps core state unchanged so the next tick
+    /// retries; a failed delete drops matching state anyway (a stale entry
+    /// is one spurious wake, the cheaper error).
+    fn reconcile(
+        core: &mut WakeCore,
+        store: &mut MemStore,
+        cell: &str,
+        next_alarm_ms: Ms,
+        consume_durable: bool,
+    ) {
+        let mut plan = core.reconcile_plan(cell, next_alarm_ms, consume_durable);
+        while let Some(step) = plan.next(core) {
+            match step {
+                Step::Put { key, due_ms, body } => {
+                    match store.put(&key, body.as_bytes()) {
+                        Ok(()) => plan.put_done(core, key, due_ms),
+                        Err(()) => plan.put_failed(),
+                    }
+                }
+                Step::Delete { key } => {
+                    let _ = store.delete(&key);
+                    plan.delete_done(core, &key);
+                }
+            }
+        }
+    }
+
+    /// One maintenance cycle for one cell — the composition production's
+    /// sweep tick performs. Returns the updated activation hint: `-1` once
+    /// the mirror is consumed and nothing is tracked anymore.
+    fn sweep_cell(
+        core: &mut WakeCore,
+        store: &mut MemStore,
+        cell: &str,
+        mirror_ms: Ms,
+        hint_ms: Ms,
+        consume_durable: bool,
+    ) -> Ms {
+        if should_adopt_hint(core.tracks(cell), hint_ms) {
+            core.adopt(cell, hint_ms);
+        }
+        reconcile(core, store, cell, mirror_ms, consume_durable);
+        if mirror_ms < 0 && !core.tracks(cell) {
+            -1
+        } else {
+            hint_ms
         }
     }
 
@@ -468,9 +471,8 @@ mod tests {
                     let suffix = format!("/{c}");
                     let covered = store
                         .list("wake/")
-                        .unwrap()
                         .iter()
-                        .any(|(k, _)| k.ends_with(&suffix) && *k <= bound);
+                        .any(|k| k.ends_with(&suffix) && *k <= bound);
                     assert!(
                         covered,
                         "trial {trial} {when}: {c} armed at {} but entryless",
@@ -532,7 +534,7 @@ mod tests {
                     // scan adopts whatever entries exist.
                     _ => {
                         core = WakeCore::new();
-                        for (key, _) in store.list("wake/").unwrap() {
+                        for key in store.list("wake/") {
                             if let Some((minute_ms, c)) = parse_entry_key(&key) {
                                 core.adopt(&c, minute_ms);
                             }

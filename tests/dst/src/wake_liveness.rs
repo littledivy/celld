@@ -27,10 +27,7 @@
 use celld_logic::wake::parse_entry_key;
 use celld_logic::wake::Op;
 use celld_logic::wake::WakeCore;
-use celld_logic::Etag;
-use celld_logic::ObjectStore;
-use celld_logic::StoreResult;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const NODES: usize = 3;
 const CELLS: usize = 4;
@@ -58,50 +55,26 @@ pub enum Buggify {
     EarlyEntryDelete,
 }
 
-/// The bucket's wake prefix, behind the coord `ObjectStore` port so the
-/// production `reconcile` executor runs unmodified.
+/// The bucket's wake prefix: a set of entry keys is all the model needs. The
+/// sim performs each `Op` itself, with an explicit apply delay, so an arm can
+/// interleave with an in-flight delete exactly as production's async executor
+/// allows.
 #[derive(Default)]
 struct WakeBucket {
-    objects: BTreeMap<String, u64>,
-    next_etag: u64,
+    objects: BTreeSet<String>,
 }
 
 impl WakeBucket {
     fn has_entry_for(&self, cell: &str) -> bool {
         self.objects
-            .keys()
+            .iter()
             .any(|k| parse_entry_key(k).is_some_and(|(_, c)| c == cell))
     }
-}
-
-impl ObjectStore for WakeBucket {
-    fn get(&mut self, key: &str) -> StoreResult<Option<(Vec<u8>, Etag)>> {
-        Ok(self.objects.get(key).map(|e| (Vec::new(), format!("\"{e}\""))))
+    fn put(&mut self, key: &str) {
+        self.objects.insert(key.to_string());
     }
-    fn put_if_absent(&mut self, key: &str, _body: &[u8]) -> StoreResult<Etag> {
-        self.next_etag += 1;
-        self.objects.insert(key.to_string(), self.next_etag);
-        Ok(format!("\"{}\"", self.next_etag))
-    }
-    fn put_if_match(&mut self, key: &str, _etag: &Etag, body: &[u8]) -> StoreResult<Etag> {
-        self.put_if_absent(key, body)
-    }
-    fn put(&mut self, key: &str, _body: &[u8]) -> StoreResult<Etag> {
-        self.next_etag += 1;
-        self.objects.insert(key.to_string(), self.next_etag);
-        Ok(format!("\"{}\"", self.next_etag))
-    }
-    fn list(&mut self, prefix: &str) -> StoreResult<Vec<(String, Etag)>> {
-        Ok(self
-            .objects
-            .range(prefix.to_string()..)
-            .take_while(|(k, _)| k.starts_with(prefix))
-            .map(|(k, e)| (k.clone(), format!("\"{e}\"")))
-            .collect())
-    }
-    fn delete(&mut self, key: &str) -> StoreResult<()> {
+    fn delete(&mut self, key: &str) {
         self.objects.remove(key);
-        Ok(())
     }
 }
 
@@ -233,7 +206,7 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                         if let Some(celld_logic::wake::Op::Put { key, due_ms }) =
                             nodes[id].core.arm(&s, due)
                         {
-                            bucket.put(&key, b"").unwrap();
+                            bucket.put(&key);
                             nodes[id].core.confirm_put(&s, due_ms, key);
                         }
                     }
@@ -322,12 +295,12 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
             for (s, op, _) in due_now {
                 match op {
                     Op::Put { key, due_ms } => {
-                        bucket.put(&key, b"").unwrap();
+                        bucket.put(&key);
                         nodes[id].core.confirm_put(&s, due_ms, key);
                     }
                     Op::Delete { key } => {
                         if nodes[id].core.take_delete(&s, &key) {
-                            bucket.delete(&key).unwrap();
+                            bucket.delete(&key);
                             nodes[id].core.retire(&s, &key);
                         }
                     }
@@ -340,7 +313,7 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
         if (t / TICK_MS) % WAKER_EVERY == 0 {
             let due: Vec<(String, i64)> = bucket
                 .objects
-                .keys()
+                .iter()
                 .filter_map(|k| parse_entry_key(k))
                 .filter(|(minute, _)| *minute <= t)
                 .map(|(minute, cell)| (cell, minute))

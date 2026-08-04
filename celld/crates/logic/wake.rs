@@ -1,13 +1,12 @@
 //! Alarm-wake entry reconciliation, sans-IO — plus the wake key scheme.
 //!
-//! `WakeCore`'s `decide` is a pure transition; `reconcile` drives it against an
-//! `ObjectStore` port, so the identical logic runs against real S3 in production
-//! (`crate::wake::WakeFlusher` wraps it) or any other `ObjectStore`. The key
-//! scheme (`entry_key` / `parse_entry_key`) lives here so both sides share one
+//! `WakeCore`'s `decide` is a pure transition; [`Reconcile`] holds the
+//! ordering rules an executor must obey while performing it. Any executor —
+//! production's async S3 flusher or a deterministic fake — asks for steps and
+//! reports outcomes, so the rules cannot diverge between them. The key scheme
+//! (`entry_key` / `parse_entry_key`) lives here so both sides share one
 //! definition.
 use super::Ms;
-use super::ObjectStore;
-use super::StoreError;
 use std::collections::HashMap;
 
 /// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
@@ -133,9 +132,9 @@ impl WakeCore {
         }
     }
 
-    /// Pure transition — byte-for-byte `WakeFlusher::ops`. The entry key, not
-    /// the exact due time, is an entry's identity: two alarms in one minute
-    /// share it.
+    /// Pure transition behind [`WakeCore::reconcile_plan`]. The entry key,
+    /// not the exact due time, is an entry's identity: two alarms in one
+    /// minute share it.
     ///
     /// Ordering: a moved entry PUTs the new key before deleting the old one,
     /// so no schedule point leaves an armed alarm entryless — a crash between
@@ -360,22 +359,16 @@ impl WakeCore {
     }
 }
 
-/// The sweep executor's per-cell hint decisions, shared with production.
+/// The sweep executor's per-cell hint decision, shared with production.
 ///
 /// A cell revived by another process carries a wake entry this core never
 /// PUT; the activation hint (the alarm it restored with) is adopted so a
 /// consume deletes that entry instead of orphaning it. The hint is consumed
 /// EXACTLY ONCE: once the consumed cell is no longer tracked, a still-latched
-/// hint re-adopts a phantom entry every cycle and re-deletes it forever —
-/// the op-quiescence violation `sweep_cell`'s test pins.
+/// hint re-adopts a phantom entry every cycle and re-deletes it forever — an
+/// op-quiescence violation.
 pub fn should_adopt_hint(tracks: bool, hint_ms: Ms) -> bool {
     !tracks && hint_ms >= 0
-}
-
-/// After the cycle's ops ran: is the activation hint spent? True exactly when
-/// the committed alarm is consumed and nothing is tracked anymore.
-pub fn hint_consumed(mirror_ms: Ms, tracks_after: bool) -> bool {
-    mirror_ms < 0 && !tracks_after
 }
 
 /// May this node take the singleton waker-role lease — because it already holds
@@ -385,53 +378,4 @@ pub fn hint_consumed(mirror_ms: Ms, tracks_after: bool) -> bool {
 /// some other node happens to reclaim.
 pub fn waker_may_claim(held_by_us: bool, expires_ms: Ms, now_ms: Ms) -> bool {
     held_by_us || expires_ms <= now_ms
-}
-
-/// One maintenance cycle for one cell — the sans-IO twin of the production
-/// flush loop. Returns the updated activation hint (`-1` once consumed).
-pub fn sweep_cell<S: ObjectStore>(
-    core: &mut WakeCore,
-    store: &mut S,
-    cell: &str,
-    mirror_ms: Ms,
-    hint_ms: Ms,
-    consume_durable: bool,
-) -> Ms {
-    if should_adopt_hint(core.tracks(cell), hint_ms) {
-        core.adopt(cell, hint_ms);
-    }
-    reconcile(core, store, cell, mirror_ms, consume_durable);
-    if hint_consumed(mirror_ms, core.tracks(cell)) {
-        -1
-    } else {
-        hint_ms
-    }
-}
-
-/// Reconcile one cell against the store — the sans-IO executor for wake. This
-/// is `WakeFlusher::reconcile` with `aws_sdk_s3::Client` replaced by an
-/// `ObjectStore` port: identical control flow, two backends. Failed PUTs keep
-/// local state unchanged so the next tick retries (an entry may be late, never
-/// silently absent); failed deletes drop matching state anyway — a stale
-/// entry is one spurious wake, the cheaper error.
-pub fn reconcile<S: ObjectStore>(
-    core: &mut WakeCore,
-    store: &mut S,
-    cell: &str,
-    next_alarm_ms: Ms,
-    consume_durable: bool,
-) {
-    let mut plan = core.reconcile_plan(cell, next_alarm_ms, consume_durable);
-    while let Some(step) = plan.next(core) {
-        match step {
-            Step::Put { key, due_ms, body } => match store.put(&key, body.as_bytes()) {
-                Ok(_) => plan.put_done(core, key, due_ms),
-                Err(StoreError::Precondition | StoreError::Transient) => plan.put_failed(),
-            },
-            Step::Delete { key } => {
-                let _ = store.delete(&key);
-                plan.delete_done(core, &key);
-            }
-        }
-    }
 }

@@ -13209,3 +13209,37 @@ connection's change counter starts at zero, so the sample now treats a `null`
 before as zero: a write advances past it (gated), a read leaves it (ungated).
 The fleet's 20/20 run missed this because its threading left the connection
 already open; the single-write conformance case exposed it. 51/51 conformance.
+
+## 2026-08-04 — delete the synchronous ObjectStore port from celld-logic
+
+`celld_logic::ObjectStore` (with `Etag`, `StoreError`, `StoreResult`) claimed
+to be the decision port production reconciliation runs against. It wasn't:
+since the one-reconcile-loop refactor the ordering rules live in
+`wake::Reconcile`, which `WakeFlusher` drives directly against S3. The trait's
+only consumers were the private test harnesses, and only `put`/`delete` of its
+six methods were ever called — the conditional-write half (`put_if_absent`,
+`put_if_match`, etags, `Precondition`) had no caller anywhere. Worse, the
+whole-plan sync drivers (`wake::reconcile`, `sweep_cell`) execute a plan
+atomically w.r.t. the core, so tests built on them structurally cannot see the
+async-window races the `delete_pending` machinery exists for; wake_liveness
+already stopped using them for exactly that reason, modeling the window by
+performing `Op`s itself with an explicit apply delay.
+
+Deleted the trait and both drivers; `hint_consumed` (sweep_cell-only) went
+with them. The crate keeps what production actually shares: `WakeCore`,
+`Reconcile`, `should_adopt_hint`, the key scheme. The drive loop moved into
+`tests/dst/wake_units.rs`, monomorphic over its `MemStore` (now a plain
+`BTreeSet` of keys — etags gone); wake_liveness's `WakeBucket` lost its
+vestigial trait impl. Also fixed the stale "byte-for-byte `WakeFlusher::ops`"
+doc on `decide`. Wake DST green (27 tests incl. the 3×3000-seed liveness
+proofs); engine workspace green apart from the pre-existing litestream-oracle
+failures (external binary, fails identically on clean main).
+
+Still open, from the review that prompted this: the window between
+`take_delete` clearing `delete_pending` (at `plan.next`, lock held) and the
+awaited S3 delete completing. An `arm_op` landing in that window sees no
+pending delete, judges the entry covering, and acks without a PUT — then the
+delete lands and `retire` forgets the entry. Whether something upstream
+serializes the arm path against the flusher tick needs its own investigation;
+the liveness sim applies take_delete/delete/retire atomically in one tick, so
+it does not currently model this gap.
