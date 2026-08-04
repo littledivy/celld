@@ -2,10 +2,13 @@
 # Stage and promote a public celld release through the candidate-ref flow
 # (wiki/github-releases-plan.md, wiki/releases.md).
 #
-#   release.sh stage             export HEAD:celld as a candidate commit and
-#                                push it to the public candidate ref; the
-#                                public "Build release" workflow then builds,
-#                                attests, and uploads a DRAFT release
+#   release.sh stage             export HEAD:celld as a candidate commit,
+#                                draft its release notes, and push it to the
+#                                public candidate ref for review; the public
+#                                "Build release" workflow then builds,
+#                                attests, and uploads a DRAFT release.
+#                                CELLD_RELEASE_BODY=file supplies the notes
+#                                instead of drafting them.
 #   release.sh promote           download the draft's exact assets, verify
 #                                them against the black-box suites, publish
 #                                the release, fast-forward public main, and
@@ -15,9 +18,8 @@
 # Requires: gh authenticated with push access to the public repository.
 set -euo pipefail
 
-PUBLIC_REPO="denoland/celld"
-PUBLIC_URL="https://github.com/denoland/celld.git"
-CANDIDATE_REF="refs/heads/candidate"
+# shellcheck source=release-common.sh
+. "$(dirname "$0")/release-common.sh"
 
 # Until the public announcement, releases refresh v0.0.1 in place: the
 # candidate is a root commit, promote force-pushes it over main, and a
@@ -53,20 +55,6 @@ usage() {
   exit 2
 }
 
-leak_gate() {
-  local tree_dir=$1
-  # Deterministic leak greps. These run BEFORE any public ref exists; a
-  # candidate must already be publication-clean, so draft verification can
-  # only ever reject bytes that do not work.
-  local pattern='private corpus|conformance corpus|release-lab|cmcp|vultr|reaper|wiki/log|celld\.dev-[a-z]'
-  if grep -rniE "$pattern" "$tree_dir" \
-    --exclude=Cargo.lock --exclude-dir=.git 2>/dev/null |
-    grep -viE 'wikipedia'; then
-    echo "release: leak gate matched; the candidate must not be pushed" >&2
-    exit 1
-  fi
-}
-
 stage() {
   test -z "$(git status --porcelain)" ||
     { echo "release: commit or stash local changes first" >&2; exit 1; }
@@ -80,7 +68,7 @@ stage() {
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   git archive "HEAD:celld" | tar -x -C "$tmp"
-  leak_gate "$tmp"
+  leak_gate_dir "$tmp" || exit 1
 
   if [ "$PRE_ANNOUNCEMENT" = 1 ]; then
     published=$(gh release view "$tag" --repo "$PUBLIC_REPO" \
@@ -103,25 +91,44 @@ stage() {
     echo "release: no public main yet; staging a root commit" >&2
   fi
 
-  # Subject only. The body becomes the published release notes, so it is
-  # written per release rather than templated; `release-notes.sh` drafts
-  # one from the staged candidate. Trailers, including any co-authors,
-  # belong to the release that earned them and are added by hand.
-  local message="$tmp/message"
-  printf '%s\n' "$tag" > "$message"
-  echo "release: edit the commit message, then continue"
-  "${EDITOR:-vi}" "$message"
-
+  # A commit for the tree, signed and authored as the releaser. It is
+  # built twice: once with the subject alone so the notes agent has a
+  # candidate ref to diff, and again with the notes it wrote. The tree and
+  # parent are identical both times, so only the message ever changes.
   test ${#sign_flag[@]} -gt 0 ||
     echo "release: no signing key at $signing_key — commit will be Unverified" >&2
-  local candidate
-  candidate=$(GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
-    GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
-    git "${config_args[@]}" commit-tree "${sign_flag[@]}" \
-    "$tree" "${parent_args[@]}" < "$message")
+  local message="$tmp/message"
+  commit_message() {
+    GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+      GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+      git "${config_args[@]}" commit-tree "${sign_flag[@]}" \
+      "$tree" "${parent_args[@]}" < "$message"
+  }
 
-  git push --force "$PUBLIC_URL" "$candidate:$CANDIDATE_REF"
+  printf '%s\n' "$tag" > "$message"
+  local candidate
+  candidate=$(commit_message)
+  git push --force --quiet "$PUBLIC_URL" "$candidate:$CANDIDATE_REF"
+
+  # Notes. Supplied or drafted, never templated: the body is published as
+  # the release notes, so it has to describe this release specifically.
+  local body
+  if [ -n "${CELLD_RELEASE_BODY:-}" ]; then
+    body=$(cat "$CELLD_RELEASE_BODY")
+  else
+    echo "release: drafting release notes"
+    body=$("$(dirname "$0")/release-notes.sh")
+  fi
+  leak_gate_text "$body" || exit 1
+
+  printf '%s\n\n%s\n' "$tag" "$body" > "$message"
+  candidate=$(commit_message)
+  git push --force --quiet "$PUBLIC_URL" "$candidate:$CANDIDATE_REF"
+
+  echo
+  git log -1 --format='%B' "$candidate"
   echo "release: staged candidate $candidate (tree $tree) from private $head"
+  echo "release: review https://github.com/$PUBLIC_REPO/compare/main...candidate"
   echo "release: the public Release workflow will draft $tag"
 }
 

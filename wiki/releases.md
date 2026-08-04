@@ -69,10 +69,13 @@ for the current flow is [[github-releases-plan]].
 `scripts/release.sh` drives it:
 
 1. `release.sh stage` — exports `HEAD:celld` as a synthetic commit whose
-   parent is the current public `main` tip, runs the leak greps, opens the
-   release commit message for editing (`Co-authored-by:` trailers ordered
-   by contribution value, largest first), and force-pushes the scratch
-   `candidate` ref. Force here is fine: the ref is invisible staging.
+   parent is the current public `main` tip, runs the leak greps, drafts the
+   release notes (`release-notes.sh`), and force-pushes the scratch
+   `candidate` ref for review. Force here is fine: the ref is invisible
+   staging. The subject is the tag; the body is the notes, gated by the
+   same leak greps. `CELLD_RELEASE_BODY=file` supplies notes instead of
+   drafting them. Co-authors are derived from who actually touched
+   `celld/` since the last release, so a solo release carries none.
 2. The public repository's `Release` workflow (trigger: `candidate`
    push) builds `celld` for the three native targets (Linux x86-64/ARM64,
    macOS Apple Silicon — Apple x86 was dropped 2026-07-30: slowest runner,

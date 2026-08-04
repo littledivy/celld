@@ -13,8 +13,15 @@
 # release commit message when `release.sh stage` opens $EDITOR.
 set -euo pipefail
 
-PUBLIC_URL="https://github.com/denoland/celld.git"
+# shellcheck source=release-common.sh
+. "$(dirname "$0")/release-common.sh"
+
 WORDS=120
+# The notes are a summary, not an audit. Bound the agent so a release
+# cannot stall on one: it has the change list and the stat, which is
+# enough, and an over-long read produces a worse summary, not a better one.
+BUDGET_USD=${CELLD_NOTES_BUDGET_USD:-3}
+DEADLINE_S=${CELLD_NOTES_DEADLINE_S:-420}
 
 # Run from this repository. The public clone holds only release commits,
 # all authored by the releaser, so both the change list and the co-authors
@@ -39,16 +46,16 @@ git -C "$work" commit --quiet --amend -m "$(git -C "$work" log -1 --format=%s)"
 # Seed the agent with the subjects of the changes that make up this
 # release. Deriving them from the diff alone is slow and it misses
 # things; a subject says where to look. They are claims to check, not
-# text to copy — the diff still decides what the notes say. Set
-# CELLD_PREVIOUS_RELEASE to the commit the last release was cut from.
+# text to copy — the diff still decides what the notes say.
+previous=${CELLD_PREVIOUS_RELEASE:-$(previous_release || true)}
 changes="$work/CHANGES.txt"
 : > "$changes"
-if [ -n "${CELLD_PREVIOUS_RELEASE:-}" ]; then
-  git log --format='%s' "$CELLD_PREVIOUS_RELEASE"..HEAD -- celld/ |
+if [ -n "$previous" ]; then
+  git log --format='%s' "$previous"..HEAD -- celld/ |
     grep -vE '^(test|docs|chore|ci)' > "$changes" || true
-  echo "release-notes: seeded $(wc -l < "$changes" | tr -d ' ') subjects" >&2
+  echo "release-notes: $previous..HEAD, $(wc -l < "$changes" | tr -d ' ') subjects" >&2
 else
-  echo "release-notes: no CELLD_PREVIOUS_RELEASE; reading the diff cold" >&2
+  echo "release-notes: no previous release found; reading the diff cold" >&2
 fi
 
 read -r -d '' prompt <<EOF || true
@@ -69,6 +76,10 @@ Confirm what you write against \`git diff -M main candidate\`. It is a large
 diff; navigate it with \`git diff -M --stat\`, per-file diffs, and rg rather
 than reading it end to end. Ignore trivial changes like file renames.
 
+Work quickly. This is a summary, not an audit: the change list plus the
+stat plus a look at the few files that matter most is enough. Do not try
+to account for every file.
+
 Requirements:
 - $WORDS words maximum. This is a
   hard limit, so pick the changes that matter most to someone running this
@@ -82,18 +93,19 @@ Requirements:
   describing one wrongly is not.
 EOF
 
-claude -p "$prompt" \
+timeout "$DEADLINE_S" claude -p "$prompt" \
   --add-dir "$work" \
+  --max-budget-usd "$BUDGET_USD" \
   --allowedTools Read Grep Glob "Bash(git:*)" "Bash(rg:*)"
 
 # Co-authors are whoever actually touched the engine since the last
 # release, minus the release author. Carrying a fixed list forward
 # credits people for work they had no part in.
-if [ -n "${CELLD_PREVIOUS_RELEASE:-}" ]; then
+if [ -n "$previous" ]; then
   # grep exits 1 when it filters everything out, which is the ordinary
   # case for a release the author wrote alone; pipefail would make that
   # an error.
-  authors=$(git log --format='%an <%ae>' "$CELLD_PREVIOUS_RELEASE"..HEAD \
+  authors=$(git log --format='%an <%ae>' "$previous"..HEAD \
     -- celld/ | sort -u | { grep -vF "$release_author" || true; })
   if [ -n "$authors" ]; then
     printf '\n'
