@@ -4384,7 +4384,7 @@ fn main() -> anyhow::Result<()> {
     if celld::replication::is_litestream_supervisor_invocation() {
         return celld::replication::run_litestream_supervisor();
     }
-    rustls::crypto::aws_lc_rs::default_provider()
+    rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
     let mut builder = tokio::runtime::Builder::new_multi_thread();

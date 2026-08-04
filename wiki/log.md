@@ -13826,3 +13826,20 @@ A public-surface day, no engine behavior changes.
 - URL breakage to know about: /docs/simulations and /docs/support die with
   this deploy; no redirect mechanism exists in landing/public.
 
+## 2026-08-04 — one crypto backend too: ring only
+
+Follow-up to the S3 client unification: the binary carried two rustls
+crypto providers. `aws-lc-rs` came solely from celld's own vestigial
+pin (it matched aws-smithy's CryptoMode, gone with the aws-sdk), while
+everything live — reqwest, object_store, tungstenite — uses `ring`,
+and object_store's sigv4 signing hard-requires ring regardless, so
+aws-lc could never be the only backend without patching upstream.
+Flipped the workspace rustls feature and the `main()` provider install
+to ring: one TLS library (rustls, no openssl/native-tls anywhere), one
+crypto backend. Considered and declined aws-lc-rs for the TLS side —
+it is the better-maintained provider (rustls's own default; ring is in
+maintenance mode) — because it costs a second crypto stack and ~3 MB
+for a handshake ring already performs everywhere else in the binary.
+Revisit if object_store's signing moves off ring. x86_64-linux:
+61 → 58 MB stripped, 21.4 MB gzip download. The day's full arc:
+89 → 58 MB, 24.1 → 21.4 MB.
