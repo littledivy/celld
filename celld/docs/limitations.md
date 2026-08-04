@@ -24,7 +24,8 @@ The boundaries of the current alpha:
   survive node migration: persist connection intent and reconnect after
   activation. (A Worker's outbound socket dies with its request, as on
   Cloudflare.) A node bounds how much residency outbound sockets may pin.
-- Windows is not yet supported. Intel Macs are not supported.
+- Windows is not yet supported. Intel Macs get no prebuilt binaries;
+  building from source works.
 - Pressure shedding is opt-in until release measurements establish safe
   defaults. New nodes receive cells through ordinary traffic; there is no
   central placement controller.
