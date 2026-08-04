@@ -14213,3 +14213,33 @@ That is the next thing to read, and it is a real engine question rather than a
 test-calibration one. It also fits the `ea41761` bisect without needing timing
 hand-waving: faster in-process activation completes the admission sooner, so the
 node reaches its watermark inside the window the test samples.
+
+## 2026-08-04 — capacity red diagnosed, handed off
+
+`designs/placement-sheds-at-the-watermark.md` has the full notes. Short form: a
+node at its resident ceiling, offered a placement it cannot take, queues it as a
+capacity waiter and sheds an LRU resident to make room — publishing that cell
+unowned and finishing *below* the watermark. `activate_or_wait`'s last branch
+calls `shed_one`, which evicts with `rebalance`, which raises `ReleaseOwner`,
+which writes the `{"node":"","epoch":1}` record the ownership map shows.
+
+The test is right and this is an engine bug. Declining is the correct answer for
+an unowned placement — the fleet has other candidates, and shedding to accept
+trades one cell for another and forces the evicted one to be placed again
+anyway. Demand shedding stays correct for a cell the node already owns and must
+serve; `activate_or_wait` cannot currently tell the two apart.
+
+Bisected to `ea41761` (ltx replicator default), which is four lines and touches
+no capacity code — it does not introduce the bug, it makes activation fast
+enough to reach it.
+
+Not fixed here deliberately: it lands in the ownership/eviction core the DST
+guards, and one part of the model does not reconcile (target C ends at one where
+its seeding suggests two). The doc says to settle that arithmetic first and to
+land a failing DST case before the behaviour change.
+
+The doc also carries the day's methodology rules, which cost four wrong
+conclusions and one retracted entry: assert the binary under test is the one you
+meant, assert the edit applied, assert the knob moved, and use `pipefail` in
+probe scripts. A negative result is only as good as the proof that the
+intervention happened.
