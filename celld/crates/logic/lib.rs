@@ -955,6 +955,13 @@ pub struct State {
     /// permits: the bound belongs in the replayable state machine rather than
     /// being implied by how many executor tasks happen to exist.
     hibernation_permits: BTreeSet<CellId>,
+    /// Cells waiting for a residency slot, in arrival order. FIFO is the
+    /// whole admission policy: waking every waiter on a release and letting
+    /// them race is unfair by construction — under sustained eviction a
+    /// waiter can time out while thousands of slots are freed around it.
+    /// The queue converts "eventually, probably" into a bound: a waiter with
+    /// `k` waiters ahead of it is admitted within `k` releases, so no
+    /// arrival pattern can starve it.
     capacity_waiters: VecDeque<CellId>,
     /// Requests received as epoch-zero capacity handoffs. Keeping the mode on
     /// the request rather than in the HTTP adapter makes the admit/refuse race

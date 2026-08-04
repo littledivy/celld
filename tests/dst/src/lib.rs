@@ -631,6 +631,205 @@ fn capacity_is_reserved_fifo_and_released_after_cleanup() {
     state.validate().unwrap();
 }
 
+/// Resolve ownership for a cold request and park it in the capacity queue.
+/// The caller guarantees the node is at its resident ceiling.
+#[cfg(test)]
+fn park_waiter(state: &mut State, request: u64, cell: &str) {
+    let resolve = begin(state, request, cell);
+    assert!(
+        on_event(
+            state,
+            Event::OwnerRead {
+                op: op(&resolve),
+                now_ms: 0,
+                result: Ok(None),
+            },
+        )
+        .is_empty(),
+        "expected {cell} to wait for capacity"
+    );
+}
+
+/// Finish the resident `(cell, request)`; demand shedding then evicts the
+/// idle resident to make room. Returns what the freed slot admits: the
+/// `CasOwner` for the next waiter. The caller guarantees the capacity queue
+/// is non-empty — with no waiter there is no demand and the resident stays.
+#[cfg(test)]
+fn release_resident(
+    state: &mut State,
+    (cell, request): &(String, u64),
+) -> Vec<Effect> {
+    let request = *request;
+    let durable = one(on_event(state, Event::ActivityFinished { request }));
+    assert!(
+        matches!(&durable, Effect::EnsureDurable { cell: c, .. } if c == cell)
+    );
+    let stop = one(on_event(
+        state,
+        Event::DurabilityChecked {
+            op: op(&durable),
+            result: Ok(()),
+        },
+    ));
+    on_event(state, Event::RuntimeStopped { op: op(&stop) })
+}
+
+/// Drive an admitted waiter's `CasOwner` through to a routed local request.
+#[cfg(test)]
+fn finish_admission(state: &mut State, acquire: &Effect, request: u64) {
+    let restore = one(on_event(
+        state,
+        Event::OwnerCasCompleted {
+            op: op(acquire),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    let start = one(on_event(
+        state,
+        Event::RestoreCompleted {
+            op: op(&restore),
+            result: Ok(RestoreOutcome { restored: false, alarm: None }),
+        },
+    ));
+    let publish = one(on_event(
+        state,
+        Event::RuntimeStarted {
+            op: op(&start),
+            result: Ok(()),
+        },
+    ));
+    let complete = one(on_event(
+        state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    ));
+    assert!(matches!(
+        complete,
+        Effect::Complete {
+            request: r,
+            result: Ok(Route::Local),
+        } if r == request
+    ));
+}
+
+/// THE PROPERTY THE FLEET VIOLATED: no capacity waiter starves. Formerly
+/// pinned against `pressure::admit`, a pure FIFO function production never
+/// called — the live policy is the `capacity_waiters` queue this test
+/// drives through `State`. Arrival order deliberately disagrees with id
+/// order, so an implementation that "admits" by iterating a sorted map
+/// fails; a late arrival joins the back rather than racing in.
+#[test]
+fn capacity_waiters_are_admitted_in_arrival_order_not_id_order() {
+    let mut state = State::new("n1", Config {
+        max_activations: 8,
+        ..config(1)
+    });
+    let publish = drive_to_publish(&mut state, 1, "r");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    park_waiter(&mut state, 2, "z");
+    park_waiter(&mut state, 3, "m");
+    park_waiter(&mut state, 4, "a");
+    assert_eq!(state.waiting(), vec!["z", "m", "a"]);
+
+    let admitted = one(release_resident(&mut state, &("r".into(), 1)));
+    assert!(
+        matches!(&admitted, Effect::CasOwner { cell, .. } if cell == "z")
+    );
+    finish_admission(&mut state, &admitted, 2);
+    // A continuous arrival: "q" is younger than every parked waiter and
+    // must be served last, however early its id sorts.
+    park_waiter(&mut state, 5, "q");
+
+    let mut order = Vec::new();
+    let mut resident = ("z".to_string(), 2_u64);
+    for expected_request in [3, 4, 5] {
+        let admitted = one(release_resident(&mut state, &resident));
+        let Effect::CasOwner { cell, .. } = &admitted else {
+            panic!("expected an admission, got {admitted:?}");
+        };
+        order.push(cell.clone());
+        finish_admission(&mut state, &admitted, expected_request);
+        resident = (cell.clone(), expected_request);
+        state.validate().unwrap();
+    }
+    assert_eq!(order, vec!["m", "a", "q"]);
+    // The queue is drained; the last resident's idle finish sheds nothing.
+    assert!(state.waiting().is_empty());
+    assert!(on_event(
+        &mut state,
+        Event::ActivityFinished { request: resident.1 },
+    )
+    .is_empty());
+    state.validate().unwrap();
+}
+
+/// The seeded form: under continuous random arrivals and releases, every
+/// admission is exactly the oldest waiter — the bound that means a waiter
+/// with `k` ahead of it is admitted within `k` releases, so no schedule
+/// can starve it.
+#[test]
+fn capacity_admission_never_reorders_arrivals() {
+    for seed in 0..64_u64 {
+        let mut rng = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1;
+        let mut next = move || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng >> 16
+        };
+        let mut state = State::new("n1", Config {
+            max_activations: 16,
+            ..config(1)
+        });
+        let publish = drive_to_publish(&mut state, 1, "c0");
+        on_event(
+            &mut state,
+            Event::Published {
+                op: op(&publish),
+                result: Ok(()),
+            },
+        );
+        let mut resident = ("c0".to_string(), 1_u64);
+        let mut expected: VecDeque<(String, u64)> = VecDeque::new();
+        let mut request = 1_u64;
+        let mut cell_n = 0_u32;
+        for _ in 0..40 {
+            let park = expected.len() < 12
+                && (expected.is_empty() || next() % 5 < 3);
+            if park {
+                request += 1;
+                cell_n += 1;
+                // Ids decrease as arrivals get younger, so any ordering by
+                // id instead of arrival is caught at once.
+                let cell = format!("c{}", 1_000 - cell_n);
+                park_waiter(&mut state, request, &cell);
+                expected.push_back((cell, request));
+            } else {
+                let admitted = one(release_resident(&mut state, &resident));
+                let (cell, req) = expected.pop_front().unwrap();
+                assert!(
+                    matches!(
+                        &admitted,
+                        Effect::CasOwner { cell: c, .. } if *c == cell
+                    ),
+                    "seed {seed}: admitted {admitted:?}, expected {cell}"
+                );
+                finish_admission(&mut state, &admitted, req);
+                resident = (cell, req);
+            }
+            state.validate().unwrap();
+        }
+    }
+}
+
 #[test]
 fn every_local_activity_pins_the_resident_until_it_finishes() {
     let mut state = State::new("n1", config(1));

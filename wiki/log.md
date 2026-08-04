@@ -13270,3 +13270,26 @@ a write waits for `synced_seq >= its ticket`, never a position it can't compare.
 Kill test after the fix: **30 of 30 acked writes survive** cold restore. 169 DST,
 51 conformance green. This is why per-write durability is a ticket the replica
 issues on real upload, not a number the shell guesses.
+
+## 2026-08-04 — delete pressure::admit, pin admission order on the real queue
+
+The second twin from finding-parallel-implementations.md, resolved the way
+that page prescribes: port the properties to the mechanism, delete the
+model. `pressure::admit` and `Waiter` are gone; the FIFO rationale moved
+onto `State::capacity_waiters`, which was always the live policy
+(`pump_capacity` pops it front-first).
+
+The admission-order tests now drive `State` through full lifecycles in
+`tests/dst/src/lib.rs`: a deterministic pin whose arrival order disagrees
+with id order (z, m, a, then a late q that must be served last), and a
+64-seed property interleaving arrivals with releases, asserting every
+admission is exactly the oldest waiter. Writing them surfaced that no
+explicit `Evict` is needed — with waiters queued, demand shedding evicts
+the idle resident the moment its request finishes, so the tests exercise
+that path too. Mutation check: flipping `pop_front` to `pop_back` fails
+both new tests and — worth knowing — passed the pre-existing
+single-waiter FIFO test, so before this the only order coverage was the
+model tests aimed at dead code. The racing anti-vacuity tooth was deleted
+with the model; an exact-sequence assertion cannot go vacuous the way a
+wait-bound can. The detector now returns only the three known `&self`
+accessors.

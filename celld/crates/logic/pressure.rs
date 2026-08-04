@@ -110,34 +110,6 @@ impl PressureConfig {
 }
 
 
-/// Admission order for cells waiting on resident capacity.
-///
-/// A hibernated cell whose node is at its resident ceiling must wait for a
-/// slot. Waking every waiter on each release and letting them race to reserve
-/// is unfair by construction: under sustained eviction a waiter can time out
-/// while thousands of slots are freed around it. Such a request never ran out
-/// of capacity — it lost every race.
-///
-/// Admission is therefore a QUEUE decision, and a pure one: given the
-/// waiters in arrival order and the slots available, who is admitted?
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Waiter {
-    /// Arrival tick — smaller is older.
-    pub arrived_at: u64,
-    pub id: u64,
-}
-
-/// Admit up to `slots` waiters, oldest first. Returns their ids.
-///
-/// FIFO is the whole policy. It costs nothing over a race and converts
-/// "eventually, probably" into a bound: a waiter with `k` waiters ahead of
-/// it is admitted within `k` releases, so no arrival pattern can starve it.
-pub fn admit(waiters: &[Waiter], slots: usize) -> Vec<u64> {
-    let mut order: Vec<&Waiter> = waiters.iter().collect();
-    order.sort_by_key(|w| (w.arrived_at, w.id));
-    order.into_iter().take(slots).map(|w| w.id).collect()
-}
-
 /// May one more cell be admitted to residency right now?
 ///
 /// Two independent facts gate admission. Conflating them turns graceful

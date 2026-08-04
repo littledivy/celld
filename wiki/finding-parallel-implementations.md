@@ -40,16 +40,21 @@ which is fine), and two were real:
 - **`pressure::admit`** — FIFO admission. Production instead pops a
   `VecDeque` inline in `pump_capacity`. Same policy, two implementations.
 
-Status, later that day: the wake twin is resolved — the loop lives once in
-`wake::Reconcile`, and the sync `ObjectStore` port plus its whole-plan
-drivers (`wake::reconcile`, `sweep_cell`) were deleted outright; the test
-executor now lives with its only callers in `tests/dst`. The `admit` twin
-is **still open**: the detector still flags it. It is milder than the wake
-case — both copies live inside `celld-logic`, and the DST drives the real
-`capacity_waiters` queue through `State` events — but the no-starvation
-property tests (and their anti-vacuity tooth) exercise the dead copy, not
-the mechanism. Resolving it means either porting those properties to drive
-`State` and deleting `admit`, or making `pump_capacity` call it.
+Status, later that day: both are resolved. The wake twin: the loop lives
+once in `wake::Reconcile`, and the sync `ObjectStore` port plus its
+whole-plan drivers (`wake::reconcile`, `sweep_cell`) were deleted
+outright; the test executor now lives with its only callers in
+`tests/dst`. The `admit` twin: `pressure::admit` and `Waiter` are deleted,
+and the FIFO/no-starvation properties now drive the real
+`capacity_waiters` queue through `State` events
+(`capacity_waiters_are_admitted_in_arrival_order_not_id_order` and the
+seeded `capacity_admission_never_reorders_arrivals` in `tests/dst`).
+Both new tests catch a `pop_front → pop_back` mutation; the pre-existing
+single-waiter FIFO test did not, so the model tests they replace were the
+only order coverage and pointed at the wrong implementation. The racing
+anti-vacuity tooth went with the model: an exact-sequence assertion
+cannot go vacuous the way a "nobody waited too long" bound can. The
+detector now returns only the three known `&self` accessors.
 
 ## Why a sync port invites this
 
