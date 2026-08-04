@@ -8595,9 +8595,26 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
       presenceMessages.slice(residentMessage + 1).some((message) => message.owned_cells === 0),
       "the fixture cell must hibernate before inspection",
     );
-    const writesBeforeInspection = bucket.requests.filter((request) =>
-      request.method === "PUT" && request.pathname.includes("/cells/")
-    ).length;
+    // Hibernation's last replica upload lands on the replication process's
+    // schedule, not this test's. Sampling the baseline while one is still in
+    // flight books it against the inspection that follows, which is how this
+    // assertion failed most runs while inspection stayed read-only. Let the
+    // count stop moving first, then take the baseline.
+    const cellWrites = () =>
+      bucket.requests.filter((request) =>
+        request.method === "PUT" && request.pathname.includes("/cells/")
+      ).length;
+    const quiesceDeadline = Date.now() + 15_000;
+    let writesBeforeInspection = cellWrites();
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const settled = cellWrites();
+      if (settled === writesBeforeInspection || Date.now() >= quiesceDeadline) {
+        writesBeforeInspection = settled;
+        break;
+      }
+      writesBeforeInspection = settled;
+    }
     explorerSocket.send(JSON.stringify({
       type: "explorer_request",
       request_id: "list-hibernated",
