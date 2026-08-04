@@ -1,7 +1,22 @@
 # Shrinking the celld binary (89 MB → target ~30–40 MB)
 
-**Status: PLAN (2026-08-04).** Handed to a separate agent. Owner of the landing
-`SPEC.binaryMB` number is the measurement track; this is the engineering track.
+**Status: DONE (2026-08-04).** Landed at **64 MB** stripped / **24.1 MB**
+gzip -9 for `x86_64-unknown-linux-gnu` (from 89 MB stripped). The plan's
+~33–45 MB target was unreachable: the "~28 MB removable ICU" bucket below was
+misdiagnosed. The embedded `deno_core_icudata` blob is 10.8 MB, and the
+rusty_v8 152 prebuilt *also* carries the complete data (`icudtl_dat.o`,
+10.9 MB, inside `librusty_v8.a` — full locales and `/\p{RGI_Emoji}/v` verified
+against a binary with no `set_common_data_78` call at all). celld was linking
+the same ICU twice; the fix was to delete the override entirely, not to gate
+it. No `full-icu` feature, no runtime data file — the conformance corpus pins
+the builtin coverage so a v8 bump that reduces it fails loudly. The rest of
+the win is the release profile (fat LTO, `opt-level = "s"`, `panic = "abort"`,
+strip — hello RPS flat, three interleaved A/B pairs) and dropping the second
+HTTP/TLS stack aws defaults linked (hyper 0.14 with rustls 0.21 and ring,
+next to the hyper 1 + aws-lc one celld uses) plus aws-config's SSO SDK
+crates. V8's ~35 MB of code plus its builtin ICU is the floor of the current
+approach. Owner of the landing `SPEC.binaryMB` number is the measurement
+track; this is the engineering track.
 
 ## Measured baseline
 
@@ -84,6 +99,19 @@ whether an aws-sdk-s3 bump collapses it). Actions:
 Expected order of impact: Lever 1 (~27 MB) > Lever 2 (~10–20 MB) > Lever 3 (few
 MB). Rough target: **~89 → ~33–45 MB** default, with a `full-icu` build and a
 runtime ICU file for the rest.
+
+## Next lever (not taken): one S3 client
+
+The engine links two complete S3 clients: `aws-sdk-s3` (+ aws-config,
+aws-runtime, smithy) in `crates/celld`, and `object_store` via `celld-ltx`.
+celld's whole S3 surface is put/get/head/delete object, list-v2, head-bucket,
+and etag CAS (`if-match`/`if-none-match`) — all of which `object_store`
+covers. Converging on `object_store` would drop the aws-sdk tree entirely.
+It is not a Cargo.toml edit: the credential chain narrows (env/static only —
+probably fine for S3-compatible operators), and the `SdkError` classification
+in `ownership_store`/`fleet` that the self-fence correctness argument leans
+on would need reproving against `object_store`'s error type. Own design doc
+if pursued.
 
 ## Validation gates
 - `deno task check`, `cargo test --locked`, `deno task test:private` green.

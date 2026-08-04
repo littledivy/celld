@@ -13587,3 +13587,50 @@ connection resets before the head goes out. Only streaming through gives
 the client a status before the failure is known, and streaming through is
 what breaks batch atomicity. The question to chase is that one — why a
 streamed proxied body is ever empty — not the truncation path.
+
+## 2026-08-04 — the binary was carrying the same ICU twice
+
+`wiki/designs/binary-size.md` executed: 89 → 64 MB stripped, 24.1 MB
+gzip -9 download, for `x86_64-unknown-linux-gnu`. But the plan's biggest lever
+was aimed at a misdiagnosis, and the correct fix deleted code instead
+of adding a feature.
+
+The plan read the ~28 MB `.rodata` as "removable ICU" and proposed a
+`full-icu` cargo feature plus a runtime data file. The first
+implementation did exactly that — small subset embedded, full
+`icudtl.dat` behind `--icu-data`. Then the probe worker returned
+`/\p{RGI_Emoji}/v` matches and `de-DE` number formatting with the
+override disabled entirely. The old `js.rs` comment — "the rusty_v8
+prebuilt ships a reduced ICU" — is stale for v8 152: `librusty_v8.a`
+contains `icudtl_dat.o` at 10.9 MB, the complete data, byte-for-byte
+the blob `deno_core_icudata` 0.77 ships (sha1 `c58567f7`). celld has
+been linking the same tables twice since the crate arrived. The fix is
+no `set_common_data_78` call at all, no data files, no flag; a
+conformance test (`icu.js` fixture) pins emoji-property regexes and
+non-English locale output so the v8 bump that someday reduces the
+builtin data fails a named test instead of a user.
+
+The rest of the 25 MB: a real `[profile.release]` (fat LTO,
+`codegen-units = 1`, `opt-level = "s"`, `panic = "abort"`, strip), and
+aws default features. `aws-sdk-s3`'s default `rustls` feature routes
+through `aws-smithy-runtime/tls-rustls`, which links the *legacy*
+hyper 0.14 + rustls 0.21 + ring stack alongside the hyper 1 + aws-lc
+one the client actually uses; `aws-config`'s default `sso` links two
+further SDK crates (aws-sdk-sso, aws-sdk-ssooidc) for a credential
+flow no celld deployment uses. Both trimmed. Every direct dependency
+now lives in `[workspace.dependencies]` so the crates cannot drift
+onto two versions of one crate. Three interleaved hello A/B pairs
+(old profile vs new, same code) medianed 74.2k vs 74.7k RPS with
+pairs crossing in both directions — the size profile is throughput-
+neutral on the hot path, so `opt-level = "s"` stays.
+
+Landing `SPEC.binaryMB` corrected 21 → 64 (measured, on-disk; the
+gzipped download is 24.1 MB). The remaining floor is v8 itself:
+~35 MB of code plus its builtin 10.8 MB ICU. Anything below ~46 MB
+means a different V8 strategy, not more flags. One candidate is noted
+in the design doc's margin: the engine links two S3 clients
+(aws-sdk-s3, and object_store via celld-ltx) for a six-operation
+surface with etag CAS — converging on one is the next real lever,
+but it rewrites the `SdkError` classification the self-fence
+correctness argument leans on, so it is its own design, not a
+Cargo.toml edit.

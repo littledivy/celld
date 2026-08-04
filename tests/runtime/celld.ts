@@ -1969,6 +1969,27 @@ Deno.test("celld serves a response from the production V8 adapter", async () => 
   }
 });
 
+Deno.test("celld serves full ICU from V8's builtin data", async () => {
+  // celld embeds no icudtl.dat: the rusty_v8 prebuilt links the complete
+  // data. If a v8 bump reduces it, this fails and the engine must re-embed
+  // rusty_v8's third_party/icu/common/icudtl.dat (celld js.rs Engine::init).
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/icu.js", import.meta.url).pathname,
+  );
+  const { child, origin } = await start({ CELLD_TEST_SCRIPT_PATH: scriptPath });
+  try {
+    const response = await fetch(`${origin}/js`);
+    assertEquals(response.status, 200);
+    assertEquals(await response.json(), {
+      emoji: true,
+      de: "1.234,5",
+      month: "January",
+    });
+  } finally {
+    await stop(child, origin);
+  }
+});
+
 Deno.test("celld exposes the opt-in Worker Loader through production startup", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/worker-loader.js", import.meta.url).pathname,

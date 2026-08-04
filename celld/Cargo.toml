@@ -3,3 +3,74 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+
+# Size-tuned: fat LTO prunes aws-sdk's unused operations, panic=abort drops
+# unwind tables. opt-level "s" (not "z") — measure RPS before trading further.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# Every direct dependency lives here so the crates can never drift onto two
+# versions of the same crate; members add their own features.
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+async-trait = "0.1"
+# aws default features drag in the legacy hyper 0.14 + rustls 0.21 + ring
+# stack (via "rustls"/"tls-rustls") next to the hyper 1 + aws-lc one celld
+# uses, and aws-config's "sso" links two more whole SDK crates. Trim to what
+# runs.
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process"] }
+aws-credential-types = "1"
+aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "default-https-client", "rt-tokio"] }
+aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
+axum = { version = "0.7", features = ["multipart"] }
+base64 = "0.22"
+bytes = "1"
+celld-logic = { path = "crates/logic" }
+celld-ltx = { path = "crates/ltx" }
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+encoding_rs = "0.8"
+fastwebsockets = { version = "0.8", default-features = false, features = ["upgrade", "with_axum"] }
+filetime = "0.2"
+flate2 = "1"
+fs2 = "0.4"
+futures = "0.3"
+futures-util = "0.3"
+getrandom = "0.3"
+hex = "0.4"
+hmac = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+lz4_flex = { version = "0.11", features = ["frame"] }
+md-5 = "0.10"
+object_store = { version = "0.11", default-features = false }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+percent-encoding = "2"
+proptest = "1"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false }
+rsa = { version = "0.9", features = ["sha2"] }
+rusqlite = "0.31"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-util = { version = "0.7", features = ["io", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+urlpattern = "=0.4.2"
+v8 = "152"

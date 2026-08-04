@@ -1840,17 +1840,14 @@ fn reject_reason(tc: &mut v8::PinScope, p: v8::Local<v8::Promise>) -> String {
 pub struct Engine;
 impl Engine {
     pub fn init() {
-        // Load FULL, 16-byte-aligned ICU data before V8 init — the rusty_v8
-        // prebuilt ships a reduced ICU that lacks regex property-of-strings
-        // tables (e.g. /\p{RGI_Emoji}/v) real bundles use.
-        //
-        // The symbol carries V8's internal ICU major, which went 77 -> 78 with
-        // v8 152. The data blob did not change: rusty_v8 152's
-        // `third_party/icu/common/icudtl.dat` is byte-identical to the one
-        // `deno_core_icudata` ships, so the crate stays.
-        if let Err(e) = v8::icu::set_common_data_78(deno_core_icudata::ICU_DATA) {
-            tracing::warn!(code = e, "ICU set_common_data_78 failed");
-        }
+        // No `v8::icu::set_common_data_78` call: the rusty_v8 152 prebuilt
+        // statically links the complete ICU data (full locale tables and
+        // regex property-of-strings, e.g. /\p{RGI_Emoji}/v — verified
+        // empirically), so overriding it with an embedded icudtl.dat only
+        // duplicated 10.8 MB in the binary. The conformance corpus pins this
+        // coverage; a future v8 bump that reduces the builtin data fails
+        // there, and the fix is to re-embed rusty_v8's
+        // `third_party/icu/common/icudtl.dat`, 16-byte-aligned.
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();

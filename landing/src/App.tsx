@@ -536,7 +536,9 @@ const SPEC = {
   // MEASURED, p0/RESULTS.md — G0.6 wake (isolate+context+script, excludes SQLite
   // open and LTX restore).
   wakeMs: 1.28,
-  binaryMB: 21, //      single static celld binary
+  // MEASURED 2026-08-04 — x86_64-linux release, stripped, on disk;
+  // the gzipped download install.sh fetches is 24.1 MB.
+  binaryMB: 64, //      single static celld binary
   restoreS: 1.0,
   casMs: 6,
   failoverS: 32,
@@ -1206,8 +1208,8 @@ export default function App() {
               provider, and your operational choices. The single-writer and
               failover claims are checked, not inferred from a status page: the
               Workers and Durable Objects surface against a conformance corpus,
-              and the ownership protocol against a deterministic simulation under
-              injected faults.
+              and the ownership protocol against a deterministic simulation
+              under injected faults.
             </div>
             <div className="note">
               <b>And to be clear about the tone:</b>{" "}
