@@ -116,7 +116,7 @@ impl Sim {
                 Effect::Restore { op, .. } => {
                     self.answer(Event::RestoreCompleted {
                         op,
-                        result: Ok(RestoreOutcome { restored: false }),
+                        result: Ok(RestoreOutcome { restored: false, alarm: None }),
                     })
                 }
                 Effect::StartRuntime { op, .. } => {

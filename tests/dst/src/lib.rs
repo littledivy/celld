@@ -77,6 +77,9 @@ fn config(max_resident: usize) -> Config {
         operation_deadline_ms: None,
         // A cell stays until something needs the room.
         idle_evict_ms: None,
+        // Sticky: these slices assert on phases, and a release would add a
+        // second completion after every eviction that they never answer.
+        ownership_on_evict: celld_logic::OwnershipOnEvict::Sticky,
         // No watermarks: capacity slices reason about the hard cap alone.
         // The pressure module opts in.
         pressure: celld_logic::pressure::PressureConfig::default(),
@@ -105,6 +108,7 @@ fn node_config(max_resident: usize) -> Config {
         operation_deadline_ms: None,
         idle_evict_ms: None,
         pressure: celld_logic::pressure::PressureConfig::default(),
+        ownership_on_evict: celld_logic::OwnershipOnEvict::Sticky,
     }
 }
 
@@ -183,6 +187,7 @@ fn op(effect: &Effect) -> OpId {
         | Effect::ReadNodeLease { op, .. }
         | Effect::ReadCapacityPeers { op, .. }
         | Effect::CasOwner { op, .. }
+        | Effect::ReleaseOwner { op, .. }
         | Effect::Restore { op, .. }
         | Effect::StartRuntime { op, .. }
         | Effect::Publish { op, .. }
@@ -233,7 +238,7 @@ fn drive_to_publish(state: &mut State, request: u64, cell: &str) -> Effect {
         state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false }),
+            result: Ok(RestoreOutcome { restored: false, alarm: None }),
         },
     ));
     one(on_event(
@@ -914,7 +919,7 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
         &mut state,
         Event::RestoreCompleted {
             op: op(restore),
-            result: Ok(RestoreOutcome { restored: false }),
+            result: Ok(RestoreOutcome { restored: false, alarm: None }),
         },
     ));
     let republish = one(on_event(
@@ -1229,7 +1234,7 @@ fn a_runtime_started_after_fencing_is_compensated() {
         &mut state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false }),
+            result: Ok(RestoreOutcome { restored: false, alarm: None }),
         },
     ));
 
@@ -1917,6 +1922,33 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     Ok(Vec::new())
                 },
             },
+            Effect::ReleaseOwner { op, cell, epoch } => {
+                // The sim's node owns every record it wrote, so a release
+                // succeeds exactly when the record is still this node's at
+                // the epoch being released.
+                let releasable = owners
+                    .get(&cell)
+                    .is_some_and(|owner| owner.node.is_some() && owner.epoch == epoch);
+                if releasable {
+                    *next_etag += 1;
+                    owners.insert(
+                        cell.clone(),
+                        OwnerRecord {
+                            node: None,
+                            epoch,
+                            etag: format!("e{next_etag}"),
+                        },
+                    );
+                }
+                Event::OwnerReleased {
+                    op,
+                    result: Ok(if releasable {
+                        CasOutcome::Applied
+                    } else {
+                        CasOutcome::Rejected
+                    }),
+                }
+            }
             Effect::CasOwner {
                 op,
                 cell,
@@ -1972,7 +2004,7 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     result: if fail {
                         Err(Failure::Definite)
                     } else {
-                        Ok(RestoreOutcome { restored: false })
+                        Ok(RestoreOutcome { restored: false, alarm: None })
                     },
                 }
             }

@@ -184,7 +184,7 @@ impl Sim {
                 &mut self.state,
                 Event::RestoreCompleted {
                     op,
-                    result: Ok(RestoreOutcome { restored: false }),
+                    result: Ok(RestoreOutcome { restored: false, alarm: None }),
                 },
             ),
             Stall::StartRuntime => celld_logic::on_event(

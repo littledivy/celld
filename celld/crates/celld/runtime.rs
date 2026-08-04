@@ -483,13 +483,30 @@ impl RuntimeManager {
                     path.display()
                 ));
             }
-            return Ok(celld_logic::RestoreOutcome { restored });
+            return Ok(celld_logic::RestoreOutcome {
+                restored,
+                alarm: self.restored_alarm(cell, &path),
+            });
         }
         let parent = path.parent().context("cell database has no parent")?;
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("create cell data directory {}", parent.display()))?;
-        Ok(celld_logic::RestoreOutcome { restored: false })
+        Ok(celld_logic::RestoreOutcome {
+            restored: false,
+            alarm: self.restored_alarm(cell, &path),
+        })
+    }
+
+    /// The alarm the restored database already had armed, read directly by
+    /// path. Read-only, and the connection is dropped here -- the isolate
+    /// opens the same file moments later through `spawn_cell`.
+    fn restored_alarm(&self, cell: &str, path: &std::path::Path) -> Option<celld_logic::RestoredAlarm> {
+        let (at_ms, ..) = crate::storage::persisted_alarm(&path.to_string_lossy(), cell)?;
+        (at_ms >= 0).then(|| celld_logic::RestoredAlarm {
+            at_ms,
+            covered: self.alarm_covered(cell, Some(at_ms)),
+        })
     }
 
     pub fn replication_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {

@@ -19,6 +19,7 @@ use celld::runtime::{
     CohostedWorker, Replication, RuntimeFetch, RuntimeManager, RuntimeOptions,
 };
 use celld_logic::{
+    OwnershipOnEvict,
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome, OpId,
     NodeLeaseMode, NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State,
     StopCause, Timer, WebSocketKind, WorkerRoute,
@@ -36,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -162,6 +163,44 @@ impl Ownership {
                 // committed. The core reconciles by reading the owner again.
                 eprintln!("celld ownership CAS ambiguous: {error:#}");
                 Failure::Ambiguous
+            }),
+        }
+    }
+
+    async fn release_owner(&self, cell: &str, epoch: u64) -> Result<CasOutcome, Failure> {
+        match self {
+            Self::Memory(memory) => {
+                let mut memory = memory.lock().await;
+                let node = memory.node.clone();
+                let releasable = memory
+                    .owners
+                    .get(cell)
+                    .is_some_and(|owner| owner.node.as_deref() == Some(node.as_str()) && owner.epoch == epoch);
+                if releasable {
+                    let etag = format!("e{}", memory.next_etag);
+                    memory.next_etag += 1;
+                    memory.owners.insert(
+                        cell.into(),
+                        OwnerRecord {
+                            node: None,
+                            epoch,
+                            etag,
+                        },
+                    );
+                }
+                Ok(if releasable {
+                    CasOutcome::Applied
+                } else {
+                    CasOutcome::Rejected
+                })
+            }
+            // A release that may or may not have committed needs no
+            // reconciliation: the record either still names this node, and the
+            // next eviction releases it again, or it does not, and the cell is
+            // already free. Either way nothing is owed.
+            Self::S3(s3) => s3.release_owner(cell, epoch).await.map_err(|error| {
+                eprintln!("celld ownership release failed: {error:#}");
+                Failure::Definite
             }),
         }
     }
@@ -686,6 +725,9 @@ struct Actor {
     validate_invariants: bool,
     /// Carries the previous CPU tick reading; a rate needs two samples.
     load_sampler: ProcessLoadSampler,
+    /// The counters peers rank this node by, when there is a bucket to
+    /// publish them to.
+    live_load: Option<Arc<celld::ownership_store::LiveLoad>>,
     started_at: Instant,
     fence: mpsc::UnboundedSender<i32>,
     timers: DelayQueue<Timer>,
@@ -729,6 +771,10 @@ impl Actor {
                 leases: BTreeMap::new(),
                 next_etag: 1,
             })))
+        };
+        let live_load = match &ownership {
+            Ownership::S3(s3) => Some(s3.live()),
+            Ownership::Memory(_) => None,
         };
         let process_generation = match &ownership {
             Ownership::S3(s3) => s3
@@ -777,6 +823,15 @@ impl Actor {
                     idle_evict_ms: positive_environment::<u64>("CELLD_IDLE_EVICT_S")?
                         .map(|seconds| seconds.saturating_mul(1_000)),
                     pressure: pressure_config_from_environment()?,
+                    ownership_on_evict: match &ownership {
+                        // Releasing a cell says "any node may take this
+                        // one", which is only true if some other node could
+                        // restore it. Without a bucket the sole copy is this
+                        // node's disk, keyed to an epoch a re-acquire will
+                        // step past, so releasing would lose the cell.
+                        Ownership::Memory(_) => OwnershipOnEvict::Sticky,
+                        Ownership::S3(_) => ownership_on_evict_from_environment()?,
+                    },
                 },
             ),
             ownership,
@@ -797,6 +852,7 @@ impl Actor {
             publishes: 0,
             stops: 0,
             lease_spec,
+            live_load,
             load_sampler: ProcessLoadSampler::default(),
             validate_invariants: cfg!(debug_assertions)
                 || std::env::var("CELLD_VALIDATE").is_ok_and(|value| value != "0"),
@@ -918,8 +974,21 @@ impl Actor {
                     rss_bytes: resident_memory_bytes(),
                     cpu_percent_x100: self.load_sampler.sample_cpu_percent_x100(),
                 };
+                let cpu = load.cpu_percent_x100;
                 let now_mono_ms = self.started_at.elapsed().as_millis() as u64;
                 self.drive(Event::LoadSampled { load, now_mono_ms }, in_flight);
+                // Republish what peers rank this node by. The same numbers the
+                // latch just saw: a node that reports last tick's residency
+                // attracts work it has already refused.
+                if let Some(live) = &self.live_load {
+                    live.resident_cells
+                        .store(self.state.occupied(), Ordering::Relaxed);
+                    live.host_websockets
+                        .store(self.state.host_websockets(), Ordering::Relaxed);
+                    live.pressured
+                        .store(self.state.shedding(), Ordering::Relaxed);
+                    live.cpu_percent_x100.store(cpu, Ordering::Relaxed);
+                }
             }
             Message::GateWrite {
                 request,
@@ -1261,6 +1330,13 @@ impl Actor {
                     )
                 }));
             }
+            Effect::ReleaseOwner { op, cell, epoch } => {
+                let ownership = self.ownership.clone();
+                in_flight.push(Box::pin(async move {
+                    let result = ownership.release_owner(&cell, epoch).await;
+                    CompletedEffect::plain(Event::OwnerReleased { op, result })
+                }));
+            }
             Effect::Restore { op, cell, spec } => {
                 self.route_effect_started(&cell);
                 if let Some(runtime) = self.runtime.clone() {
@@ -1286,7 +1362,7 @@ impl Actor {
                     });
                     immediate.push_back(Event::RestoreCompleted {
                         op,
-                        result: Ok(celld_logic::RestoreOutcome { restored: false }),
+                        result: Ok(celld_logic::RestoreOutcome { restored: false, alarm: None }),
                     });
                 }
             }
@@ -1410,6 +1486,11 @@ impl Actor {
                 cause,
             } => {
                 self.stops += 1;
+                if cause == StopCause::Evict {
+                    if let Some(live) = &self.live_load {
+                        live.shed_cells.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 self.published.remove(&cell);
                 if let Some(runtime) = self.runtime.clone() {
                     in_flight.push(Box::pin(async move {
@@ -4839,6 +4920,20 @@ fn page_size() -> u64 {
 }
 
 /// Watermarks from celld's public environment contract.
+/// `CELLD_PRESSURE_OWNERSHIP`: `release` (the default) or `sticky`.
+fn ownership_on_evict_from_environment() -> anyhow::Result<OwnershipOnEvict> {
+    match std::env::var("CELLD_PRESSURE_OWNERSHIP") {
+        Err(_) => Ok(OwnershipOnEvict::Release),
+        Ok(value) => match value.trim() {
+            "release" => Ok(OwnershipOnEvict::Release),
+            "sticky" => Ok(OwnershipOnEvict::Sticky),
+            other => Err(anyhow::anyhow!(
+                "CELLD_PRESSURE_OWNERSHIP must be `release` or `sticky`, not `{other}`"
+            )),
+        },
+    }
+}
+
 fn pressure_config_from_environment() -> anyhow::Result<celld_logic::pressure::PressureConfig> {
     let resident_high = positive_environment::<usize>("CELLD_MAX_RESIDENT_CELLS")?;
     let resident_low = match (

@@ -90,7 +90,7 @@ fn drive_from_owner_read_to_resident(state: &mut State, effects: Vec<Effect>, ce
         state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false }),
+            result: Ok(RestoreOutcome { restored: false, alarm: None }),
         },
     ));
     let publish = only(on_event(

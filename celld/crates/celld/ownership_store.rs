@@ -13,6 +13,8 @@ use celld_logic::{
 };
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize)]
@@ -72,6 +74,21 @@ pub struct S3Ownership {
     bucket: String,
     node: String,
     probe_public_key: String,
+    live: Arc<LiveLoad>,
+}
+
+/// What this node currently looks like, for peers deciding where to place a
+/// cell. The executor owns these numbers and publishes them on every lease
+/// renewal; nothing here decides anything locally.
+#[derive(Debug, Default)]
+pub struct LiveLoad {
+    pub resident_cells: AtomicUsize,
+    pub host_websockets: AtomicUsize,
+    pub cpu_percent_x100: AtomicU64,
+    pub pressured: AtomicBool,
+    /// Cells shed since this process started. Monotonic, and only ever read
+    /// by a human or a diagnostic -- placement uses the levels, not the rate.
+    pub shed_cells: AtomicU64,
 }
 
 impl S3Ownership {
@@ -82,6 +99,7 @@ impl S3Ownership {
             bucket,
             node,
             probe_public_key: String::new(),
+            live: Arc::new(LiveLoad::default()),
         }
     }
 
@@ -101,6 +119,7 @@ impl S3Ownership {
             bucket,
             node,
             probe_public_key,
+            live: Arc::new(LiveLoad::default()),
         }
     }
 
@@ -131,6 +150,11 @@ impl S3Ownership {
             .force_path_style(endpoint.is_some())
             .build();
         Ok(Self::new(Client::from_conf(config), bucket, node))
+    }
+
+    /// The counters this node publishes to its peers.
+    pub fn live(&self) -> Arc<LiveLoad> {
+        self.live.clone()
     }
 
     /// Stable identity for this exact lease-writing process.
@@ -241,6 +265,43 @@ impl S3Ownership {
         Ok(peers)
     }
 
+    /// Publish a cell as unowned, keeping its epoch.
+    ///
+    /// Read-then-conditional-write, because the release is only safe against
+    /// the exact record this node wrote: a takeover in the meantime means the
+    /// cell is someone else's now, and blanking it would strip a live owner's
+    /// claim. Rejection is an ordinary outcome, not an error -- the record
+    /// keeps naming whoever it names, and nothing was lost.
+    pub async fn release_owner(&self, cell: &str, epoch: u64) -> anyhow::Result<CasOutcome> {
+        let Some(current) = self.read_owner(cell).await? else {
+            return Ok(CasOutcome::Rejected);
+        };
+        if current.node.as_deref() != Some(self.node.as_str()) || current.epoch != epoch {
+            return Ok(CasOutcome::Rejected);
+        }
+        let key = format!("cells/{cell}/own.json");
+        let body = ByteStream::from(serde_json::to_vec(&OwnerWire { node: "", epoch })?);
+        match self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .body(body)
+            .if_match(current.etag)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(CasOutcome::Applied),
+            Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 412 => {
+                Ok(CasOutcome::Rejected)
+            }
+            Err(error) => Err(anyhow::anyhow!(error).context(format!(
+                "conditional write s3://{}/{key} may have committed",
+                self.bucket
+            ))),
+        }
+    }
+
     pub async fn cas_owner(
         &self,
         cell: &str,
@@ -292,7 +353,7 @@ impl S3Ownership {
             probe_public_key: self.probe_public_key.clone(),
             peer_protocol: record.peer_protocol,
             generation: record.generation.clone(),
-            load: process_load(),
+            load: process_load(&self.live),
         })?);
         let request = self
             .lease_client
@@ -357,7 +418,7 @@ impl S3Ownership {
     }
 }
 
-fn process_load() -> NodeLoadWire {
+fn process_load(live: &LiveLoad) -> NodeLoadWire {
     #[cfg(target_os = "linux")]
     let rss_bytes = std::fs::read_to_string("/proc/self/statm")
         .ok()
@@ -394,6 +455,10 @@ fn process_load() -> NodeLoadWire {
         rss_bytes,
         open_fds,
         fd_limit,
-        ..NodeLoadWire::default()
+        cpu_percent_x100: live.cpu_percent_x100.load(Ordering::Relaxed),
+        resident_cells: live.resident_cells.load(Ordering::Relaxed),
+        host_websockets: live.host_websockets.load(Ordering::Relaxed),
+        pressured: live.pressured.load(Ordering::Relaxed),
+        shed_cells: live.shed_cells.load(Ordering::Relaxed),
     }
 }

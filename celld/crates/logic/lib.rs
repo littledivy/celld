@@ -105,6 +105,15 @@ pub struct Config {
     /// concurrency is what makes the walk down finish in a time anyone can
     /// reason about.
     pub max_hibernations: usize,
+    /// What an evicted cell's ownership record should say.
+    ///
+    /// Releasing it lets any node take the cell next, which is what makes a
+    /// loaded node shed load rather than merely stop hosting it: keeping the
+    /// record means every later request for that cell still routes here, to a
+    /// node that already decided it has no room. Keeping it is right when the
+    /// local hibernation snapshot is the point, because a same-node wake is a
+    /// rename instead of a restore.
+    pub ownership_on_evict: OwnershipOnEvict,
     /// Production executors require a live self-node lease before serving.
     /// Deterministic unit slices which do not exercise node authority can
     /// disable this explicitly.
@@ -246,6 +255,16 @@ pub enum CasGuard {
     Match(String),
 }
 
+/// See [`Config::ownership_on_evict`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OwnershipOnEvict {
+    /// Publish the cell as unowned so any node may take it next.
+    #[default]
+    Release,
+    /// Keep the record, so a same-node wake can reuse the local snapshot.
+    Sticky,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CasOutcome {
     Applied,
@@ -258,6 +277,26 @@ pub enum CasOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestoreOutcome {
     pub restored: bool,
+    /// The alarm the restored database already had armed.
+    ///
+    /// A cell carries its alarm in its own SQLite, so a cell that arrives
+    /// here from another node — or wakes cold — has one the isolate has not
+    /// re-armed yet. Nothing else tells this node about it: the observer
+    /// fires when a *running* isolate calls `setAlarm`, which is exactly the
+    /// case this is not. Without it the mirror reads "no alarm" and every
+    /// residency decision that consults it is wrong in the direction of
+    /// shedding a cell that is about to fire.
+    pub alarm: Option<RestoredAlarm>,
+}
+
+/// See [`RestoreOutcome::alarm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoredAlarm {
+    pub at_ms: i64,
+    /// Whether a durable wake entry already covers it. Read from the same
+    /// flusher the observer consults, not assumed: claiming coverage this
+    /// node cannot prove is how an alarm gets hibernated away.
+    pub covered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,6 +473,10 @@ pub enum Event {
         op: OpId,
         result: Result<CasOutcome, Failure>,
     },
+    OwnerReleased {
+        op: OpId,
+        result: Result<CasOutcome, Failure>,
+    },
     RestoreCompleted {
         op: OpId,
         result: Result<RestoreOutcome, Failure>,
@@ -563,6 +606,13 @@ pub enum Effect {
         guard: CasGuard,
         epoch: Epoch,
         takeover: bool,
+    },
+    /// Publish an evicted cell as unowned, keeping its epoch, so the next
+    /// node to want it can take it without waiting for this one to notice.
+    ReleaseOwner {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
     },
     Restore {
         op: OpId,
@@ -772,6 +822,8 @@ struct Cell {
     websockets: BTreeMap<WebSocketId, WebSocketKind>,
     waiting_for: Option<Activation>,
     waiting_activation: Option<ColdStart>,
+    /// The in-flight release of this cell's ownership record, if any.
+    releasing: Option<OpId>,
     alarm: Option<AlarmState>,
     alarm_wake: bool,
     /// When this cell's hibernation was last refused, if it has been.
@@ -858,6 +910,7 @@ impl Default for Cell {
             websockets: BTreeMap::new(),
             waiting_for: None,
             waiting_activation: None,
+            releasing: None,
             alarm: None,
             alarm_wake: false,
             hibernation_refused_mono_ms: None,
@@ -1070,6 +1123,20 @@ impl State {
     /// the operator sees only that admissions stopped.
     pub fn shed_reason(&self) -> Option<&'static str> {
         self.shed_reason
+    }
+
+    /// Whether this node is currently shedding, for peers ranking it as a
+    /// placement target. A node that says no while walking down invites the
+    /// work it is trying to get rid of.
+    pub fn shedding(&self) -> bool {
+        self.shedding
+    }
+
+    /// Host-side sockets open across every cell. Each one pins its cell
+    /// against hibernation, so a node holding many is a poor landing place
+    /// even when its residency looks unremarkable.
+    pub fn host_websockets(&self) -> usize {
+        self.cells.values().map(|cell| cell.websockets.len()).sum()
     }
 
     pub fn occupied(&self) -> usize {
@@ -3035,6 +3102,30 @@ impl State {
                 if outcome.restored {
                     self.activity.restored = self.activity.restored.saturating_add(1);
                 }
+                // Seed the mirror from the durable truth the restore loaded,
+                // before the isolate opens the same database and long before
+                // it would re-arm anything.
+                if let Some(alarm) = outcome.alarm.filter(|alarm| alarm.at_ms >= 0) {
+                    let generation = self.next_timer_generation;
+                    self.next_timer_generation = self
+                        .next_timer_generation
+                        .checked_add(1)
+                        .expect("timer generation exhausted");
+                    let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+                    self.schedule_alarm_timer(
+                        &id,
+                        generation,
+                        alarm.at_ms,
+                        now_ms,
+                        now_mono_ms,
+                        effects,
+                    );
+                    cell.alarm = Some(AlarmState::Armed {
+                        at_ms: alarm.at_ms,
+                        generation,
+                        covered: alarm.covered,
+                    });
+                }
                 let next = self.op();
                 cell.phase = Phase::Starting { op: next, epoch };
                 effects.push(Effect::StartRuntime {
@@ -3121,6 +3212,31 @@ impl State {
         self.cells.insert(id, cell);
     }
 
+    /// A release either published the cell as unowned or did not. Ownership
+    /// is the bucket's answer, not this node's, so a rejected or failed write
+    /// simply leaves the record naming this node -- correct, if less useful,
+    /// and the next eviction gets another chance.
+    fn owner_released(&mut self, op: OpId, result: Result<CasOutcome, Failure>) {
+        let Some(id) = self
+            .cells
+            .iter()
+            .find(|(_, cell)| cell.releasing == Some(op))
+            .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        let cell = self.cells.get_mut(&id).expect("cell found above");
+        cell.releasing = None;
+        // Only a cell still sitting where the eviction left it may be
+        // forgotten. Anything else means it was wanted again while the write
+        // was in flight, and that claim outranks a release decided earlier.
+        if matches!(result, Ok(CasOutcome::Applied))
+            && matches!(cell.phase, Phase::OwnedDormant { .. })
+        {
+            cell.phase = Phase::Dormant;
+        }
+    }
+
     fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
         let Some(id) = self.find_cell(
             |phase| matches!(phase, Phase::Cleaning { op: current, .. } if *current == op),
@@ -3139,6 +3255,19 @@ impl State {
             StopCause::Evict if cell.requests.is_empty() => {
                 cell.phase = Phase::OwnedDormant { epoch };
                 self.hibernation_permits.remove(&id);
+                // The record still names this node, which is the whole cost of
+                // stopping here: every later request for the cell routes to a
+                // node that has already decided it has no room. Publishing it
+                // as unowned is what turns an eviction into shed load.
+                if self.config.ownership_on_evict == OwnershipOnEvict::Release {
+                    let op = self.op();
+                    cell.releasing = Some(op);
+                    effects.push(Effect::ReleaseOwner {
+                        op,
+                        cell: id.clone(),
+                        epoch,
+                    });
+                }
             }
             StopCause::Evict => {
                 // A request arrived mid-eviction, so the cell turns straight
@@ -3752,6 +3881,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::OwnerCasCompleted { op, result } => {
             state.owner_cas_completed(op, result, &mut effects)
         }
+        Event::OwnerReleased { op, result } => state.owner_released(op, result),
         Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
         Event::RuntimeStarted { op, result } => state.runtime_started(op, result, &mut effects),
         Event::Published { op, result } => state.published(op, result, &mut effects),

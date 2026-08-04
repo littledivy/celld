@@ -115,7 +115,7 @@ fn settle(state: &mut State, effects: Vec<Effect>) {
             },
             Effect::Restore { op, .. } => Event::RestoreCompleted {
                 op,
-                result: Ok(celld_logic::RestoreOutcome { restored: false }),
+                result: Ok(celld_logic::RestoreOutcome { restored: false, alarm: None }),
             },
             Effect::StartRuntime { op, .. } => Event::RuntimeStarted { op, result: Ok(()) },
             Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },

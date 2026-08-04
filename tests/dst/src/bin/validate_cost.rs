@@ -7,6 +7,7 @@ fn main() {
         let mut state = State::new(
             "bench",
             Config {
+                ownership_on_evict: celld_logic::OwnershipOnEvict::Sticky,
                 max_resident: n,
                 max_hibernations: 4,
                 alarm_resident_ms: 0,
@@ -40,7 +41,7 @@ fn main() {
                     },
                     Effect::Restore { op, .. } => Event::RestoreCompleted {
                         op,
-                        result: Ok(RestoreOutcome { restored: false }),
+                        result: Ok(RestoreOutcome { restored: false, alarm: None }),
                     },
                     Effect::StartRuntime { op, .. } => Event::RuntimeStarted { op, result: Ok(()) },
                     Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
