@@ -529,9 +529,10 @@ const SPEC = {
   // 20,000 concurrent WebSockets — 2,000/node sustained. A single ewr node
   // held ~2,900, limited by the driver, not the node.
   wsPerNode: 2000,
-  // MEASURED 2026-08-04 — x86_64-linux release, stripped, on disk;
-  // the gzipped download install.sh fetches is 24.1 MB.
-  binaryMB: 64, //      single static celld binary
+  // MEASURED 2026-08-04 — x86_64-linux release, stripped, on disk, after
+  // the aws-sdk removal and single-crypto-backend consolidation; the
+  // gzipped download install.sh fetches is 21.4 MB.
+  binaryMB: 58, //      single static celld binary
   restoreS: 1.0,
   casMs: 6,
   // MEASURED (wiki/log.md 2026-08-04 ewr fleet): SIGKILL one of three nodes
