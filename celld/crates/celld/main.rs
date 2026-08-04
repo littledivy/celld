@@ -4815,7 +4815,13 @@ async fn async_main() -> anyhow::Result<()> {
         runtime,
         assets,
         asset_script,
-        peer_http: reqwest::Client::new(),
+        // Connect-only timeout: a peer request may legitimately run long, but
+        // a handshake that never completes provably ran nothing, so failing it
+        // fast lets the caller re-resolve the owner and redispatch.
+        peer_http: reqwest::Client::builder()
+            .connect_timeout(PEER_CONNECT_TIMEOUT)
+            .build()
+            .unwrap(),
         peer_auth,
         advertise: advertise.clone(),
         websockets: websocket_tx,
@@ -5204,6 +5210,12 @@ fn page_size() -> u64 {
 /// Concurrent outbound WebSockets one cell may hold
 /// (`CELLD_MAX_OUTBOUND_WEBSOCKETS`).
 const DEFAULT_MAX_OUTBOUND_WEBSOCKETS: usize = 32;
+
+/// Matches the fleet and ownership-store clients. Long enough to survive a
+/// slow but live peer, short enough that a stale address does not hold a
+/// request for the kernel's own connect timeout.
+const PEER_CONNECT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(3);
 
 fn lease_ttl_ms_from_environment() -> u64 {
     std::env::var("CELLD_TTL_MS")
