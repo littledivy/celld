@@ -1,13 +1,12 @@
 # celld documentation
 
-celld is a self-hosted distributed system that you program like a database.
+celld runs Cloudflare Workers and Durable Objects on your own machines.
 Each Durable Object is its own SQLite database with a single writer, addressed
 by name and replicated to an S3-compatible bucket you own. Writes are durable
 before they are acknowledged (RPO=0, like Durable Objects): a synchronous output
 gate holds a write's response until it is replicated, so losing a node cannot
 lose an acknowledged write. A fleet of celld nodes coordinates through that
-bucket alone — no control plane, no membership service, no consensus — running
-Cloudflare Workers and Durable Objects on your own machines.
+bucket alone — no control plane, no membership service, no consensus.
 
 Because state is partitioned into one small database per object from the first
 line of code, applications shard by construction. The contention, hot spots,
@@ -23,7 +22,7 @@ than managed: a runaway object can only affect its own cell.
 - [Add nodes](#add-nodes)
 - [Diagnose a fleet](#diagnose-a-fleet)
 - [Environment variables](#environment-variables)
-- [Cloudflare service compatibility](cloudflare-compat.md)
+- [Cloudflare compatibility](cloudflare-compat.md)
 - [Support matrix](support.md)
 - [limitations](limitations.md)
 - [Security](security.md)

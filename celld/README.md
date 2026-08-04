@@ -2,9 +2,9 @@
 
 Self-hosted, distributed **Durable Objects**.
 
-celld is an open-source daemon that runs Cloudflare Workers and Durable Objects
-on your own machines — a distributed system you program like a database. Each
-object is its own SQLite database, addressed by name and replicated to an
+celld is an open-source daemon that runs Cloudflare Workers and Durable
+Objects on your own machines. Each object is its own SQLite database,
+addressed by name and replicated to an
 S3-compatible bucket you own; nodes coordinate through that bucket alone, with
 no control plane or consensus. Because every object is its own small database,
 applications shard by construction — the contention and blast-radius failures
@@ -176,9 +176,10 @@ and respect the review time you are asking for.
 
 Send a `git format-patch` attachment to [ry@deno.com](mailto:ry@deno.com).
 
-By emailing a patch, you certify that you have the right to submit it and assign
-to Deno Land Inc. all rights in the patch that you can assign. Where a right
-cannot be assigned, you grant Deno Land Inc.  a perpetual, irrevocable,
+Contributor License Agreement: By emailing a patch, you certify that you have
+the right to submit it and assign to Deno Land Inc. all rights in the patch
+that you can assign. Where a right cannot be assigned, you grant Deno Land
+Inc. a perpetual, irrevocable,
 worldwide, royalty-free, transferable, sublicensable license to use, modify,
 combine, relicense, redistribute, or publish the patch, in whole or in part,
 with or without attribution.
