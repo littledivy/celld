@@ -62,6 +62,26 @@ Across these scenarios, no committed cell state has been lost or corrupted, and
 between every fault the verification sweeps return zero body, status, or
 missing-message failures.
 
+## A few numbers we trust
+
+Confidence is also quantitative. These are the simplest measurements an engineer
+tends to ask for first; each carries the condition it was taken under, because a
+number without its conditions is a rumor. Fuller ledgers live in the project's
+spec sheet.
+
+- **A warm resident request is local.** A request to an already-resident Durable
+  Object does zero bucket operations and returns in **p50 ~1.1 ms, p99 ~7 ms**
+  (fixed-host measurement). Only cold activation pays for object storage.
+- **A durable write costs one bucket round-trip.** That round-trip *is* what
+  RPO=0 means — the response is held until the write is in the bucket — so the
+  single-write latency floor is the storage round-trip, not something the engine
+  can optimize away. Concurrent writes to one cell batch onto a shared upload, so
+  per-cell throughput is not one-round-trip-per-write.
+- **Ten small nodes held real scale.** A ten-node fleet of 4-vCPU/8-GB machines
+  carried **10,000 resident cells and 20,000 concurrent WebSockets**, and after
+  halting two of the ten, every cell's data was available again on a survivor
+  within ~11 s at the tail (with reserve headroom).
+
 ## The failure edges we intend to find
 
 Confidence also means knowing where a policy stops holding, so those edges are

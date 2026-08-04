@@ -13375,3 +13375,29 @@ allowlist. Tooth-checked by de-allowlisting `is_fenced`: the gate names
 it and fails. This closes the loop on the class that produced
 `sweep_cell` and `admit` — a twin now costs a red test the moment it is
 born, not an audit two days later.
+
+## 2026-08-04 — bound the sync fan-out; publish the numbers we trust
+
+Resumed the cross-cell loop tuning [[designs/rpo-zero]] follow-up #1,
+numbers-driven, and the honest answer is that the mac→R2 bench cannot
+prove a throughput win — single-cell reads 82–160 w/s and cross-cell
+273–600 w/s, and the deltas between loop versions sit inside that noise
+(isolate accumulation on the laptop and mac→R2 variance dominate). So the
+change landed as what it provably is, not as a speedup: the old loop
+`spawn`ed one task per dirty cell per cycle **unbounded** and awaited the
+whole batch, so ~1000 dirty cells meant ~1000 concurrent `spawn_blocking`
+syncs and R2 PUTs, and one slow cell stalled every other cell's next sync.
+A `Semaphore(64)` caps the fan-out and each cell became an independent
+self-rescheduling task; a failed sync backs off 50 ms so the only tight
+iterations are ones that actually uploaded. CPU under a 32-writer
+single-cell load stayed I/O-paced (~10% of a core; ~0.2% idle) — not a
+busy loop. Correctness held: mid-stream SIGKILL + wipe + cold-restore
+recovered 40/40 acked writes.
+
+Also did the wiki/docs pass the RPO=0 work called for: `limitations.md`
+lost the stale "writes aren't guaranteed" bullet (durability is a feature
+now, not a caveat), and `simulations.md` gained a short *numbers we trust*
+section — warm resident request p50 ~1.1 ms / zero bucket ops, the
+one-round-trip durable-write floor, and the 10k-cell / 20k-WebSocket
+ten-node fleet — each carried with its conditions, nothing from the noisy
+laptop throughput.

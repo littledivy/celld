@@ -239,11 +239,17 @@ The design goals below were targets; here is where the numbers actually stand
 
 Follow-ups, in the order they matter:
 
-1. **Cross-cell loop tuning, numbers-driven.** The background loop awaits *all*
-   dirty cells each cycle, so one slow cell can stall the batch at high fanout
-   (visible as noisier cross-cell numbers). Decouple per-cell cadence / bound
-   concurrency, and measure before/after with a throughput+tail bench — do not
-   change it blind.
+1. **Cross-cell loop tuning — structure landed, throughput win still unmeasured.**
+   The unbounded per-cycle `spawn` and the await-the-whole-batch scan were
+   replaced by a `Semaphore(64)` fan-out cap and independent self-rescheduling
+   per-cell tasks (commit `perf(celld): bound sync fan-out …`). This removes two
+   real fleet-scale hazards — ~1000 concurrent uploads under fan-out, and one
+   slow cell stalling every other cell's next sync — and preserves RPO=0 (40/40
+   kill). It is a *scale-safety* fix: the mac bench cannot put 1000+ hot cells
+   behind the loop, so the cross-cell deltas stayed inside measurement noise
+   (single-cell 82–160 w/s depending on isolate accumulation; cross-cell
+   273–600). The remaining work is the actual before/after throughput+tail
+   measurement on the fleet, where the head-of-line difference is exercisable.
 2. **A fast durability tier — the real path to sub-round-trip latency.** Ack
    after replicating to a regional NVMe quorum over the overlay (single-digit ms),
    then flush to R2 asynchronously — the Durable-Objects-style sub-10 ms durable
