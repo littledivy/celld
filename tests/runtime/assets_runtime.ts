@@ -288,6 +288,7 @@ function startCelld(
       TMPDIR: runtimeDirectory,
       CELLD_ASSET_CACHE_DIR: cacheDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: `assets-e2e-${crypto.randomUUID()}`,
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",

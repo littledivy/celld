@@ -344,6 +344,7 @@ function startCelld(
     env: {
       TMPDIR: runtime,
       LITESTREAM_BIN: litestream,
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: node,
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
