@@ -2642,7 +2642,11 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
     assert!(super::has_regular_websocket(&scope));
     let (regular_sender, mut regular_receiver) = tokio::sync::mpsc::unbounded_channel();
     super::ws_register(regular.id, regular_sender);
-    worker
+    // The output gate captures a handler's outbound frames instead of letting
+    // them hit the wire, so the host decides when they go out — after the
+    // message's write is durable, if it wrote. Nothing here is gating, so
+    // flush them the way an ungated host does.
+    let dispatched = worker
         .dispatch_ws(
             &scope,
             regular.id,
@@ -2650,6 +2654,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
             &event_receiver,
         )
         .expect("dispatch regular WebSocket message");
+    super::ws_emit_batch(dispatched.frames);
     match regular_receiver.try_recv().expect("regular message response") {
         super::WsOut::Text(message) => assert_eq!(message, "regular message from DO"),
         super::WsOut::Binary(_) => panic!("regular message arrived as a binary frame"),
@@ -2717,7 +2722,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
             "attachment": {"kind": "hibernation"},
         }),
     );
-    reactivated
+    let dispatched = reactivated
         .dispatch_ws(
             &scope,
             hibernatable.id,
@@ -2725,6 +2730,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
             &event_receiver,
         )
         .expect("dispatch hibernatable WebSocket message");
+    super::ws_emit_batch(dispatched.frames);
     match hibernatable_receiver
         .try_recv()
         .expect("hibernatable message response")

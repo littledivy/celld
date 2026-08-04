@@ -28,6 +28,7 @@ async function start(
       // production. Individual tests may add fault controls, but none should
       // accidentally search PATH for a real `litestream` binary.
       LITESTREAM_BIN: fakeLitestream,
+      CELLD_REPLICATOR: "litestream",
       // These are Litestream-backend conformance tests (the fake speaks the
       // control socket); the engine now defaults to the in-process ltx backend,
       // so select Litestream explicitly.
@@ -756,6 +757,7 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_NODE: "node-managed",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
     CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
     CELLD_FAKE_LITESTREAM_RESTORE_MODE_FILE: restoreMode,
     CELLD_PRESENCE_HEARTBEAT_MS: "50",
@@ -994,6 +996,7 @@ Deno.test("celld accepts a supported managed SQLite migration", async () => {
     CELLD_NODE: "node-managed-accept",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
@@ -1049,6 +1052,7 @@ async function assertManagedDeploymentRefused(
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_NODE: `node-managed-${suffix}`,
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
@@ -1155,6 +1159,7 @@ Deno.test("celld reloads a live managed deployment notification", async () => {
     CELLD_NODE: "node-managed-reload",
     CELLD_TTL_MS: "500",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
     CELLD_PRESENCE_HEARTBEAT_MS: "50",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
@@ -1286,6 +1291,7 @@ Deno.test("celld rebuilds every managed adapter after a live credential rotation
     CELLD_NODE: "node-managed-rotation",
     CELLD_TTL_MS: "5000",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
     CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
     CELLD_PRESENCE_HEARTBEAT_MS: "50",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
@@ -1400,6 +1406,7 @@ Deno.test("celld restores a taken-over cell through the production Litestream ad
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
   };
   const args = [
     "--bucket",
@@ -1465,6 +1472,7 @@ Deno.test("celld redispatches around a dead owner without running a request twic
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
 
@@ -1530,6 +1538,7 @@ Deno.test("celld streams a forwarded response instead of buffering it", async ()
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const owner = await start(
@@ -1898,6 +1907,7 @@ Deno.test("celld co-hosts deployed service fetch, RPC, vars, and Durable Objects
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
   };
   const args = [
     "--bucket",
@@ -2020,6 +2030,7 @@ Deno.test("celld exposes celld's environment-configured AI binding", async () =>
       ...s3Environment(s3, node),
       CELLD_BUCKET: "managed-test",
       LITESTREAM_BIN: fakeLitestream,
+      CELLD_REPLICATOR: "litestream",
       CELLD_AI_URL: endpoint,
       ...(binding ? { CELLD_AI_BINDING: binding } : {}),
     });
@@ -2439,6 +2450,7 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
   };
   const args = [
     "--bucket",
@@ -2523,6 +2535,7 @@ async function evictionUnderSync(sync: string): Promise<{ before: number; after:
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
     CELLD_FAKE_LITESTREAM_SYNC: sync,
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
@@ -2577,6 +2590,7 @@ Deno.test("celld refuses to hibernate a cell with no replica objects", async () 
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
     // The watcher answers every sync as durable, exactly as it would for a
     // cell it never registered.
     CELLD_FAKE_LITESTREAM_SYNC: "ok",
@@ -2659,6 +2673,7 @@ Deno.test("celld withholds the alarm acknowledgement until the wake entry lands"
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -2743,6 +2758,7 @@ Deno.test("celld fires an alarm the caller was promised even if the node is kill
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -2819,6 +2835,7 @@ Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
     LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
   };
   const args = [
     "--bucket",

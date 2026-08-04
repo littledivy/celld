@@ -487,6 +487,7 @@ async function replicationProcessExitSelfFences(): Promise<void> {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_FAKE_LITESTREAM_EXIT_FILE: exitFile,
       CELLD_NODE: "litestream-health-fence",
       CELLD_WORKERS: "1",
@@ -924,6 +925,7 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
     TMPDIR: runtimeDirectory,
     CELLD_CONTROL_URL: origin(control),
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -1787,6 +1789,7 @@ async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
       ],
       env: {
         LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_REPLICATOR: "litestream",
         CELLD_WORKERS: "1",
         CELLD_TTL_MS: "10000",
         CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -1967,6 +1970,7 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: `truncated-proxy-${mode}`,
@@ -2405,6 +2409,7 @@ async function outboundWebSocketClients(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: "outbound-ws",
@@ -2790,6 +2795,7 @@ async function outboundWebSocketsSurviveConcurrentLoad(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "4",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: "ws-stress",
@@ -2967,6 +2973,7 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "dedicated-lease-transport",
       CELLD_WORKERS: "32",
       CELLD_TTL_MS: "1000",
@@ -3091,6 +3098,7 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
     env: {
       TMPDIR: runtime,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "reentrant-fetch",
       CELLD_WORKERS: "4",
       CELLD_ACTIVATIONS: "4",
@@ -3205,6 +3213,7 @@ async function coldActivationsRespectDedicatedBudget(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "activation-budget",
       CELLD_WORKERS: "32",
       CELLD_ACTIVATIONS: "2",
@@ -3504,6 +3513,7 @@ async function activationWaitsForIsolateStartup(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "10000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -3683,6 +3693,7 @@ async function failedIsolateStartupDoesNotPoisonIngress(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "failed-isolate-startup",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "10000",
@@ -4585,6 +4596,7 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
@@ -4835,6 +4847,7 @@ async function sameWorkerServesAcrossRuntimeModes(
 
   const commonEnvironment = {
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_FAKE_LITESTREAM_PAUSE_FILE: replicationPauseFile,
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
@@ -5514,6 +5527,7 @@ async function revokedControlCredentialDoesNotStopServing(): Promise<void> {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -5604,6 +5618,7 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -5717,6 +5732,7 @@ async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -5887,6 +5903,7 @@ async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
@@ -6081,6 +6098,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const childLogs: Promise<string>[] = [];
   const commonEnvironment = {
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "10000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -6754,6 +6772,7 @@ async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
     env: {
       TMPDIR: runtime,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "32",
       CELLD_TTL_MS: "10000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -6898,6 +6917,7 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
       env: {
         TMPDIR: runtimes[index],
         LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_REPLICATOR: "litestream",
         CELLD_NODE: node.name,
         CELLD_WORKERS: "8",
         CELLD_ACTIVATIONS: String(node.activations),
@@ -7065,6 +7085,7 @@ async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<void> {
   const environment = {
     TMPDIR: runtime,
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "3000",
     CELLD_IDLE_EVICT_S: "1",
@@ -7200,6 +7221,7 @@ async function idleEvictionRechecksAfterSlowReplicaVerification(): Promise<void>
     env: {
       TMPDIR: runtime,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "4",
@@ -7303,6 +7325,7 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
     LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "3000",
     CELLD_IDLE_EVICT_S: "3600",
@@ -7730,6 +7753,7 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
     env: {
       TMPDIR: runtime,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "transient-capacity",
       CELLD_WORKERS: "16",
       CELLD_ACTIVATIONS: "8",
@@ -7840,6 +7864,7 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
       env: {
         TMPDIR: ingressRuntime,
         LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_REPLICATOR: "litestream",
         CELLD_NODE: "transient-capacity-ingress",
         CELLD_WORKERS: "8",
         CELLD_ACTIVATIONS: "4",
@@ -7956,6 +7981,7 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     ],
     env: {
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       TMPDIR: runtime,
       CELLD_NODE: "pressure-sticky",
       CELLD_WORKERS: "12",
@@ -8175,6 +8201,7 @@ async function pressureHysteresisDoesNotOvershootLowWatermark(): Promise<void> {
     ],
     env: {
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       TMPDIR: runtime,
       CELLD_NODE: "pressure-floor",
       CELLD_WORKERS: "30",
@@ -8330,6 +8357,7 @@ async function lazyShadowOnlyObservesRelease(): Promise<void> {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
@@ -8527,6 +8555,7 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
@@ -8781,6 +8810,7 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
@@ -9095,6 +9125,7 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
         CELLD_CONFIG_DIR: configDirectory,
         TMPDIR: runtimeDirectory,
         LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_REPLICATOR: "litestream",
         CELLD_NODE: `lazy-fence-${mode.name}`,
         CELLD_WORKERS: "1",
         CELLD_TTL_MS: "1000",
@@ -9197,6 +9228,7 @@ async function stalledLeaseRenewalStillSelfFences(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "stall-fence-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
@@ -9277,6 +9309,7 @@ async function stalledStorageFailsRequestsInBoundedTime(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "bounded-storage-node",
       CELLD_WORKERS: "1",
       // Long TTL: this test is about the REQUEST path's storage bound, not
@@ -9379,6 +9412,7 @@ async function sameNodeWakeReusesLocalReplica(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "reuse-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
@@ -9470,6 +9504,7 @@ async function localCacheStaysBoundedAndPrunedCellsStillWake(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "cache-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
@@ -9576,6 +9611,7 @@ async function watchdogAloneFencesWithinTheModelledBound(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "watchdog-conformance-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: String(ttlMs),
@@ -9685,6 +9721,7 @@ async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "dispatch-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
@@ -9827,6 +9864,7 @@ async function replicationGateHoldsConsumeDelete(
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_FAKE_LITESTREAM_SYNC: sync,
       // Without this the delayed activation-time register would repair the
       // registration before the consume runs, and the "unregistered" case
@@ -9994,6 +10032,7 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       // the alarm is ~8 s out; a 2 s residency window puts it on the
@@ -10193,6 +10232,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       env: {
         TMPDIR: runtimeDirectory,
         LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+        CELLD_REPLICATOR: "litestream",
         CELLD_NODE: `waker-gc-current-${index}`,
         CELLD_WORKERS: "1",
         CELLD_TTL_MS: "1000",
@@ -10450,6 +10490,7 @@ async function markerGcRetiresOverlappingGenerationsWithoutOwnershipReads(): Pro
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "waker-dedupe-current",
       CELLD_TTL_MS: "1000",
       CELLD_WAKER_TICK_MS: "100",
@@ -10565,6 +10606,7 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
     env: {
       TMPDIR: runtimeDirectory,
       LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
+      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "waker-retry-current",
       CELLD_TTL_MS: "1000",
       CELLD_WAKER_TICK_MS: "100",
