@@ -48,6 +48,8 @@ mod websocket_close;
 mod worker_routing;
 #[cfg(test)]
 mod capacity;
+#[cfg(test)]
+mod twin_gate;
 
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,

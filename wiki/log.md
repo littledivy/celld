@@ -13363,3 +13363,15 @@ event_paths`) was real on pre-sync-loop HEADs and was fixed by the
 background-sync-loop ticket rework — the old `sync_refused` probe
 refused when it caught a database mid-registration, eating the reply
 frame. Full test:private is green at HEAD.
+
+## 2026-08-04 — the twin detector is a gate
+
+`tests/dst/src/twin_gate.rs` runs the finding-parallel-implementations
+detector on every DST run: a `pub fn` in `celld-logic` that neither
+production nor the crate itself calls, while the DST does, fails the
+suite with the three ways out named (wire production to it, delete it,
+or allowlist with a reason). The three known `&self` accessors are the
+allowlist. Tooth-checked by de-allowlisting `is_fenced`: the gate names
+it and fails. This closes the loop on the class that produced
+`sweep_cell` and `admit` — a twin now costs a red test the moment it is
+born, not an audit two days later.

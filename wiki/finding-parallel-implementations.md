@@ -85,8 +85,9 @@ have caught it.
 
 ## Keeping it honest
 
-Worth running as a gate. It is cheap, it has found every twin known so
-far, and its false positives (`&self` accessors) are obvious on sight.
+Now a gate: `tests/dst/src/twin_gate.rs` runs the same detection on
+every DST run and fails on any new name. The known `&self` accessors
+are an allowlist in that file; a new entry needs a reason next to it.
 
 The same class shows up in the other direction — behaviour the docs claim
 and no code performs. `CELLD_PRESSURE_OWNERSHIP` was documented in
