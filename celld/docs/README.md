@@ -5,15 +5,15 @@ S3-compatible bucket that you own. It runs server-side JavaScript on your
 machines. The JavaScript API is the same API that Cloudflare Workers and
 Durable Objects supply.
 
-You write cells. A cell is a small server. A cell runs on one thread. Each
-cell has a name and a private SQLite database. In Cloudflare terms, a cell
-is a Durable Object. You can make one cell for each user, each document,
-each chat room, or each AI agent. A cell can serve HTTP, hold WebSocket
-connections, and set alarms. A cell runs on one thread. Two requests
-never run at the same instant. A second request can interleave only while
-the first request awaits. Storage operations are synchronous and never
-interleave. Thus the data in a cell stays consistent. Cells do not share
-a database. The application divides into cells from the start.
+In Cloudflare terms, a cell is a Durable Object. You write cells. A cell
+is a small server. Each cell has a name and a private SQLite database.
+You can make one cell for each user, each document, each chat room, or
+each AI agent. A cell can serve HTTP, hold WebSocket connections, set
+alarms, and make outbound connections. A cell runs on one thread. Two
+requests never run at the same instant. A second request can interleave
+only while the first request awaits. Storage operations are synchronous
+and never interleave. Thus the data in a cell stays consistent. Cells do
+not share a database. The application divides into cells from the start.
 
 An idle cell hibernates to the bucket. A hibernated cell is an object in
 S3. Its cost is almost zero. A resident cell is in memory. One 8 GB node
