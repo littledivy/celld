@@ -14177,3 +14177,39 @@ specific, wrong conclusion. **Any probe script must end by asserting the binary
 under test is the intended one** — mtime against the source tree, or a version
 or commit string the binary itself reports — not merely that a build was
 attempted.
+
+## 2026-08-04 — the missing cell is shed-after-admit, and it is published unowned
+
+Redone against a binary verified fresh at HEAD, with the probe edit asserted to
+have applied (the previous attempt silently no-op'd on an indentation mismatch —
+a fourth instance of the day's one failure mode).
+
+The ownership map after the burst:
+
+```
+{"capacity-target-b":4, "capacity-target-a":3, "": 1,
+ "capacity-ingress":4, "capacity-target-c":1}
+```
+
+Thirteen cells, which is the expected total — but one `own.json` reads
+`{"node":"","epoch":1}`. A blank owner is what `release_owner` writes, and the
+only thing that asks for it is `Effect::ReleaseOwner`, raised from
+`StopCause::Evict { rebalance: true }`.
+
+So target A **does** admit the burst cell and reach four. It then sheds that
+cell for rebalance and publishes it unowned, ending at three. The assertion is
+right, the reservation is right, and the cell is not lost — it is given away
+immediately after being taken.
+
+Why A sheds is the open question. Its four cells are unpinned by design (the
+test pins B and ingress with regular websockets precisely so they cannot shed,
+leaving A the node with a genuinely free slot), so A is the only shed candidate
+once it fills. The question is whether pressure is evaluated at `>= max` rather
+than `> max`: shedding on *reaching* `CELLD_MAX_RESIDENT_CELLS` would make the
+high watermark unreachable by construction, which is what the assertion's name
+("must stop at its four-cell resident watermark") says it should not do.
+
+That is the next thing to read, and it is a real engine question rather than a
+test-calibration one. It also fits the `ea41761` bisect without needing timing
+hand-waving: faster in-process activation completes the admission sooner, so the
+node reaches its watermark inside the window the test samples.
