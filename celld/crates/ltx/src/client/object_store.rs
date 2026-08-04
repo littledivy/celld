@@ -96,6 +96,9 @@ pub struct ObjectStoreConfig {
     pub access_key_id: String,
     /// Static secret access key; empty = ambient credential chain.
     pub secret_access_key: String,
+    /// Session token for temporary/scoped credentials (STS, R2 API tokens);
+    /// empty = none. Required alongside temporary keys or signing fails.
+    pub session_token: String,
     /// Force path-style addressing (required for MinIO/Backblaze/Supabase/Filebase).
     pub force_path_style: bool,
     /// Skip TLS verification (allows self-signed endpoints).
@@ -197,6 +200,9 @@ impl ObjectStoreConfig {
         } else if let Some(v) = nonempty_env("LITESTREAM_SECRET_ACCESS_KEY") {
             secret_access_key = v;
         }
+        let session_token = nonempty_env("AWS_SESSION_TOKEN")
+            .or_else(|| nonempty_env("LITESTREAM_SESSION_TOKEN"))
+            .unwrap_or_default();
 
         // LITESTREAM_S3_ENDPOINT env fallback (only when no endpoint yet).
         if endpoint.is_empty() {
@@ -231,6 +237,7 @@ impl ObjectStoreConfig {
             endpoint,
             access_key_id,
             secret_access_key,
+            session_token,
             force_path_style,
             skip_verify,
             part_size,
@@ -280,6 +287,9 @@ impl ObjectStoreConfig {
         }
         if !self.secret_access_key.is_empty() {
             builder = builder.with_secret_access_key(&self.secret_access_key);
+        }
+        if !self.session_token.is_empty() {
+            builder = builder.with_token(&self.session_token);
         }
 
         let store = builder

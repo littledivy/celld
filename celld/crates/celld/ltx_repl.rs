@@ -336,6 +336,12 @@ fn node_config(
         .filter(|value| !value.is_empty())
         .or_else(|| env("AWS_SECRET_ACCESS_KEY"))
         .unwrap_or_default();
+    // Temporary R2/STS credentials require the session token, or signing fails.
+    let session_token = credentials
+        .and_then(|c| c.session_token.clone())
+        .filter(|value| !value.is_empty())
+        .or_else(|| env("AWS_SESSION_TOKEN"))
+        .unwrap_or_default();
     ObjectStoreConfig {
         bucket: bucket.to_string(),
         path: String::new(),
@@ -346,6 +352,7 @@ fn node_config(
         endpoint,
         access_key_id,
         secret_access_key,
+        session_token,
         skip_verify: false,
         part_size: 0,
         concurrency: 0,
