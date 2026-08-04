@@ -3,32 +3,36 @@
 The boundaries of the current alpha:
 
 - A fleet runs one application deployment. There is no multi-tenant
-  scheduler, account service, managed ingress, or global placement layer.
-- Peer HTTP does not terminate TLS. Run the fleet on a private network or
-  encrypted overlay, and terminate public TLS in an ingress proxy.
-- The fleet bucket is administrative authority. Scope its credentials
-  accordingly; celld does not make shared object-store credentials safe.
-- Bucket credentials come from the `AWS_*` environment (or explicit managed
-  credentials), including instance metadata and web identity tokens. `~/.aws`
-  config profiles and SSO logins are not read.
-- What celld runs of the Workers platform — the implemented APIs, the deploy
-  contract, and what is out of scope (KV, R2, `wrangler.toml`, routes) — is
-  documented API-by-API in
-  [Cloudflare compatibility](cloudflare-compat.md). Unsupported keys and APIs
-  fail loudly; silent gaps are bugs.
-- Any node can serve as WebSocket ingress for any cell via the signed peer
-  tunnel, but close-code propagation and reconnect edge cases across nodes
-  have thinner coverage than same-node sockets; latency-sensitive
-  deployments benefit from owner-sticky ingress.
-- An outbound Durable Object WebSocket keeps its cell resident and does not
-  survive node migration: persist connection intent and reconnect after
-  activation. (A Worker's outbound socket dies with its request, as on
-  Cloudflare.) A node bounds how much residency outbound sockets may pin.
-- Windows is not yet supported. Intel Macs get no prebuilt binaries;
-  building from source works.
-- Pressure shedding is opt-in until release measurements establish safe
-  defaults. New nodes receive cells through ordinary traffic; there is no
-  central placement controller.
-- Updates are explicit: the installer keeps immutable releases behind one
-  `current` pointer, so installing a previous SHA is the rollback. There is
-  no unattended update agent.
+  scheduler, no account service, no managed ingress, and no global
+  placement layer.
+- The peer HTTP protocol does not terminate TLS. Run the fleet on a
+  private network or an encrypted overlay. Terminate public TLS in an
+  ingress proxy.
+- The fleet bucket is the administrative authority. Give its credentials
+  a narrow scope. celld does not make shared object-store credentials
+  safe.
+- The bucket credentials come from the `AWS_*` environment or from
+  explicit managed credentials. This includes instance metadata and web
+  identity tokens. celld does not read `~/.aws` profiles or SSO logins.
+- The [Cloudflare compatibility](cloudflare-compat.md) page shows what
+  celld runs of the Workers platform: the available APIs, the deploy
+  contract, and what is out of scope (KV, R2, `wrangler.toml`, routes).
+  An unknown key or API causes a loud failure. A silent gap is a bug.
+- Each node can be the WebSocket ingress for each cell, through the
+  signed peer tunnel. But the test coverage for close codes and
+  reconnections across nodes is thinner than for one node. If latency is
+  important, send the traffic of a cell to its owner node.
+- An outbound Durable Object WebSocket keeps its cell resident. The
+  connection does not continue when the cell moves to a different node.
+  Keep the connection intent in storage. Connect again after the
+  activation. (A Worker's outbound socket stops with its request, the
+  same as on Cloudflare.) A node limits how much residency the outbound
+  sockets can hold.
+- Windows is not available. Intel Macs get no prebuilt binaries. A build
+  from source is possible.
+- Pressure shedding is off until the release measurements give safe
+  defaults. A new node receives cells through the usual traffic. There is
+  no central placement controller.
+- Updates are manual. The installer keeps immutable releases behind one
+  `current` pointer. To go back, install a previous SHA. There is no
+  automatic update agent.

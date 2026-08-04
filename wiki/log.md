@@ -14067,3 +14067,15 @@ With both fixed the matrix runs to `concurrentCapacityHandoffsReserveBeforeActiv
 ("target A must stop at its four-cell resident watermark", 3 !== 4). That one
 fails identically on the **published v0.0.2 binary**, so it is not from this
 release window — long-standing or load-sensitive, and tracked separately.
+
+## 2026-08-04 — public docs converted to Simplified Technical English
+
+All five pages of celld/docs (and the register going forward, per
+AGENTS.md) now follow ASD-STE100 style: one statement per sentence, ~20
+words maximum, active voice, present tense, can/must, articles
+everywhere, no idioms. Procedures and the security page clearly improved;
+testing.md traded its FoundationDB voice for spec bluntness and took a
+second editing pass to remove awkward translations — that pass also
+caught a meaning error the first conversion introduced ("causes damage"
+where the truth is "the service degrades"). The controlled register is an
+experiment; AGENTS.md keeps it consistent if it stays.
