@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Alarm wake for hibernated cells (on by default).
 //!
 //! Committed alarm state is mirrored into the bucket as

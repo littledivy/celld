@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Alarm-wake entry reconciliation, sans-IO — plus the wake key scheme.
 //!
 //! `WakeCore`'s `decide` is a pure transition; [`Reconcile`] holds the

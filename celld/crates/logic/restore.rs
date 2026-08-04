@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Restore-source durability predicates, reified sans-IO. Activation restores a
 //! cell's SQLite from the newest SAFE source — a local hibernation snapshot, a
 //! local crash epoch, or the replicated bucket. Which source is a durability

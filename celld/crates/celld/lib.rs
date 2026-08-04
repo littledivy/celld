@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Effect adapters for the clean-sheet core.
 //!
 //! The executable owns one serial actor which is the only caller of

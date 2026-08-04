@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Node-level LTX replication: ONE litestream process per node in
 //! directory-watch mode (litestream HEAD — fsnotify + Store.Register/
 //! UnregisterDB). Each cell db lives at

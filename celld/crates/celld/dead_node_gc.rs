@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Compatibility garbage collection for dead celld process generations.
 //!
 //! Wake entries and lazy ownership takeover provide serving correctness.

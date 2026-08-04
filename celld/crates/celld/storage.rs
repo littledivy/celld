@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Cell storage: SQLite backing for the Durable Object storage API.
 //!
 //! DO's `ctx.storage` is async in JS but synchronous underneath (local SQLite).

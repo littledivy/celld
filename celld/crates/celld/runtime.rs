@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! V8 runtime materialization behind core-authorized lifecycle effects.
 //!
 //! The manager owns handles and filesystem paths, never lifecycle policy.

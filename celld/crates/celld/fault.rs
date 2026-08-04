@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Test-only SQLite fault injection: a wrapper VFS that delegates to the
 //! process default VFS but fails writes with `SQLITE_IOERR` while the current
 //! thread has armed the fault. Compiled only into test builds —

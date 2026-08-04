@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! S3-compatible ownership effect adapter.
 //!
 //! This module deliberately contains serialization, wall-clock sampling, SDK

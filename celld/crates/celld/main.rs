@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Runnable celld vertical slice.
 //!
 //! One actor serializes every event through `celld-logic`; the actor polls its

@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! In-process replication backend built on `celld-ltx`.
 //!
 //! The Litestream backend ([`crate::replication::NodeRepl`]) runs an external

@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! `PressureConfig::state` reified sans-IO: load shedding is a pure classifier
 //! of a resource sample plus prior shedding state (the hysteresis latch). No
 //! I/O, no clock — the env read that builds the config stays at the edge

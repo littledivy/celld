@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! The engine's single S3 client: the `object_store` crate `celld-ltx`
 //! already links, bound to one bucket (wiki/designs/s3-client-dedup.md).
 //! Replaces aws-sdk-s3. No call site streamed a body, so everything is

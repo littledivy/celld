@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! Clean-sheet celld decision core.
 //!
 //! [`on_event`] is the only way behavioral state advances. The production

@@ -1,3 +1,5 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
 //! The JS engine: rusty_v8 directly. One isolate per cell.
 //!
 //! This slice runs actual Durable Objects: the worker's default-export `fetch`
