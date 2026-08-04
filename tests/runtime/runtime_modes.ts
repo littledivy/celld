@@ -5888,7 +5888,11 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     AWS_SECRET_ACCESS_KEY: "standalone-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    RUST_LOG: "celld=info",
+    // The cold-activation assertion below reads `cell_route_timing` out of the
+    // node's log. That event moved to the `timing` target at debug level when
+    // per-request logging came off the hot path, so it has to be opted into
+    // by target -- `celld=info` alone no longer matches it.
+    RUST_LOG: "celld=info,timing=debug",
   };
   const startNode = (port: number, runtime: string) => {
     const child = new Deno.Command(binary, {

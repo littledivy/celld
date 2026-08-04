@@ -14049,3 +14049,21 @@ request head-of-line blocks ingress on a small pool — size it accordingly. And
 theory (5) was *right* and was discarded because the confirming run edited the
 wrong one of the file's forty `CELLD_WORKERS` settings: verify the knob actually
 moved before trusting a negative result.
+
+## 2026-08-04 — second casualty of the same perf work: a log the test reads
+
+`liveOwnerRoutingDoesNotCauseTakeover` asserts a `cell_route_timing` event
+appears in a node's log. `05a31c0` moved that event, and two others, from
+`tracing::info!` to `tracing::debug!` under `target: "timing"` when per-request
+logging came off the hot path — so `RUST_LOG=celld=info` stopped matching it.
+The test now opts in with `celld=info,timing=debug`.
+
+Same shape as the cancellation failure: a performance change that is correct on
+its own terms, and a test whose assumption it silently invalidated. Both were
+invisible because the nightly had been red since 2026-08-02 and the suite exits
+on the first failure, so one stale red hid the next.
+
+With both fixed the matrix runs to `concurrentCapacityHandoffsReserveBeforeActivation`
+("target A must stop at its four-cell resident watermark", 3 !== 4). That one
+fails identically on the **published v0.0.2 binary**, so it is not from this
+release window — long-standing or load-sensitive, and tracked separately.
