@@ -13090,3 +13090,43 @@ between a fast ack and its upload. The fix must make `sync_wait` prove the
 (capture-until-WAL-tail-drained, or a forced WAL flush on the gated commit),
 rather than trusting a single `db.sync` pass. Next: debug-trace `db.pos` across
 `sync_wait` to confirm the capture-cadence cause, then close it.
+
+## 2026-08-04 — corrected root cause: the gate misses co-hosted DO writes
+
+The debug trace refuted the capture-cadence hypothesis above. Tracing the gate
+end to end (write-detection `before`/`after`, `critical_scope`, thread id, the
+`DBS` connection map, and `sync_wait`) on four sequential writes to one fresh
+cell showed: the FIRST write gates and syncs correctly; writes 2-4 never reach
+`sync_wait` at all, because their `write_position` is `None`
+(`critical_scope=None`, no cell connection on the handling thread), so the gate
+never fires. Not a replication bug — a gate *coverage* gap.
+
+Mechanism: celld co-hosts a resident Durable Object in the calling isolate. The
+first call to a cold cell can't run inline, so it takes the op →
+`DoCallReq` → `dispatch_do_call` path — where the output gate lives — activating
+the cell and gating that write. Once resident, the same-isolate stub
+(`harness.js`: "same-isolate stub caller") runs the DO's `fetch` **inline in the
+caller's isolate**, bypassing `dispatch_do_call` entirely. The write lands, but
+the write-detection wraps the outer (stateless) fetch whose `critical_scope` is
+`None`, so the gate is never consulted. Steady-state resident writes — the
+common case — are ungated.
+
+This reframes everything, including the answer to "why didn't the DST catch
+it": the DST verifies the gate's logic *given a `Wrote` event*, and here the
+`Wrote` event is never emitted. The bug is upstream of the core — a shell
+coverage gap the sans-IO DST cannot see, and one the position-aware contract
+(P0 above) also can't catch, since without a `Wrote` there is nothing to check.
+
+Two fixes now, in priority order:
+1. **Coverage (the data-loss fix):** gate the co-hosted inline DO path. Sample
+   the DO cell's committed-write position around the inline `fetch`, and hold
+   the *outer* response until that cell is durable — the same gate, applied
+   where the write actually happens.
+2. **Structural (defense + DST-testable):** the position-aware durability
+   contract, so a gate that does fire cannot be lied to by the adapter.
+And a real-IO conformance test — rapid writes + crash inside the ack→upload
+window — to catch coverage gaps the DST structurally cannot.
+
+Earlier "RPO=0 proven" runs passed because they were paced/multi-cell, giving
+the async replication time to catch up before the verify; the rapid single-cell
++ immediate-kill test is what exposed the gap.
