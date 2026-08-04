@@ -1197,9 +1197,8 @@ export default function App() {
               best primitives distributed systems has been handed in years, and
               that design is <b>Kenton Varda</b>'s and the{" "}
               <b>Cloudflare Workers</b>{" "}
-              team's. Pointing at one bad day isn't hate; celld is a love letter
-              to their idea. We just think a primitive this good deserves to run
-              anywhere.
+              team's. celld is a love letter to their idea; a primitive this
+              good deserves to run anywhere.
             </div>
           </div>
         </div>
