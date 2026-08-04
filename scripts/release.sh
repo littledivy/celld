@@ -181,8 +181,25 @@ promote() {
     git push "$PUBLIC_URL" "$candidate:refs/heads/main"
   fi
   git push "$PUBLIC_URL" ":$CANDIDATE_REF"
+
+  # Tag the private commit too. The public tag alone says what shipped but
+  # not what it was built from, and a mapping kept by hand in prose is one
+  # forgotten edit from being wrong. Verify before claiming it: the tree
+  # the release published must be this commit's `celld` subtree.
+  local head
+  head=$(git rev-parse HEAD)
+  if [ "$(git rev-parse "HEAD:celld")" = "$(git rev-parse "$candidate^{tree}")" ]; then
+    git tag -f -a "$tag" "$head" -m "celld $tag
+
+Private commit this release was cut from. The public release commit is
+$PUBLIC_REPO $candidate, whose tree is this commit's celld/ subtree."
+    git push --force origin "refs/tags/$tag"
+    echo "release: tagged private $head and public $candidate as $tag"
+  else
+    echo "release: HEAD:celld is not the published tree; tag the private" >&2
+    echo "release: commit that produced $candidate by hand" >&2
+  fi
   echo "release: $tag published from $candidate"
-  echo "release: record the version->private-SHA mapping in wiki/log.md"
 }
 
 abandon() {

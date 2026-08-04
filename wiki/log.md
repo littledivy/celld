@@ -13648,3 +13648,41 @@ cell-month derived from the chart's own boxCost so table and chart
 cannot drift. Idle cost is stated as what it is (~0 bucket ops), and
 the compatibility row links the subset table. Concurrent-WebSockets
 stays measured-but-commented until a per-node-size story exists.
+
+## 2026-08-04 — v0.0.2 published
+
+`v0.0.2` is out: public `denoland/celld` `1d3f5bd`, cut from private
+`dcb88d5`. Both repositories now carry the tag, and `v0.0.1` was tagged
+retroactively (private `e3a3ecf`, public `44cec22`) so `git log v0.0.1..`
+works here. The mapping is checked rather than asserted — the private
+tag's `celld/` subtree hashes equal the public release trees exactly
+(`6d6c10c` for v0.0.1, `a4b1b7a` for v0.0.2). `promote` now writes the
+private tag itself, and refuses to if `HEAD:celld` is not the tree that
+published; a mapping kept by hand in prose is one forgotten edit from
+being wrong.
+
+The first candidate went red in the container smoke build:
+`target stage "test" could not be found`. `refactor(celld): promote
+deterministic engine` had renamed the Dockerfile's build stage and
+dropped the `test` stage that depended on it — the one running
+`cargo test --release` and clippy — while the shipped workflow still
+builds `--target test` on every candidate push. Nothing had exercised
+that path since the refactor. That is the same commit that clobbered the
+public README, so it dropped more than it meant to twice.
+
+`stage` now runs `stage_gate`: every `--target` the shipped workflow
+builds must exist as a stage in the shipped Dockerfile, checked before a
+candidate is pushed rather than after CI goes red in public. It was
+verified against the Dockerfile as it stood one commit earlier, because a
+gate that cannot fail is not one.
+
+Staging is also one non-interactive command now. It pushes a
+subject-only candidate, drafts the notes against that ref, and
+force-pushes the finished commit; `CELLD_RELEASE_BODY` reuses an approved
+body instead of redrafting. The previous release is derived by matching
+public `main`'s tree against private history rather than read from a SHA
+transcribed into these notes. One trap worth recording: the first draft
+committed the notes agent's own commentary verbatim — preamble, code
+fence, and a closing note with `file:line` references. The leak greps
+missed it because none of those words are private. The word limit now
+doubles as the check, since commentary is what makes a body run long.
