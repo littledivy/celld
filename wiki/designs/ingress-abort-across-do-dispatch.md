@@ -124,6 +124,62 @@ reported a missing rejection. That combination does not reproduce in isolation
 (an already-rejected promise passes `assert.rejects`). Until it is explained, no
 in-band probe here can be trusted.
 
+## The investigation harness (built, works, reproduce it)
+
+Both prerequisites below were built and used. Neither is committed — the switch
+would ship publicly and the logging is scaffolding — but both are small and
+worth recreating rather than reinventing.
+
+**One-variable switch.** In `AppHandle::fetch_worker`, gate the pre-`4329d55`
+landing-cell branch (`worker_route` + `fetch_worker_on_cell`, both still present
+under `#[allow(dead_code)]`) behind an env var. ~30 lines. It works and it is the
+right harness: on **one binary**, `CELLD_ENTRY_LANDING_CELL=1` passes and the
+default pool path fails. Every earlier measurement compared two builds, which
+confounded the routing change with the rest of the diff.
+
+**Out-of-band observable.** The harness discards celld's stdout, so `tracing`
+cannot carry a probe out — this is why the earlier attempts resorted to in-band
+assertions that perturbed the race. Append to a file named by an env var
+instead. Instrumenting `abort_request`, `take_request_cancellation`,
+`fetch_cell`'s cancel arm, `abort_fetch`, and each `op_do_call` dispatch was
+enough to see the shape of a cancellation end to end.
+
+## What the harness showed
+
+**Good (landing cell) — a clean cascade.** Exactly one `abort_request` per
+mode-pass, observed by the entry's run loop two events later, which then cancels
+the DO call it made:
+
+```
+abort_request              …0016
+run_loop_observed_cancel   …0016
+fetch_cell_cancel_arm      …0019 ok
+run_loop_observed_cancel   …0019
+```
+
+**Bad (pool) — a burst of nine aborts** with distinct ids, each observed ~10
+events later. Tempting to read as starvation, and the test's own comment invites
+it: the prewarm exists to "keep the hang entry off … the single pool worker,"
+which is an assumption `4329d55` invalidated by moving every entry into that
+worker.
+
+**But that read is wrong, and the harness disproved it.** The burst is exactly
+nine with `CELLD_WORKERS=1` and still exactly nine with `4` (the harness
+hard-codes the count at `runtime_modes.ts:651`), and the run fails both times. A
+count independent of pool size is not starvation; the burst is most likely the
+teardown of an already-failed run. Entry capacity is **not** the mechanism.
+
+So the harness is sound and the mechanism is still open. What it has ruled out
+now numbers four: the 500-to-a-dead-connection theory, the actor-never-aborts
+theory, the guard-on-drop fix, and entry-pool starvation.
+
+**Next probe with this harness:** the good trace shows the ingress abort
+cascading into the DO call's cancellation. Compare that cascade directly against
+the bad trace for the *same* logical request — the question is whether the
+cascade is absent, late, or present-but-ineffective, and the existing
+instrumentation can already answer it if the two runs' ids are correlated by
+request rather than read as aggregate counts.
+
 **Before any further attempt**, two things:
 
 1. **An out-of-band observable.** Something the engine records — a log or counter
