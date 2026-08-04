@@ -13130,3 +13130,26 @@ window — to catch coverage gaps the DST structurally cannot.
 Earlier "RPO=0 proven" runs passed because they were paced/multi-cell, giving
 the async replication time to catch up before the verify; the rapid single-cell
 + immediate-kill test is what exposed the gap.
+- 2026-08-04 (wake-entry consume) The core now says when a bucket wake entry
+  must follow its alarm, instead of the shell remembering on each path. A
+  request that changed an alarm left through `ActivityGuard::drop`, which
+  reconciled on its way out; a fired alarm goes `FireAlarm` ->
+  `AlarmFinished` and never passed that way, so its entry outlived it and
+  every later due scan woke a cell with nothing to do. Both paths already
+  converge in `alarm_observed` (`alarm_finished` routes through it), so
+  `Effect::ReconcileWakeEntry` is emitted there and the shell only executes
+  it. Emitting only on a change required `alarm_finished` to stop clearing
+  the alarm first, which had made a consumed alarm look like it was never
+  armed — caught by the new DST test, written to fail without the effect.
+  `logic::wake::reconcile` and `WakeFlusher::reconcile` were the same loop
+  written twice, ordering rules and entry JSON included; both now drive one
+  `Reconcile` step iterator.
+  `wakeEntriesMirrorCommittedAlarms` is still red, and was never green for
+  the reason it claims: `consume_durable` reduces to `!sync_refused(...)`
+  for a consumed alarm, `sync_wait` answers `Failed` for a database
+  Litestream never registered, so the delete is gated off permanently. The
+  test passed only when an arm crossed a due-minute boundary and emitted an
+  incidental `Put`+`Delete` — clock-dependent, which is why it read as
+  flaky. Design and the workerd comparison in
+  `designs/wake-entry-consume.md`; the detector that found the twins in
+  `finding-parallel-implementations.md`.

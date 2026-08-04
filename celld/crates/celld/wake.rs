@@ -16,6 +16,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
 use celld_logic::wake::parse_entry_key;
 use celld_logic::wake::Op;
+use celld_logic::wake::Step;
 use celld_logic::wake::WakeCore;
 use std::sync::Mutex;
 use tracing::warn;
@@ -184,15 +185,26 @@ impl WakeFlusher {
         next_alarm_ms: i64,
         consume_durable: bool,
     ) {
-        let ops = self
-            .core
-            .lock()
-            .unwrap()
-            .decide(cell, next_alarm_ms, consume_durable);
-        for op in ops {
-            match op {
-                Op::Put { key, due_ms } => {
-                    let body = format!("{{\"cell\":{:?},\"due_ms\":{}}}", cell, due_ms);
+        // The ordering rules -- abort the batch on a failed PUT, re-check a
+        // delete against the core immediately before issuing it -- live in
+        // `Reconcile`, so this executor performs steps and reports outcomes
+        // and cannot quietly diverge from the one the simulation drives.
+        let mut plan =
+            self.core
+                .lock()
+                .unwrap()
+                .reconcile_plan(cell, next_alarm_ms, consume_durable);
+        // Take each step with the lock held only long enough to choose it:
+        // a guard living in a `while let` scrutinee is not released until the
+        // end of the body, and the body locks again.
+        loop {
+            let step = {
+                let mut core = self.core.lock().unwrap();
+                plan.next(&mut core)
+            };
+            let Some(step) = step else { break };
+            match step {
+                Step::Put { key, due_ms, body } => {
                     match c
                         .put_object()
                         .bucket(bucket)
@@ -201,29 +213,21 @@ impl WakeFlusher {
                         .send()
                         .await
                     {
-                        Ok(_) => self.core.lock().unwrap().confirm_put(cell, due_ms, key),
-                        // A later Delete in this batch depends on this PUT:
-                        // deleting the old entry without the new one present
-                        // would leave the armed alarm entryless. Abort; the
-                        // next tick retries.
+                        Ok(_) => plan.put_done(&mut self.core.lock().unwrap(), key, due_ms),
                         Err(e) => {
                             warn!(%cell, %key, error = %e, "wake entry put failed");
-                            return;
+                            plan.put_failed();
                         }
                     }
                 }
-                Op::Delete { key } => {
-                    // The delete is asynchronous; an arm may have ridden in
-                    // since `decide` and cancelled it. Re-check under the
-                    // lock immediately before issuing it — performing a
-                    // cancelled delete strands an acked alarm with no entry.
-                    if !self.core.lock().unwrap().take_delete(cell, &key) {
-                        continue;
-                    }
+                Step::Delete { key } => {
+                    // A failed delete still drops the state: a stale entry is
+                    // one spurious wake, and keeping it would block the arm
+                    // that replaces it.
                     if let Err(e) = c.delete_object().bucket(bucket).key(&key).send().await {
                         warn!(%cell, %key, error = %e, "wake entry delete failed");
                     }
-                    self.core.lock().unwrap().retire(cell, &key);
+                    plan.delete_done(&mut self.core.lock().unwrap(), &key);
                 }
             }
         }

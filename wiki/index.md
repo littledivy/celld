@@ -62,6 +62,11 @@ and the peer secret.
   wishlist.
 - [`designs/rpo-zero.md`](designs/rpo-zero.md) — the RPO=0 durability goal and
   the two-track plan (output gate + in-process replicator).
+- [`designs/wake-entry-consume.md`](designs/wake-entry-consume.md) — deleting a
+  wake entry once its alarm is consumed, and why the durability proof has to
+  come from the output gate rather than a second probe.
+- [`finding-parallel-implementations.md`](finding-parallel-implementations.md) —
+  how to detect a decision the shell reimplements instead of running.
 - [`http-performance.md`](http-performance.md) — request-path measurement
   method.
 - [`log.md`](log.md) — latest changes and exact evidence.

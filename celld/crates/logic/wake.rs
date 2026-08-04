@@ -275,6 +275,91 @@ impl WakeCore {
     }
 }
 
+/// One step of a reconcile the executor must perform.
+///
+/// `Put` carries its body so the entry's on-the-wire shape is decided once,
+/// here, rather than formatted independently by every executor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Put { key: String, due_ms: Ms, body: String },
+    Delete { key: String },
+}
+
+/// A reconcile in progress: the ordering rules, without the I/O.
+///
+/// The rules are small and both of them are easy to get wrong in a way
+/// nothing notices until an alarm is lost. A failed PUT abandons the rest of
+/// the batch, because a Delete later in it is only safe once the replacement
+/// entry exists. A Delete is re-checked against the core immediately before
+/// it is issued, because an arm may have cancelled it while it queued.
+///
+/// Holding them here means an executor cannot skip them: it asks for the next
+/// step and reports what happened. Production drives this against S3 and the
+/// simulation drives it against a fake store -- the same rules either way,
+/// which is the point.
+pub struct Reconcile {
+    cell: String,
+    steps: std::collections::VecDeque<Op>,
+}
+
+impl Reconcile {
+    /// The next step to perform, or `None` when the batch is finished.
+    ///
+    /// Deletes the core has since cancelled are dropped here rather than
+    /// handed out, so an executor that performs every step it is given is
+    /// automatically correct.
+    pub fn next(&mut self, core: &mut WakeCore) -> Option<Step> {
+        while let Some(op) = self.steps.pop_front() {
+            match op {
+                Op::Put { key, due_ms } => {
+                    let cell = &self.cell;
+                    return Some(Step::Put {
+                        body: format!("{{\"cell\":{cell:?},\"due_ms\":{due_ms}}}"),
+                        key,
+                        due_ms,
+                    });
+                }
+                Op::Delete { key } => {
+                    if core.take_delete(&self.cell, &key) {
+                        return Some(Step::Delete { key });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The PUT landed: the entry is present.
+    pub fn put_done(&mut self, core: &mut WakeCore, key: String, due_ms: Ms) {
+        core.confirm_put(&self.cell, due_ms, key);
+    }
+
+    /// The PUT did not land. Whatever remains depended on it.
+    pub fn put_failed(&mut self) {
+        self.steps.clear();
+    }
+
+    /// The DELETE landed, or the object was already gone.
+    pub fn delete_done(&mut self, core: &mut WakeCore, key: &str) {
+        core.retire(&self.cell, key);
+    }
+}
+
+impl WakeCore {
+    /// Plan the reconcile for one cell. See [`Reconcile`].
+    pub fn reconcile_plan(
+        &mut self,
+        cell: &str,
+        next_alarm_ms: Ms,
+        consume_durable: bool,
+    ) -> Reconcile {
+        Reconcile {
+            cell: cell.to_string(),
+            steps: self.decide(cell, next_alarm_ms, consume_durable).into(),
+        }
+    }
+}
+
 /// The sweep executor's per-cell hint decisions, shared with production.
 ///
 /// A cell revived by another process carries a wake entry this core never
@@ -336,25 +421,16 @@ pub fn reconcile<S: ObjectStore>(
     next_alarm_ms: Ms,
     consume_durable: bool,
 ) {
-    for op in core.decide(cell, next_alarm_ms, consume_durable) {
-        match op {
-            Op::Put { key, due_ms } => {
-                let body = format!("{{\"cell\":{cell:?},\"due_ms\":{due_ms}}}");
-                match store.put(&key, body.as_bytes()) {
-                    Ok(_) => core.confirm_put(cell, due_ms, key),
-                    // A later Delete in this batch depends on this PUT: with
-                    // the new entry absent, deleting the old one would leave
-                    // the armed alarm entryless. Abort; the next tick retries.
-                    Err(StoreError::Precondition | StoreError::Transient) => return,
-                }
-            }
-            Op::Delete { key } => {
-                // Re-check under the core's state: an arm may have cancelled
-                // this delete while it was queued.
-                if core.take_delete(cell, &key) {
-                    let _ = store.delete(&key);
-                    core.retire(cell, &key);
-                }
+    let mut plan = core.reconcile_plan(cell, next_alarm_ms, consume_durable);
+    while let Some(step) = plan.next(core) {
+        match step {
+            Step::Put { key, due_ms, body } => match store.put(&key, body.as_bytes()) {
+                Ok(_) => plan.put_done(core, key, due_ms),
+                Err(StoreError::Precondition | StoreError::Transient) => plan.put_failed(),
+            },
+            Step::Delete { key } => {
+                let _ = store.delete(&key);
+                plan.delete_done(core, &key);
             }
         }
     }
