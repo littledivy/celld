@@ -1392,8 +1392,6 @@ footer a:hover {
 }
 .docs-content h2 {
   margin: 52px 0 16px;
-  padding-top: 18px;
-  border-top: 1px solid var(--line);
   font-size: 25px;
 }
 .docs-content h3 {
