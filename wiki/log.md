@@ -12969,3 +12969,36 @@ Two findings, both outside the fix:
 - Stale ownership. Orphaned ledger entries from the reaped fleet route cells to
   dead peer IPs, costing a 5s timeout before local re-acquisition. Lab-state
   cleanup, unrelated to the gate.
+
+## 2026-08-04 — the output gate covers WebSocket broadcasts (Cloudflare-style)
+
+A chatroom's writes arrive over `webSocketMessage`, and its effect is a
+broadcast — `peer.send` to every socket — not an HTTP response. Extended the
+output gate to hold those frames until the write is durable, matching the
+Cloudflare per-object gate.
+
+The core needed nothing: a WebSocket message is already a gated `request`
+(`Event::Wrote` → `AwaitDurable` → `ReleaseResponse`), so the deterministic
+model expresses per-message durability as-is. All the work is shell IO:
+
+- `webSocketMessage`'s outbound frames are captured on the isolate thread (a
+  nesting-safe stack, so a reentrant event at worst over-gates — a delay, never
+  an early send) and the committed-write delta is sampled across the handler,
+  the same signal the fetch path uses.
+- The actor holds them in a per-cell FIFO of write barriers. A writing message
+  opens a barrier; a later non-writing message's frames accrete onto the newest
+  open barrier so they never overtake the write they trail. The front drains in
+  write order as durability proves; frames flush only once every earlier write
+  is durable, so no client ever sees a frame behind an unproven write, and
+  broadcast latency stays one durability round-trip even under sustained load.
+- A durability failure breaks the whole cell gate: held frames are dropped and
+  every socket is closed (the reset DO), never an acknowledged trace of a write
+  that did not persist.
+
+Validated: 167 DST green (the core gate is unchanged), and all 50 runtime
+conformance cases pass — including the chatroom, whose `webSocketMessage`
+writes then broadcasts, so the capture → barrier → flush-on-durable path runs
+end to end. Follow-up: frames a `fetch`/`alarm` handler broadcasts while a
+write is pending are not yet gated (only `webSocketMessage` is); and the
+capture defers a single message's frames to end-of-handler, so a message that
+streams across `await`s is not incremental. Neither affects the chatroom.

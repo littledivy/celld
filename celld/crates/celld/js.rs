@@ -469,7 +469,7 @@ pub enum CellJob {
         scope: String,
         ws_id: u64,
         data: WsIn,
-        reply: tokio::sync::oneshot::Sender<Result<()>>,
+        reply: tokio::sync::oneshot::Sender<Result<WsDispatch>>,
     },
     WsClosed {
         scope: String,
@@ -497,6 +497,16 @@ pub enum WsOut {
     Text(String),
     Binary(Vec<u8>),
     Close(u16, String),
+}
+
+/// The result of delivering one `webSocketMessage`. `frames` are the outbound
+/// frames the handler produced, captured by the output gate; `write_position`
+/// is the cell's committed-write count after the handler when it advanced past
+/// where it stood before — i.e. the handler wrote, and its frames must be held
+/// until that position is durable. `None` means no write: flush the frames.
+pub struct WsDispatch {
+    pub frames: Vec<(u64, WsOut)>,
+    pub write_position: Option<u64>,
 }
 
 /// One inbound event on a socket the ISOLATE polls, rather than one the host
@@ -726,8 +736,59 @@ pub fn ws_unregister(id: u64) {
         decrement_regular_ws(&meta.scope);
     }
 }
+thread_local! {
+    // Output-gate capture. While a `webSocketMessage` runs, its outbound frames
+    // are collected here instead of hitting the wire, so the shell can hold them
+    // until the message's write is durable. A stack: a reentrant event pushes its
+    // own frame; frames from any event nested inside a capturing one land on the
+    // top buffer, which at worst over-gates them (a delay, never an early send).
+    static WS_CAPTURE: RefCell<Vec<Vec<(u64, WsOut)>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn ws_capture_begin() {
+    WS_CAPTURE.with(|c| c.borrow_mut().push(Vec::new()));
+}
+
+fn ws_capture_take() -> Vec<(u64, WsOut)> {
+    WS_CAPTURE.with(|c| c.borrow_mut().pop().unwrap_or_default())
+}
+
 fn ws_emit(id: u64, out: WsOut) {
-    ws_registry().lock().unwrap().emit(id, out);
+    let out = WS_CAPTURE.with(|c| match c.borrow_mut().last_mut() {
+        Some(buf) => {
+            buf.push((id, out));
+            None
+        }
+        None => Some(out),
+    });
+    if let Some(out) = out {
+        ws_registry().lock().unwrap().emit(id, out);
+    }
+}
+
+/// Flush frames the output gate held: send each to its socket's task. Called
+/// from the actor thread once the gating write is proved durable.
+pub fn ws_emit_batch(frames: Vec<(u64, WsOut)>) {
+    let mut registry = ws_registry().lock().unwrap();
+    for (id, out) in frames {
+        registry.emit(id, out);
+    }
+}
+
+/// Break a cell's sockets: the output gate could not prove a write durable, so
+/// close every socket the cell owns rather than let a client keep a connection
+/// whose acknowledged effects may not have persisted (a reset DO).
+pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
+    let mut registry = ws_registry().lock().unwrap();
+    let ids: Vec<u64> = registry
+        .metadata
+        .iter()
+        .filter(|(_, meta)| meta.scope == scope)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        registry.emit(id, WsOut::Close(code, reason.to_string()));
+    }
 }
 
 
@@ -1573,7 +1634,7 @@ fn call_dispatch_ws(
     ws_id: u64,
     data: WsIn,
     rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<()> {
+) -> Result<WsDispatch> {
     let context = tc.get_current_context();
     let global = context.global(tc);
     let (key, data) = match data {
@@ -1589,17 +1650,31 @@ fn call_dispatch_ws(
     let sc = v8::String::new(tc, scope).unwrap();
     let id = v8::Number::new(tc, ws_id as f64);
     let recv = v8::undefined(tc).into();
+    // Sample the committed-write position and capture outbound frames across the
+    // handler: the output gate holds a message's frames until its write proves
+    // durable (the same delta discipline as the fetch path).
+    let before = storage::write_position(scope);
+    ws_capture_begin();
     begin_event_context(tc)?;
     let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), data]) else {
         let _ = end_event_context(tc);
+        let _ = ws_capture_take();
         return Err(anyhow!("WebSocket message dispatch threw"));
     };
     let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
+    let frames = ws_capture_take();
     if let Some(error) = storage::sql_critical_error(scope) {
         return Err(anyhow!(error));
     }
     result?;
-    Ok(())
+    let write_position = match (before, storage::write_position(scope)) {
+        (Some(before), Some(after)) if after > before => Some(after),
+        _ => None,
+    };
+    Ok(WsDispatch {
+        frames,
+        write_position,
+    })
 }
 
 fn call_dispatch_ws_open(
@@ -2434,7 +2509,7 @@ impl Worker {
         ws_id: u64,
         data: WsIn,
         rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> Result<()> {
+    ) -> Result<WsDispatch> {
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);

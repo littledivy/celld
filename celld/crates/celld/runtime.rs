@@ -890,7 +890,12 @@ impl RuntimeManager {
         receive.await.context("cell isolate dropped RPC result")?
     }
 
-    pub async fn ws_message(&self, cell: String, ws_id: u64, data: js::WsIn) -> anyhow::Result<()> {
+    pub async fn ws_message(
+        &self,
+        cell: String,
+        ws_id: u64,
+        data: js::WsIn,
+    ) -> anyhow::Result<js::WsDispatch> {
         let tx = self.cell_sender(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         tx.send(CellJob::WsMessage {

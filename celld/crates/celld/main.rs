@@ -11,7 +11,7 @@ use celld::assets::AssetResolver;
 use celld::fleet;
 use celld::js::{
     ArmGate, AssetCallReq, Compat, DoCallReq, HttpResponse, RpcCallReq, SvcCallReq, SvcRpcReq,
-    WorkerConfigOptions,
+    WorkerConfigOptions, WsOut,
 };
 use celld::ownership_store::{now_ms, S3Ownership};
 use celld::peer_auth::{self, PeerAuth};
@@ -265,6 +265,17 @@ enum Message {
         request: u64,
         position: u64,
         reply: oneshot::Sender<Result<(), RequestError>>,
+    },
+    /// A `webSocketMessage` finished; hand its captured outbound frames to the
+    /// cell's output gate. `write_position` present means the handler wrote, so
+    /// the frames are held behind that write until it is durable; absent means
+    /// flush them (behind any earlier still-pending write, else immediately).
+    WsOutput {
+        request: u64,
+        scope: String,
+        frames: Vec<(u64, WsOut)>,
+        write_position: Option<u64>,
+        reply: oneshot::Sender<()>,
     },
     WebSocketOpened {
         cell: String,
@@ -613,6 +624,33 @@ impl AppHandle {
         receive.await.unwrap_or(Err(RequestError::NodeFenced))
     }
 
+    /// Hand a finished `webSocketMessage`'s frames to the cell's output gate.
+    /// Awaited so the request stays pinned until the actor has registered the
+    /// gate (the core reads the still-active request when it opens); frames flush
+    /// or fail asynchronously as durability resolves, not here.
+    async fn ws_output(
+        &self,
+        request: u64,
+        scope: String,
+        frames: Vec<(u64, WsOut)>,
+        write_position: Option<u64>,
+    ) {
+        let (reply, receive) = oneshot::channel();
+        if self
+            .tx
+            .send(Message::WsOutput {
+                request,
+                scope,
+                frames,
+                write_position,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = receive.await;
+        }
+    }
+
     async fn websocket_opened(
         &self,
         cell: String,
@@ -685,6 +723,23 @@ impl AppHandle {
     }
 }
 
+/// One cell's WebSocket output gate: an ordered queue of write barriers.
+#[derive(Default)]
+struct WsGate {
+    barriers: VecDeque<WsBarrier>,
+}
+
+/// A gated write and the outbound frames held behind it. `settled` is `None`
+/// while the write's durability is unproven, `Some(true)` once proven (its
+/// frames may flush when it reaches the front), `Some(false)` on failure (the
+/// gate breaks). Frames from later non-writing messages accrete onto the
+/// newest barrier's `frames`, so they never overtake the write they trail.
+struct WsBarrier {
+    request: u64,
+    settled: Option<bool>,
+    frames: Vec<(u64, WsOut)>,
+}
+
 struct Actor {
     state: State,
     ownership: Ownership,
@@ -700,6 +755,14 @@ struct Actor {
     /// Local write responses held open by the output gate, keyed by request,
     /// released when the core emits `ReleaseResponse`.
     gated_responses: BTreeMap<u64, oneshot::Sender<Result<(), RequestError>>>,
+    /// Per-cell WebSocket output gate: a FIFO of write barriers, each holding
+    /// the outbound frames produced up to it. The front drains in write order as
+    /// durability proves, so no client ever sees a frame that trails an
+    /// unproven write (the Cloudflare per-object output gate).
+    ws_gates: BTreeMap<String, WsGate>,
+    /// Gated `webSocketMessage` requests, mapping each to its cell so a
+    /// `ReleaseResponse` routes to the WebSocket gate rather than an HTTP reply.
+    ws_gated: BTreeMap<u64, String>,
     published: BTreeSet<String>,
     next_request: u64,
     fail_publish_once: bool,
@@ -837,6 +900,8 @@ impl Actor {
             eviction_waiters: BTreeMap::new(),
             durability_waiters: BTreeMap::new(),
             gated_responses: BTreeMap::new(),
+            ws_gates: BTreeMap::new(),
+            ws_gated: BTreeMap::new(),
             eviction_stops: BTreeMap::new(),
             published: BTreeSet::new(),
             next_request: 1,
@@ -993,6 +1058,34 @@ impl Actor {
                 self.gated_responses.insert(request, reply);
                 self.drive(Event::Wrote { request, position }, in_flight);
             }
+            Message::WsOutput {
+                request,
+                scope,
+                frames,
+                write_position,
+                reply,
+            } => {
+                match write_position {
+                    // The handler wrote: open a barrier holding these frames and
+                    // gate on durability. A later `ReleaseResponse` settles it.
+                    Some(position) => {
+                        self.ws_gates.entry(scope.clone()).or_default().barriers.push_back(
+                            WsBarrier { request, settled: None, frames },
+                        );
+                        self.ws_gated.insert(request, scope);
+                        self.drive(Event::Wrote { request, position }, in_flight);
+                    }
+                    // No write: trail the newest pending write if one is open,
+                    // else the gate is open — flush now.
+                    None => match self.ws_gates.get_mut(&scope) {
+                        Some(gate) if !gate.barriers.is_empty() => {
+                            gate.barriers.back_mut().unwrap().frames.extend(frames);
+                        }
+                        _ => celld::js::ws_emit_batch(frames),
+                    },
+                }
+                let _ = reply.send(());
+            }
             Message::ActivityFinished { request } => {
                 self.drive(Event::ActivityFinished { request }, in_flight);
             }
@@ -1124,6 +1217,45 @@ impl Actor {
             Message::Presence { reply } => {
                 let _ = reply.send(self.state.presence_snapshot());
             }
+        }
+    }
+
+    /// Settle a gated `webSocketMessage`'s durability. On success mark its
+    /// barrier durable and flush the durable prefix in write order; on failure
+    /// break the whole cell gate — drop every held frame and reset its sockets,
+    /// since an unproven write must never leave an acknowledged trace.
+    fn ws_release(&mut self, request: u64, ok: bool) {
+        let Some(scope) = self.ws_gated.remove(&request) else {
+            return;
+        };
+        let mut flush = Vec::new();
+        let broke = {
+            let Some(gate) = self.ws_gates.get_mut(&scope) else {
+                return;
+            };
+            if let Some(barrier) = gate.barriers.iter_mut().find(|b| b.request == request) {
+                barrier.settled = Some(ok);
+            }
+            if gate.barriers.iter().any(|b| b.settled == Some(false)) {
+                true
+            } else {
+                while gate.barriers.front().is_some_and(|b| b.settled == Some(true)) {
+                    flush.push(gate.barriers.pop_front().unwrap().frames);
+                }
+                false
+            }
+        };
+        if broke {
+            self.ws_gates.remove(&scope);
+            self.ws_gated.retain(|_, s| *s != scope);
+            celld::js::ws_close_scope(&scope, 1011, "durability unproven");
+            return;
+        }
+        for frames in flush {
+            celld::js::ws_emit_batch(frames);
+        }
+        if self.ws_gates.get(&scope).is_some_and(|g| g.barriers.is_empty()) {
+            self.ws_gates.remove(&scope);
         }
     }
 
@@ -1458,7 +1590,9 @@ impl Actor {
                 }
             }
             Effect::ReleaseResponse { request, result } => {
-                if let Some(reply) = self.gated_responses.remove(&request) {
+                if self.ws_gated.contains_key(&request) {
+                    self.ws_release(request, result.is_ok());
+                } else if let Some(reply) = self.gated_responses.remove(&request) {
                     let _ = reply.send(result);
                 }
             }
@@ -2663,12 +2797,24 @@ async fn dispatch_ws_message(
         .await
         .map_err(|error| anyhow::anyhow!("route WebSocket {scope}: {error:?}"))?;
     anyhow::ensure!(route == Route::Local, "WebSocket owner moved off node");
-    let _activity = app.activity(request, scope.to_string());
-    app.runtime
+    let activity = app.activity(request, scope.to_string());
+    let dispatch = app
+        .runtime
         .as_ref()
         .context("no cell runtime")?
         .ws_message(scope.to_string(), ws_id, data)
-        .await
+        .await?;
+    // The gate captured the handler's outbound frames. With the gate armed, hand
+    // them to the cell's barrier queue; else flush them as the handler produced
+    // them. Either way the frames only reach a socket from here.
+    if !app.output_gate {
+        celld::js::ws_emit_batch(dispatch.frames);
+    } else if !dispatch.frames.is_empty() || dispatch.write_position.is_some() {
+        app.ws_output(request, scope.to_string(), dispatch.frames, dispatch.write_position)
+            .await;
+    }
+    drop(activity);
+    Ok(())
 }
 
 async fn dispatch_ws_closed(
