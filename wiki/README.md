@@ -7,9 +7,9 @@ open-source, self-hosted Durable Objects runtime built around one Rust daemon
 and an S3-compatible bucket.
 
 The public engine lives in [`../celld/`](../celld/). It runs Wrangler bundles,
-gives each Durable Object its own SQLite database, replicates through
-Litestream, and coordinates a multi-node fleet through bucket leases and
-conditional writes. The bucket is the runtime authority. The closed-source
+gives each Durable Object its own SQLite database, replicates it in-process to
+the fleet bucket (holding writes until durable, RPO=0), and coordinates a
+multi-node fleet through bucket leases and conditional writes. The bucket is the runtime authority. The closed-source
 Managed Control Plane is the commercial product around that engine, but it is
 not on the serving path.
 

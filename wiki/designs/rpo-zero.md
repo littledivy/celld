@@ -1,11 +1,12 @@
-# Durability goal: RPO=0 for every cell write
+# Durability: RPO=0 for every cell write
 
-**celld's durability target is a Recovery Point Objective of zero for all cell
-writes — the same contract Cloudflare Durable Objects provide.** A write that
-celld has acknowledged to a client must never be lost, even if the owning node
-dies the instant after the acknowledgment. This page is the standing statement
-of that goal and the plan to reach it. Everything else about celld's
-durability is subordinate to it.
+**celld provides a Recovery Point Objective of zero for all cell writes — the
+same contract Cloudflare Durable Objects provide.** A write celld has
+acknowledged to a client is never lost, even if the owning node dies the instant
+after the acknowledgment. This shipped: the output gate is on by default and
+in-process `celld-ltx` is the default replicator. This page records the goal,
+how it was reached (the two tracks below), and where it stands (see Status). The
+plan sections are kept as the design record; read them in the past tense.
 
 ## Why this is the goal
 
@@ -21,9 +22,10 @@ frames — until that write is confirmed durable. The client never receives an
 acknowledgment for a write that could still be lost. The durability latency is
 paid *before* the response is released, not *risked* after it.
 
-## The gap we are closing
+## The gap we closed
 
-celld today acknowledges a write the moment the local SQLite `INSERT` commits,
+*(The former state, before the output gate shipped.)* celld acknowledged a write
+the moment the local SQLite `INSERT` committed,
 *before* it is replicated to the fleet bucket. Replication to the bucket is
 continuous but asynchronous, so there is a window — bounded by replication lag
 — in which an acknowledged write exists only on one node's disk. Lose that node
@@ -192,8 +194,62 @@ itself uses, the mandatory correctness surface is a few thousand lines
 concentrated in one WAL-read-and-verify state machine — large but bounded, and
 directly testable against the reference.
 
-## Status
+## Status — shipped 2026-08-04
 
-Goal adopted 2026-08-03. Track 1 (output gate + DST) and Track 2 (`celld-ltx`)
-proceed in parallel; Track 2 has no fixed deadline and is being proven
-format-first. Progress is recorded in [[log]].
+Both tracks landed and are the default. Full progress is in [[log]]; the shape:
+
+- **Output gate (Track 1), default-on.** The core models a gated write as
+  `Event::Wrote → Effect::AwaitDurable → Event::DurableReached →
+  Effect::ReleaseResponse`, covered by DST. It gates HTTP DO writes, the
+  **co-hosted (same-isolate) fast path** (a resident DO called from a co-located
+  worker runs its `fetch` inline; that path bypassed the gate and was the source
+  of a real steady-state loss until closed), and **WebSocket** broadcasts (a
+  per-cell FIFO barrier holds the frames a `webSocketMessage` produces until its
+  write is durable). `CELLD_OUTPUT_GATE=0` opts out.
+- **In-process `celld-ltx` (Track 2), default replicator.** Selected by
+  `CELLD_REPLICATOR`; Litestream remains as a fallback backend. The
+  Litestream-patch path (#1420/#1421) in Track 1 below was **not** taken — ltx
+  made it unnecessary.
+- **The durability proof is a checkable position, not a trusted boolean.**
+  `DurableReached` carries the position the replica actually proved durable, and
+  the core acks only when it covers the gated write. This caught two real bugs
+  before they shipped (a co-hosted coverage gap, and a batching optimization that
+  credited durability it had not uploaded).
+- **Validated.** On a live node against R2: rapid writes + immediate SIGKILL +
+  wipe + cold restore recover **every** acknowledged write; 0 lost across the
+  fleet and local kill tests.
+
+### Measured results and remaining optimization
+
+The design goals below were targets; here is where the numbers actually stand
+(mac → real R2, gated writes):
+
+- **Per-cell throughput** was the wall — concurrent writers to one cell each drove
+  their own upload, capping ~16-20 writes/sec with a 6-13 s p99. A background sync
+  loop that batches a cell's concurrent writes into one upload took it to
+  **~190 writes/sec, p99 <1 s** (10× throughput, 6-14× tail). Correctness held:
+  30/30 acked writes survive a kill.
+- **Cross-cell** already scaled on the shared object_store client (~600 writes/sec)
+  and is unchanged-to-better.
+- **The single-write latency target (p50 ≤ ~50 ms) is NOT met and cannot be by
+  batching** — one write still costs one R2 round-trip (~180 ms mac→R2), which is
+  what durability-to-R2 means. This is the honest floor of the current design.
+- **Memory** target (tens of MB/1,000 cells vs Litestream's ~450 MB) is expected
+  from the in-process design but not yet measured at 1,000-cell scale.
+
+Follow-ups, in the order they matter:
+
+1. **Cross-cell loop tuning, numbers-driven.** The background loop awaits *all*
+   dirty cells each cycle, so one slow cell can stall the batch at high fanout
+   (visible as noisier cross-cell numbers). Decouple per-cell cadence / bound
+   concurrency, and measure before/after with a throughput+tail bench — do not
+   change it blind.
+2. **A fast durability tier — the real path to sub-round-trip latency.** Ack
+   after replicating to a regional NVMe quorum over the overlay (single-digit ms),
+   then flush to R2 asynchronously — the Durable-Objects-style sub-10 ms durable
+   ack. The position contract already makes a two-speed replicator honest: it can
+   report "durable up to position X" from the fast tier, and the core still
+   rejects anything short. This is the largest remaining latency win.
+3. **Density measurement** at ≥1,000 resident cells (throughput, tail, and
+   replication memory) to confirm the in-process design's memory and fan-out
+   claims at scale.

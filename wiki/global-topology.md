@@ -22,9 +22,10 @@ the strong precondition semantics across regions that the lease depends on.
 
 So one bucket = one durability domain = one region. Four nodes on one bucket
 means: **all state lives in us-west.** If us-west object storage is down, all
-four regions stop committing, including Sydney. Tokyo's writes are also in
-flight for longer before they are durable, which widens the RPO window on node
-loss.
+four regions stop committing, including Sydney. Tokyo's writes also take longer
+to become durable — the output gate holds each write's response for the full
+round-trip to us-west — so RPO stays zero but write *latency* grows with
+distance to the bucket.
 
 ## What an Asia node on a us-west bucket actually costs
 
@@ -40,7 +41,8 @@ The critical question is **which operations touch the bucket at all**:
 | warm request (owned + resident)           | **none**                                    | local      | local           | local      | local      |
 | cool activation (unowned)                 | GET own + CAS PUT + LTX GETs ≈ 3 sequential | ~75ms      | ~360ms          | ~495ms     | ~525ms     |
 | `stash()` with flush-on-write             | 1 PUT                                       | ~25ms      | ~120ms          | ~165ms     | ~175ms     |
-| write, async LTX (default)                | none on path                                | local      | local           | local      | local      |
+| write, gated (default): 1 upload on the path | 1 PUT                                    | ~25ms      | ~120ms          | ~165ms     | ~175ms     |
+| write, gate off (`CELLD_OUTPUT_GATE=0`)   | none on path                                | local      | local           | local      | local      |
 | node lease renewal                        | 1 PUT / 30s                                 | background | background      | background | background |
 | request to a cell owned in another region | proxy hop                                   | —          | eu→Tokyo ~230ms | —          | —          |
 

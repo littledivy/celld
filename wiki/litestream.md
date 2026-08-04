@@ -1,5 +1,14 @@
 # Litestream: the contract
 
+> **Superseded as the default (2026-08-04).** The default replicator is now
+> in-process `celld-ltx` (see [[designs/rpo-zero]] and [[replication-density]]);
+> Litestream is a fallback behind `CELLD_REPLICATOR=litestream`. This page
+> records the Litestream contract — still accurate for the fallback backend and
+> as the reference `celld-ltx` was validated against — but read "we delegate
+> durability to litestream" as "we own it in-process now, with Litestream as an
+> option." The macOS live-sync and control-socket details below apply only when
+> the Litestream backend is selected.
+
 What we delegate to litestream, what we deliberately keep, and what is
 verified rather than assumed. Version-specific research lives in
 [litestream-05](litestream-05.md); this page is the durable contract and

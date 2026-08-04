@@ -5,8 +5,9 @@
 celld is a public but unannounced, standalone-first alpha. The open engine
 embeds V8 directly, accepts supported Wrangler projects through `celld deploy`,
 and serves stateless Workers and Durable Objects on ordinary Linux machines.
-Each object owns one SQLite database; Litestream replicates it to an
-S3-compatible bucket. Conditional bucket writes provide cell ownership and
+Each object owns one SQLite database; celld replicates it in-process to an
+S3-compatible bucket, and a synchronous output gate holds a write's response
+until it is durable (RPO=0). Conditional bucket writes provide cell ownership and
 fencing without consensus, a seed list, or a serving control plane.
 
 The multi-node path is real, not aspirational. The release lab has held 10,000
@@ -22,7 +23,7 @@ limits:
   classes still need an explicit migration or quarantine policy.
 - `celld diagnose` does too much sequential work when a bucket contains
   hundreds of expired node sessions.
-- R2 tail latency and Litestream upload memory are meaningful parts of the
+- R2 tail latency and replication upload cost are meaningful parts of the
   operating envelope; the lab treats them as measured dependencies, not
   implementation trivia.
 
@@ -37,7 +38,7 @@ Those are alpha frontiers, not reasons to obscure what already works. See
 | deployment | immutable bundle objects plus `deploy/current.json` in the bucket |
 | membership | expiring node-session records in the bucket |
 | ownership | conditional-write cell lease with a fencing epoch |
-| durability | one SQLite database per cell, replicated as LTX by Litestream |
+| durability | one SQLite database per cell, replicated as LTX in-process; RPO=0 output gate holds writes until durable |
 | routing | cached owner record, then at most one authoritative reread |
 | peer security | private network plus versioned, HMAC-authenticated peer HTTP |
 | idle cells | hibernation; durable wake hints for armed alarms |
@@ -60,8 +61,8 @@ and the peer secret.
   boundaries.
 - [`designs/dst.md`](designs/dst.md) — deterministic-test coverage and
   wishlist.
-- [`designs/rpo-zero.md`](designs/rpo-zero.md) — the RPO=0 durability goal and
-  the two-track plan (output gate + in-process replicator).
+- [`designs/rpo-zero.md`](designs/rpo-zero.md) — the RPO=0 durability contract
+  (shipped): the output gate and the in-process `celld-ltx` replicator.
 - [`designs/wake-entry-consume.md`](designs/wake-entry-consume.md) — deleting a
   wake entry once its alarm is consumed, and why the durability proof has to
   come from the output gate rather than a second probe.
@@ -76,7 +77,8 @@ and the peer secret.
 - [`runtime-choice.md`](runtime-choice.md) and
   [`running-real-workers.md`](running-real-workers.md) — V8 integration and
   compatibility evidence.
-- [`litestream.md`](litestream.md) — durability boundary and known limits.
+- [`litestream.md`](litestream.md) — the optional Litestream backend and its
+  limits (the default replicator is in-process `celld-ltx`).
 - [`object-storage-cas.md`](object-storage-cas.md) — ownership authority.
 - [`alarms.md`](alarms.md) — alarm scheduling, hibernation, and dead-node
   reconciliation.

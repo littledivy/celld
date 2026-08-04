@@ -30,9 +30,10 @@ nothing ran on a pull request at all. CI is now tiered by cost:
   against the old ~850, so this explores about as many total schedules as
   100,000 did before, at 3.6 min instead of 8.7), and the alarm wake
   end-to-end against real minio and
-  litestream. The e2e cannot run on macOS — litestream does not live-sync
-  there, so hibernation correctly fails closed — which is precisely why
-  it has to run in CI; before today it ran nowhere.
+  litestream. This e2e exercises the optional Litestream backend, which cannot
+  live-sync on macOS (hibernation fails closed there) — so it runs in Linux CI;
+  before today it ran nowhere. The default in-process replicator (`celld-ltx`)
+  has no such macOS limitation.
 
 ### Nightly cadence and watching it (2026-07-31)
 

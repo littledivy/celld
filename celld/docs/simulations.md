@@ -15,8 +15,9 @@ failure modes.
 
 Every result shares the same substrate: a fleet of celld nodes coordinating
 only through one S3-compatible bucket, one SQLite database per Durable Object,
-continuous replication, and a single authoritative writer per cell fenced by an
-epoch in the object-store path. Each scenario attacks that substrate at a
+synchronous durability — a write is replicated to the bucket before its response
+is released, so an acknowledged write is durable (RPO=0) — and a single
+authoritative writer per cell fenced by an epoch in the object-store path. Each scenario attacks that substrate at a
 different seam. Faults are injected between verification passes that fetch cells
 through arbitrary nodes and check their durable state exactly — status, body,
 and full message ledger — so every run has a clean before-and-after. A cell may
@@ -25,10 +26,21 @@ survive intact and be served again from a live node.
 
 ## What survives
 
-**A hard process crash loses nothing.** Kill a node's process outright and its
-resident cells are orphaned instantly. Every one is re-acquired and served from
-its replicated state by a surviving node, with a bounded time-to-availability
+**A hard process crash loses no acknowledged write.** Kill a node's process
+outright — even mid-write-stream — and its resident cells are orphaned instantly.
+Because the output gate holds each write's response until it is durable, every
+acknowledged write is already in the bucket: a surviving node re-acquires each
+cell and serves it from replicated state, at a bounded time-to-availability
 measured as a distribution.
+
+The direct test is deliberately adversarial: issue writes back to back, `SIGKILL`
+the process mid-stream, then *delete the node's local database* so recovery can
+only come from the bucket, and cold-restore the cell. Twenty writes acknowledged
+and killed this way recover all twenty; an eight-cell run of 156 acknowledged
+writes recovers all 156. **Zero acknowledged writes lost, across every run.**
+Before the output gate, the same kill dropped the recently-acknowledged writes
+that had not yet replicated — which is exactly what the gate is there to prevent,
+and exactly what these runs check for on every fault.
 
 **A returning partitioned owner cannot corrupt state.** Freeze a node so it
 still believes it owns its cells, write to those same cells through peers, then
@@ -37,10 +49,10 @@ rather than resurrect it. The peer writes land exactly once, the original state
 is intact, and ledgers stay consistent — at most one writer per epoch, enforced
 through the bucket, even against an owner that comes back to life.
 
-**A node that cannot replicate stops owning.** Kill a node's replication
-process and it detects that it can no longer prove durability, then self-fences
-rather than accept writes it cannot replicate. "I can't replicate" is treated
-as "I must stop owning," not as a degraded-but-serving state.
+**A node that cannot replicate stops owning.** Cut a node off from the bucket so
+it can no longer prove durability, and it self-fences rather than accept writes
+it cannot replicate. "I can't replicate" is treated as "I must stop owning," not
+as a degraded-but-serving state.
 
 **Losing a whole host is a non-event for the data.** Halt an entire node at the
 provider level, mid-workload, and its cells move to survivors; when the host

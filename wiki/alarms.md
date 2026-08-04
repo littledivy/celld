@@ -11,7 +11,7 @@ recurring alarm-bearing cells. Since 2026-08-01, wake entries are durable at
 arm time: a committed alarm that tightens the durable bound PUTs its bucket
 entry before the application's `setAlarm()` (or transaction) ack resolves, and
 a consumed alarm's entry is deleted only after the consuming commit is
-replicated (proven by Litestream's control-socket sync-wait). Dead-node
+replicated (proven durable by the replicator). Dead-node
 reconciliation is therefore garbage collection of index debris, not an
 activation sweep; see [`designs/arm-time-wake.md`](designs/arm-time-wake.md)
 for the evidence that retired the sweep.
@@ -29,14 +29,13 @@ The supported Durable Objects semantics are:
 - pending alarms do not prevent hibernation; and
 - an alarm may fire late, but never before its scheduled time.
 
-celld's declared durability boundary still applies to ordinary writes: an
-acknowledged SQLite write inherits the fleet's Litestream replication window
-rather than Cloudflare's output-gate durability. An acked `setAlarm()` is
-stronger: its wake entry is durable before the ack, so a crash immediately
-after the ack can lose the alarm's payload writes to the replication window
-but not the wake itself — the entry produces a wake, and an unreplicated arm
-costs one spurious activation. That divergence belongs in the public
-limitations and spec sheet.
+Ordinary writes and alarms share one durability contract now: the output gate
+holds a write's response until it is replicated, so an acknowledged SQLite write
+is durable (RPO=0), and an acked `setAlarm()` is durable the same way — both its
+wake entry and its payload writes are in the bucket before the ack. The earlier
+divergence (ordinary writes riding an asynchronous replication window while the
+wake entry was stronger) is closed. An unreplicated arm can still cost at most
+one spurious activation, which the consumed-alarm reconciliation absorbs.
 
 ## The four wake paths
 

@@ -1,6 +1,6 @@
 # celld spec sheet
 
-**Updated 2026-08-01.** This is the compact predicted-versus-measured ledger.
+**Updated 2026-08-04.** This is the compact predicted-versus-measured ledger.
 Conditions travel with every value; a result from local MinIO, a warm resident
 cell, or a ten-node Vultr fleet is not silently generalized to another path.
 Exact run history is in [`log.md`](log.md), and the current lab envelope is in
@@ -20,7 +20,7 @@ Status labels:
 | runtime authority | S3-compatible bucket for deployment, node sessions, ownership, fencing, and LTX | implemented |
 | serving control plane | none required | implemented and lab-proven |
 | writer model | one authoritative writer per cell fencing epoch | measured in contention, DST, and process faults |
-| replication | Litestream, one SQLite database per cell | implemented |
+| replication | in-process `celld-ltx`, one SQLite database per cell; external Litestream optional (`CELLD_REPLICATOR=litestream`) | implemented |
 | peer transport | authenticated private HTTP; no built-in TLS | LIMIT |
 | topology | single-region private network for v0.0.1 | LIMIT; multi-region remains predicted |
 | compatibility | supported Wrangler/Workers/DO subset, not full Cloudflare platform | LIMIT |
@@ -68,7 +68,7 @@ activation phases rather than folding them into “connection latency.”
 | two of ten nodes halted | all 10,000 cells retained; p50/p95/p99/max availability restoration 4.9/10.9/11.2/11.2 s | MEASURED with 20% post-failure headroom and exact ledgers |
 | same failure at zero reserve | 2,409 rooms unavailable at deadline; p99 121.9 s | MEASURED RED; hard-cap occupancy is not safe policy |
 | bucket partition | self-fence at 4.80 s with 5-s TTL in earlier process test | MEASURED |
-| hard-kill sustained writes | zero rows lost single-DB at 747 rows/s; at fleet density a killed node loses several seconds of acknowledged writes across its cells | MEASURED; RPO>0 today. **Goal is RPO=0 for all cell writes ([[designs/rpo-zero]])**, matching Durable Objects via an output gate |
+| hard-kill sustained writes | zero acknowledged writes lost: the output gate holds each write's response until it is replicated, so a mid-stream `SIGKILL` + wipe + cold-restore recovers every acked write (20/20 and an 8-cell/156-write run, 0 lost) | MEASURED; **RPO=0, default-on ([[designs/rpo-zero]])**, matching Durable Objects. The gate's cost is per-write bucket-round-trip latency |
 | restore curve | 0.06 s at 8 KB to 0.72 s at 62 MB | MEASURED with local object store; R2 adds network/object latency |
 | rolling compatible deploy | static A→B cutover with no content/status mixing | MEASURED |
 | incompatible class history | restore fails validation and markers remain/retry with backoff | known LIMIT; migration/quarantine unbuilt |
@@ -88,10 +88,9 @@ reserve policy.
 No early, missing, duplicate, pending, room, message, or ledger error was found
 in the clean hibernated run. The roughly 19-second p99 is the measured
 restore/admission cost; resident scheduler precision follows the 500-ms poll.
-Alarm durability, like all cell writes, inherits the current asynchronous
-replication RPO. Closing that to zero — a Durable-Objects-equivalent output
-gate on every write — is the adopted durability goal; see
-[[designs/rpo-zero]].
+Alarm durability, like all cell writes, is RPO=0: the output gate holds a
+write's response until it is replicated, so an acknowledged write — alarm arm
+included — is durable, matching Durable Objects. See [[designs/rpo-zero]].
 
 ## Cost model
 

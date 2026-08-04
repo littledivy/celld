@@ -1,5 +1,12 @@
 # Replication density: the litestream-per-cell wall
 
+> **Update 2026-08-04:** the in-process rewrite this page calls "an optional
+> optimisation" shipped as `celld-ltx` and is now the **default** replicator —
+> one shared object_store client for the whole node instead of a process (or
+> goroutine set) per database, replicating on commit. This closes the per-cell
+> RSS wall below; the framing of Litestream-per-cell as the mechanism is now
+> historical. See [[designs/rpo-zero]] and [[log]].
+
 **Summary.** ry, 2026-07-23, derisking phase: the load-bearing density
 claim was **10k+ cells/node** ([[design-principles]] #6,
 [[do-cost-crossover]]). The p0 runtime replicated **one litestream sidecar
@@ -12,8 +19,9 @@ mechanism, not an optimisation**. The mechanism is built: **litestream
 v0.5.15 provides runtime dynamic db membership** (directory-watch + an IPC
 socket), proven on road-crib below and now run as one process per node
 under celld's bundled supervisor
-(`celld/src/replication.rs`) — so the in-process
-**LTX-in-Rust** rewrite is an optional optimisation, not a prerequisite.
+(`celld/src/replication.rs`). The in-process **LTX-in-Rust** rewrite has since
+shipped (`celld-ltx`) and is the default replicator; Litestream-per-node is the
+fallback (see the update banner above).
 Under this model **hibernation frees the isolate and its OS thread, not
 all RAM**: hibernated density is measured at **~6k cells per 8 GB,
 memory-bound** (2026-07-24 remeasure) — the 10k "disk-bound" figure is

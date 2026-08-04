@@ -1,5 +1,11 @@
 # Litestream sync ack: an output gate without owning capture
 
+> **Superseded 2026-08-04.** The output gate shipped, but on the in-process
+> `celld-ltx` replicator (default), not on Litestream's control socket — celld
+> owns capture now. This page is the research that showed the gate was feasible
+> without owning capture; it is history, not the shipped design. See
+> [[designs/rpo-zero]].
+
 **Summary.** Research (2026-08-01) into whether the durability contract can be
 upgraded to output-gate semantics — success ⇒ recoverable — while Litestream
 keeps the sidecar form. Answer: yes. The pinned v0.5.15 daemon already exposes

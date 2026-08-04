@@ -2,10 +2,12 @@
 
 celld is a self-hosted distributed system that you program like a database.
 Each Durable Object is its own SQLite database with a single writer, addressed
-by name and continuously replicated to an S3-compatible bucket you own. A fleet
-of celld nodes coordinates through that bucket alone — no control plane, no
-membership service, no consensus — running Cloudflare Workers and Durable
-Objects on your own machines.
+by name and replicated to an S3-compatible bucket you own. Writes are durable
+before they are acknowledged (RPO=0, like Durable Objects): a synchronous output
+gate holds a write's response until it is replicated, so losing a node cannot
+lose an acknowledged write. A fleet of celld nodes coordinates through that
+bucket alone — no control plane, no membership service, no consensus — running
+Cloudflare Workers and Durable Objects on your own machines.
 
 Because state is partitioned into one small database per object from the first
 line of code, applications shard by construction. The contention, hot spots,
@@ -29,10 +31,11 @@ than managed: a runaway object can only affect its own cell.
 
 ## Install
 
-The installer downloads the `celld` binary. Running a node also needs
-[Litestream](https://litestream.io) on `PATH` (or `LITESTREAM_BIN`), and
-Worker projects deployed with `celld deploy` need esbuild. Asset-only
-projects do not:
+The installer downloads the `celld` binary. Replication is in-process, so a node
+needs no external replicator by default; the optional Litestream backend
+(`CELLD_REPLICATOR=litestream`) needs [Litestream](https://litestream.io) on
+`PATH` (or `LITESTREAM_BIN`). Worker projects deployed with `celld deploy` need
+esbuild; asset-only projects do not:
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh
@@ -148,8 +151,10 @@ unreachable peers, authentication failures, and protocol incompatibility.
 | `CELLD_ADVERTISE` | Peer-reachable address, equivalent to `--advertise` |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Permit a literal public peer IP when set to `on` |
 | `CELLD_NODE` | Explicit node-session ID |
-| `CELLD_WATCH` | Local SQLite/Litestream working directory |
-| `LITESTREAM_BIN` | Litestream executable path |
+| `CELLD_WATCH` | Local SQLite and replication working directory |
+| `CELLD_OUTPUT_GATE` | `0` disables the synchronous durability gate (RPO=0), trading it for lower write latency; on by default |
+| `CELLD_REPLICATOR` | `litestream` selects the external Litestream backend; in-process replication otherwise |
+| `LITESTREAM_BIN` | Litestream executable path (Litestream backend only) |
 | `CELLD_ESBUILD` | esbuild executable path |
 | `CELLD_WORKERS` | Stateless Worker pool size (default: 16) |
 | `CELLD_ACTIVATIONS` | Concurrent cold-cell activation limit (default: the smaller of Worker count and 128) |

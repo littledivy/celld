@@ -31,14 +31,15 @@ held as principles to test candidate designs against. These are OURS
    thing that decides ownership must not also own the process**
    ([[v1-failure-modes]] class 5) — the sans-IO core is what enforces this,
    and it is the discipline most easily lost.
-4. **Delegate to a strong primitive; never re-implement one.** The whole
-   project premise is that the hard distributed problems belong to
-   somebody else: durability and replication are litestream's, ownership
-   arbitration is the bucket's compare-and-swap. **Delegation works when
-   the primitive owns the hard part** — ownership sits at 3 mechanisms
-   unchanged for a week, durability at 1 (adopted, not designed).
-   ⇒ Reach for [[litestream]] or the bucket before reaching for a new
-   protocol.
+4. **Delegate to a strong primitive; never re-implement one — unless you own
+   the hard part.** Ownership arbitration is the bucket's compare-and-swap;
+   durability is object storage's ~11 nines. Replication used to be delegated to
+   Litestream, but celld is the *sole writer* of every cell, so it now owns the
+   LTX write path in-process (`celld-ltx`) — validated byte-for-byte against
+   Litestream as the reference rather than merely rewritten. That is the
+   exception the principle allows: re-implement when owning the writer makes the
+   hard part tractable (see [[designs/rpo-zero]]); otherwise reach for the bucket
+   before a new protocol.
 
    **But do not read a large subsystem as a badly factored one.** Alarm
    discovery is ~11 mechanisms and was long treated here as evidence of
@@ -194,10 +195,10 @@ held as principles to test candidate designs against. These are OURS
   existing DOs") and [[deployments]] (wrangler compatibility) are both only
   as good as what runs afterwards. Highest-value open research item as of
   2026-07-22.
-- **`stash()` durability: UNRESOLVED** — DO's synchronous-durability contract
-  costs us a bucket round-trip we do not natively pay
-  ([[durable-execution-fibers]]). Recommendation on file: default flush-on-stash
-  with an explicit async opt-out; must be an M0 DST assertion.
+- **`stash()` durability: RESOLVED for the write path.** The synchronous-
+  durability output gate shipped and is default-on, so an acknowledged write
+  already pays the bucket round-trip and is durable (RPO=0); a `stash()` would
+  ride the same gate. DST asserts no early ack ([[designs/rpo-zero]]).
 - **Rebalancing: OPEN** — sticky ownership means a new node absorbs no
   existing load, so "add a node" is a false promise until load-publication +
   LRU shedding exist ([[adding-nodes]]).

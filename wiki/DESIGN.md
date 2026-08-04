@@ -52,7 +52,7 @@ Each durable object, or **cell**, has:
 - a V8 isolate while resident;
 - one SQLite database with Workers storage/alarm metadata;
 - a fencing epoch;
-- a Litestream replica prefix in the fleet bucket; and
+- a replica prefix in the fleet bucket; and
 - at most one authoritative owner node session.
 
 Isolates provide density and lifecycle isolation, not a hard security boundary
@@ -79,7 +79,7 @@ Node startup generates a process-session ID and publishes its advertised peer
 address, protocol version, lease expiry, and coarse load. A cell ownership
 record points to that session and carries a monotonically advancing fencing
 epoch. Acquisition reads current authority and uses a conditional create/write.
-Litestream writes under the epoch lineage so a stale process cannot overwrite
+Replication writes under the epoch lineage so a stale process cannot overwrite
 the new owner's replica even if it continues executing locally.
 
 There is no seed list. Starting another node against the same bucket is the
@@ -110,14 +110,17 @@ focused v0.0.1 test item.
 
 ## Durability and fencing
 
-Litestream continuously replicates each cell's SQLite WAL/LTX to the bucket.
-Activation restores the highest valid fenced lineage. Local copies accelerate
-restart and wake but are never the only durable authority.
+The in-process replicator (`celld-ltx`) replicates each cell's SQLite WAL/LTX to
+the bucket; the external Litestream process is a fallback behind
+`CELLD_REPLICATOR=litestream`. Activation restores the highest valid fenced
+lineage. Local copies accelerate restart and wake but are never the only durable
+authority.
 
-The public durability contract is honest: acknowledged database writes inherit
-the measured Litestream replication window. celld does not currently reproduce
-Cloudflare's output-gate durability guarantee. If a node loses bucket access,
-it must self-fence before another node may safely take over.
+celld reproduces Cloudflare's output-gate durability guarantee: a synchronous
+gate holds a write's response until it is replicated, so an acknowledged write is
+durable (RPO=0). It covers HTTP DO writes, co-hosted (same-isolate) DO writes,
+and WebSocket-message writes; `CELLD_OUTPUT_GATE=0` opts out. If a node loses
+bucket access it must self-fence before another node may safely take over.
 
 Graceful shutdown drains alarm hints and replication. SIGKILL and node loss are
 normal fault inputs, not special recovery procedures. The release corpus checks

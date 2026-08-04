@@ -61,8 +61,6 @@ Detailed measurements and red frontiers are in
   encrypted overlay.
 - The runtime does not implement every Cloudflare Workers binding or Node API.
   Unsupported Wrangler configuration fails rather than disappearing silently.
-- Durability inherits Litestream replication lag; it is not Cloudflare's
-  output-gate durability contract.
 - A configured resident ceiling requires spare capacity. Packing every node to
   its hard limit is not an availability configuration.
 - Rolling deployment across compatible code is supported. Renaming or deleting
