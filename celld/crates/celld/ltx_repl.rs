@@ -320,6 +320,22 @@ fn node_config(
     credentials: Option<&StorageCredentials>,
 ) -> ObjectStoreConfig {
     let endpoint = endpoint.unwrap_or_default().to_string();
+    // Static credentials come from the managed control plane when present, else
+    // the `AWS_*` env the node already carries for Litestream. Without this,
+    // `build_store` sees empty keys and object_store falls back to the instance
+    // credential provider, which off-EC2 sends unsigned requests (R2 answers
+    // "404 page not found").
+    let env = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
+    let access_key_id = credentials
+        .map(|c| c.access_key_id.clone())
+        .filter(|value| !value.is_empty())
+        .or_else(|| env("AWS_ACCESS_KEY_ID"))
+        .unwrap_or_default();
+    let secret_access_key = credentials
+        .map(|c| c.secret_access_key.clone())
+        .filter(|value| !value.is_empty())
+        .or_else(|| env("AWS_SECRET_ACCESS_KEY"))
+        .unwrap_or_default();
     ObjectStoreConfig {
         bucket: bucket.to_string(),
         path: String::new(),
@@ -328,12 +344,8 @@ fn node_config(
         // `ObjectStoreConfig::from_url`'s default for non-AWS hosts.
         force_path_style: !endpoint.is_empty(),
         endpoint,
-        access_key_id: credentials
-            .map(|c| c.access_key_id.clone())
-            .unwrap_or_default(),
-        secret_access_key: credentials
-            .map(|c| c.secret_access_key.clone())
-            .unwrap_or_default(),
+        access_key_id,
+        secret_access_key,
         skip_verify: false,
         part_size: 0,
         concurrency: 0,
