@@ -13465,3 +13465,27 @@ deploy; only the restarting node is briefly down).
 
 Full ledger in the run's `scratchpad/FINDINGS.md`. Fleet left running under lease
 for follow-on optimization (activation-under-pressure, admission fan-out).
+
+## 2026-08-04 — density decomposition: in-process ltx *does* win (modestly), isolate-bound
+
+Correction + quantification of the prior entry's density note. Clean A/B on the
+3-node ewr fleet, 100 light cells/node, same measurement both ways:
+
+- **ltx (in-process):** celld +4.05 MB/cell, no sidecar → **~4.05 MB/cell total**.
+- **litestream (sidecar):** celld +3.73 MB/cell + a litestream process at
+  +0.72 MB/cell → **~4.45 MB/cell total** (the 0.72 matches the old
+  ~1 MB/registered-DB estimate).
+
+So in-process ltx is **~10% better on total memory and single-process** — it kills
+the per-cell sidecar and its ~450 MB baseline, adding only **~0.32 MB/cell** to
+celld (the two rusqlite connections the `Db` holds: main + the `rtx` read-lock
+connection). The prior entry's "~1-2 MB/cell ltx overhead, didn't beat Litestream"
+was wrong: the overhead is ~0.32 MB/cell and it does beat Litestream.
+
+The load-bearing fact: **~3.7 MB/cell is common to both replicators** — the workerd
+isolate + actor SQLite. **Resident density is workerd-isolate-bound, not
+replication-bound.** An ltx `cache_size`/connection-count optimization caps at
+~0.32 MB/cell (low ROI); a real density lift has to target the isolate. Neither
+`Db` connection sets `cache_size`/`mmap_size` (SQLite defaults), so hot cells can
+still balloon each connection's page cache — worth capping defensively, but it does
+not move idle-cell density. Spec-sheet density line updated with the pairing.
