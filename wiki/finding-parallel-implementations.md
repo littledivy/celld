@@ -40,12 +40,24 @@ which is fine), and two were real:
 - **`pressure::admit`** — FIFO admission. Production instead pops a
   `VecDeque` inline in `pump_capacity`. Same policy, two implementations.
 
+Status, later that day: the wake twin is resolved — the loop lives once in
+`wake::Reconcile`, and the sync `ObjectStore` port plus its whole-plan
+drivers (`wake::reconcile`, `sweep_cell`) were deleted outright; the test
+executor now lives with its only callers in `tests/dst`. The `admit` twin
+is **still open**: the detector still flags it. It is milder than the wake
+case — both copies live inside `celld-logic`, and the DST drives the real
+`capacity_waiters` queue through `State` events — but the no-starvation
+property tests (and their anti-vacuity tooth) exercise the dead copy, not
+the mechanism. Resolving it means either porting those properties to drive
+`State` and deleting `admit`, or making `pump_capacity` call it.
+
 ## Why a sync port invites this
 
-`ObjectStore` is a sync trait (`fn put`, `fn delete`). Production S3 is
+`ObjectStore` was a sync trait (`fn put`, `fn delete`). Production S3 is
 async. You cannot implement a sync port with `.await`, so the port went
 unused and the loop was rewritten — the duplication was not carelessness,
-it was the only way to satisfy both the type and the runtime.
+it was the only way to satisfy both the type and the runtime. (The trait
+is deleted now; the step iterator below is the only shape that remains.)
 
 The resolution is a sans-IO **step iterator**: the core hands out the next
 step and takes back the outcome, so both executors run the same ordering
