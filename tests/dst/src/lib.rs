@@ -1745,7 +1745,7 @@ fn a_write_response_is_withheld_until_durable() {
         &mut state,
         Event::DurableReached {
             op: gate_op,
-            result: Ok(()),
+            result: Ok(5),
         },
     ));
     assert_eq!(
@@ -1786,6 +1786,39 @@ fn a_failed_durability_proof_fails_the_write_rather_than_acking() {
 }
 
 #[test]
+fn a_short_durable_position_fails_the_write_rather_than_acking() {
+    // The structural invariant: a replicator that proves a position short of the
+    // gated write has NOT made it durable, so the core must fail the write, not
+    // acknowledge it. This is what makes "no early ack" a checkable property of
+    // the core rather than a promise the durability adapter is trusted to keep.
+    let mut state = State::new("n1", config(1));
+    resident_local(&mut state, 7, "a");
+    let gate = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            position: 5,
+        },
+    ));
+    // The replica only reached position 4 — one short of the write at 5.
+    let release = one(on_event(
+        &mut state,
+        Event::DurableReached {
+            op: op(&gate),
+            result: Ok(4),
+        },
+    ));
+    assert_eq!(
+        release,
+        Effect::ReleaseResponse {
+            request: 7,
+            result: Err(RequestError::DurabilityUnproven)
+        }
+    );
+    state.validate().unwrap();
+}
+
+#[test]
 fn fencing_fails_an_inflight_output_gate() {
     let mut state = State::new("n1", config(1));
     resident_local(&mut state, 7, "a");
@@ -1808,7 +1841,7 @@ fn fencing_fails_an_inflight_output_gate() {
         &mut state,
         Event::DurableReached {
             op: gate_op,
-            result: Ok(())
+            result: Ok(5)
         }
     )
     .is_empty());
@@ -1869,7 +1902,7 @@ fn a_gated_write_blocks_eviction_until_released() {
         &mut state,
         Event::DurableReached {
             op: op(&gate),
-            result: Ok(()),
+            result: Ok(5),
         },
     );
     let _ = on_event(&mut state, Event::ActivityFinished { request: 7 });
@@ -1924,7 +1957,7 @@ fn a_stale_durable_reached_is_ignored() {
         &mut state,
         Event::DurableReached {
             op: op(&gate),
-            result: Ok(()),
+            result: Ok(5),
         },
     );
     // A duplicate answer for the same drained op produces nothing.
@@ -1932,7 +1965,7 @@ fn a_stale_durable_reached_is_ignored() {
         &mut state,
         Event::DurableReached {
             op: op(&gate),
-            result: Ok(())
+            result: Ok(5)
         }
     )
     .is_empty());
@@ -2146,12 +2179,12 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     Ok(())
                 },
             },
-            Effect::AwaitDurable { op, .. } => Event::DurableReached {
+            Effect::AwaitDurable { op, position, .. } => Event::DurableReached {
                 op,
                 result: if fail {
                     Err(Failure::Ambiguous)
                 } else {
-                    Ok(())
+                    Ok(position)
                 },
             },
             // The gate's terminal signal. This lease-disabled schedule never

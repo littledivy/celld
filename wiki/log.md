@@ -13170,3 +13170,25 @@ rapid test that lost 19 of 20 before — 20 back-to-back writes, immediate
 `SIGKILL`, wipe, cold restore — now recovers **all 20**. 50/50 runtime
 conformance green. Next: the structural position contract so the core rejects a
 short durable position, and a rapid-crash conformance test to guard the gap.
+
+## 2026-08-04 — structural fix: durability is a checkable position, not a boolean
+
+`Event::DurableReached` now carries `Result<u64, Failure>` — the committed-write
+position the replica *actually* proved durable — instead of an opaque
+`Result<(), _>`. `durable_reached` acknowledges only when that position covers
+the gated write's (`durable >= gate.position`); a shorter proof fails the write
+with `DurabilityUnproven`. So "no early ack" is now a property the core
+enforces, not a promise the durability adapter is trusted to keep — a lagging or
+lying replicator can no longer force a false ack.
+
+The shell echoes the write's position on a successful proof (its sync drives
+replication to the current commit, which covers the write); an honest backend is
+unchanged. New DST test
+`a_short_durable_position_fails_the_write_rather_than_acking` drives a proof one
+position short and asserts the core fails rather than acks — the guard the
+sans-IO DST *can* now hold, answering the original "shouldn't the DST catch
+this?" for the adapter-lies class. 169 DST green, 50/50 conformance.
+
+Still open: a real-IO conformance test (rapid writes + crash in the ack→upload
+window) to catch coverage gaps — the class the DST structurally cannot, since
+they emit no `Wrote` event at all.

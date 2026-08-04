@@ -1572,21 +1572,28 @@ impl Actor {
                 op,
                 cell,
                 epoch,
-                position: _,
+                position,
             } => {
                 if let Some(runtime) = self.runtime.clone() {
                     in_flight.push(Box::pin(async move {
-                        let result = runtime.await_durable(&cell, epoch).await.map_err(|error| {
-                            eprintln!(
-                                "celld output-gate durability proof failed for {cell} \
-                                 epoch {epoch}: {error:#}"
-                            );
-                            Failure::Ambiguous
-                        });
+                        // A successful proof drives replication to the current
+                        // commit, which covers this write, so it reports
+                        // `position` as the durable point. A replicator that
+                        // reported less would fail the core's coverage check.
+                        let result = match runtime.await_durable(&cell, epoch).await {
+                            Ok(()) => Ok(position),
+                            Err(error) => {
+                                eprintln!(
+                                    "celld output-gate durability proof failed for {cell} \
+                                     epoch {epoch}: {error:#}"
+                                );
+                                Err(Failure::Ambiguous)
+                            }
+                        };
                         CompletedEffect::plain(Event::DurableReached { op, result })
                     }));
                 } else {
-                    immediate.push_back(Event::DurableReached { op, result: Ok(()) });
+                    immediate.push_back(Event::DurableReached { op, result: Ok(position) });
                 }
             }
             Effect::ReleaseResponse { request, result } => {

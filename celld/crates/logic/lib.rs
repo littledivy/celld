@@ -416,10 +416,14 @@ pub enum Event {
         request: RequestId,
         position: u64,
     },
-    /// The shell finished proving (or failing to prove) a gated write durable.
+    /// The shell finished proving a gated write durable. `Ok(position)` reports
+    /// the committed-write position the replica has *actually* proved durable;
+    /// the core acknowledges only when it covers the gated write's position, so
+    /// a replicator that proves less than it was asked to cannot force an early
+    /// ack. `Err` failed the proof outright.
     DurableReached {
         op: OpId,
-        result: Result<(), Failure>,
+        result: Result<u64, Failure>,
     },
     WebSocketOpened {
         cell: CellId,
@@ -3626,22 +3630,24 @@ impl State {
         });
     }
 
-    /// A gated write's durability proof completed. Release its response: `Ok`
-    /// acknowledges the write, anything else fails it. A completion for a gate
-    /// already drained (fence or deadline) is ignored — the versioned-op
-    /// discipline used throughout the core.
+    /// A gated write's durability proof completed. Acknowledge the write only
+    /// when the replica proved a position that *covers* it — a shorter proof
+    /// (a lagging or lying replicator) fails it rather than acknowledging a
+    /// write the node cannot actually restore. Any error fails it. A completion
+    /// for a gate already drained (fence or deadline) is ignored — the
+    /// versioned-op discipline used throughout the core.
     fn durable_reached(
         &mut self,
         op: OpId,
-        result: Result<(), Failure>,
+        result: Result<u64, Failure>,
         effects: &mut Vec<Effect>,
     ) {
         let Some(gate) = self.gated_writes.remove(&op) else {
             return;
         };
         let result = match result {
-            Ok(()) => Ok(()),
-            Err(_) => Err(RequestError::DurabilityUnproven),
+            Ok(durable) if durable >= gate.position => Ok(()),
+            _ => Err(RequestError::DurabilityUnproven),
         };
         effects.push(Effect::ReleaseResponse {
             request: gate.request,
