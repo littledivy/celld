@@ -13843,3 +13843,31 @@ for a handshake ring already performs everywhere else in the binary.
 Revisit if object_store's signing moves off ring. x86_64-linux:
 61 → 58 MB stripped, 21.4 MB gzip download. The day's full arc:
 89 → 58 MB, 24.1 → 21.4 MB.
+
+## 2026-08-04 — plan: the test suite stops simulating litestream
+
+`wiki/designs/retire-fake-litestream.md`: the black-box suite pins
+`CELLD_REPLICATOR=litestream` in every celld.ts test and threads a fake
+litestream (374 lines, own cargo tree with bundled SQLite, curl, a Unix
+control socket, per-write IPC) through 43 more scenarios — so the
+production replicator, in-process ltx, gets almost no black-box
+coverage while the suite exercises a backend that is structurally
+incapable of RPO=0. The full inventory says the migration is small:
+5 adapter-specific scenarios (2 credential-plumbing tests get better —
+assert the signing key on the wire instead of capturing a subprocess
+env; supervisor-reaping and invalid-binary die with the lane), 6
+fault-injection scenarios (the fixtures already fault at the S3 layer,
+which under ltx reaches the gate directly), ~85 mechanical env
+deletions, and a `snapshot.sqlite` → `/ltx/` expectation fix in four
+tests. Seventeen celld.ts tests set a replicator with no bucket at all
+— the env was inert.
+
+The release/CI half executed immediately: the litestream-version pin
+left Cargo metadata (the public release.yml had already stopped
+building it), the nightly workflow dropped its litestream
+checkout/Go/build and the non-blocking real-litestream step, and the
+lab artifact chain (prepare-artifacts, fast-candidate, fleet deploy
+loop, fleet_test inventory) now packages celld alone. uninstall.sh
+keeps removing the litestream link older installs created. The engine
+escape hatch (`CELLD_REPLICATOR=litestream`) and the deeper lab
+helpers are queued as their own decision in the design doc.

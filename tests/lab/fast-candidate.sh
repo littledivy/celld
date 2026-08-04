@@ -35,14 +35,8 @@ command -v zstd >/dev/null || {
 }
 
 cargo_toml=$(git show "$commit:celld/crates/celld/Cargo.toml")
-LITESTREAM_VERSION=$(sed -n \
-  's/^litestream-version = "\(.*\)"$/\1/p' <<<"$cargo_toml")
-LITESTREAM_SHA=$(sed -n \
-  's/^litestream-commit = "\(.*\)"$/\1/p' <<<"$cargo_toml")
 CELLD_VERSION=$(sed -n \
   's/^version = "\(.*\)"$/\1/p' <<<"$cargo_toml" | head -1)
-: "${LITESTREAM_VERSION:?missing LITESTREAM_VERSION}"
-: "${LITESTREAM_SHA:?missing LITESTREAM_SHA}"
 config_example=$(git show "$commit:tests/lab/config.env.example")
 ESBUILD_VERSION=$(sed -n \
   's/^LAB_ESBUILD_VERSION=//p' <<<"$config_example")
@@ -95,8 +89,6 @@ jq -n \
   --arg image "$image" \
   --arg image_id "$image_id" \
   --arg archive_sha256 "$archive_sha256" \
-  --arg litestream_version "$LITESTREAM_VERSION" \
-  --arg litestream_commit "$LITESTREAM_SHA" \
   --arg esbuild_version "$ESBUILD_VERSION" \
   --arg celld_version "$CELLD_VERSION" \
   '{
@@ -111,10 +103,6 @@ jq -n \
       reference: $image,
       id: $image_id,
       archive_sha256: $archive_sha256
-    },
-    litestream: {
-      version: $litestream_version,
-      commit: $litestream_commit
     },
     esbuild: {
       version: $esbuild_version

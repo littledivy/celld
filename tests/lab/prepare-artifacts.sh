@@ -49,7 +49,7 @@ gh run download "$RUN_ID" \
   --name celld-x86_64-unknown-linux-gnu \
   --dir "$tmp"
 
-for component in celld litestream; do
+for component in celld; do
   archive="$tmp/$component-x86_64-unknown-linux-gnu.gz"
   if [[ ! -f "$archive" ]]; then
     echo "release artifact is missing $archive" >&2
@@ -60,11 +60,6 @@ for component in celld litestream; do
   chmod 755 "$tmp/$component"
 done
 
-# shellcheck disable=SC1091
-LITESTREAM_VERSION=$(sed -n \
-  's/^litestream-version = "\(.*\)"$/\1/p' celld/crates/celld/Cargo.toml)
-LITESTREAM_SHA=$(sed -n \
-  's/^litestream-commit = "\(.*\)"$/\1/p' celld/crates/celld/Cargo.toml)
 jq -n \
   --arg schema "1" \
   --arg commit "$commit" \
@@ -72,10 +67,6 @@ jq -n \
   --arg prepared_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg celld_archive_sha256 "$(shasum -a 256 "$tmp/celld-x86_64-unknown-linux-gnu.gz" | cut -d' ' -f1)" \
   --arg celld_binary_sha256 "$(shasum -a 256 "$tmp/celld" | cut -d' ' -f1)" \
-  --arg litestream_version "$LITESTREAM_VERSION" \
-  --arg litestream_commit "$LITESTREAM_SHA" \
-  --arg litestream_archive_sha256 "$(shasum -a 256 "$tmp/litestream-x86_64-unknown-linux-gnu.gz" | cut -d' ' -f1)" \
-  --arg litestream_binary_sha256 "$(shasum -a 256 "$tmp/litestream" | cut -d' ' -f1)" \
   '{
     schema: ($schema | tonumber),
     candidate_commit: $commit,
@@ -85,12 +76,6 @@ jq -n \
     celld: {
       archive_sha256: $celld_archive_sha256,
       binary_sha256: $celld_binary_sha256
-    },
-    litestream: {
-      version: $litestream_version,
-      commit: $litestream_commit,
-      archive_sha256: $litestream_archive_sha256,
-      binary_sha256: $litestream_binary_sha256
     }
   }' >"$tmp/inventory.json"
 

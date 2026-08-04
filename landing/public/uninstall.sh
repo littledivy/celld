@@ -10,6 +10,8 @@ if [ -z "$install_root" ] || [ "$install_root" = "/.local" ] ||
 fi
 
 celld_link="$install_root/bin/celld"
+# Releases no longer ship litestream (in-process ltx replaced it); this
+# cleans up the link older installs created.
 litestream_link="$install_root/bin/litestream"
 
 # Owned entrypoints are symlinks into ../lib/celld/ — the current direct

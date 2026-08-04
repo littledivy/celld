@@ -1772,7 +1772,7 @@ upload() {
     remote_dir="/opt/cells-lab/releases/$commit"
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo install -d -o root -g root -m 755 '$remote_dir'"
-    for component in celld litestream; do
+    for component in celld; do
       expected=$(jq -r ".$component.binary_sha256" "$artifact_dir/inventory.json")
       actual=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
         "sha256sum '$remote_dir/$component' 2>/dev/null | cut -d' ' -f1" || true)
@@ -1795,8 +1795,7 @@ upload() {
     ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       "sudo install -o root -g root -m 644 '/tmp/cells-inventory-$commit.json' '$remote_dir/inventory.json' &&
        rm -f '/tmp/cells-inventory-$commit.json' &&
-       sudo ln -sfn '$remote_dir/celld' /usr/local/bin/celld &&
-       sudo ln -sfn '$remote_dir/litestream' /usr/local/bin/litestream"
+       sudo ln -sfn '$remote_dir/celld' /usr/local/bin/celld"
   done
 
   echo "uploading exact fixture sources and esbuild to ${LOADED_NODES[0]}"

@@ -95,11 +95,7 @@ Deno.test("celld lab stages remote builder artifacts without Docker", async () =
       },
     );
     assert.match(inventory.celld.binary_sha256, /^[0-9a-f]{64}$/);
-    assert.equal(
-      inventory.celld.binary_sha256,
-      inventory.litestream.binary_sha256,
-    );
-    for (const name of ["celld", "litestream"]) {
+    for (const name of ["celld"]) {
       const info = await Deno.stat(`${artifactDir}/${name}`);
       assert.ok(info.isFile);
       assert.ok((info.mode! & 0o111) !== 0);
@@ -1142,7 +1138,6 @@ Deno.test("release lab upload selects the preregistered gated candidate", async 
       JSON.stringify({
         candidate_commit: candidate,
         celld: { binary_sha256: "celld-hash" },
-        litestream: { binary_sha256: "litestream-hash" },
       }),
     );
     await Deno.writeTextFile(
@@ -1150,7 +1145,6 @@ Deno.test("release lab upload selects the preregistered gated candidate", async 
       [
         "#!/bin/sh",
         'case "$*" in',
-        "  *sha256sum*litestream*) printf 'litestream-hash\\n' ;;",
         "  *sha256sum*celld*) printf 'celld-hash\\n' ;;",
         // The fixture upload pipes `git archive` into ssh; a mock that
         // exits without draining stdin SIGPIPEs the archive under load.

@@ -1,7 +1,7 @@
 name: Full private tests
 
 # The heavy tier: the hidden conformance corpus, deep simulation, and the
-# real minio+litestream alarm e2e. It is ~20 minutes, so it runs nightly and
+# real minio alarm e2e. It is ~20 minutes, so it runs nightly and
 # on demand rather than per-push — CI minutes are not free, and the fast tier
 # (ci.yml) already covers every push and PR in minutes. Dispatch it manually
 # (workflow_dispatch) before staging a release. Real distributed-systems
@@ -23,7 +23,6 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.97.1
   DENO_VERSION: 2.9.4
-  GO_VERSION: 1.25.12
 
 jobs:
   # A scheduled run would repeat the ~20-minute tier every night even when main
@@ -72,30 +71,6 @@ jobs:
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
 
-      - id: litestream
-        name: Read the public Litestream pin
-        run: |
-          set -euo pipefail
-          version=$(sed -n \
-            's/^litestream-version = "\(.*\)"$/\1/p' celld/crates/celld/Cargo.toml)
-          sha=$(sed -n \
-            's/^litestream-commit = "\(.*\)"$/\1/p' celld/crates/celld/Cargo.toml)
-          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-             [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "invalid public Litestream release pin" >&2
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
-      - name: Check out pinned Litestream
-        uses: actions/checkout@v6
-        with:
-          repository: benbjohnson/litestream
-          ref: ${{ steps.litestream.outputs.sha }}
-          path: litestream
-          persist-credentials: false
-
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
 
@@ -103,12 +78,6 @@ jobs:
         uses: denoland/setup-deno@v2
         with:
           deno-version: ${{ env.DENO_VERSION }}
-
-      - name: Install Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: litestream/go.sum
 
       - name: Cache Cargo downloads
         uses: actions/cache@v5
@@ -120,20 +89,6 @@ jobs:
           key: private-gate-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock', 'tests/**/Cargo.lock') }}
           restore-keys: private-gate-${{ runner.os }}-
 
-      - name: Build pinned Litestream
-        working-directory: litestream
-        env:
-          LITESTREAM_VERSION: ${{ steps.litestream.outputs.version }}
-          LITESTREAM_SHA: ${{ steps.litestream.outputs.sha }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$LITESTREAM_SHA"
-          go build -trimpath \
-            -ldflags "-X main.Version=$LITESTREAM_VERSION" \
-            -o "$RUNNER_TEMP/litestream" \
-            ./cmd/litestream
-          test "$("$RUNNER_TEMP/litestream" version)" = "$LITESTREAM_VERSION"
-
       - name: Verify control plane and private runtime corpus
         run: |
           deno task check
@@ -141,21 +96,10 @@ jobs:
           cargo test --locked --manifest-path celld/Cargo.toml
           deno task test:private
 
-      # Real subprocesses (litestream) against a fake S3 — timing-sensitive, so
-      # reported but non-blocking: a consistent failure still shows red, a flake
-      # no longer fails the gate. Root causes tracked in wiki/designs/dst.md.
-      - name: Real Litestream (non-blocking)
-        continue-on-error: true
-        env:
-          CELLD_REAL_LITESTREAM_BIN: ${{ runner.temp }}/litestream
-        run: deno run -A tests/run.ts real-litestream
-
       # The alarm wake cycle against real object storage and real
       # replication — hibernate, tier-2 wake, kill/restart/boot scan, and
       # entry cleanup after a revival by a process that never hibernated
-      # the cell. Cannot run on macOS (litestream does not live-sync
-      # there, so hibernation correctly fails closed), which is exactly
-      # why it has to run here.
+      # the cell.
       - name: Install minio for the alarm e2e
         run: |
           set -euo pipefail
@@ -171,8 +115,6 @@ jobs:
         # active investigation as a possible real stranded-alarm bug, not just a
         # flake — non-blocking must not become out-of-sight (wiki/designs/dst.md).
         continue-on-error: true
-        env:
-          LITESTREAM_BIN: ${{ runner.temp }}/litestream
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP:$PATH"
