@@ -1,0 +1,7 @@
+{
+  "name": "rpo-writer",
+  "main": "./index.js",
+  "compatibility_date": "2026-07-27",
+  "durable_objects": { "bindings": [{ "name": "WRITER", "class_name": "Writer" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Writer"] }]
+}

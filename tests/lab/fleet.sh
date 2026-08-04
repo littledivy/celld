@@ -48,6 +48,7 @@ Commands:
   deploy-density               deploy the density fixture directly to R2
   deploy-assets A|B            generate and deploy one static-asset version
   deploy-chat                  deploy the durable chatroom directly to R2
+  deploy-rpo-writer            deploy the RPO validation writer directly to R2
   deploy-actor-bench           deploy the actor-call benchmark directly to R2
   deploy-worker-bench [A|B]    deploy the Worker-only benchmark directly to R2
   deploy-stateful-cutover A|B  deploy one stateful cutover version directly to R2
@@ -3055,7 +3056,7 @@ case "$command" in
     need_config
     case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
-        pull-image | configure | deploy | deploy-density | deploy-chat | deploy-actor-bench | \
+        pull-image | configure | deploy | deploy-density | deploy-chat | deploy-rpo-writer | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
         deploy-worker-bench | deploy-stateful-cutover | deploy-example | start-loaded | restart-loaded | kill-loaded | sync-loaded | replication-coverage | start-spare | start-all | \
         wait-ready | listener-backlog | stop-all | \
@@ -3083,6 +3084,7 @@ case "$command" in
       deploy) deploy_fixture tests/p0/perf/density ;;
       deploy-density) deploy_fixture tests/p0/perf/density ;;
       deploy-chat) deploy_fixture tests/lab/chatroom ;;
+      deploy-rpo-writer) deploy_fixture tests/lab/rpo-writer ;;
       deploy-actor-bench) deploy_fixture tests/lab/actor-bench ;;
       deploy-stream-probe) deploy_fixture tests/lab/stream-probe ;;
       deploy-services)
