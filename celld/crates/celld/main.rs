@@ -1997,6 +1997,12 @@ fn peer_runtime_response(worker_response: celld::js::HttpResponse) -> HttpReply 
             builder = builder.header("x-celld-ws-target", value);
         }
     }
+    // Say whether this body is streamed. The peer reads an unmarked body
+    // rather than handing it on, so without this every response looked
+    // buffered and streaming was off across the hop.
+    if worker_response.stream.is_some() {
+        builder = builder.header("x-celld-body-stream", "1");
+    }
     let body = match worker_response.stream {
         Some(stream) => {
             let stream = stream.map(|chunk| {
