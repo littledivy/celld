@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use tokio::sync::Notify;
+use tokio::sync::Semaphore;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
 use celld_ltx::Db;
@@ -42,6 +44,10 @@ use crate::replication::RestoredSnapshot;
 use crate::replication::StorageCredentials;
 use crate::replication::SyncWait;
 
+/// Max cells uploading concurrently across the node. Caps blocking-pool threads
+/// and in-flight object-store requests under high write fan-out.
+const SYNC_CONCURRENCY: usize = 64;
+
 /// One resident cell's replication state: the `celld_ltx::Db` shadowing its WAL
 /// (behind a `std::sync::Mutex` because the `rusqlite` handle is `!Sync` and
 /// must never cross an `.await`, so every capture+upload runs inside a
@@ -55,6 +61,9 @@ struct Cell {
     replica: Mutex<Replica<ObjectStoreClient>>,
     req_seq: AtomicU64,
     synced_seq: AtomicU64,
+    /// Set while a sync for this cell is in flight, so the loop never runs two
+    /// at once for one cell (they would serialize on the mutex and waste work).
+    syncing: AtomicBool,
     /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
     ready: Notify,
 }
@@ -89,7 +98,10 @@ impl LtxRepl {
             .map_err(|error| anyhow!("build shared object store: {error}"))?;
         let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
         let dirty = Arc::new(Notify::new());
-        tokio::spawn(sync_loop(cells.clone(), dirty.clone()));
+        // Bound how many cells upload at once so one slow cell cannot stall the
+        // others and a thousand hot cells cannot open a thousand uploads.
+        let slots = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
+        tokio::spawn(sync_loop(cells.clone(), dirty.clone(), slots));
         Ok(Self {
             watch: watch.to_path_buf(),
             bucket,
@@ -218,6 +230,7 @@ impl LtxRepl {
                 replica: Mutex::new(replica),
                 req_seq: AtomicU64::new(0),
                 synced_seq: AtomicU64::new(0),
+                syncing: AtomicBool::new(false),
                 ready: Notify::new(),
             }),
         );
@@ -388,10 +401,17 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
 }
 
 /// The node's background sync loop: wake on a dirty cell (or a slow tick) and
-/// sync every cell whose committed position runs ahead of its durable one,
-/// concurrently across cells over the shared client. This is the batching win —
-/// a cell's writes reported between cycles all clear on one upload.
-async fn sync_loop(cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>, dirty: Arc<Notify>) {
+/// launch a sync for every cell whose committed position runs ahead of its
+/// durable one. Each cell's sync is an independent, self-rescheduling task —
+/// the loop does *not* wait for the batch to finish — so one slow cell's upload
+/// never stalls the others (a cell keeps its own cadence up to the concurrency
+/// bound). A cell's writes reported between its syncs still clear on one upload:
+/// the batching win, without the cross-cell head-of-line blocking.
+async fn sync_loop(
+    cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
+    dirty: Arc<Notify>,
+    slots: Arc<Semaphore>,
+) {
     loop {
         tokio::select! {
             _ = dirty.notified() => {}
@@ -404,9 +424,45 @@ async fn sync_loop(cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>, dirty:
                 .cloned()
                 .collect()
         };
-        let tasks: Vec<_> = work.into_iter().map(|cell| tokio::spawn(sync_cell(cell))).collect();
-        for task in tasks {
-            let _ = task.await;
+        for cell in work {
+            // Claim the cell; skip if a sync is already in flight for it.
+            if cell
+                .syncing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                continue;
+            }
+            let slots = slots.clone();
+            let dirty = dirty.clone();
+            tokio::spawn(async move {
+                // Keep syncing this cell while it stays dirty, rather than
+                // notifying the main loop to re-scan every completion — that made
+                // the loop wake O(cells) times and starved throughput as cells
+                // accumulated. This is not a busy loop: each iteration awaits an
+                // object-store upload (~one round-trip). A *failed* sync would
+                // not, so it backs off, keeping the only tight iterations the
+                // ones that actually uploaded.
+                loop {
+                    let ok = {
+                        let _permit = slots.acquire().await;
+                        sync_cell(cell.clone()).await
+                    };
+                    if cell.req_seq.load(Ordering::SeqCst) <= cell.synced_seq.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    if ok != Some(true) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+                cell.syncing.store(false, Ordering::SeqCst);
+                // A write landing in the clear window is picked up next tick;
+                // nudge the loop so it does not wait the full interval.
+                if cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst) {
+                    dirty.notify_one();
+                }
+            });
         }
     }
 }
