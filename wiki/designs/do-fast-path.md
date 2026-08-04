@@ -59,22 +59,45 @@ Any faster DO-call path must **still mint and release its pin through the core**
 (`active_requests`/`gate_pinned`), so the existing DST races transfer unchanged.
 The speedup has to come from somewhere other than bypassing the core's pin.
 
+## Refinement: the core is a *separate* single-threaded task
+
+`run(self, rx)` (main.rs:930) is its own task and the sole owner of the core
+`State`; the dispatch loop (main.rs:4993) is a different task. So the round-trip is
+a genuine **cross-task** `Message::Request` to a serialized core — not a
+collapsible self-hop — and the DO call first detours through the dispatch task
+(`DO_CALL_TX` → spawn `dispatch_do_call`) before it even reaches the core. Per DO
+call the core task handles **two** messages: `Message::Request` (route + mint the
+`active_requests` pin) and, on the activity guard's drop, the pin **release**. At
+~30k DO/s that is ~60k serialized core messages/s — the core task is the ceiling
+(`fetch_cell` goes straight to the cell isolate, not through the core).
+
+So "#1" is really *reduce the core task's per-DO-call load*, and it's more
+architectural than "cut a few awaits."
+
 ## Options that keep the pin in the DST-covered core
 
-1. **Cheapen the round-trip (keep it serial).** Cut async hops per `Event::Request`
-   (the `do_call_rx` → future → `app.request` → `Message::Request` → oneshot chain
-   is several awaits). Real but bounded — still one thread, so a few×, not orders.
-   Fully DST-covered; no new modeling. Good first step, not the endgame.
+1. **Cheapen the core's per-DO-call load (keep it serial).** Concrete levers, each
+   DST-covered (they only change *how* the core is invoked, not its decisions):
+   (a) route the DO call *directly* as a core message instead of detouring through
+   the dispatch task's `DO_CALL_TX` + `app.request`, removing one task hop; (b)
+   fold the pin **release** into the routing reply's lifecycle so a resident-local
+   call costs one core message instead of two (the core auto-releases when the
+   dispatched fetch reports done, rather than waiting for a separate drop message);
+   (c) trim per-message allocation in `handle_message`/`drive` on the resident hot
+   path. Bounded — still one core thread, so a few×, not orders — but safe and
+   immediate. **Caution:** do not move fetch-awaiting onto the core task; keeping
+   it lean (routing only, `fetch_cell` off-task) is why it sustains 60k msg/s.
 
-2. **Shard the core by cell — the scalability answer.** Run N logic-core `State`
-   shards, each single-threaded and each *individually* DST-coverable, partitioned
-   by cell id. DO calls to different cells land on different shards and route in
-   parallel; `active_requests`/eviction stay per-shard, so each shard keeps every
-   current DST guarantee. The hard parts are cross-shard: ownership handoff between
-   shards, node-wide pressure/lease that must see all shards, and the shed/evict
-   accounting. **This must not ship before the DST is extended to drive multiple
-   shards and their interleavings** — otherwise we are back to an un-guarded
-   safety change. Extending the DST is the prerequisite, not an afterthought.
+2. **Shard the core by cell — FUTURE IDEA, not scheduled.** The scalability answer
+   if per-node DO throughput ever needs to scale past what one core thread gives
+   (well beyond today's needs): run N logic-core `State` shards, each single-
+   threaded and *individually* DST-coverable, partitioned by cell id, so DO calls
+   to different cells route in parallel with `active_requests`/eviction staying
+   per-shard. The cost is real: cross-shard ownership handoff, node-wide
+   pressure/lease spanning shards, shed/evict accounting — and, non-negotiably,
+   **extending the DST to drive multiple shards and their interleavings before the
+   split lands** (the guardrail must be able to fail first). Parked here as a
+   direction to revisit, deliberately not started; option 1 covers current needs.
 
 3. **Core-issued pin leases with runtime reuse (middle path, risky).** The core
    grants a short-lived pin *lease* for a (cell, epoch) that the runtime may reuse
@@ -84,13 +107,14 @@ The speedup has to come from somewhere other than bypassing the core's pin.
    with new DST coverage of lease grant/reuse/revoke interleavings. Higher risk
    than sharding for less clarity; deprioritize.
 
-## Recommendation
+## Plan
 
-- Land option 1 first (cheapen the serial round-trip): safe, DST-covered, immediate.
-- Treat option 2 (shard the core) as the real fix, and **do the DST extension
-  first** — teach `simulate` to drive multiple shards, cross-shard ownership moves,
-  and node-wide pressure spanning shards, and add the eviction-races-a-cross-shard-
-  dispatch scenario. Only then implement the shard split. The order is deliberate:
-  the guardrail must be able to fail before the change that could break it lands.
-- Never take a DO-call pin outside `celld-logic`. That is the one line the DST
-  cannot police.
+- **Now: option 1** — reduce the core task's per-DO-call load (direct core message,
+  fold the pin release into the reply lifecycle, trim resident hot-path allocation).
+  Safe, DST-covered, a few×. Implement one lever at a time, re-run the full DST +
+  co-hosted/peer conformance after each, re-bench the DO hello-world.
+- **Future: option 2** (shard the core) — parked, not scheduled; revisit only if
+  per-node DO throughput must scale past one core thread, and only after extending
+  the DST to model multi-shard interleavings.
+- **Invariant for both:** never take a DO-call pin outside `celld-logic`. That is
+  the one line the DST cannot police, so it is the line neither option crosses.
