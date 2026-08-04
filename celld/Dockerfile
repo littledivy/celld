@@ -52,8 +52,10 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 ARG CELLD_COMMIT
+ARG CELLD_VERSION=unknown
 LABEL org.opencontainers.image.title="celld" \
-      org.opencontainers.image.revision="${CELLD_COMMIT}"
+      org.opencontainers.image.revision="${CELLD_COMMIT}" \
+      org.opencontainers.image.version="${CELLD_VERSION}"
 COPY --from=build /out/celld /usr/local/bin/celld
 COPY --from=litestream-build /out/litestream /usr/local/bin/litestream
 ENV LITESTREAM_BIN=/usr/local/bin/litestream
