@@ -16,6 +16,18 @@ RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,
     cargo build --release --locked -p celld && \
     install -m 755 target/release/celld /out/celld
 
+# The release workflow builds this stage on every candidate push, so a
+# break in the engine's own tests or lints stops a release before any
+# artifact is drafted.
+FROM build AS test
+ARG TARGETARCH
+RUN rustup component add clippy
+RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=celld-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=celld-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo test --release --locked && \
+    cargo clippy --release --all-targets --locked -- -D warnings
+
 FROM golang:${GO_VERSION}-bookworm AS litestream-build
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates git && \

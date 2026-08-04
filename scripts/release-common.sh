@@ -49,3 +49,18 @@ previous_release() {
   done
   return 1
 }
+
+# Every stage the shipped workflow builds must exist in the shipped
+# Dockerfile. A refactor that drops one is invisible until a candidate is
+# already pushed and the release build goes red, which is late and public.
+stage_gate() {
+  local tree_dir=$1 target missing=0
+  for target in $(grep -hoE -- '--target [a-z-]+' \
+    "$tree_dir"/.github/workflows/*.yml 2>/dev/null | awk '{print $2}' | sort -u); do
+    if ! grep -qE "^FROM .* AS $target\$" "$tree_dir/Dockerfile" 2>/dev/null; then
+      echo "release: workflow builds --target $target, absent from Dockerfile" >&2
+      missing=1
+    fi
+  done
+  return $missing
+}

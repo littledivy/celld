@@ -69,6 +69,7 @@ stage() {
   trap 'rm -rf "$tmp"' EXIT
   git archive "HEAD:celld" | tar -x -C "$tmp"
   leak_gate_dir "$tmp" || exit 1
+  stage_gate "$tmp" || exit 1
 
   if [ "$PRE_ANNOUNCEMENT" = 1 ]; then
     published=$(gh release view "$tag" --repo "$PUBLIC_REPO" \
