@@ -307,9 +307,6 @@ a {
 .install code .p {
   color: var(--ink-faint);
 }
-.install code .a {
-  color: var(--acc);
-}
 /* subtle copy affordance inside the white command region, not a button block.
    Its panel-coloured background masks any text scrolled under it. */
 .copy {
