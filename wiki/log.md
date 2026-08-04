@@ -13736,3 +13736,24 @@ so the RPO=0 co-hosted path is reworked coherently. That refactor is the real
 prize: the diagnostic — 100 DOs across 100 isolates still cap at ~30k, no better
 than one DO — shows the remaining ceiling is the single main event loop
 serializing every DO-call route, not the cells.
+
+## 2026-08-04 — DO-dispatch #1 is exhausted; the cost is structural
+
+Chased the DO hello-world round-trip (worker→DO→"hello", no DB, ~30k rps vs
+stateless 94k) with the two safe levers from [[designs/do-fast-path]], both null:
+
+- Folded the activity drop's two core messages (`AlarmObserved` + `ActivityFinished`)
+  into one. DO throughput unchanged — the serial core is not message-bound. Kept as
+  a correct simplification (one release message, same events/order; DST 171/0,
+  conformance 205/0, the co-hosted-write-gate and alarm tests green).
+- Inspected `dispatch_do_call` for hot-path trims: `Dispatcher` is a two-`u32`
+  stack struct touched only on redispatch-failure, the upgrade-header scan is a few
+  string compares. Nothing to trim.
+
+So the ~30k ceiling is structural: a boxed future + two oneshots per call plus one
+**mandatory** core round-trip that mints the `active_requests` pin — mandatory
+because the invariant forbids pinning a DO call outside `celld-logic` (the one line
+the DST cannot police). Micro-optimization can't move it. The only remaining lever
+that keeps the pin in the DST-covered core is parallelism — shard the core by cell
+— which is parked as a future idea (and gated on extending the DST to multi-shard
+first). Documented; not started.

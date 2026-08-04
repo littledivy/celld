@@ -107,12 +107,27 @@ architectural than "cut a few awaits."
    with new DST coverage of lease grant/reuse/revoke interleavings. Higher risk
    than sharding for less clarity; deprioritize.
 
-## Plan
+## Option 1 attempts — measured, and it's structural (2026-08-04)
 
-- **Now: option 1** — reduce the core task's per-DO-call load (direct core message,
-  fold the pin release into the reply lifecycle, trim resident hot-path allocation).
-  Safe, DST-covered, a few×. Implement one lever at a time, re-run the full DST +
-  co-hosted/peer conformance after each, re-bench the DO hello-world.
+Two levers tried, both DST-safe, both **null**:
+
+- **(b) Fold the two release messages into one.** The activity drop sent
+  `AlarmObserved` + `ActivityFinished` (plus `Request` = 3 core msgs/call); folded
+  the alarm observation into `ActivityFinished` for 2/call. DO hello unchanged
+  (W=4 30k→29.5k, noise). **So the core task is not message-bound** — reducing its
+  message count did nothing. (Kept anyway: it's a correct simplification.)
+- **(c) Trim `dispatch_do_call`'s hot path.** Inspected: `Dispatcher` is a
+  two-`u32` stack struct (no heap, touched only on redispatch-failure) and the
+  upgrade-header scan is a few string compares. Nothing meaningful to trim — the
+  change would be a no-op.
+
+Conclusion: the ~30k DO ceiling is **structural**, not micro-cost. Per call the
+single dispatch path pays a boxed future + two oneshots (route reply, fetch reply)
+and one **mandatory** core round-trip — mandatory because it mints the
+`active_requests` pin, and the invariant forbids pinning outside `celld-logic`.
+None of that is trimmable while keeping the pin in the DST-covered core. Option 1
+is exhausted; the only lever left that respects the invariant is parallelism
+(option 2).
 - **Future: option 2** (shard the core) — parked, not scheduled; revisit only if
   per-node DO throughput must scale past one core thread, and only after extending
   the DST to model multi-shard interleavings.

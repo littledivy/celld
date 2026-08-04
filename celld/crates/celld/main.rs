@@ -258,6 +258,12 @@ enum Message {
     },
     ActivityFinished {
         request: u64,
+        // The activity drop also observes the cell's alarm. Folded in here so a
+        // request's completion costs the serial core one message, not two — the
+        // hot path for every routed DO call.
+        cell: String,
+        alarm_at_ms: Option<i64>,
+        alarm_covered: bool,
     },
     /// A local request whose handler advanced its cell's committed-write
     /// position wrote: open the output gate and hold the response until durable.
@@ -369,13 +375,11 @@ impl Drop for ActivityGuard {
             .runtime
             .as_ref()
             .is_some_and(|runtime| runtime.alarm_covered(&self.cell, at_ms));
-        let _ = self.tx.send(Message::AlarmObserved {
-            cell: self.cell.clone(),
-            at_ms,
-            covered,
-        });
         let _ = self.tx.send(Message::ActivityFinished {
             request: self.request,
+            cell: self.cell.clone(),
+            alarm_at_ms: at_ms,
+            alarm_covered: covered,
         });
     }
 }
@@ -1093,7 +1097,37 @@ impl Actor {
                 }
                 let _ = reply.send(());
             }
-            Message::ActivityFinished { request } => {
+            Message::ActivityFinished {
+                request,
+                cell,
+                alarm_at_ms,
+                alarm_covered,
+            } => {
+                // Folded from the old AlarmObserved-then-ActivityFinished pair the
+                // activity drop sent: observe the alarm and release any retired
+                // durability waiters, then finish the activity — same events, same
+                // order, one message instead of two.
+                let retired_durability = match self.state.phase(&cell) {
+                    Some(Phase::EnsuringDurability { op, .. }) => Some(*op),
+                    _ => None,
+                };
+                self.drive(
+                    Event::AlarmObserved {
+                        cell,
+                        at_ms: alarm_at_ms,
+                        covered: alarm_covered,
+                        now_ms: now_ms(),
+                        now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                    },
+                    in_flight,
+                );
+                if let Some(op) = retired_durability {
+                    if let Some((_, waiters)) = self.durability_waiters.remove(&op) {
+                        for waiter in waiters {
+                            let _ = waiter.send(());
+                        }
+                    }
+                }
                 self.drive(Event::ActivityFinished { request }, in_flight);
             }
             Message::WebSocketOpened {
