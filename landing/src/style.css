@@ -967,7 +967,7 @@ section {
    the figure you came for — same trick as a real key-characteristics table. */
 .kc-row {
   display: grid;
-  grid-template-columns: 1fr 72px 52px;
+  grid-template-columns: 1fr 100px 84px;
   gap: 0 14px;
   align-items: stretch;
   border-top: 1px solid #edece5;
@@ -1003,6 +1003,11 @@ section {
   font-size: 10.5px;
   color: #9a9a8e;
   padding: 6px 16px 6px 0;
+}
+.kc-val a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: #9a9a8e;
 }
 /* same titled-band header as the spec sheet's .keychar-h, so the two datasheet
    cards read as one system. */

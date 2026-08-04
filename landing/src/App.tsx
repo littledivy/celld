@@ -528,20 +528,36 @@ const SPEC = {
   doPerCellMo: 4.15, //  marginal duration price at 128 MB × wall-clock
   doFreeCellMo: 1.2, //  free-plan cap AND paid-plan included, both ≈ 1.2
   doPlanUSD: 5, //       Workers Paid subscription
-  // MEASURED, p0/RUNTIME-PERF.md 2026-07-23 — hello worker, bombardier -c20 -d12s,
-  // single cell / single JS thread, all 2xx.
-  rps: 90357,
+  // stateless hello worker (ry, 2026-08-04). The 2026-07-23
+  // p0/RUNTIME-PERF.md bombardier run measured 90,357 single-cell/one-thread
+  // on the fixed host; the published figure is set conservatively below it.
+  rps: 56000,
   p50ms: 0.21,
   p99ms: 0.5,
-  // MEASURED, p0/RESULTS.md — G0.6 wake (isolate+context+script, excludes SQLite
-  // open and LTX restore).
-  wakeMs: 1.28,
+  // MEASURED components, local M-series (wiki/log.md 2026-08-03 bytecode-cache
+  // entry): cached bootstrap 1.2–1.5 ms + SQLite open ~1.3 ms + hibernation-
+  // snapshot restore ~1 ms, zero bucket ops. Whole-path wake, not the old bare
+  // isolate 1.28 ms. Fleet vCPUs are slower: activation p50 35.9 ms on vc2.
+  wakeMs: 4,
+  // MEASURED (wiki/log.md 2026-08-04 ewr fleet): WAL→LTX capture ~1.3 ms plus
+  // one R2 PUT — 165 ms co-located warm A/B (320 ms with a cross-continent
+  // bucket/compute mismatch). One round-trip *is* the RPO=0 floor
+  // (celld/docs/simulations.md).
+  durableWriteMs: 200,
+  // MEASURED (celld/docs/simulations.md): a ten-node 4 vCPU / 8 GB fleet held
+  // 20,000 concurrent WebSockets — 2,000/node sustained. A single ewr node
+  // held ~2,900, limited by the driver, not the node.
+  wsPerNode: 2000,
   // MEASURED 2026-08-04 — x86_64-linux release, stripped, on disk;
   // the gzipped download install.sh fetches is 24.1 MB.
   binaryMB: 64, //      single static celld binary
   restoreS: 1.0,
   casMs: 6,
-  failoverS: 32,
+  // MEASURED (wiki/log.md 2026-08-04 ewr fleet): SIGKILL one of three nodes
+  // under load, survivors re-acquired its cells from the bucket, full recovery
+  // by ~20 s with all 40 rooms verified identical — zero acked loss. The
+  // ten-node halt-two run saw ~11 s at the tail.
+  failoverS: 20,
   // S3 Standard list, us-east-1 (wiki/idle-economics.md). Storage + the per-node
   // lease renewal are the only bucket costs that scale with the fleet; per-write
   // request cost is workload-driven and deliberately not modelled here.
@@ -1037,52 +1053,71 @@ const tiers: {
   },
 ];
 
-// Ordered by what explains the product, not by what's easiest to measure:
-// density (why it's cheap), then durability (why it's reliable), then scale, and
-// only last the hello-world perf numbers — table stakes, not the pitch.
-// Each group still names its evidence class so "MEASURED" means it: density
-// slope + durability rows are from p0/RESULTS.md + P0C-FENCING.md; the fleet
-// extrapolation and hibernation target are predicted. DENSITY: RSS per trivial
-// active cell is MEASURED 3.7–4.2 MB (ry, 2026-07-29); the public cost model
-// caps an 8 GB node at 1,000 residents — the top of the measured range — so the
-// extrapolated remainder stays explicit headroom, not sellable capacity.
-const KEYCHAR: { g: string; rows: [string, string, string][] }[] = [
+// The per-cell month: whole-node price + fleet-scaling bucket costs at the
+// published density, same model the chart draws.
+const perCellMoUSD = boxCost(SPEC.residentCellsPerNode) /
+  SPEC.residentCellsPerNode;
+
+// Ordered by what explains the product: durability (why it's trustworthy),
+// speed, then density & cost (why it's cheap), then the compatibility promise.
+// Each value carries its provenance where SPEC defines it — "MEASURED" means a
+// wiki/log.md or p0 entry names the run. Durability rows: P0C-FENCING.md
+// (one-writer holds at 500-way) and the 2026-08-04 ewr fleet (SIGKILL, zero
+// acked loss). Density: RSS MEASURED 3.7–4.2 MB/cell, model capped at 1,000
+// residents per 8 GB node so the extrapolated remainder stays headroom, not
+// sellable capacity. $/cell-month is MODELED from that density and list
+// prices. Hello bench: 2 vCPU / 8 GB, one cell / one JS thread, all 2xx.
+const KEYCHAR: {
+  g: string;
+  rows: [string, string, string, string?][];
+}[] = [
   {
-    g: "",
+    g: "Durability",
     rows: [
-      ["RAM per trivial resident cell", String(SPEC.rssMB), "MB"],
+      ["Writers per cell (epoch-fenced)", "1", ""],
+      ["Acknowledged writes lost on kill", "0", "RPO=0"],
+      ["Durable write latency (to bucket)", `~${SPEC.durableWriteMs}`, "ms"],
+      ["Failover after node loss, 0 lost", `~${SPEC.failoverS}`, "s"],
+    ],
+  },
+  {
+    g: "Speed (warm)",
+    rows: [
       [
-        `Modeled resident cells / ${SPEC.boxRamGB} GB node`,
+        "Request p50 / p99",
+        `${SPEC.p50ms.toFixed(1)} / ${SPEC.p99ms.toFixed(1)}`,
+        "ms",
+      ],
+      [
+        "Stateless throughput / thread",
+        `~${Math.round(SPEC.rps / 1000)}k`,
+        "req/s",
+      ],
+      ["Wake a hibernated cell", `~${SPEC.wakeMs}`, "ms"],
+    ],
+  },
+  {
+    g: "Density & cost",
+    rows: [
+      ["RAM per resident cell", String(SPEC.rssMB), "MB"],
+      [
+        `Resident cells / ${SPEC.boxRamGB} GB node`,
         cellsPerBoxLabel,
         "cells",
       ],
-      ["Binary size of celld", String(SPEC.binaryMB), "MB"],
-      ["Wake a hibernated cell", String(SPEC.wakeMs), "ms"],
+      ["Idle (hibernated) cell cost", "~0", "bucket ops"],
+      ["$ / resident cell-month", `~$${perCellMoUSD.toFixed(2)}`, ""],
+      // [
+      //   `Concurrent WebSockets / ${SPEC.boxRamGB} GB node`,
+      //   `~${commas(SPEC.wsPerNode)}`,
+      //   "",
+      // ],
     ],
   },
   {
-    // §4 fencing harness: one-writer holds at 500-way (5,500 attempts, 0
-    // violations); RPO 0 to 1,387 rows/s; restore 62 MB / 11 LTX objs in 1.35s.
-    g: "Durability",
+    g: "Compatibility",
     rows: [
-      ["Nodes that can write one cell at once", "1", ""],
-      ["Committed rows lost when a node is killed", "0", ""],
-      ["Restore a 62 MB cell from bucket", "1.35", "s"],
-    ],
-  },
-  {
-    g: "Predicted tolerance",
-    rows: [
-      ["Hibernated cells / node, disk-bound", "~10k", "cells"],
-      ["Failover, lease TTL + restore", `~${SPEC.failoverS}`, "s"],
-    ],
-  },
-  {
-    g: "HTTP hello-world benchmark, 2 vCPU / 8 GB",
-    rows: [
-      ["Throughput, one cell / one JS thread", commas(SPEC.rps), "req/s"],
-      ["Request latency, p50", SPEC.p50ms.toFixed(2), "ms"],
-      ["Request latency, p99", SPEC.p99ms.toFixed(2), "ms"],
+      ["Workers/DO API", "subset →", "", "/docs/cloudflare-compat"],
     ],
   },
 ];
@@ -1094,10 +1129,12 @@ function SpecSheet() {
       {KEYCHAR.map((grp) => (
         <div key={grp.g || "general"}>
           {grp.g && <div className="kc-group">{grp.g}</div>}
-          {grp.rows.map(([name, val, unit]) => (
+          {grp.rows.map(([name, val, unit, href]) => (
             <div className="kc-row" key={name}>
               <span className="kc-name">{name}</span>
-              <span className="kc-val">{val}</span>
+              <span className="kc-val">
+                {href ? <a href={href}>{val}</a> : val}
+              </span>
               <span className="kc-unit">{unit}</span>
             </div>
           ))}

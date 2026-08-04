@@ -13634,3 +13634,17 @@ surface with etag CAS — converging on one is the next real lever,
 but it rewrites the `SdkError` classification the self-fence
 correctness argument leans on, so it is its own design, not a
 Cargo.toml edit.
+
+## 2026-08-04 — the spec table says what the fleet proved
+
+The landing key-characteristics table now leads with durability and
+carries the fleet-run numbers instead of the flattering micro-benches:
+failover ~20 s (the live 3-node SIGKILL recovery, was a predicted 32),
+durable write ~200 ms (capture + one co-located R2 PUT), wake ~4 ms
+(whole path local — cached bootstrap + SQLite open + snapshot restore —
+not the old bare-isolate 1.28), hello throughput published as ~56k
+rather than the fixed-host 90k peak, and a modeled ~$0.05 per resident
+cell-month derived from the chart's own boxCost so table and chart
+cannot drift. Idle cost is stated as what it is (~0 bucket ops), and
+the compatibility row links the subset table. Concurrent-WebSockets
+stays measured-but-commented until a per-node-size story exists.
