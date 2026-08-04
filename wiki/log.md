@@ -12826,3 +12826,28 @@ Two tracks proceed in parallel:
   metadata well under ~50 KB/cell) are in [[designs/rpo-zero]]. No fixed
   deadline; it supersedes Litestream and restores the `curl | sh` path when it
   lands.
+
+## 2026-08-03 — Track 2 seeded: celld/crates/ltx vendored from rustyriver
+
+Stood up `celld/crates/ltx` (`celld-ltx`), the in-process replication engine for
+the RPO=0 goal, by vendoring a read-only snapshot of rustyriver
+(github.com/mikenomitch/rustyriver, Apache-2.0) — a from-scratch Rust
+reimplementation of Litestream v0.5 and the LTX format. celld owns and evolves
+it; it does not track upstream. Litestream, superfly/ltx, and rustyriver are
+attributed in the crate `NOTICE`.
+
+Chosen over a clean-room port because rustyriver carries a `differential_xtool`
+oracle that checks LTX read/write byte-for-byte against the real Litestream
+binary. Proven in-tree against a Litestream built from celld's pinned v0.5.15
+line: 119 unit tests and all 5 differential tests pass; the differential tests
+self-skip when the binary is absent, so the fast `cargo test --locked` stays
+green and the release gate runs the real oracle. Whole-workspace
+`cargo clippy --all-targets --locked -- -D warnings` is clean. rusqlite aligned
+to celld's 0.31 (libsqlite3-sys `links="sqlite3"` forbids two versions). Only
+the 108 KB of upstream test fixtures were vendored, not the 5.7 MB Go source.
+
+Next on Track 2: drop the object-store leaser (celld owns fencing) and the
+URL/CLI surface, then build the cross-database node-level `Replicator`
+(shared object-store client, event-driven on-commit sync, bounded upload pool,
+fsync elimination) and the `await_durable` gate — the part rustyriver lacks and
+[[designs/rpo-zero]]'s throughput/memory goals require.

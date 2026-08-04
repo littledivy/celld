@@ -99,13 +99,29 @@ an external binary.
 
 ## The replication crate: `celld/crates/ltx`
 
-Track 2 is a new crate, `celld-ltx`, an in-process port of the write and
-restore halves of Litestream, built against the LTX file format
-(github.com/superfly/ltx, Apache-2.0) and Litestream's replication logic
-(benbjohnson/litestream, Apache-2.0). Both are ported with attribution; see the
-crate's `NOTICE`. We lean heavily on porting the upstream test suites — the
-LTX format tests especially — so correctness is checked byte-for-byte against
-the reference implementation.
+Track 2 is a new crate, `celld/crates/ltx` (`celld-ltx`), the in-process write
+and restore halves of Litestream. It was seeded on 2026-08-03 from a read-only
+snapshot of rustyriver (github.com/mikenomitch/rustyriver, Apache-2.0) — a
+from-scratch Rust reimplementation of Litestream v0.5 and the LTX format
+(github.com/superfly/ltx) — which celld now owns and evolves; it does not track
+an upstream branch. All three works are attributed in the crate's `NOTICE`.
+
+The decisive reason to seed from rustyriver rather than port fresh is its test
+suite: a `differential_xtool` oracle that checks our LTX read and write
+**byte-for-byte against the real Litestream binary** in three directions
+(our-write/their-restore, their-write/our-restore, byte-identical
+cross-restore), plus property and fuzz suites. Verified in-tree against a
+Litestream built from celld's pinned v0.5.15 line: 119 unit tests and all five
+differential tests pass; the differential tests self-skip when the Litestream
+binary is absent, so the fast CI stays green while the release gate runs the
+real oracle. That collapses the biggest risk in the port — the WAL-read and
+checkpoint state machine — because it is validated against the reference rather
+than merely written.
+
+What we drop from the snapshot: object-store lease fencing (celld owns fencing
+through its epoch/CAS logic) and the URL/CLI surface. What we add on top is the
+cross-database node-level `Replicator` and the durability gate described above —
+the part rustyriver lacks and celld's design goals require.
 
 ### Interface
 
