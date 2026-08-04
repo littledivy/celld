@@ -578,8 +578,6 @@ const child = new Deno.Command(celld, {
     AWS_ACCESS_KEY_ID: "fixture-access",
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_EC2_METADATA_DISABLED: "true",
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_NODE: `native-deploy-${crypto.randomUUID()}`,
     CELLD_WORKERS: "1",
     RUST_LOG: "celld=info",

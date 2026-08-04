@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Alarm wake end to end (wiki/alarms.md Phase 2 gate), real minio + litestream.
+# Alarm wake end to end (wiki/alarms.md Phase 2 gate), real minio + in-process
+# ltx replication.
 #
 # Proves the two cycles fake replication cannot:
 #   1. arm -> hibernate (pin lifted, entry durable) -> tier-2 wake -> fire
@@ -120,7 +121,7 @@ start_celld() {
   CELLD_ALARM_RESIDENT_MS=2000 \
   CELLD_IDLE_EVICT_S=3 CELLD_WORKERS=1 CELLD_TTL_MS=5000 \
   CELLD_WAKER_TICK_MS=5000 \
-  TMPDIR="$RUN/runtime" RUST_LOG=info LITESTREAM_BIN="${LITESTREAM_BIN:-litestream}" \
+  TMPDIR="$RUN/runtime" RUST_LOG=info \
   "$BIN" --bucket "s3://$BUCKET" --endpoint "$S3" \
     --listen "127.0.0.1:$CELLD_PORT" \
     >>"$RUN/celld.log" 2>&1 &

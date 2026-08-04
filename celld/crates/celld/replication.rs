@@ -726,10 +726,8 @@ dbs:
         // Deterministic registration backstop. The watcher usually wins the
         // race during its ~250ms debounce and keeps the tuned per-db config;
         // the delayed idempotent register closes its misses so every
-        // activated cell replicates. The test override exists so the process
-        // suite can prove sync_wait's own 404 repair in isolation.
-        if self.socket.exists() && std::env::var_os("CELLD_TEST_SKIP_ACTIVATION_REGISTER").is_none()
-        {
+        // activated cell replicates.
+        if self.socket.exists() {
             let socket = self.socket.clone();
             let db = path.clone();
             let url = restore_url(

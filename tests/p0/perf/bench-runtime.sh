@@ -19,7 +19,6 @@ BOMBARDIER=${BOMBARDIER:-bombardier}
 S3_STATS_URL=${S3_STATS_URL:-http://127.0.0.1:9501/stats}
 S3_ENDPOINT=${S3_ENDPOINT:-http://127.0.0.1:9500}
 CELLD_BUCKET=${CELLD_BUCKET:-cells-perf}
-LITESTREAM_BIN=${LITESTREAM_BIN:-litestream}
 BENCH_DURATION=${BENCH_DURATION:-15s}
 BENCH_CONNECTIONS=${BENCH_CONNECTIONS:-20}
 # Parent/candidate pairs must present the same node identity. Otherwise the
@@ -63,7 +62,6 @@ env \
   CELLD_ADDR="127.0.0.1:$PORT" \
   CELLD_ADVERTISE="127.0.0.1:$PORT" \
   CELLD_WATCH="$RUN_DIR/watch" \
-  LITESTREAM_BIN="$LITESTREAM_BIN" \
   RUST_LOG=warn \
   setsid "$BINARY" >celld.log 2>&1 < /dev/null &
 PID=$!

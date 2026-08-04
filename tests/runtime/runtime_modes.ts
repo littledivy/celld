@@ -251,281 +251,6 @@ async function waitForExit(
   }
 }
 
-function processIsAlive(pid: number): boolean {
-  try {
-    Deno.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
-    throw error;
-  }
-}
-
-async function waitForPidFile(path: string): Promise<[number, number]> {
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline) {
-    try {
-      const values = (await Deno.readTextFile(path)).trim().split(/\s+/).map(Number);
-      if (
-        values.length === 2 &&
-        values.every((value) => Number.isSafeInteger(value) && value > 0)
-      ) {
-        return [values[0], values[1]];
-      }
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error("fake Litestream did not publish its process identities");
-}
-
-async function litestreamDiesAfterSigkill(): Promise<void> {
-  const expectedBody = `litestream-supervisor-${crypto.randomUUID()}`;
-  const logMarker = `litestream-operational-log-${crypto.randomUUID()}`;
-  const bucket = managedBucket(`export default {
-    fetch() { return new Response(${JSON.stringify(expectedBody)}); }
-  };`);
-  const configDirectory = await Deno.makeTempDir({
-    prefix: "cells-litestream-supervisor-config-",
-  });
-  const runtimeDirectory = await Deno.makeTempDir({
-    prefix: "cells-litestream-supervisor-runtime-",
-  });
-  const pidFile = `${runtimeDirectory}/litestream-processes`;
-  const litestreamConfigFile = `${runtimeDirectory}/litestream-config`;
-  const port = availableLoopbackPort();
-  const child = new Deno.Command(binary, {
-    args: [
-      "--bucket",
-      "s3://managed-test",
-      "--endpoint",
-      origin(bucket.server),
-      "--listen",
-      `127.0.0.1:${port}`,
-    ],
-    env: {
-      CELLD_CONFIG_DIR: configDirectory,
-      TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
-      CELLD_FAKE_LITESTREAM_PID_FILE: pidFile,
-      CELLD_FAKE_LITESTREAM_CONFIG_FILE: litestreamConfigFile,
-      CELLD_FAKE_LITESTREAM_IGNORE_PARENT: "1",
-      CELLD_FAKE_LITESTREAM_LOG_MARKER: logMarker,
-      CELLD_NODE: "litestream-supervisor-sigkill",
-      CELLD_WORKERS: "1",
-      CELLD_TTL_MS: "1000",
-      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
-      AWS_ACCESS_KEY_ID: "standalone-access",
-      AWS_SECRET_ACCESS_KEY: "standalone-secret",
-      AWS_REGION: "auto",
-      AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "info",
-    },
-    stdout: "null",
-    stderr: "piped",
-  }).spawn();
-  let replicatorPid: number | undefined;
-  let supervisorPid: number | undefined;
-  try {
-    await waitForBody(port, expectedBody);
-    const [publishedReplicatorPid, replicatorParentPid] = await waitForPidFile(pidFile);
-    replicatorPid = publishedReplicatorPid;
-    const litestreamConfig = await Deno.readTextFile(litestreamConfigFile);
-    assert.match(litestreamConfig, /^\s+checkpoint-interval: 0s$/m);
-    assert.match(litestreamConfig, /^\s+min-checkpoint-page-count: 1000$/m);
-    if (Deno.build.os === "linux") {
-      assert.equal(
-        replicatorParentPid,
-        child.pid,
-        "Linux must use the kernel parent-death signal without a helper process",
-      );
-    } else {
-      assert.notEqual(
-        replicatorParentPid,
-        child.pid,
-        "platforms without a parent-death signal must interpose the supervisor",
-      );
-      supervisorPid = replicatorParentPid;
-    }
-    assert.equal(processIsAlive(replicatorPid), true);
-    if (supervisorPid !== undefined) {
-      assert.equal(processIsAlive(supervisorPid), true);
-    }
-
-    child.kill("SIGKILL");
-    const status = await waitForExit(child, 5_000);
-    assert.equal(status.success, false);
-    const errors = await new Response(child.stderr).text();
-    assert.doesNotMatch(
-      errors,
-      new RegExp(logMarker),
-      "Litestream operational logs must be drained at debug, not inherited by celld",
-    );
-
-    const reapDeadline = Date.now() + 5_000;
-    while (
-      (processIsAlive(replicatorPid) ||
-        (supervisorPid !== undefined && processIsAlive(supervisorPid))) &&
-      Date.now() < reapDeadline
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.equal(
-      processIsAlive(replicatorPid),
-      false,
-      "the Litestream process must not survive celld SIGKILL",
-    );
-    if (supervisorPid !== undefined) {
-      assert.equal(
-        processIsAlive(supervisorPid),
-        false,
-        "the Litestream supervisor must exit after reaping its child",
-      );
-    }
-  } finally {
-    for (const pid of [replicatorPid, supervisorPid]) {
-      if (pid !== undefined && processIsAlive(pid)) {
-        Deno.kill(pid, "SIGKILL");
-      }
-    }
-    await stop(
-      [child],
-      [bucket.server],
-      [configDirectory, runtimeDirectory],
-    );
-  }
-}
-
-async function invalidLitestreamBinaryFailsBeforeServing(): Promise<void> {
-  const expectedBody = `invalid-litestream-${crypto.randomUUID()}`;
-  const bucket = managedBucket(`export default {
-    fetch() { return new Response(${JSON.stringify(expectedBody)}); }
-  };`);
-  const configDirectory = await Deno.makeTempDir({
-    prefix: "cells-invalid-litestream-config-",
-  });
-  const runtimeDirectory = await Deno.makeTempDir({
-    prefix: "cells-invalid-litestream-runtime-",
-  });
-  const port = availableLoopbackPort();
-  const child = new Deno.Command(binary, {
-    args: [
-      "--bucket",
-      "s3://managed-test",
-      "--endpoint",
-      origin(bucket.server),
-      "--listen",
-      `127.0.0.1:${port}`,
-    ],
-    env: {
-      CELLD_CONFIG_DIR: configDirectory,
-      TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: `${runtimeDirectory}/does-not-exist`,
-      CELLD_REPLICATOR: "litestream",
-      CELLD_NODE: "invalid-litestream-startup",
-      CELLD_WORKERS: "1",
-      CELLD_TTL_MS: "1000",
-      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
-      AWS_ACCESS_KEY_ID: "standalone-access",
-      AWS_SECRET_ACCESS_KEY: "standalone-secret",
-      AWS_REGION: "auto",
-      AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "error",
-    },
-    stdout: "null",
-    stderr: "piped",
-  }).spawn();
-  try {
-    const status = await waitForExit(child, 10_000);
-    const errors = await new Response(child.stderr).text();
-    assert.equal(status.success, false);
-    assert.match(
-      errors,
-      /litestream (?:supervisor exited before startup completed|failed to start|not found at)/,
-    );
-    await assert.rejects(
-      fetch(`http://127.0.0.1:${port}/`, {
-        signal: AbortSignal.timeout(250),
-      }),
-      "the runtime must not serve without a replicator",
-    );
-  } finally {
-    await stop(
-      [child],
-      [bucket.server],
-      [configDirectory, runtimeDirectory],
-    );
-  }
-}
-
-async function replicationProcessExitSelfFences(): Promise<void> {
-  const expectedBody = `litestream-health-${crypto.randomUUID()}`;
-  const bucket = managedBucket(`export default {
-    fetch() { return new Response(${JSON.stringify(expectedBody)}); }
-  };`);
-  const configDirectory = await Deno.makeTempDir({
-    prefix: "cells-litestream-health-config-",
-  });
-  const runtimeDirectory = await Deno.makeTempDir({
-    prefix: "cells-litestream-health-runtime-",
-  });
-  const exitFile = `${runtimeDirectory}/exit-litestream`;
-  const port = availableLoopbackPort();
-  const child = new Deno.Command(binary, {
-    args: [
-      "--bucket",
-      "s3://managed-test",
-      "--endpoint",
-      origin(bucket.server),
-      "--listen",
-      `127.0.0.1:${port}`,
-    ],
-    env: {
-      CELLD_CONFIG_DIR: configDirectory,
-      TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
-      CELLD_FAKE_LITESTREAM_EXIT_FILE: exitFile,
-      CELLD_NODE: "litestream-health-fence",
-      CELLD_WORKERS: "1",
-      CELLD_TTL_MS: "1000",
-      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
-      AWS_ACCESS_KEY_ID: "standalone-access",
-      AWS_SECRET_ACCESS_KEY: "standalone-secret",
-      AWS_REGION: "auto",
-      AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "info",
-    },
-    stdout: "null",
-    stderr: "piped",
-  }).spawn();
-  try {
-    await waitForBody(port, expectedBody);
-    await Deno.writeTextFile(exitFile, "exit");
-    const status = await waitForExit(child, 10_000);
-    const errors = await new Response(child.stderr).text();
-    assert.equal(status.code, 3, errors);
-    assert.match(
-      errors,
-      /SELF-FENCE: replication process exited unexpectedly/,
-    );
-    await assert.rejects(
-      fetch(`http://127.0.0.1:${port}/`, {
-        signal: AbortSignal.timeout(250),
-      }),
-      "the runtime must stop serving after replication exits",
-    );
-  } finally {
-    await stop(
-      [child],
-      [bucket.server],
-      [configDirectory, runtimeDirectory],
-    );
-  }
-}
-
 async function credentialLifecycleCommands(): Promise<void> {
   const requests: Array<{
     pathname: string;
@@ -923,8 +648,6 @@ async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void> {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     CELLD_CONTROL_URL: origin(control),
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -1479,6 +1202,8 @@ function managedBucket(
 
   const requests: RecordedRequest[] = [];
   const accessKeys = new Set<string>();
+  // Mutable fault switches a test flips mid-run.
+  const faults = { failReplicaWrites: false };
   const server = localServer(async (request) => {
     const url = new URL(request.url);
     const storageUserAgent = [
@@ -1606,6 +1331,35 @@ function managedBucket(
           record.addr = UNROUTABLE_ADDR;
           body = encoder.encode(JSON.stringify(record));
         }
+        // The in-process ltx restore reads objects with ranged GETs and
+        // object_store rejects a 200 answer to a range request, so this
+        // fixture must speak byte ranges like real S3 (206/416).
+        const range = /^bytes=(\d*)-(\d*)$/.exec(
+          request.headers.get("Range") ?? "",
+        );
+        if (range && (range[1] !== "" || range[2] !== "")) {
+          const bytes = body instanceof ArrayBuffer ? new Uint8Array(body) : body as Uint8Array;
+          const total = bytes.byteLength;
+          const start = range[1] === "" ? Math.max(total - Number(range[2]), 0) : Number(range[1]);
+          const end = range[1] !== "" && range[2] !== ""
+            ? Math.min(Number(range[2]), total - 1)
+            : total - 1;
+          if (start >= total) {
+            return new Response(null, {
+              status: 416,
+              headers: { "Content-Range": `bytes */${total}` },
+            });
+          }
+          return new Response(bytes.slice(start, end + 1), {
+            status: 206,
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "Content-Range": `bytes ${start}-${end}/${total}`,
+              "ETag": object.etag,
+              "Last-Modified": object.mtime.toUTCString(),
+            },
+          });
+        }
         return new Response(body, {
           headers: {
             "Content-Type": "application/octet-stream",
@@ -1616,6 +1370,12 @@ function managedBucket(
       });
     }
     if (request.method === "PUT") {
+      if (faults.failReplicaWrites && key.includes("/ltx/")) {
+        return new Response("<Error><Code>InternalError</Code></Error>", {
+          status: 500,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
       // A black-holed endpoint: the request is accepted and then never
       // answered, exactly like dropped packets. This is the shape that
       // parked the renewal future inside its lock on the 2026-08-01 lab
@@ -1691,6 +1451,7 @@ function managedBucket(
   return {
     server,
     requests,
+    faults,
     readText(key: string): string | undefined {
       const object = objects.get(key);
       return object === undefined ? undefined : decoder.decode(object.body);
@@ -1806,8 +1567,6 @@ async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
         `127.0.0.1:${port}`,
       ],
       env: {
-        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-        CELLD_REPLICATOR: "litestream",
         CELLD_WORKERS: "1",
         CELLD_TTL_MS: "10000",
         CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -1987,8 +1746,6 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: `truncated-proxy-${mode}`,
@@ -2426,8 +2183,6 @@ async function outboundWebSocketClients(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: "outbound-ws",
@@ -2812,8 +2567,6 @@ async function outboundWebSocketsSurviveConcurrentLoad(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "4",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: "ws-stress",
@@ -2990,8 +2743,6 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "dedicated-lease-transport",
       CELLD_WORKERS: "32",
       CELLD_TTL_MS: "1000",
@@ -3115,8 +2866,6 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
     ],
     env: {
       TMPDIR: runtime,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "reentrant-fetch",
       CELLD_WORKERS: "4",
       CELLD_ACTIVATIONS: "4",
@@ -3230,8 +2979,6 @@ async function coldActivationsRespectDedicatedBudget(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "activation-budget",
       CELLD_WORKERS: "32",
       CELLD_ACTIVATIONS: "2",
@@ -3530,8 +3277,6 @@ async function activationWaitsForIsolateStartup(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "10000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -3710,8 +3455,6 @@ async function failedIsolateStartupDoesNotPoisonIngress(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "failed-isolate-startup",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "10000",
@@ -4613,8 +4356,6 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
 
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
@@ -4815,7 +4556,6 @@ async function sameWorkerServesAcrossRuntimeModes(
   const standaloneRemoteRuntime = await Deno.makeTempDir({
     prefix: "cells-parity-standalone-remote-",
   });
-  const replicationPauseFile = `${standaloneRuntime}/pause-replication`;
   const onlineConfig = await Deno.makeTempDir({ prefix: "cells-parity-online-config-" });
   const onlineRuntime = await Deno.makeTempDir({ prefix: "cells-parity-online-runtime-" });
   const onlineRemoteRuntime = await Deno.makeTempDir({
@@ -4864,9 +4604,6 @@ async function sameWorkerServesAcrossRuntimeModes(
   );
 
   const commonEnvironment = {
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
-    CELLD_FAKE_LITESTREAM_PAUSE_FILE: replicationPauseFile,
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
@@ -4908,12 +4645,19 @@ async function sameWorkerServesAcrossRuntimeModes(
     await assertAlarmFires(standalonePort, "standalone");
     await assertWebSocketEcho(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
-    await Deno.writeTextFile(replicationPauseFile, "paused");
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    await assertCounterValue(standalonePort, "standalone", "3");
+    // Fire a write whose replica upload cannot land: the output gate holds
+    // its ack, so it is abandoned unacknowledged. The restart re-acquires
+    // the next epoch from the bucket, so the unacked write is legitimately
+    // discarded — RPO=0 covers acknowledged writes.
+    bucket.faults.failReplicaWrites = true;
+    fetch(
+      `http://127.0.0.1:${standalonePort}/counter?name=${encodeURIComponent("standalone")}`,
+      { signal: AbortSignal.timeout(1_500) },
+    ).then((response) => response.body?.cancel()).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 500));
     standalone.kill("SIGKILL");
     await standalone.status;
-    await Deno.remove(replicationPauseFile);
+    bucket.faults.failReplicaWrites = false;
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const standaloneRestart = new Deno.Command(binary, {
       args: [
@@ -4942,7 +4686,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     ]).then((parts) => parts.join("\n"));
     children.push(standaloneRestart);
     await waitForBody(standalonePort, expectedBody);
-    await assertCounterValue(standalonePort, "standalone", "4");
+    await assertCounterValue(standalonePort, "standalone", "3");
     await assertAlarmValue(standalonePort, "standalone", "1");
     await assertWebSocketEcho(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
@@ -4951,7 +4695,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     await standaloneRestart.status;
     assert.match(
       await standaloneRestartLogs,
-      /restored local crash epoch \+ activated/,
+      /restored remote replica/,
     );
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const standaloneRemote = new Deno.Command(binary, {
@@ -4981,14 +4725,14 @@ async function sameWorkerServesAcrossRuntimeModes(
     ]).then((parts) => parts.join("\n"));
     children.push(standaloneRemote);
     await waitForBody(standalonePort, expectedBody);
-    await assertCounterValue(standalonePort, "standalone", "5");
+    await assertCounterValue(standalonePort, "standalone", "4");
     await assertAlarmValue(standalonePort, "standalone", "1");
     await assertWebSocketEcho(standalonePort, "standalone");
     assert.equal(ownershipRecordCount(), standaloneOwnership + 1);
     standaloneRemote.kill("SIGTERM");
     await standaloneRemote.status;
     const standaloneRemoteLogText = await standaloneRemoteLogs;
-    assert.match(standaloneRemoteLogText, /restored \+ activated/);
+    assert.match(standaloneRemoteLogText, /restored remote replica/);
     assert.doesNotMatch(standaloneRemoteLogText, /restored local crash epoch/);
 
     const onlinePort = availableLoopbackPort();
@@ -5015,12 +4759,19 @@ async function sameWorkerServesAcrossRuntimeModes(
     await assertAlarmFires(onlinePort, "managed-online");
     await assertWebSocketEcho(onlinePort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
-    await Deno.writeTextFile(replicationPauseFile, "paused");
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    await assertCounterValue(onlinePort, "managed-online", "3");
+    // Fire a write whose replica upload cannot land: the output gate holds
+    // its ack, so it is abandoned unacknowledged. The restart re-acquires
+    // the next epoch from the bucket, so the unacked write is legitimately
+    // discarded — RPO=0 covers acknowledged writes.
+    bucket.faults.failReplicaWrites = true;
+    fetch(
+      `http://127.0.0.1:${onlinePort}/counter?name=${encodeURIComponent("managed-online")}`,
+      { signal: AbortSignal.timeout(1_500) },
+    ).then((response) => response.body?.cancel()).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 500));
     online.kill("SIGKILL");
     await online.status;
-    await Deno.remove(replicationPauseFile);
+    bucket.faults.failReplicaWrites = false;
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const onlineLogText = await onlineLogs;
     assert.match(
@@ -5047,7 +4798,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     ]).then((parts) => parts.join("\n"));
     children.push(onlineRestart);
     await waitForBody(onlineRestartPort, expectedBody);
-    await assertCounterValue(onlineRestartPort, "managed-online", "4");
+    await assertCounterValue(onlineRestartPort, "managed-online", "3");
     await assertAlarmValue(onlineRestartPort, "managed-online", "1");
     await assertWebSocketEcho(onlineRestartPort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
@@ -5187,7 +4938,7 @@ async function sameWorkerServesAcrossRuntimeModes(
       onlineRequests.length > controlRequestsBeforeOutage,
       "a connected node must notice and retry after the advisory channel disappears",
     );
-    await assertCounterValue(onlineRestartPort, "managed-online", "5");
+    await assertCounterValue(onlineRestartPort, "managed-online", "4");
     await assertAlarmFires(onlineRestartPort, "managed-online");
     await assertWebSocketEcho(onlineRestartPort, "managed-online");
     await new Promise((resolve) => setTimeout(resolve, 1_200));
@@ -5212,7 +4963,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     );
     assert.match(
       onlineRestartLogText,
-      /restored local crash epoch \+ activated/,
+      /restored remote replica/,
     );
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     onlineControlAvailable = true;
@@ -5235,7 +4986,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     ]).then((parts) => parts.join("\n"));
     children.push(onlineRemote);
     await waitForBody(onlineRemotePort, expectedBody);
-    await assertCounterValue(onlineRemotePort, "managed-online", "6");
+    await assertCounterValue(onlineRemotePort, "managed-online", "5");
     await assertAlarmValue(onlineRemotePort, "managed-online", "1");
     await assertWebSocketEcho(onlineRemotePort, "managed-online");
     assert.equal(ownershipRecordCount(), onlineOwnership + 1);
@@ -5243,7 +4994,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     await onlineRemote.status;
     const onlineRemoteLogText = await onlineRemoteLogs;
     assert.match(onlineRemoteLogText, /managed_state="connected"/);
-    assert.match(onlineRemoteLogText, /restored \+ activated/);
+    assert.match(onlineRemoteLogText, /restored remote replica/);
     assert.doesNotMatch(onlineRemoteLogText, /restored local crash epoch/);
 
     const offlinePort = availableLoopbackPort();
@@ -5270,12 +5021,19 @@ async function sameWorkerServesAcrossRuntimeModes(
     await assertAlarmFires(offlinePort, "managed-offline");
     await assertWebSocketEcho(offlinePort, "managed-offline");
     assert.equal(ownershipRecordCount(), offlineOwnership + 1);
-    await Deno.writeTextFile(replicationPauseFile, "paused");
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    await assertCounterValue(offlinePort, "managed-offline", "3");
+    // Fire a write whose replica upload cannot land: the output gate holds
+    // its ack, so it is abandoned unacknowledged. The restart re-acquires
+    // the next epoch from the bucket, so the unacked write is legitimately
+    // discarded — RPO=0 covers acknowledged writes.
+    bucket.faults.failReplicaWrites = true;
+    fetch(
+      `http://127.0.0.1:${offlinePort}/counter?name=${encodeURIComponent("managed-offline")}`,
+      { signal: AbortSignal.timeout(1_500) },
+    ).then((response) => response.body?.cancel()).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 500));
     offline.kill("SIGKILL");
     await offline.status;
-    await Deno.remove(replicationPauseFile);
+    bucket.faults.failReplicaWrites = false;
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const offlineLogText = await offlineLogs;
     assert.match(
@@ -5303,7 +5061,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     children.push(offlineRestart);
     await waitForBody(offlineRestartPort, expectedBody);
     try {
-      await assertCounterValue(offlineRestartPort, "managed-offline", "4");
+      await assertCounterValue(offlineRestartPort, "managed-offline", "3");
       await assertAlarmValue(offlineRestartPort, "managed-offline", "1");
       await assertWebSocketEcho(offlineRestartPort, "managed-offline");
     } catch (cause) {
@@ -5341,7 +5099,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     );
     assert.match(
       offlineRestartLogText,
-      /restored local crash epoch \+ activated/,
+      /restored remote replica/,
     );
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const offlineRemotePort = offlinePort;
@@ -5363,7 +5121,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     ]).then((parts) => parts.join("\n"));
     children.push(offlineRemote);
     await waitForBody(offlineRemotePort, expectedBody);
-    await assertCounterValue(offlineRemotePort, "managed-offline", "5");
+    await assertCounterValue(offlineRemotePort, "managed-offline", "4");
     await assertAlarmValue(offlineRemotePort, "managed-offline", "1");
     await assertWebSocketEcho(offlineRemotePort, "managed-offline");
     assert.equal(ownershipRecordCount(), offlineOwnership + 1);
@@ -5371,7 +5129,7 @@ async function sameWorkerServesAcrossRuntimeModes(
     await offlineRemote.status;
     const offlineRemoteLogText = await offlineRemoteLogs;
     assert.match(offlineRemoteLogText, /managed_state="control_plane_unavailable"/);
-    assert.match(offlineRemoteLogText, /restored \+ activated/);
+    assert.match(offlineRemoteLogText, /restored remote replica/);
     assert.doesNotMatch(offlineRemoteLogText, /restored local crash epoch/);
 
     const accessKeys = bucket.accessKeys();
@@ -5553,8 +5311,6 @@ async function revokedControlCredentialDoesNotStopServing(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -5644,8 +5400,6 @@ async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Promise<vo
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -5758,8 +5512,6 @@ async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -5929,8 +5681,6 @@ async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
@@ -6027,7 +5777,9 @@ async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
     await nodeB.status;
     const logsA = await nodeALogs;
     const logsB = await nodeBLogs;
-    assert.match(logsB, /restored local crash epoch \+ activated/);
+    // ltx restores the taken-over cell from the bucket's replica objects
+    // (the fake-litestream era matched its local-crash wording here).
+    assert.match(logsB, /restored remote replica/);
     assert.match(logsA, /managed_state="connected"/);
     assert.match(logsB, /managed_state="connected"/);
     assert.ok(presenceConnections >= 2);
@@ -6124,8 +5876,6 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const children: Deno.ChildProcess[] = [];
   const childLogs: Promise<string>[] = [];
   const commonEnvironment = {
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "10000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -6798,8 +6548,6 @@ async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
     ],
     env: {
       TMPDIR: runtime,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "32",
       CELLD_TTL_MS: "10000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -6943,8 +6691,6 @@ async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void
       ],
       env: {
         TMPDIR: runtimes[index],
-        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-        CELLD_REPLICATOR: "litestream",
         CELLD_NODE: node.name,
         CELLD_WORKERS: "8",
         CELLD_ACTIVATIONS: String(node.activations),
@@ -7111,8 +6857,6 @@ async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<void> {
   const port = availableLoopbackPort();
   const environment = {
     TMPDIR: runtime,
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "3000",
     CELLD_IDLE_EVICT_S: "1",
@@ -7247,8 +6991,6 @@ async function idleEvictionRechecksAfterSlowReplicaVerification(): Promise<void>
     ],
     env: {
       TMPDIR: runtime,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "4",
@@ -7351,8 +7093,6 @@ async function pressureSheddingMovesCellsToSpare(): Promise<void> {
   while (portSpare === portLoaded) portSpare = availableLoopbackPort();
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-    CELLD_REPLICATOR: "litestream",
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "3000",
     CELLD_IDLE_EVICT_S: "3600",
@@ -7779,8 +7519,6 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
     ],
     env: {
       TMPDIR: runtime,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "transient-capacity",
       CELLD_WORKERS: "16",
       CELLD_ACTIVATIONS: "8",
@@ -7890,8 +7628,6 @@ async function transientCapacityWaitsForPressureShedding(): Promise<void> {
       ],
       env: {
         TMPDIR: ingressRuntime,
-        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-        CELLD_REPLICATOR: "litestream",
         CELLD_NODE: "transient-capacity-ingress",
         CELLD_WORKERS: "8",
         CELLD_ACTIVATIONS: "4",
@@ -8007,8 +7743,6 @@ async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       `127.0.0.1:${port}`,
     ],
     env: {
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       TMPDIR: runtime,
       CELLD_NODE: "pressure-sticky",
       CELLD_WORKERS: "12",
@@ -8227,8 +7961,6 @@ async function pressureHysteresisDoesNotOvershootLowWatermark(): Promise<void> {
       `127.0.0.1:${port}`,
     ],
     env: {
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       TMPDIR: runtime,
       CELLD_NODE: "pressure-floor",
       CELLD_WORKERS: "30",
@@ -8383,8 +8115,6 @@ async function lazyShadowOnlyObservesRelease(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
@@ -8581,8 +8311,6 @@ async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
@@ -8836,8 +8564,6 @@ async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
@@ -9151,8 +8877,6 @@ async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
       env: {
         CELLD_CONFIG_DIR: configDirectory,
         TMPDIR: runtimeDirectory,
-        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-        CELLD_REPLICATOR: "litestream",
         CELLD_NODE: `lazy-fence-${mode.name}`,
         CELLD_WORKERS: "1",
         CELLD_TTL_MS: "1000",
@@ -9254,8 +8978,6 @@ async function stalledLeaseRenewalStillSelfFences(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "stall-fence-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
@@ -9335,8 +9057,6 @@ async function stalledStorageFailsRequestsInBoundedTime(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "bounded-storage-node",
       CELLD_WORKERS: "1",
       // Long TTL: this test is about the REQUEST path's storage bound, not
@@ -9438,8 +9158,6 @@ async function sameNodeWakeReusesLocalReplica(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "reuse-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
@@ -9530,8 +9248,6 @@ async function localCacheStaysBoundedAndPrunedCellsStillWake(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "cache-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
@@ -9637,8 +9353,6 @@ async function watchdogAloneFencesWithinTheModelledBound(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "watchdog-conformance-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: String(ttlMs),
@@ -9747,8 +9461,6 @@ async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "dispatch-node",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
@@ -9837,7 +9549,7 @@ async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
 /// the directory watcher missing 22-35% of resident databases, and an
 /// unregistered cell must self-repair rather than wedge the consume forever.
 async function replicationGateHoldsConsumeDelete(
-  sync: "ok" | "reject" | "unregistered",
+  sync: "ok" | "reject",
 ): Promise<void> {
   const source = `
     export class Agent {
@@ -9875,8 +9587,6 @@ async function replicationGateHoldsConsumeDelete(
       }],
     },
   });
-  const syncModeFile = await Deno.makeTempFile({ prefix: "celld-sync-mode-" });
-  await Deno.writeTextFile(syncModeFile, "ok");
   const runtimeDirectory = await Deno.makeTempDir({
     prefix: `celld-replication-gate-${sync}-`,
   });
@@ -9892,17 +9602,10 @@ async function replicationGateHoldsConsumeDelete(
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
-      // Start healthy so the arm can be acknowledged -- setAlarm is a write,
-      // and the output gate will not ack one the replica cannot prove. The
-      // mode this test is named for is applied after arming, which is the
-      // state whose behaviour it exists to observe.
-      CELLD_FAKE_LITESTREAM_SYNC_MODE_FILE: syncModeFile,
-      // Without this the delayed activation-time register would repair the
-      // registration before the consume runs, and the "unregistered" case
-      // would never exercise sync_wait's own 404 repair.
-      ...(sync === "unregistered" ? { CELLD_TEST_SKIP_ACTIVATION_REGISTER: "1" } : {}),
+      // Replication starts healthy so the arm can be acknowledged --
+      // setAlarm is a write, and the output gate will not ack one the
+      // replica cannot prove. The fault this test is named for is applied
+      // after arming, the state whose behaviour it exists to observe.
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_ALARM_RESIDENT_MS: "2000",
@@ -9948,7 +9651,7 @@ async function replicationGateHoldsConsumeDelete(
     // Armed and durable. Now break replication the way this case is named
     // for, so what follows observes the consume-delete gate rather than an
     // arm that never landed.
-    await Deno.writeTextFile(syncModeFile, sync);
+    if (sync === "reject") bucket.faults.failReplicaWrites = true;
 
     const putDeadline = Date.now() + 15_000;
     while (wakePuts().length === 0 && Date.now() < putDeadline) {
@@ -9985,7 +9688,7 @@ async function replicationGateHoldsConsumeDelete(
     // The gate must have been consulted and refused. Without this the test
     // would also pass against a build that never reached the consume path.
     assert.ok(
-      /sync-wait rejected/.test(logText),
+      /ltx upload failed/.test(logText),
       "the replication gate must have been consulted and refused",
     );
     assert.equal(
@@ -9993,21 +9696,9 @@ async function replicationGateHoldsConsumeDelete(
       0,
       "an unreplicated consume must not delete the wake entry",
     );
-  } else if (sync === "unregistered") {
-    assert.ok(
-      /cell db unregistered; repairing registration/.test(logText),
-      "the gate must detect the unregistered db and repair it",
-    );
-    // Hibernation runs the same durability proof (sync_wait + the bucket
-    // check); reaching it proves the repair produced a real registration and
-    // a real upload.
-    assert.ok(
-      /hibernated \(replication released\)/.test(logText),
-      "a repaired registration must let the cell prove durability and hibernate",
-    );
   } else {
     assert.ok(
-      !/sync-wait (rejected|failed|timed out)/.test(logText),
+      !/ltx upload failed/.test(logText),
       "a healthy replicator must not fail the gate",
     );
     assert.ok(
@@ -10068,8 +9759,6 @@ async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       // the alarm is ~8 s out; a 2 s residency window puts it on the
@@ -10268,8 +9957,6 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
       ],
       env: {
         TMPDIR: runtimeDirectory,
-        LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-        CELLD_REPLICATOR: "litestream",
         CELLD_NODE: `waker-gc-current-${index}`,
         CELLD_WORKERS: "1",
         CELLD_TTL_MS: "1000",
@@ -10526,8 +10213,6 @@ async function markerGcRetiresOverlappingGenerationsWithoutOwnershipReads(): Pro
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "waker-dedupe-current",
       CELLD_TTL_MS: "1000",
       CELLD_WAKER_TICK_MS: "100",
@@ -10642,8 +10327,6 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      LITESTREAM_BIN: Deno.env.get("CELLD_TEST_LITESTREAM_BIN") ?? "true",
-      CELLD_REPLICATOR: "litestream",
       CELLD_NODE: "waker-retry-current",
       CELLD_TTL_MS: "1000",
       CELLD_WAKER_TICK_MS: "100",
@@ -10755,11 +10438,7 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
   }
 }
 
-if (selectedSuite === "replication") {
-  await litestreamDiesAfterSigkill();
-  await invalidLitestreamBinaryFailsBeforeServing();
-  await replicationProcessExitSelfFences();
-} else if (selectedSuite === "pressure-sticky") {
+if (selectedSuite === "pressure-sticky") {
   await pressureSheddingCanRemainOwnerSticky();
   await pressureHysteresisDoesNotOvershootLowWatermark();
 } else if (selectedSuite === "pressure-floor") {
@@ -10828,7 +10507,6 @@ if (selectedSuite === "replication") {
   await truncatedPeerBodyIsNotReportedAsSuccess("buffered");
   await truncatedPeerBodyIsNotReportedAsSuccess("streamed");
 } else if (selectedSuite === "replication-gate") {
-  await replicationGateHoldsConsumeDelete("unregistered");
   await replicationGateHoldsConsumeDelete("reject");
   await replicationGateHoldsConsumeDelete("ok");
 } else if (selectedSuite === "local-reuse") {
@@ -10846,9 +10524,6 @@ if (selectedSuite === "replication") {
 } else if (selectedSuite === "all") {
   await publicHelpListsConfigurationSurface();
   await standaloneNeverContactsControlPlane();
-  await litestreamDiesAfterSigkill();
-  await invalidLitestreamBinaryFailsBeforeServing();
-  await replicationProcessExitSelfFences();
   await freshEnrollmentAndExpiredClaims();
   await byoEnrollmentColdStartsWithoutControlPlane();
   await simultaneousFirstEnrollment();
@@ -10875,7 +10550,6 @@ if (
   selectedSuite !== "capacity" &&
   selectedSuite !== "capacity-admission" &&
   selectedSuite !== "pressure-sticky" &&
-  selectedSuite !== "replication" &&
   selectedSuite !== "waker-gc" &&
   selectedSuite !== "local-reuse" &&
   selectedSuite !== "lazy"

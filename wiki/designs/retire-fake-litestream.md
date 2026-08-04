@@ -1,7 +1,23 @@
 # Retire fake litestream: the test suite runs the production replicator
 
-**Status: PLAN (2026-08-04).** Companion catalog gathered from the full test
-tree; line references are as of `a88c973`.
+**Status: DONE (2026-08-04).** Executed same-day. The migration caught a
+real P0 on its first full run: the owner-side peer handler acknowledged
+proxied Durable Object writes without consulting the output gate — zero
+replica uploads before the ack, an RPO=0 violation invisible to the fake
+(its control socket answered "durable" unconditionally) and to the live
+fleet drills (WebSocket fan-in rides the gated WS path). Fixed in main.rs
+by gating the peer reply on `write_position` exactly as local dispatch
+does; `twoBareManagedNodesProxyAndFailOver` and the dead-owner redispatch
+test pin it. Other findings while porting: ltx restores issue ranged GETs
+(fixtures answer real 206/416 now); unacked writes are discarded on
+restart (epoch advances; the parity test now pins that instead of the
+fake-era acked-but-unreplicated recovery); the fixtures grew
+`faults.failReplicaWrites`/`failReplicaReads` as the replacement fault
+injectors. Suites run the production ltx replicator throughout; the fake
+crate is deleted. Known reds, both pre-existing: the truncated-peer
+response test and the workerd request-cancellation check (red on main
+with either engine and either test file — surfaced now because the
+truncated-peer red stops run.ts before runtime_modes in the gate).
 
 ## Why
 

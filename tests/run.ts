@@ -81,24 +81,6 @@ async function conformance() {
     cwd: celldRepo,
     env: privateTestEnv,
   });
-  const fakeLitestreamManifest = `${runtimeRoot}/runtime/fake_litestream/Cargo.toml`;
-  await run("cargo", [
-    "clippy",
-    "--manifest-path",
-    fakeLitestreamManifest,
-    "--locked",
-    "--",
-    "-D",
-    "warnings",
-  ]);
-  await run("cargo", [
-    "build",
-    "--manifest-path",
-    fakeLitestreamManifest,
-    "--locked",
-  ]);
-  const fakeLitestream =
-    `${runtimeRoot}/runtime/fake_litestream/target/debug/cells-fake-litestream`;
   await run(
     "deno",
     [
@@ -107,7 +89,6 @@ async function conformance() {
       `${runtimeRoot}/runtime/celld.ts`,
       "--",
       `${celldRepo}/target/debug/celld`,
-      fakeLitestream,
     ],
     { cwd: celldRepo, env: privateTestEnv },
   );
@@ -119,13 +100,7 @@ async function conformance() {
       `${runtimeRoot}/runtime/assets_runtime.ts`,
       `${celldRepo}/target/debug/celld`,
     ],
-    {
-      cwd: celldRepo,
-      env: {
-        ...privateTestEnv,
-        CELLD_TEST_LITESTREAM_BIN: fakeLitestream,
-      },
-    },
+    { cwd: celldRepo, env: privateTestEnv },
   );
   await run(
     "deno",
@@ -135,13 +110,7 @@ async function conformance() {
       `${runtimeRoot}/runtime/runtime_modes.ts`,
       `${celldRepo}/target/debug/celld`,
     ],
-    {
-      cwd: celldRepo,
-      env: {
-        ...privateTestEnv,
-        CELLD_TEST_LITESTREAM_BIN: fakeLitestream,
-      },
-    },
+    { cwd: celldRepo, env: privateTestEnv },
   );
   await run(
     "deno",
@@ -151,13 +120,7 @@ async function conformance() {
       `${runtimeRoot}/runtime/native_deploy.ts`,
       `${celldRepo}/target/debug/celld`,
     ],
-    {
-      cwd: celldRepo,
-      env: {
-        ...privateTestEnv,
-        CELLD_TEST_LITESTREAM_BIN: fakeLitestream,
-      },
-    },
+    { cwd: celldRepo, env: privateTestEnv },
   );
 }
 

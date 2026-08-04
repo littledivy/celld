@@ -13953,3 +13953,42 @@ broadcast, `explorer`, `managed-failover`, `managed-startup`; celld.ts 52/1;
 survive and were each confirmed identical on origin/main before and after —
 `never redispatches a truncated peer response`,
 `assertWorkerdRequestCancellation`, and `liveOwnerRoutingDoesNotCauseTakeover`.
+## 2026-08-04 — the fake litestream is gone, and it was hiding a P0
+
+`wiki/designs/retire-fake-litestream.md` executed: every suite now runs
+the in-process ltx replicator against the S3 fixtures — the fake
+litestream crate (374 lines, bundled SQLite, curl, a control socket,
+per-write IPC) is deleted, ~85 scaffolding sites dropped, and the
+adapter-specific scenarios were ported (credential tests now assert the
+sigv4 signing key on the wire; takeover-restore runs the production
+path) or deleted with the lane (supervisor reaping, invalid binary,
+process-exit self-fence, the control-socket register repair and its
+engine hook).
+
+The first full run on the production path found a P0 the fake could
+never see: **the owner-side peer handler acked proxied DO writes
+without the output gate** — a write arriving through another node's
+ingress returned to the client with zero replica uploads, and a
+SIGKILL of the owner in that window lost it. The fake's control socket
+answered "durable" unconditionally, so eight months of suite runs never
+noticed; the ewr fleet drills rode the gated WebSocket path. The fix
+mirrors local dispatch: the peer reply now waits on `gate_write` for
+any response carrying a write position. Two tests pin it — the
+two-node failover (which showed acked-write loss `'2' !== '3'`) and
+the dead-owner redispatch counter (`["1","2","2",…]`).
+
+The port also taught the fixtures real S3: ltx restores issue ranged
+GETs and object_store refuses a 200 for a range request, so the
+fixtures speak 206/416 now; replica fault injection moved from the
+fake's control socket to the bucket layer (`faults.failReplicaWrites`,
+`failReplicaReads`), which under ltx reaches the gate directly. One
+semantic pin changed honestly: a restart re-acquires the next epoch
+from the bucket, so a committed-but-unacked write is discarded — the
+parity suite asserted the fake-era behaviour where such writes were
+acked and then recovered from local disk; RPO=0 covers acknowledged
+writes, and the expectations now say so.
+
+Two reds remain, both pre-existing: the truncated-peer response test
+(documented) and the workerd request-cancellation check, which fails
+on main with either engine and either test file — invisible until now
+because the truncated-peer red stops run.ts before runtime_modes.

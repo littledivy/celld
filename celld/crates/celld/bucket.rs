@@ -327,9 +327,14 @@ mod live_cas {
             secret_access_key: std::env::var("AWS_SECRET_ACCESS_KEY").unwrap(),
             session_token: std::env::var("AWS_SESSION_TOKEN").ok(),
         };
-        let bucket =
-            Bucket::open(&name, endpoint.as_deref(), &region, Some(creds), Some("cas-test"))
-                .expect("open bucket");
+        let bucket = Bucket::open(
+            &name,
+            endpoint.as_deref(),
+            &region,
+            Some(creds),
+            Some("cas-test"),
+        )
+        .expect("open bucket");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

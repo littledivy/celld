@@ -1,9 +1,8 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
 
 const binary = Deno.args[0];
-const fakeLitestream = Deno.args[1];
-if (!binary || !fakeLitestream) {
-  throw new Error("usage: celld.ts /path/to/celld /path/to/fake-litestream");
+if (!binary) {
+  throw new Error("usage: celld.ts /path/to/celld");
 }
 
 function freePort(): number {
@@ -24,11 +23,7 @@ async function start(
       ...Deno.env.toObject(),
       CELLD_ADDR: `127.0.0.1:${port}`,
       CELLD_MAX_RESIDENT_CELLS: "1",
-      // Every bucket-backed fixture needs the same node dependency as
-      // production. Individual tests may add fault controls, but none should
-      // accidentally search PATH for a real `litestream` binary.
-      LITESTREAM_BIN: fakeLitestream,
-      CELLD_REPLICATOR: "litestream",
+
       // These are Litestream-backend conformance tests (the fake speaks the
       // control socket); the engine now defaults to the in-process ltx backend,
       // so select Litestream explicitly.
@@ -213,6 +208,41 @@ interface StoredObject {
   mtime: Date;
 }
 
+function rangeResponse(
+  body: Uint8Array,
+  rangeHeader: string,
+  headers: Record<string, string>,
+): Response | null {
+  // ltx opens LTX objects with ranged reads; object_store requires a real
+  // 206 with Content-Range, not a 200 with the whole body.
+  const m = /^bytes=(\d+)?-(\d+)?$/.exec(rangeHeader);
+  if (!m || (m[1] === undefined && m[2] === undefined)) return null;
+  let start: number;
+  let end: number;
+  if (m[1] === undefined) {
+    start = Math.max(0, body.length - Number(m[2]));
+    end = body.length - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === undefined ? body.length - 1 : Math.min(Number(m[2]), body.length - 1);
+  }
+  if (start > end || start >= body.length) {
+    return new Response(null, {
+      status: 416,
+      headers: { "Content-Range": `bytes */${body.length}` },
+    });
+  }
+  const slice = body.slice(start, end + 1);
+  return new Response(slice.buffer as ArrayBuffer, {
+    status: 206,
+    headers: {
+      ...headers,
+      "Content-Range": `bytes ${start}-${end}/${body.length}`,
+      "Content-Length": String(slice.length),
+    },
+  });
+}
+
 class S3Fixture {
   readonly objects = new Map<string, StoredObject>();
   readonly preconditions: Array<{
@@ -232,6 +262,9 @@ class S3Fixture {
   /// Reject replica writes, so a cell's epoch prefix stays empty however hard
   /// the replicator tries -- the state of a cell the watcher never registered.
   failReplicaWrites = false;
+  /// Reject replica reads: a restore that cannot fetch its LTX objects must
+  /// surface a failure instead of wedging or fabricating empty state.
+  failReplicaReads = false;
   requiredSignedAccessKey: string | null = null;
   requiredSignedSessionToken: string | null = null;
   readonly stalledNodeLeaseWrites: Array<() => void> = [];
@@ -365,6 +398,12 @@ class S3Fixture {
       });
     }
     if (request.method === "GET") {
+      if (this.failReplicaReads && key.includes("/ltx/")) {
+        return new Response("<Error><Code>InternalError</Code></Error>", {
+          status: 500,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
       if (this.delayedGet?.key === key) {
         await new Promise((resolve) => setTimeout(resolve, this.delayedGet!.milliseconds));
       }
@@ -374,6 +413,14 @@ class S3Fixture {
           status: 404,
           headers: { "Content-Type": "application/xml" },
         });
+      }
+      const rangeHeader = request.headers.get("Range");
+      if (rangeHeader) {
+        const partial = rangeResponse(object.body, rangeHeader, {
+          ETag: object.etag,
+          "Last-Modified": object.mtime.toUTCString(),
+        });
+        if (partial) return partial;
       }
       return new Response(object.body.slice().buffer as ArrayBuffer, {
         headers: {
@@ -744,13 +791,13 @@ async function seedCounterDeployment(s3: S3Fixture): Promise<void> {
 async function waitForReplica(s3: S3Fixture): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    if ([...s3.objects.keys()].some((key) => key.endsWith("/snapshot.sqlite"))) {
+    if ([...s3.objects.keys()].some((key) => key.includes("/ltx/"))) {
       await new Promise((resolve) => setTimeout(resolve, 300));
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error("fake Litestream did not publish a replica");
+  throw new Error("the replicator did not publish a replica");
 }
 
 Deno.test("celld enrolls and serves with managed storage credentials", async () => {
@@ -786,17 +833,11 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
   const control = new ControlPlaneFixture(s3, source);
   const configDir = await Deno.makeTempDir({ prefix: "celld-managed-config-" });
   const dataDir = await Deno.makeTempDir({ prefix: "celld-managed-data-" });
-  const litestreamEnv = `${dataDir}/litestream.env`;
-  const restoreMode = `${dataDir}/restore.mode`;
   const managed = await start({
     CELLD_CONTROL_URL: control.origin(),
     CELLD_CONFIG_DIR: configDir,
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_NODE: "node-managed",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
-    CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
-    CELLD_FAKE_LITESTREAM_RESTORE_MODE_FILE: restoreMode,
     CELLD_PRESENCE_HEARTBEAT_MS: "50",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
@@ -921,7 +962,7 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
       (replicatedInspection.result as { preview: { rows: unknown[] } }).preview.rows[0],
       activeResult.preview.rows[0],
     );
-    await Deno.writeTextFile(restoreMode, "hang");
+    s3.failReplicaReads = true;
     const hungInspection = control.explorer({
       operation: "inspect_cell",
       cell_id: resident.id,
@@ -932,33 +973,25 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
       const health = await fetch(`${managed.origin}/health`, {
         signal: AbortSignal.timeout(1_000),
       });
-      assert(health.ok, "a hung explorer restore must not block ordinary ingress");
+      assert(health.ok, "a failing explorer restore must not block ordinary ingress");
       assertEquals(await health.text(), "managed-worker-health");
       const failedInspection = await hungInspection;
       assertEquals(failedInspection.ok, false);
       assertEquals(failedInspection.error, "inspection_failed");
     } finally {
-      await Deno.remove(restoreMode).catch(() => {});
+      s3.failReplicaReads = false;
     }
     assertEquals(
       await (await fetch(`${managed.origin}/counter?name=managed`)).text(),
       "2",
       "read-only exploration must not mutate or claim the cell",
     );
-    const deadline = Date.now() + 5_000;
-    while (true) {
-      try {
-        const inherited = await Deno.readTextFile(litestreamEnv);
-        assert(inherited.includes("AWS_ACCESS_KEY_ID=managed-access"));
-        assert(inherited.includes("AWS_SECRET_ACCESS_KEY=managed-secret"));
-        assert(inherited.includes("AWS_SESSION_TOKEN=managed-session"));
-        assert(inherited.includes("AWS_REGION=auto"));
-        break;
-      } catch (error) {
-        if (Date.now() >= deadline) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-    }
+    // Every accepted request was sigv4-signed with the managed key -- the
+    // fixture 403s anything else -- so serving writes at all proves the
+    // replicator inherited the managed credentials, not the poisoned
+    // ambient ones.
+    assert(s3.signedAccessKeys.has("managed-access"));
+    assert(!s3.signedAccessKeys.has("poisoned-ambient-access"));
     const installation = JSON.parse(
       await Deno.readTextFile(`${configDir}/cloud.json`),
     );
@@ -1032,8 +1065,6 @@ Deno.test("celld accepts a supported managed SQLite migration", async () => {
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_NODE: "node-managed-accept",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
@@ -1088,8 +1119,6 @@ async function assertManagedDeploymentRefused(
     CELLD_CONFIG_DIR: configDir,
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_NODE: `node-managed-${suffix}`,
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
@@ -1195,8 +1224,6 @@ Deno.test("celld reloads a live managed deployment notification", async () => {
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_NODE: "node-managed-reload",
     CELLD_TTL_MS: "500",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
     CELLD_PRESENCE_HEARTBEAT_MS: "50",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
@@ -1299,7 +1326,6 @@ Deno.test("celld rebuilds every managed adapter after a live credential rotation
   const control = new ControlPlaneFixture(s3);
   const configDir = await Deno.makeTempDir({ prefix: "celld-managed-rotation-config-" });
   const dataDir = await Deno.makeTempDir({ prefix: "celld-managed-rotation-data-" });
-  const litestreamEnv = `${dataDir}/litestream.env`;
   await Deno.writeTextFile(
     `${configDir}/cloud.json`,
     JSON.stringify({
@@ -1327,9 +1353,6 @@ Deno.test("celld rebuilds every managed adapter after a live credential rotation
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_NODE: "node-managed-rotation",
     CELLD_TTL_MS: "5000",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
-    CELLD_FAKE_LITESTREAM_ENV_FILE: litestreamEnv,
     CELLD_PRESENCE_HEARTBEAT_MS: "50",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
@@ -1364,7 +1387,6 @@ Deno.test("celld rebuilds every managed adapter after a live credential rotation
     s3.requiredSignedSessionToken = "managed-session-v2";
     const deadline = Date.now() + 15_000;
     let observedBody = "";
-    let inherited = "";
     while (Date.now() < deadline) {
       try {
         observedBody = await (await fetch(`${managed.origin}/`, {
@@ -1374,16 +1396,12 @@ Deno.test("celld rebuilds every managed adapter after a live credential rotation
         // Re-exec briefly releases the listener before rebinding the same
         // address; the original child PID remains the supervised process.
       }
-      inherited = await Deno.readTextFile(litestreamEnv).catch(() => "");
       if (
         observedBody === expectedBody &&
         control.presenceRequests.some((request) =>
           request.authorization === "Bearer managed-installation-token-v2"
         ) &&
-        s3.signedAccessKeys.has("managed-access-v2") &&
-        inherited.includes("AWS_ACCESS_KEY_ID=managed-access-v2") &&
-        inherited.includes("AWS_SECRET_ACCESS_KEY=managed-secret-v2") &&
-        inherited.includes("AWS_SESSION_TOKEN=managed-session-v2")
+        s3.signedAccessKeys.has("managed-access-v2")
       ) {
         break;
       }
@@ -1400,9 +1418,8 @@ Deno.test("celld rebuilds every managed adapter after a live credential rotation
       s3.signedAccessKeys.has("managed-access-v2"),
       "ordinary and lease S3 clients must be rebuilt with the replacement access key",
     );
-    assert(inherited.includes("AWS_ACCESS_KEY_ID=managed-access-v2"));
-    assert(inherited.includes("AWS_SECRET_ACCESS_KEY=managed-secret-v2"));
-    assert(inherited.includes("AWS_SESSION_TOKEN=managed-session-v2"));
+    // observedBody is a counter write acked under v2-only signing (the
+    // fixture 403s everything else), so the replicator was rebuilt too.
     const rotatedLease = s3.read("nodes/node-managed-rotation.json");
     assertEquals(
       rotatedLease.ownership_index_generation,
@@ -1431,7 +1448,7 @@ Deno.test("celld rebuilds every managed adapter after a live credential rotation
   }
 });
 
-Deno.test("celld restores a taken-over cell through the production Litestream adapter", async () => {
+Deno.test("celld restores a taken-over cell through the production replicator", async () => {
   const s3 = new S3Fixture();
   await seedCounterDeployment(s3);
   const firstData = await Deno.makeTempDir({ prefix: "celld-repl-first-" });
@@ -1442,8 +1459,6 @@ Deno.test("celld restores a taken-over cell through the production Litestream ad
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = [
     "--bucket",
@@ -1508,8 +1523,6 @@ Deno.test("celld redispatches around a dead owner without running a request twic
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
 
@@ -1574,8 +1587,6 @@ Deno.test("celld streams a forwarded response instead of buffering it", async ()
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const owner = await start(
@@ -1943,8 +1954,6 @@ Deno.test("celld co-hosts deployed service fetch, RPC, vars, and Durable Objects
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = [
     "--bucket",
@@ -2087,8 +2096,6 @@ Deno.test("celld exposes celld's environment-configured AI binding", async () =>
     const process = await start({
       ...s3Environment(s3, node),
       CELLD_BUCKET: "managed-test",
-      LITESTREAM_BIN: fakeLitestream,
-      CELLD_REPLICATOR: "litestream",
       CELLD_AI_URL: endpoint,
       ...(binding ? { CELLD_AI_BINDING: binding } : {}),
     });
@@ -2212,12 +2219,11 @@ Deno.test("celld gates every co-hosted Durable Object write, not just the first"
   // Regression guard for the coverage gap: a resident DO invoked from a
   // co-located worker runs its fetch inline (the owned fast path), which once
   // bypassed the output gate — so only the first (activating, routed) write was
-  // gated and the rest were acknowledged before durable. The fake logs each
-  // /sync; N writes to one cell must produce a durability proof each.
+  // gated and the rest were acknowledged before durable. ltx uploads on the
+  // gate's path; sequential acked writes must each land a replica PUT.
   const s3 = new S3Fixture();
   await seedCounterDeployment(s3);
   const dataDir = await Deno.makeTempDir({ prefix: "celld-gate-cohost-" });
-  const syncLog = `${dataDir}/sync.log`;
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const { child, origin } = await start(
     {
@@ -2226,15 +2232,16 @@ Deno.test("celld gates every co-hosted Durable Object write, not just the first"
       AWS_REGION: "auto",
       AWS_EC2_METADATA_DISABLED: "true",
       AWS_MAX_ATTEMPTS: "1",
-      LITESTREAM_BIN: fakeLitestream,
-      CELLD_FAKE_LITESTREAM_SYNC: "ok",
-      CELLD_FAKE_LITESTREAM_SYNC_LOG: syncLog,
       CELLD_NODE: "gate-cohost",
       CELLD_TEST_DATA_DIR: dataDir,
     },
     args,
   );
   try {
+    const replicaPuts = () =>
+      s3.requests.filter((request) => request.method === "PUT" && request.key.includes("/ltx/"))
+        .length;
+    const before = replicaPuts();
     const writes = 4;
     for (let i = 0; i < writes; i++) {
       const r = await fetch(`${origin}/counter?name=gated`, {
@@ -2243,11 +2250,10 @@ Deno.test("celld gates every co-hosted Durable Object write, not just the first"
       assert(r.ok, `write ${i} returned ${r.status}`);
       await r.text();
     }
-    const syncs = (await Deno.readTextFile(syncLog).catch(() => ""))
-      .split("\n")
-      .filter((line) => line.trim().length > 0).length;
-    // Each write proved durable through the gate. Before the fix this was 1
-    // (only the activating, routed write); the co-hosted rest went ungated.
+    const syncs = replicaPuts() - before;
+    // Each sequential write is acked only after its replica upload, so N
+    // writes need at least N PUTs. Before the fix this was 1 (only the
+    // activating, routed write); the co-hosted rest went ungated.
     assert(
       syncs >= writes,
       `expected at least ${writes} durability proofs, saw ${syncs}`,
@@ -2507,8 +2513,6 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = [
     "--bucket",
@@ -2592,9 +2596,6 @@ async function evictionUnderSync(sync: string): Promise<{ before: number; after:
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
-    CELLD_FAKE_LITESTREAM_SYNC: sync,
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const { child, origin } = await start(
@@ -2602,12 +2603,19 @@ async function evictionUnderSync(sync: string): Promise<{ before: number; after:
     args,
   );
   try {
-    // Make the cell resident. Under `reject` the write itself cannot be
-    // acknowledged -- the output gate waits on the same control socket the
-    // eviction proof does -- so the body is not the subject here; residency
-    // is. What follows tests whether the cell may be hibernated, not whether
-    // its write was durable.
+    // Make the cell resident with healthy replication, then (for `reject`)
+    // fail replica PUTs and commit one more write. The gated fetch cannot be
+    // acknowledged while its upload fails -- residency is the subject here,
+    // so it is fired and abandoned; what follows tests whether a cell with
+    // an unprovable replica may be hibernated.
     await fetch(`${origin}/counter?name=gated`).then((response) => response.text());
+    if (sync === "reject") {
+      s3.failReplicaWrites = true;
+      fetch(`${origin}/counter?name=gated`, {
+        signal: AbortSignal.timeout(2_000),
+      }).then((response) => response.body?.cancel()).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
     const before = (await json(origin, "/state")).body.occupied as number;
     assertEquals(before, 1, "the cell must be resident before the eviction");
     const resident = (await json(origin, "/state")).body.residents[0];
@@ -2647,11 +2655,6 @@ Deno.test("celld refuses to hibernate a cell with no replica objects", async () 
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
-    // The watcher answers every sync as durable, exactly as it would for a
-    // cell it never registered.
-    CELLD_FAKE_LITESTREAM_SYNC: "ok",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const { child, origin } = await start(
@@ -2659,12 +2662,16 @@ Deno.test("celld refuses to hibernate a cell with no replica objects", async () 
     args,
   );
   try {
-    s3.failReplicaWrites = true;
+    // Replicate honestly, then the bucket's replica objects vanish (lost
+    // data, foreign cleanup). The sync proof alone would still pass -- no
+    // frames are pending -- so only the fail-closed epoch-prefix LIST can
+    // notice the bucket holds nothing to restore from.
     assertEquals(await (await fetch(`${origin}/counter?name=orphan`)).text(), "1");
     const resident = (await json(origin, "/state")).body.residents[0];
     for (const key of [...s3.objects.keys()]) {
       if (key.includes("/ltx/")) s3.objects.delete(key);
     }
+    s3.failReplicaWrites = true;
     await fetch(`${origin}/evict/${resident}`);
     const deadline = Date.now() + 15_000;
     let occupied = 1;
@@ -2730,8 +2737,6 @@ Deno.test("celld withholds the alarm acknowledgement until the wake entry lands"
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -2815,8 +2820,6 @@ Deno.test("celld fires an alarm the caller was promised even if the node is kill
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -2907,8 +2910,6 @@ Deno.test("celld cold-restores every acknowledged write after a SIGKILL", async 
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -2981,8 +2982,6 @@ Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_MAX_ATTEMPTS: "1",
-    LITESTREAM_BIN: fakeLitestream,
-    CELLD_REPLICATOR: "litestream",
   };
   const args = [
     "--bucket",

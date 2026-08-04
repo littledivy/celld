@@ -2702,6 +2702,23 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
             {
                 Ok(worker_response) => {
                     abort.request_id = None;
+                    // Output gate (RPO=0): a peer-served handler that advanced
+                    // the cell's committed position holds its reply until the
+                    // cell is proven durable, exactly as the local dispatch
+                    // path does. This path used to acknowledge unproven writes
+                    // — the loss the takeover tests catch. The activity guard
+                    // is still alive, so the request stays pinned across the
+                    // wait.
+                    if let Some(position) =
+                        worker_response.write_position.filter(|_| app.output_gate)
+                    {
+                        if let Err(error) = app.gate_write(request, position).await {
+                            return peer_response(response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("durability unproven: {error:?}"),
+                            ));
+                        }
+                    }
                     if let Some(target) = &worker_response.ws {
                         let kind = if celld::js::ws_hibernatable(target.id).unwrap_or(false) {
                             WebSocketKind::Hibernatable
