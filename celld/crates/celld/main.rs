@@ -1864,7 +1864,28 @@ const STALE_ROUTE_VALUE: &str = "stale-owner";
 const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLD_DO_ROUTING_ERROR__:";
 
 fn owner_unreachable(scope: &str, owner: &str, source: anyhow::Error) -> anyhow::Error {
-    tracing::warn!(%scope, %owner, error = %source, "peer owner unreachable");
+    // Record how the attempt failed, not just that it did. `connect` is the
+    // one that decides whether a retry is safe -- a request that never left
+    // this node may be re-sent, a truncated read may not, because the owner
+    // already ran it. Without these an operator cannot tell an unreachable
+    // peer from one that answered badly, and neither can a bug report.
+    let transport = source.downcast_ref::<reqwest::Error>();
+    let cause = source
+        .source()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| source.to_string());
+    tracing::warn!(
+        %scope,
+        %owner,
+        error = %source,
+        %cause,
+        connect = transport.is_some_and(reqwest::Error::is_connect),
+        timeout = transport.is_some_and(reqwest::Error::is_timeout),
+        request = transport.is_some_and(reqwest::Error::is_request),
+        body = transport.is_some_and(reqwest::Error::is_body),
+        decode = transport.is_some_and(reqwest::Error::is_decode),
+        "peer owner unreachable"
+    );
     let detail = serde_json::json!({
         "scope": scope,
         "owner": owner,
