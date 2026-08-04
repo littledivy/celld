@@ -1,80 +1,96 @@
-# DO hello-world fast path — cut the core round-trips on a resident-local DO call
+# DO-call dispatch: the real cap is the single core loop, and the DST only guards the core
 
-**Status: PLAN (2026-08-04).** Fencing-critical core; needs DST, not a blind
-hot-patch. Found while optimizing the DO hello-world request cycle.
+**Status: RESEARCH (2026-08-04).** Answers "can we cut the DO-call round-trip, and
+would the DST catch it if we got it wrong?" before writing code.
 
-## Measured (mac localhost, after the stateless-path fixes 05a31c0)
+## The measurement
 
-Fixture: Worker `fetch` → `env.HELLO.get(idFromName("h")).fetch()` → DO returns
-`"hello"`, **no storage ops**. `oha`.
+DO hello-world (Worker `fetch` → `env.HELLO.get(id).fetch()` → `"hello"`, no DB),
+mac localhost, after the always-pool entry change (4329d55):
 
-| path | W=1 c20 | W=4 c20 | p50 |
-| --- | ---: | ---: | ---: |
-| stateless worker | 90k | 92k | 0.2 ms |
-| **DO hello** | **13k** | **26k** | **0.7–1.9 ms** |
+| path | rps | note |
+| --- | ---: | --- |
+| stateless worker | ~90k | one routing round-trip skipped entirely |
+| DO hello, W=4 | ~30k | one routing round-trip, through the core loop |
+| **DO hello, 100 DOs / 100 isolates** | **~26k** | **no better than one DO** |
 
-~7x slower, ~10x latency, for a DO that does nothing but return a string. Under
-load one thread is pegged (~74%) — the single main event loop.
+The 100-DO result is the key one: throughput does **not** scale with the number of
+cells. The ceiling isn't the isolates — it's that **every DO call routes through
+the single main event loop** (`do_call_rx` → `dispatch_do_call` → `app.request` →
+`Event::Request`), which is one thread processing routes serially.
 
-## Where the time goes
+## Why the round-trip exists — it is the eviction/fence interlock
 
-A DO call to a resident, locally-owned cell pays **two** core round-trips plus two
-cell dispatches, all cooperatively serialized on the one main loop:
+`app.request` is not just "which node owns this cell." Handling `Event::Request`,
+the logic core mints a `RequestId` and records it in `active_requests`
+(`celld-logic` State) — an **eviction pin**: while it is held, the cell cannot be
+evicted or have its epoch retired out from under an in-flight call. `gate_pinned`
+does the same for a write's output-gate window. The `activity` guard releases the
+pin (another core event) when the call finishes.
 
-1. **Worker-entry route.** `fetch_worker` → `worker_route()` (mpsc→core→oneshot)
-   picks a landing cell. `worker_request` (logic) skips *active* cells, so with one
-   hot cell "h" the entry falls to the **pool** under concurrency — which forfeits
-   the inline DO path.
-2. **DO-call route.** From the pool isolate, `env.HELLO.get("h")` can't resolve
-   in-isolate, so it takes the host path: JS op → `DO_CALL_TX` → main loop
-   (`do_call_rx`) → `dispatch_do_call` → **`app.request(scope)`** (another
-   mpsc→core→oneshot) → `fetch_cell` → "h" isolate → oneshot back.
+So the serial core round-trip *is* the mechanism that makes a DO call safe against
+a concurrent eviction/fence. It is not incidental serialization.
 
-The inline fast path (`CellJob::WorkerFetch`, js.rs:465) already avoids all of this
-*when the worker entry runs in the target cell's isolate* — but a single isolate
-runs one fetch at a time, so under concurrency the entry can't be on "h", and the
-host path is unavoidable. So the win is making the **host** DO call cheap, not
-forcing inline.
+## What the DST guards — and what it would miss
 
-## The optimization: skip `app.request` for a resident-published local cell
+`simulate(seed, bug)` drives **one** `State` per seed under seeded random arrivals,
+releases, evictions, ownership CAS, and injected faults, across many cells and
+nodes. It asserts exactly the races that matter here:
+- `a_gated_write_blocks_eviction_until_released` — a pinned cell is not evicted;
+- `fencing_fails_an_inflight_output_gate` / `fencing_bypasses_an_inflight_durability_proof`;
+- `failed_durability_proof_cancels_eviction_and_keeps_routing`.
 
-`fetch_worker_on_cell` already dispatches **directly** to a cell's `tx` pulled from
-`runtime.cells.lock().published.get(&cell).filter(|h| h.epoch == epoch)` — no
-`app.request`. `dispatch_do_call` should do the same on the common case:
+But it drives the **core's decisions only**. It models the core deciding to pin,
+fence, evict, route. It does **not** model the runtime's threads, the isolate
+dispatch, or any pin taken *outside* the core.
 
-1. Cheap check: is `scope` in the published registry at a known epoch, owned local?
-   If yes, dispatch `CellJob::Fetch` straight to its `tx` and await the oneshot —
-   skipping the `app.request` core round-trip entirely.
-2. Fall back to the full `app.request` routing loop for anything not
-   resident-local (remote, cold, mid-move, being evicted).
+**Therefore the naive fast-path is a trap.** If `dispatch_do_call` skips
+`app.request` and instead checks the runtime's published-cell registry and
+dispatches directly, its "pin" lives in the runtime, not `active_requests`. The
+core's eviction logic never sees it, and — critically — **the DST would stay green
+while a real eviction raced the fast-path dispatch**, because the DST never models
+a pin the core didn't issue. We would ship an RPO-class bug with a passing DST.
+This is the concern, confirmed: *the guardrail cannot catch a safety decision moved
+out of the core.*
 
-## Correctness constraints (why this needs DST, not a quick edit)
+## The rule this yields
 
-`app.request` is not just routing — it returns a core `request` id that:
-- **pins the cell** (`app.activity(request, scope)`) so it can't be evicted or have
-  its epoch retired mid-call; and
-- feeds the **output gate** (`gate_write`) for writes — RPO=0 depends on it.
+Any faster DO-call path must **still mint and release its pin through the core**
+(`active_requests`/`gate_pinned`), so the existing DST races transfer unchanged.
+The speedup has to come from somewhere other than bypassing the core's pin.
 
-A direct dispatch must preserve both:
-- Take an activity/pin on the published handle *before* dispatching, and hold it
-  across the call, so an eviction/hand-off can't race the in-flight fetch (the
-  `CellActivityGuard` mechanism `fetch_worker_on_cell` already threads).
-- Re-check the epoch at dispatch and **fail closed** (fall back to `app.request`,
-  or `NodeFenced`) if the handle moved — never dispatch to a retired epoch.
-- A DO call that *writes* still has to reach the gate. The hello path has no
-  writes, but the fast path must route write-bearing responses through
-  `gate_write` exactly as the `Route::Local` arm does (2236–2247), or refuse the
-  fast path when a write is possible and defer to `app.request`.
+## Options that keep the pin in the DST-covered core
 
-## Validation
-- DST: fencing/eviction races against in-flight DO calls must stay green — an
-  evicted/moved cell must never serve a fast-path call, and no acked write may be
-  lost. This is the whole point of the gate; the fast path cannot weaken it.
-- `deno task test:private` (the co-hosted + peer-forward + truncated-response
-  conformance tests exercise exactly this path).
-- Re-bench the DO hello: expect it to move from ~13–26k toward the stateless
-  ceiling minus the single-"h"-isolate serialization (one isolate still runs every
-  DO fetch, so the ceiling is that isolate's rate, not 90k).
-- Also worth trying: let `worker_request` prefer landing the entry on the cell the
-  request will call so the inline path triggers at low concurrency — but that
-  needs the target cell known before the worker runs, which it isn't; deprioritize.
+1. **Cheapen the round-trip (keep it serial).** Cut async hops per `Event::Request`
+   (the `do_call_rx` → future → `app.request` → `Message::Request` → oneshot chain
+   is several awaits). Real but bounded — still one thread, so a few×, not orders.
+   Fully DST-covered; no new modeling. Good first step, not the endgame.
+
+2. **Shard the core by cell — the scalability answer.** Run N logic-core `State`
+   shards, each single-threaded and each *individually* DST-coverable, partitioned
+   by cell id. DO calls to different cells land on different shards and route in
+   parallel; `active_requests`/eviction stay per-shard, so each shard keeps every
+   current DST guarantee. The hard parts are cross-shard: ownership handoff between
+   shards, node-wide pressure/lease that must see all shards, and the shed/evict
+   accounting. **This must not ship before the DST is extended to drive multiple
+   shards and their interleavings** — otherwise we are back to an un-guarded
+   safety change. Extending the DST is the prerequisite, not an afterthought.
+
+3. **Core-issued pin leases with runtime reuse (middle path, risky).** The core
+   grants a short-lived pin *lease* for a (cell, epoch) that the runtime may reuse
+   for a window without a round-trip; the core revokes on eviction/fence. This
+   keeps the *authority* in the core but puts a coherence window in the runtime —
+   which is exactly the kind of thing the DST does not model today. Only viable
+   with new DST coverage of lease grant/reuse/revoke interleavings. Higher risk
+   than sharding for less clarity; deprioritize.
+
+## Recommendation
+
+- Land option 1 first (cheapen the serial round-trip): safe, DST-covered, immediate.
+- Treat option 2 (shard the core) as the real fix, and **do the DST extension
+  first** — teach `simulate` to drive multiple shards, cross-shard ownership moves,
+  and node-wide pressure spanning shards, and add the eviction-races-a-cross-shard-
+  dispatch scenario. Only then implement the shard split. The order is deliberate:
+  the guardrail must be able to fail before the change that could break it lands.
+- Never take a DO-call pin outside `celld-logic`. That is the one line the DST
+  cannot police.
