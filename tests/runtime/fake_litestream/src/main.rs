@@ -239,6 +239,15 @@ fn answer_sync(mut stream: UnixStream) {
     let body = String::from_utf8_lossy(&body).into_owned();
     let path = json_string_value(&body, "path").unwrap_or_default();
 
+    // Log every /sync (not /register) so a test can count durability proofs —
+    // the co-hosted output gate must prove each write, not just the first.
+    if request_line.starts_with("POST /sync") {
+        if let Ok(log) = std::env::var("CELLD_FAKE_LITESTREAM_SYNC_LOG") {
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = writeln!(file, "{path}");
+            }
+        }
+    }
     let response = if request_line.starts_with("POST /register") {
         // Idempotent, like litestream's control server. Record for tests.
         registered_paths().lock().unwrap().insert(path.clone());

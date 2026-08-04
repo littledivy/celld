@@ -2139,6 +2139,57 @@ Deno.test("celld runs the existing actor lab self and cycle paths", async () => 
   }
 });
 
+Deno.test("celld gates every co-hosted Durable Object write, not just the first", async () => {
+  // Regression guard for the coverage gap: a resident DO invoked from a
+  // co-located worker runs its fetch inline (the owned fast path), which once
+  // bypassed the output gate — so only the first (activating, routed) write was
+  // gated and the rest were acknowledged before durable. The fake logs each
+  // /sync; N writes to one cell must produce a durability proof each.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-gate-cohost-" });
+  const syncLog = `${dataDir}/sync.log`;
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const { child, origin } = await start(
+    {
+      AWS_ACCESS_KEY_ID: "fixture-access",
+      AWS_SECRET_ACCESS_KEY: "fixture-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      AWS_MAX_ATTEMPTS: "1",
+      LITESTREAM_BIN: fakeLitestream,
+      CELLD_FAKE_LITESTREAM_SYNC: "ok",
+      CELLD_FAKE_LITESTREAM_SYNC_LOG: syncLog,
+      CELLD_NODE: "gate-cohost",
+      CELLD_TEST_DATA_DIR: dataDir,
+    },
+    args,
+  );
+  try {
+    const writes = 4;
+    for (let i = 0; i < writes; i++) {
+      const r = await fetch(`${origin}/counter?name=gated`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      assert(r.ok, `write ${i} returned ${r.status}`);
+      await r.text();
+    }
+    const syncs = (await Deno.readTextFile(syncLog).catch(() => ""))
+      .split("\n")
+      .filter((line) => line.trim().length > 0).length;
+    // Each write proved durable through the gate. Before the fix this was 1
+    // (only the activating, routed write); the co-hosted rest went ungated.
+    assert(
+      syncs >= writes,
+      `expected at least ${writes} durability proofs, saw ${syncs}`,
+    );
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld reactivates a hibernated chatroom from a WebSocket frame", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,

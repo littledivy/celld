@@ -2924,10 +2924,13 @@ globalThis.__dispatchTo = async (
       }
     }
     // Hold the inline response until the write is durable (rejects if it can
-    // not be proved, breaking the call as a routed gate failure would).
-    if (inline && gateBefore !== null) {
+    // not be proved, breaking the call as a routed gate failure would). A null
+    // `before` means this thread opened the cell's connection during the
+    // handler; a fresh connection's change counter starts at zero, so treat it
+    // as zero — a write advances past it, a read leaves it there.
+    if (inline) {
       const after = __writePosition(scope);
-      if (after !== null && after > gateBefore) await __gateWrite(scope, after);
+      if (after !== null && after > (gateBefore ?? 0)) await __gateWrite(scope, after);
     }
     return response;
   } finally {

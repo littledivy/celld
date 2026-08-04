@@ -13192,3 +13192,20 @@ this?" for the adapter-lies class. 169 DST green, 50/50 conformance.
 Still open: a real-IO conformance test (rapid writes + crash in the ack→upload
 window) to catch coverage gaps — the class the DST structurally cannot, since
 they emit no `Wrote` event at all.
+
+## 2026-08-04 — conformance guard for the coverage gap (and a gap in the fix)
+
+Added a runtime conformance test: N co-hosted writes to one cell against the
+fake Litestream must produce N durability proofs (the fake now logs each
+`/sync`). Before the coverage fix this was 1 — only the activating, routed
+write. This is the real-IO regression guard the sans-IO DST cannot be: it fails
+if any write path stops reaching the gate.
+
+Writing it caught a second gap in the coverage fix itself. The inline sample
+skipped the gate when `before` was `null` — which happens the first time a
+thread opens the cell's connection, since the co-hosted handler runs on the
+stateless pool where the connection is opened lazily *during* the fetch. A fresh
+connection's change counter starts at zero, so the sample now treats a `null`
+before as zero: a write advances past it (gated), a read leaves it (ungated).
+The fleet's 20/20 run missed this because its threading left the connection
+already open; the single-write conformance case exposed it. 51/51 conformance.
