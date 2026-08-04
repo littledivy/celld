@@ -84,6 +84,7 @@ function QuickStart() {
         </code>
         <Copy />
       </div>
+      <div className="install-or">- or -</div>
       <div className="install">
         <code>
           <span className="p">$</span> docker run{" "}
@@ -92,26 +93,6 @@ function QuickStart() {
         <Copy />
       </div>
     </div>
-  );
-}
-
-// A deliberately cheerful reminder that the complete engine costs nothing.
-const burst = (n: number, outer: number, inner: number) =>
-  Array.from({ length: n * 2 }, (_, i) => {
-    const angle = i / (n * 2) * Math.PI * 2 - Math.PI / 2;
-    const radius = i % 2 ? inner : outer;
-    return `${(50 + radius * Math.cos(angle)).toFixed(1)},${
-      (50 + radius * Math.sin(angle)).toFixed(1)
-    }`;
-  }).join(" ");
-
-function Sticker() {
-  return (
-    <svg className="sticker" viewBox="0 0 100 100" aria-label="You're welcome">
-      <polygon points={burst(22, 50, 42)} />
-      <text x="50" y="46">YOU'RE</text>
-      <text x="50" y="60">WELCOME</text>
-    </svg>
   );
 }
 
@@ -544,9 +525,9 @@ const SPEC = {
   // MEASURED (wiki/log.md 2026-08-04 ewr fleet): WAL→LTX capture ~1.3 ms plus
   // one R2 PUT — 165 ms co-located warm A/B (320 ms with a cross-continent
   // bucket/compute mismatch). One round-trip *is* the RPO=0 floor
-  // (celld/docs/simulations.md).
+  // (celld/docs/testing.md).
   durableWriteMs: 200,
-  // MEASURED (celld/docs/simulations.md): a ten-node 4 vCPU / 8 GB fleet held
+  // MEASURED (celld/docs/testing.md): a ten-node 4 vCPU / 8 GB fleet held
   // 20,000 concurrent WebSockets — 2,000/node sustained. A single ewr node
   // held ~2,900, limited by the driver, not the node.
   wsPerNode: 2000,
@@ -1019,41 +1000,14 @@ function Chalkboard() {
           <div className="chalk-note">
             a stateful distributed system that rests entirely on S3
           </div>
+          <div className="chalk-cta">
+            <a className="btn primary" href={DOCS}>Read the docs →</a>
+          </div>
         </div>
       </div>
     </div>
   );
 }
-
-const tiers: {
-  badge: string;
-  name: string;
-  price: ReactNode;
-  priceAlt?: ReactNode;
-  label: string;
-  items: ReactNode[];
-  cta: ReactNode;
-}[] = [
-  {
-    badge: "Open source",
-    name: "Engine",
-    price: (
-      <>
-        $0<small>/ forever</small>
-      </>
-    ),
-    label: "The complete runtime, self-hosted on your machines.",
-    items: [
-      <>
-        The <span className="mono">celld</span> engine, MIT licensed
-      </>,
-      <>Unlimited nodes and cells</>,
-      <>Serving, ownership, hibernation, alarms, and WebSockets</>,
-      <>SQLite + LTX state in your own S3-compatible bucket</>,
-    ],
-    cta: <a className="btn" href={DOCS}>Read the docs →</a>,
-  },
-];
 
 // The per-cell month: whole-node price + fleet-scaling bucket costs at the
 // published density, same model the chart draws.
@@ -1091,7 +1045,7 @@ const KEYCHAR: {
         "ms",
       ],
       [
-        "Stateless throughput / thread",
+        "Worker throughput / thread",
         `~${Math.round(SPEC.rps / 1000)}k`,
         "req/s",
       ],
@@ -1268,35 +1222,6 @@ export default function App() {
       <section className="constructed">
         <div className="wrap">
           <Chalkboard />
-        </div>
-      </section>
-
-      <section id="pricing">
-        <div className="wrap">
-          <div className="shead">
-            <h2 className="stitle">Pricing</h2>
-          </div>
-          <div className="tiers">
-            {tiers.map((tier) => (
-              <div
-                className="tier"
-                key={tier.name}
-              >
-                <Sticker />
-                <div className="badge">{tier.badge}</div>
-                <h3>{tier.name}</h3>
-                <div className="price">{tier.price}</div>
-                {tier.priceAlt
-                  ? <div className="price-alt mono">{tier.priceAlt}</div>
-                  : null}
-                <p className="plabel">{tier.label}</p>
-                <ul>
-                  {tier.items.map((item, i) => <li key={i}>{item}</li>)}
-                </ul>
-                {tier.cta}
-              </div>
-            ))}
-          </div>
         </div>
       </section>
 

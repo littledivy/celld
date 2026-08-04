@@ -155,12 +155,16 @@ a {
   width: 100%;
 }
 .install-or {
+  text-align: center;
   color: var(--ink-faint);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: .06em;
   text-transform: uppercase;
   margin: 10px 0;
+}
+.install-or + .install {
+  margin-top: 0;
 }
 
 .hero-grid {
@@ -369,6 +373,7 @@ a {
   background: var(--acc);
   border-color: var(--acc);
   color: #fff;
+  box-shadow: 0 1px 2px rgba(15,30,20,.10);
 }
 .btn.primary:hover {
   filter: brightness(1.08);
@@ -897,6 +902,14 @@ section {
   font-size: clamp(13px,2.2vw,20px);
   color: #20261f;
 }
+/* the CTA is UI chrome, not marker ink: back to the body face */
+.chalk-cta {
+  margin: 72px 0;
+}
+.chalk-cta .btn {
+  font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,
+    Arial,sans-serif;
+}
 /* the whiteboard block floats — no divider rule beneath it */
 .constructed {
   border-bottom: 0;
@@ -918,7 +931,8 @@ section {
     width: 120px;
   }
   .chalk-eq,
-  .chalk-note {
+  .chalk-note,
+  .chalk-cta {
     margin: 44px 0;
   }
   .chalk-eq {
@@ -1144,119 +1158,6 @@ section {
 }
 .note b {
   color: var(--ink);
-}
-
-/* ---- pricing ----------------------------------------------------- */
-/* sized to its cards and centered: one card reads as the whole story, not
-   as a grid missing its paid column */
-.tiers {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 480px));
-  justify-content: center;
-  gap: 20px;
-  /* headroom for the sticker, which overhangs the card top by 22px */
-  margin-top: 44px;
-}
-.tier {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  padding: 26px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel);
-  box-shadow: var(--shadow);
-}
-.tier.hi {
-  border-color: var(--acc);
-}
-.sticker {
-  position: absolute;
-  top: -22px;
-  right: 8px;
-  width: 110px;
-  height: 110px;
-  transform: rotate(9deg);
-  filter: drop-shadow(0 2px 4px rgba(15,30,20,.25));
-}
-.sticker polygon {
-  fill: var(--acc);
-}
-.sticker text {
-  fill: var(--panel);
-  font-family: ui-monospace,Menlo,monospace;
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: .02em;
-  text-anchor: middle;
-}
-.tier .badge {
-  color: var(--acc);
-  font-family: ui-monospace,Menlo,monospace;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: .08em;
-  text-transform: uppercase;
-}
-.tier h3 {
-  margin: 6px 0 2px;
-  color: var(--ink);
-  font-size: 22px;
-  letter-spacing: -.01em;
-}
-.tier .price {
-  margin: 14px 0 2px;
-  color: var(--ink);
-  font-family: ui-monospace,Menlo,Consolas,monospace;
-  font-size: 30px;
-  font-weight: 700;
-  letter-spacing: -.02em;
-}
-.tier .price small {
-  color: var(--ink-faint);
-  font-size: 14px;
-  font-weight: 500;
-  letter-spacing: 0;
-}
-.price-alt {
-  margin: 2px 0 0;
-  color: var(--ink-soft);
-  font-size: 12px;
-  letter-spacing: .01em;
-}
-.tier .plabel {
-  margin: 0 0 16px;
-  color: var(--ink-soft);
-  font-size: 13.5px;
-}
-.tier ul {
-  display: grid;
-  gap: 9px;
-  margin: 0 0 22px;
-  padding: 0;
-  list-style: none;
-}
-.tier li {
-  position: relative;
-  padding-left: 22px;
-  color: var(--ink-soft);
-  font-size: 14.5px;
-}
-.tier li::before {
-  position: absolute;
-  left: 0;
-  color: var(--acc);
-  content: "→";
-  font-weight: 700;
-}
-.tier .btn {
-  justify-content: center;
-  margin-top: auto;
-}
-@media (max-width:720px) {
-  .tiers {
-    grid-template-columns: 1fr;
-  }
 }
 
 /* footer */
