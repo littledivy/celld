@@ -84,9 +84,6 @@ function pageTemplate(
     const current = candidate.filename === page.filename ? ' aria-current="page"' : "";
     return `<a href="${href}"${current}>${escapeHtml(candidate.title)}</a>`;
   }).join("");
-  const sourceHref =
-    `https://github.com/denoland/celld/blob/main/docs/${encodeURIComponent(page.filename)}`;
-
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
@@ -111,7 +108,6 @@ function pageTemplate(
   <main class="wrap docs-layout">
     <aside class="docs-nav" aria-label="Documentation">${navigation}</aside>
     <article class="docs-content">${body}
-      <p class="docs-source"><a href="${sourceHref}">Edit this page on GitHub</a></p>
     </article>
   </main>
   <footer class="docs-footer">

@@ -1424,13 +1424,6 @@ section {
 .docs-content th {
   background: var(--sunk);
 }
-.docs-source {
-  margin-top: 56px !important;
-  padding-top: 18px;
-  border-top: 1px solid var(--line);
-  color: var(--ink-faint);
-  font-size: 13px;
-}
 .docs-footer {
   padding: 28px 0 48px;
   border-top: 1px solid var(--line);
