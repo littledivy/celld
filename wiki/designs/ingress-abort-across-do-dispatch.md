@@ -115,24 +115,58 @@ was implemented and measured. It moved the instrumented probe from `rejected` to
 may still be right in principle; it is not supported by evidence, and it did not
 fix the acceptance test.
 
-**Before any further attempt**, get an observable that discriminates without
-perturbing: something the engine records (a counter or log of dispatched-fetch
-abandonment) read *after* the run, rather than an in-band probe that adds an
-await into the race.
+**An unresolved anomaly in that probe.** The suite uses `node:assert/strict`,
+where `assert.rejects(promise)` is valid and "Missing expected rejection" means
+precisely *the promise resolved* — so the assertion is legitimate and the
+earlier dismissal of it was wrong. But in the instrumented run, awaiting
+`request` printed `rejected` and then `assert.rejects` on that same promise
+reported a missing rejection. That combination does not reproduce in isolation
+(an already-rejected promise passes `assert.rejects`). Until it is explained, no
+in-band probe here can be trusted.
 
-## How workerd does it: ownership, not identity
+**Before any further attempt**, two things:
 
-Worth settling before choosing a mechanism. workerd does **not** link request
-ids. An incoming request gets an `abortSignal` (`global-scope.c++`), but
-propagation is kj structured concurrency: the request runs inside an
-`IoContext`, a subrequest to a Durable Object is a promise owned by that tree,
-and a client disconnect tears the context down so every promise in it dies by
-destruction. Cancellation follows **ownership**.
+1. **An out-of-band observable.** Something the engine records — a log or counter
+   for dispatched-fetch abandonment and ingress abort — read *after* the run,
+   rather than a probe that adds an await into the race it is measuring.
+2. **A one-variable experiment.** `4329d55` left the landing-cell machinery in
+   place under `#[allow(dead_code)]` (`worker_route`, `fetch_worker_on_cell`).
+   Put the choice behind a temporary env switch so good and bad are **the same
+   binary with the same instrumentation**, differing only in which path the entry
+   takes. Comparing two builds — as every measurement so far has done — confounds
+   the routing change with everything else in the diff and with build-to-build
+   timing.
 
-celld cannot inherit that for free on this hop, because the DO call crosses a
-thread boundary through channels — the entry's future is dropped while the actor
-keeps running on another thread. That severed ownership chain *is* the bug. The
-fix should restore ownership, not rebuild the relationship by identity.
+## How workerd does it: a cancellation-propagating call edge
+
+Worth settling before choosing a mechanism, and worth stating precisely because
+the obvious summary is wrong in a way that matters.
+
+workerd does **not** share one `IoContext` between the Worker and the Durable
+Object. A DO gets its own context, routinely in another process and often
+another machine; sharing one is no more available to workerd than to us. It also
+does not link request ids.
+
+What it has is cancellation that propagates **along the call edge**. The caller's
+`IoContext` owns the outgoing RPC; a client disconnect destroys that context,
+which drops the capability, and capnp propagates cancellation to the callee,
+which tears down its own context and everything under it. Not a shared context —
+a connection whose severance *is* the cancellation.
+
+That is the property to reproduce, and celld already has every piece of it: a
+per-request run loop with a `RequestId` is our `IoContext`, and `AbortFetch`,
+`remote_aborts`, and `abort_fetch` are the propagation primitives.
+
+**The decisive observation: the peer hop already works this way.** A cross-node
+DO call is covered by `AbortPeerFetchOnHangUp` firing on drop plus the
+`/__abort/` endpoint. The same-node hop is the *only* call edge in celld without
+cancellation propagation. That asymmetry is the bug — `4329d55` did not create
+it, it just routed ingress traffic across the one edge that lacked it.
+
+So the design goal is not "restore ownership" (celld's transport is channels and
+threads, so ownership does not chain across the hop the way kj promises do). It
+is: **give the local DO-call edge the same cancellation-propagating shape the
+peer edge already has, so local and remote stop being different stories.**
 
 ## Options
 
@@ -170,6 +204,40 @@ task**, so it outlives the caller's future — the caller vanishing is not by
 itself observable there. `abort_fetch`'s own doc comment states the general
 problem: "`fetch_cell`'s own cancellation needs someone still awaiting it, which
 is exactly what a dropped connection does not leave behind."
+
+### 1b. Same shape as the peer edge: a hang-up guard that aborts directly
+
+The refinement of option 1, and the one the peer hop already validates in
+production. The failed attempt tried to make cancellation flow through the
+existing `cancel` oneshot, which does not work because `dispatch_do_call` is a
+spawned task: it outlives its caller, so nobody observes the caller's
+disappearance at the point where the oneshot is selected on.
+
+`AbortPeerFetchOnHangUp` solves exactly this for the remote hop and its doc
+comment states the principle:
+
+> `fetch_cell`'s own cancellation needs someone still awaiting it, which is
+> exactly what a dropped connection does not leave behind: the future carrying
+> the `select!` dies in the same instant as the signal. A caller that learns
+> about the hang-up in a destructor has to say so directly.
+
+So the local edge wants the same: a guard held by **the caller's** future — the
+one that actually dies when the client disconnects — whose `Drop` calls
+`abort_fetch(scope, request_id)` directly, exactly as the peer path does.
+`abort_fetch` is synchronous and needs no awaiting task: it records a tombstone
+in `remote_aborts` and pushes `AbortFetch` onto the cell's channel, so it works
+from a destructor and is immune to the spawned-task lifetime problem.
+
+Open questions this must answer before implementation:
+
+- **Which future is the caller's?** The ingress path already arms
+  `IngressAbortGuard` at the dispatch boundary; the DO call is issued from inside
+  V8 via `op_do_call_impl`, whose `asyncrt::enqueue`d future is the thing dropped
+  when the isolate tears the request down. Establish which of those actually dies
+  on a client disconnect, by measurement, not by reading.
+- **Does the tombstone race matter?** `remote_aborts` exists because a peer abort
+  can arrive before the forwarded fetch. The same ordering question applies
+  locally and the same mechanism should cover it.
 
 ### 2. Link parent/child request ids
 
