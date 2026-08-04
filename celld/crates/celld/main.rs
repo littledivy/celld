@@ -259,12 +259,10 @@ enum Message {
     ActivityFinished {
         request: u64,
     },
-    /// A local request finished with its cell's write position at `position`.
-    /// If that advanced past the cell's high-water it wrote: open the output
-    /// gate and hold the response until durable; otherwise release immediately.
+    /// A local request whose handler advanced its cell's committed-write
+    /// position wrote: open the output gate and hold the response until durable.
     GateWrite {
         request: u64,
-        cell: String,
         position: u64,
         reply: oneshot::Sender<Result<(), RequestError>>,
     },
@@ -495,9 +493,9 @@ struct AppHandle {
     advertise: String,
     websockets: mpsc::UnboundedSender<WebSocketFuture>,
     /// Whether the RPO=0 output gate is armed: hold a local write's response
-    /// until its cell is proven durable. Opt-in (`CELLD_OUTPUT_GATE=1`) while
-    /// the durability-latency behavior is validated on the fleet; the core and
-    /// its DST are unconditional. When off, writes acknowledge as before.
+    /// until its cell is proven durable. On by default; set `CELLD_OUTPUT_GATE=0`
+    /// to acknowledge writes without proving them durable. The core and its DST
+    /// are unconditional.
     output_gate: bool,
 }
 
@@ -594,18 +592,17 @@ impl AppHandle {
         }
     }
 
-    /// The output gate. If the finished local request advanced its cell's write
-    /// position, hold its response until the core proves the cell durable;
-    /// `Ok(())` releases the response, `Err` fails it. A read returns `Ok(())`
-    /// immediately. Called before the activity guard drops, so the request
-    /// stays pinned across the wait.
-    async fn gate_write(&self, request: u64, cell: String, position: u64) -> Result<(), RequestError> {
+    /// The output gate. The caller invokes this only for a request whose
+    /// handler advanced the cell's committed position, so the response is held
+    /// until the core proves the cell durable; `Ok(())` releases it, `Err`
+    /// fails it. Called before the activity guard drops, so the request stays
+    /// pinned across the wait.
+    async fn gate_write(&self, request: u64, position: u64) -> Result<(), RequestError> {
         let (reply, receive) = oneshot::channel();
         if self
             .tx
             .send(Message::GateWrite {
                 request,
-                cell,
                 position,
                 reply,
             })
@@ -703,10 +700,6 @@ struct Actor {
     /// Local write responses held open by the output gate, keyed by request,
     /// released when the core emits `ReleaseResponse`.
     gated_responses: BTreeMap<u64, oneshot::Sender<Result<(), RequestError>>>,
-    /// Per-cell high-water mark of the last committed-write position the gate
-    /// acted on. A response whose sampled position exceeds it wrote; reset when
-    /// the cell reactivates (a fresh connection restarts the counter at zero).
-    last_write_position: BTreeMap<String, u64>,
     published: BTreeSet<String>,
     next_request: u64,
     fail_publish_once: bool,
@@ -844,7 +837,6 @@ impl Actor {
             eviction_waiters: BTreeMap::new(),
             durability_waiters: BTreeMap::new(),
             gated_responses: BTreeMap::new(),
-            last_write_position: BTreeMap::new(),
             eviction_stops: BTreeMap::new(),
             published: BTreeSet::new(),
             next_request: 1,
@@ -992,20 +984,14 @@ impl Actor {
             }
             Message::GateWrite {
                 request,
-                cell,
                 position,
                 reply,
             } => {
-                let last = self.last_write_position.get(&cell).copied().unwrap_or(0);
-                if position > last {
-                    // A write: hold the response and prove durability first.
-                    self.last_write_position.insert(cell, position);
-                    self.gated_responses.insert(request, reply);
-                    self.drive(Event::Wrote { request, position }, in_flight);
-                } else {
-                    // A read (no new committed writes): release immediately.
-                    let _ = reply.send(Ok(()));
-                }
+                // The dispatch path only asks to gate a request whose handler
+                // advanced the cell's committed position, so this is always a
+                // write: hold the response until the core proves it durable.
+                self.gated_responses.insert(request, reply);
+                self.drive(Event::Wrote { request, position }, in_flight);
             }
             Message::ActivityFinished { request } => {
                 self.drive(Event::ActivityFinished { request }, in_flight);
@@ -1418,9 +1404,6 @@ impl Actor {
                 };
                 if result.is_ok() {
                     self.published.insert(cell.clone());
-                    // Fresh connection: its write counter restarts at zero, so
-                    // the gate's high-water mark for this cell must too.
-                    self.last_write_position.remove(&cell);
                 }
                 self.record_effect_timing(EffectTiming {
                     cell: cell.clone(),
@@ -1993,10 +1976,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // acknowledges a write the node cannot prove durable.
                     let result = match result {
                         Ok(response) => match response.write_position.filter(|_| app.output_gate) {
-                            Some(position) => match app
-                                .gate_write(request, scope.clone(), position)
-                                .await
-                            {
+                            Some(position) => match app.gate_write(request, position).await {
                                 Ok(()) => Ok(response),
                                 Err(error) => {
                                     Err(anyhow::Error::new(RoutedRequestError(error)))
@@ -4567,7 +4547,7 @@ async fn async_main() -> anyhow::Result<()> {
         // activation, so the first request after a takeover trips the gate and
         // fails on the not-yet-replicated fresh epoch. The signal must become
         // the per-request delta of committed app writes before default-on.
-        output_gate: std::env::var_os("CELLD_OUTPUT_GATE").is_some(),
+        output_gate: std::env::var("CELLD_OUTPUT_GATE").as_deref() != Ok("0"),
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);

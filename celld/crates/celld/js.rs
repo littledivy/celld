@@ -1146,6 +1146,11 @@ fn complete_fetch_event<'s>(
     ret: v8::Local<'s, v8::Value>,
     cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
     critical_scope: Option<&str>,
+    // The cell's committed-write position sampled before the handler ran. The
+    // response's `write_position` is set only if the handler advanced it, so
+    // the output gate sees a per-request write and ignores celld's own
+    // activation-time writes (the DO actor name, alarm bookkeeping).
+    writes_before: Option<u64>,
     request_id: Option<RequestId>,
     reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
 ) {
@@ -1167,9 +1172,13 @@ fn complete_fetch_event<'s>(
                     return Err(anyhow!(error));
                 }
                 let mut response = read_response(tc, value, cell_rx)?;
-                // Sample the cell's committed-write position so the shell can
-                // gate this response on durability if the handler wrote.
-                response.write_position = critical_scope.and_then(storage::write_position);
+                // Gate on durability only if this handler advanced the cell's
+                // committed-write position past where it was before the handler
+                // ran -- a per-request write, not celld's activation writes.
+                response.write_position = match (writes_before, critical_scope.and_then(storage::write_position)) {
+                    (Some(before), Some(after)) if after > before => Some(after),
+                    _ => None,
+                };
                 let wait_until = end_event_context(tc)?;
                 if let Some(reply) = reply.take() {
                     let _ = reply.send(Ok(response));
@@ -2274,6 +2283,9 @@ impl Worker {
             None => v8::null(tc).into(),
         };
         let recv = v8::undefined(tc).into();
+        // Sample the committed-write position before the handler runs, so the
+        // output gate can tell an app write from celld's own activation writes.
+        let writes_before = storage::write_position(scope);
         if let Err(error) = begin_event_context(tc) {
             let _ = reply.send(Err(error));
             return;
@@ -2294,7 +2306,15 @@ impl Worker {
             let _ = reply.send(Err(anyhow!("dispatchTo threw: {}", exc!(tc))));
             return;
         };
-        complete_fetch_event(tc, ret, Some(rx), Some(scope), request.request_id, reply);
+        complete_fetch_event(
+            tc,
+            ret,
+            Some(rx),
+            Some(scope),
+            writes_before,
+            request.request_id,
+            reply,
+        );
     }
 
     /// Invoke one public method on a DO instance (Cloudflare native RPC),
@@ -2578,7 +2598,7 @@ impl Worker {
             }
             None => None,
         };
-        complete_fetch_event(tc, ret, None, None, active_request_id, reply);
+        complete_fetch_event(tc, ret, None, None, None, active_request_id, reply);
         if let Some(request_id) = active_request_id {
             finish_incoming_request(tc, request_id);
         }
@@ -2677,7 +2697,7 @@ impl Worker {
             }
             None => None,
         };
-        complete_fetch_event(tc, ret, Some(rx), None, active_request_id, reply);
+        complete_fetch_event(tc, ret, Some(rx), None, None, active_request_id, reply);
         if let Some(request_id) = active_request_id {
             finish_incoming_request(tc, request_id);
         }

@@ -1566,7 +1566,7 @@ fn resident_local(state: &mut State, request: u64, cell: &str) {
         state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false }),
+            result: Ok(RestoreOutcome { restored: false, alarm: None }),
         },
     ));
     let publish = only_effect(on_event(
