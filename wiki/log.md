@@ -13293,3 +13293,47 @@ model tests aimed at dead code. The racing anti-vacuity tooth was deleted
 with the model; an exact-sequence assertion cannot go vacuous the way a
 wait-bound can. The detector now returns only the three known `&self`
 accessors.
+
+## 2026-08-04 — the arm-during-in-flight-delete window: pinned, then closed
+
+The suspicion raised while deleting the sync `ObjectStore` port, now
+confirmed and fixed. `take_delete` cleared `delete_pending` when the
+consume-delete step was HANDED OUT, but the S3 delete lands a round trip
+later — and in that window the entry still looked verified and covering.
+An `arm` riding on it (`key <= want`) was acked with no PUT; the delete
+then landed and `retire` dropped the belief. Worse, the repair path was
+gated on `wake_entry_tracked` (main.rs), so the armed-but-untracked cell
+was never reconciled again: entryless not for milliseconds but until the
+alarm fired or the cell moved. A crash anywhere in that stretch strands
+the alarm in replicated truth — the exact SIGKILL class the 2026-08-02
+`delete_pending` fix targeted, surviving one hop later in the pipeline.
+
+Pinned first: wake_liveness applied take_delete + delete + retire
+atomically in one tick, so the window did not exist in the model. It now
+hands the delete out (`take_delete`) one tick before it lands, in-flight
+deletes survive crashes (an S3 request already sent lands even if the
+process dies mid-await — modeling them as lost is what briefly made the
+EarlyEntryDelete tooth vacuous), and re-arm jitter is wide enough to
+reach the window (the old 1-3 tick jitter always beat the delete
+decision, which needs replication plus a flusher tick). Seed 26 of 3000
+strands. Ablations: atomic delete with wide jitter is green (the strand
+is the window, not the schedule change); the final sim against the
+pre-fix core still strands seed 26 (the fix, not the sim's sequencing
+model, closes it).
+
+The fix, in three parts. Core: an entry gets a third state — `deleting`,
+set by `take_delete` — and an arm or settle during it never rides the
+entry: `arm`/`decide` re-assert with a PUT, `covered` fails closed,
+`delete_in_flight` is queryable. Executor: the PUT must not race the
+in-flight DELETE (S3 gives concurrent same-key writes no order), so
+`WakeFlusher` gained `await_no_inflight_delete` — the arm-gate task and
+`reconcile` both sequence behind it, signalled by a `Notify` on each
+settled delete. Repair: the `ReconcileWakeEntry` handler now runs for any
+ARMED alarm, tracked or not (`next_alarm_ms >= 0 ||`), so lost belief —
+this race, or a failed arm-time PUT — is re-asserted at the next settle
+instead of never; the consume side stays gated on tracking, which is what
+keeps alarm-less cells op-quiescent. New unit pins:
+`arm_during_an_in_flight_delete_pays_a_put` (same-minute and later),
+`a_reconcile_during_an_in_flight_delete_reasserts`. 3000-seed liveness
+green with both teeth biting; 170 DST; conformance unchanged (204/1, the
+known websocket failure).

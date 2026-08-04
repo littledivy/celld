@@ -7,6 +7,10 @@
 //     replicated truth (the output gate);
 //   - a consumed alarm's entry is deleted only after the consuming commit
 //     replicates;
+//   - a PUT for a cell is sequenced after that cell's wire-committed
+//     consume-delete (2026-08-04: concurrent same-key writes have no store
+//     order, and an arm must never ride on an entry whose delete is past
+//     `take_delete` — the in-flight window that stranded seed 26);
 //   - dead-owner discovery is the due scan over entries — there is NO
 //     reconciliation sweep anywhere in this model.
 //
@@ -92,6 +96,13 @@ struct Node {
     /// atomically hid the 2026-08-02 stranded-alarm race entirely, so the
     /// sim now carries the gap explicitly.
     pending: Vec<(String, Op, i64)>,
+    /// Deletes HANDED OUT (`take_delete` passed) whose store call has not
+    /// landed yet, with the tick it lands on. Production's `take_delete`
+    /// runs when the step is chosen; the S3 delete and `retire` complete a
+    /// full round trip later, and arms interleave in that window too —
+    /// applying all three atomically hid the arm-during-in-flight-delete
+    /// race entirely.
+    deleting: Vec<(String, String, i64)>,
 }
 
 impl Node {
@@ -105,6 +116,7 @@ impl Node {
             consumed_pending_repl: [None; CELLS],
             arm_pending_repl: [None; CELLS],
             pending: Vec::new(),
+            deleting: Vec::new(),
         }
     }
 }
@@ -141,6 +153,21 @@ fn scope(cell: usize) -> String {
     format!("Agent:c{cell}")
 }
 
+/// Land a cell's in-flight deletes now — the sim's
+/// `await_no_inflight_delete`. Production sequences any PUT for a cell
+/// behind that cell's wire-committed consume-delete, because concurrent
+/// same-key writes have no store order.
+fn drain_deletes(node: &mut Node, bucket: &mut WakeBucket, s: &str) {
+    let (mine, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut node.deleting)
+        .into_iter()
+        .partition(|(ds, _, _)| ds == s);
+    node.deleting = keep;
+    for (ds, key, _) in mine {
+        bucket.delete(&key);
+        node.core.retire(&ds, &key);
+    }
+}
+
 pub fn run(seed: u64, bug: Buggify) -> Obs {
     let mut rng = Rng(seed);
     let mut bucket = WakeBucket::default();
@@ -171,6 +198,12 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                     if owner[cell] == Some(id) {
                         owner[cell] = None;
                     }
+                }
+                // Deletes already on the wire land at the store even though
+                // the process died mid-await. Decided-but-unsent ops
+                // (`pending`) die with it.
+                for (_, key, _) in std::mem::take(&mut nodes[id].deleting) {
+                    bucket.delete(&key);
                 }
             }
             if !nodes[id].alive && t >= nodes[id].down_until {
@@ -206,6 +239,7 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                         if let Some(celld_logic::wake::Op::Put { key, due_ms }) =
                             nodes[id].core.arm(&s, due)
                         {
+                            drain_deletes(&mut nodes[id], &mut bucket, &s);
                             bucket.put(&key);
                             nodes[id].core.confirm_put(&s, due_ms, key);
                         }
@@ -240,9 +274,17 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                             }
                             nodes[id].armed_local[cell] = None;
                             nodes[id].consumed_pending_repl[cell] = Some(t);
-                            // Re-arm soon: lands while the consume-delete
-                            // this fire triggered is still in flight.
-                            arm_at[cell] = t + TICK_MS * (1 + (rng.below(3) as i64));
+                            // Re-arm with enough jitter to land anywhere in
+                            // the consume-delete's lifecycle: before it is
+                            // decided, between decision and hand-out (the
+                            // cancellable window), or during the store round
+                            // trip after `take_delete` (the in-flight
+                            // window). The old 1-3 tick jitter always beat
+                            // the decision, which needs replication plus a
+                            // flusher tick, so the later windows were
+                            // unreachable by construction.
+                            arm_at[cell] =
+                                t + TICK_MS * (1 + (rng.below(14) as i64));
                         }
                     }
                 }
@@ -274,6 +316,9 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                                     && armed_durable[cell].is_none())
                         }
                     };
+                    // The reconcile executor sequences behind the cell's
+                    // in-flight deletes before planning.
+                    drain_deletes(&mut nodes[id], &mut bucket, &s);
                     // DECIDE now; the store work lands a tick later, so an
                     // arm can ride into the window exactly as production.
                     let ops = nodes[id].core.decide(&s, mirror, consume_durable);
@@ -283,8 +328,23 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                     }
                 }
             }
-            // APPLY whatever is now due. Deletes re-check `take_delete`, the
-            // guard an arm uses to cancel a consume-delete it rode past.
+            // Land the deletes whose store round trip has completed.
+            let landed: Vec<(String, String, i64)> = {
+                let (ready, keep): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut nodes[id].deleting)
+                        .into_iter()
+                    .partition(|(_, _, land)| *land <= t);
+                nodes[id].deleting = keep;
+                ready
+            };
+            for (s, key, _) in landed {
+                bucket.delete(&key);
+                nodes[id].core.retire(&s, &key);
+            }
+            // HAND OUT whatever is now due. Deletes re-check `take_delete`,
+            // the guard an arm uses to cancel a consume-delete it rode past;
+            // a delete that passes it is committed to the wire and lands a
+            // round trip later.
             let due_now: Vec<(String, Op, i64)> = {
                 let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut nodes[id].pending)
                     .into_iter()
@@ -300,8 +360,8 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                     }
                     Op::Delete { key } => {
                         if nodes[id].core.take_delete(&s, &key) {
-                            bucket.delete(&key);
-                            nodes[id].core.retire(&s, &key);
+                            let land = t + TICK_MS * APPLY_DELAY_TICKS;
+                            nodes[id].deleting.push((s.clone(), key, land));
                         }
                     }
                 }

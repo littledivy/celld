@@ -1452,7 +1452,17 @@ impl Actor {
                 next_alarm_ms,
             } => {
                 if let Some(runtime) = self.runtime.clone() {
-                    if celld::js::wake_entry_tracked(&cell) {
+                    // An ARMED alarm must always be reconcilable, tracked or
+                    // not: belief can be lost while the alarm stands (a
+                    // failed arm-time PUT, an entry retired under a racing
+                    // arm), and skipping here would mean it is never
+                    // re-asserted — entryless until the alarm fires or the
+                    // cell moves. Gating the CONSUME side on tracking is
+                    // what keeps alarm-less cells op-quiescent: untracked
+                    // with no alarm, there is nothing to delete.
+                    if next_alarm_ms >= 0
+                        || celld::js::wake_entry_tracked(&cell)
+                    {
                         let epoch = runtime.published_epoch(&cell).unwrap_or(1);
                         tokio::spawn(async move {
                             // Only a consumed alarm needs the replication

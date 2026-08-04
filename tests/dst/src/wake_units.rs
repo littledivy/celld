@@ -236,6 +236,61 @@ mod tests {
         );
     }
 
+    // FIXED 2026-08-04: past `take_delete` the delete is on the wire and
+    // nothing can cancel it, so an arm must not ride on the entry either —
+    // the pre-fix `key <= want` dedup did, acking an alarm whose entry then
+    // vanished with no belief left to repair it (wake_liveness seed 26).
+    // The arm pays a PUT instead, and the executor sequences that PUT after
+    // the in-flight delete settles: concurrent same-key writes have no
+    // order at the store.
+    #[test]
+    fn arm_during_an_in_flight_delete_pays_a_put() {
+        let m1 = 60_000;
+        // Same-minute re-arm (the S3 same-key race) and a later minute.
+        for due in [61_000, 180_000] {
+            let mut core = WakeCore::new();
+            let k1 = entry_key(m1, "c");
+            core.confirm_put("c", m1, k1.clone());
+            assert!(matches!(
+                core.decide("c", -1, true).as_slice(),
+                [Op::Delete { .. }]
+            ));
+            assert!(core.take_delete("c", &k1), "handed out: on the wire");
+            // The window: the entry is vanishing and covers nothing.
+            assert!(!core.covered("c", m1));
+            assert!(core.delete_in_flight("c"));
+            let Some(Op::Put { key, due_ms }) = core.arm("c", due) else {
+                panic!("an arm in the in-flight window must pay a PUT");
+            };
+            // The executor sequences: the delete settles, then the PUT.
+            core.retire("c", &k1);
+            assert!(!core.delete_in_flight("c"));
+            core.confirm_put("c", due_ms, key);
+            assert!(core.covered("c", due));
+        }
+    }
+
+    // A settle for a re-armed alarm while the consume-delete flies must
+    // re-assert the entry — before the fix, a same-key settle concluded
+    // "already present, nothing to do" about an entry that was vanishing.
+    // And the in-flight delete is never issued twice.
+    #[test]
+    fn a_reconcile_during_an_in_flight_delete_reasserts() {
+        let mut core = WakeCore::new();
+        let k1 = entry_key(60_000, "c");
+        core.confirm_put("c", 60_000, k1.clone());
+        core.decide("c", -1, true);
+        assert!(core.take_delete("c", &k1));
+        assert!(matches!(
+            core.decide("c", 61_000, true).as_slice(),
+            [Op::Put { .. }]
+        ));
+        assert!(
+            core.decide("c", -1, true).is_empty(),
+            "an in-flight delete must not be issued twice"
+        );
+    }
+
     // A consumed alarm's entry outlives the local commit until that commit is
     // replicated: deleting earlier and then losing the commit to the
     // replication lag would leave replicated truth armed with no entry — the

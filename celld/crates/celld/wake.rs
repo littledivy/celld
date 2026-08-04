@@ -137,6 +137,9 @@ pub async fn try_hold_waker(
 /// executor, and the shadow-pin log.
 pub struct WakeFlusher {
     core: Mutex<WakeCore>,
+    /// Signals each settled delete, so `await_no_inflight_delete` waiters
+    /// can re-check.
+    quiesce: tokio::sync::Notify,
 }
 
 impl Default for WakeFlusher {
@@ -149,6 +152,7 @@ impl WakeFlusher {
     pub fn new() -> Self {
         WakeFlusher {
             core: Mutex::new(WakeCore::new()),
+            quiesce: tokio::sync::Notify::new(),
         }
     }
 
@@ -185,6 +189,11 @@ impl WakeFlusher {
         next_alarm_ms: i64,
         consume_durable: bool,
     ) {
+        // A PUT must never race an in-flight delete for the same cell: S3
+        // gives concurrent same-key writes no order, so the PUT can lose and
+        // leave a confirmed belief with no entry. Sequence behind any delete
+        // a previous reconcile still has on the wire.
+        self.await_no_inflight_delete(cell).await;
         // The ordering rules -- abort the batch on a failed PUT, re-check a
         // delete against the core immediately before issuing it -- live in
         // `Reconcile`, so this executor performs steps and reports outcomes
@@ -228,8 +237,21 @@ impl WakeFlusher {
                         warn!(%cell, %key, error = %e, "wake entry delete failed");
                     }
                     plan.delete_done(&mut self.core.lock().unwrap(), &key);
+                    self.quiesce.notify_waiters();
                 }
             }
+        }
+    }
+
+    /// Wait until no consume-delete for `cell` is on the wire. An arm-time
+    /// PUT — and any new reconcile — sequences behind it; see `reconcile`.
+    pub async fn await_no_inflight_delete(&self, cell: &str) {
+        loop {
+            let notified = self.quiesce.notified();
+            if !self.core.lock().unwrap().delete_in_flight(cell) {
+                return;
+            }
+            notified.await;
         }
     }
 

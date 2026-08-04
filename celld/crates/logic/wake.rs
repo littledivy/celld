@@ -77,11 +77,17 @@ struct Entry {
     /// consumed, but may never satisfy the fail-closed eviction gate.
     verified: bool,
     /// A consume-delete for this exact key has been DECIDED but not yet
-    /// performed. The executor's delete is asynchronous, and in that window
-    /// an arm must not ride on an entry that is about to vanish — that race
-    /// acked alarms with no durable entry (the SIGKILL deep-gate failure).
-    /// An arm during the window cancels the delete instead.
+    /// handed to the executor. In that window an arm must not ride on an
+    /// entry that is about to vanish — that race acked alarms with no
+    /// durable entry (the SIGKILL deep-gate failure). An arm during the
+    /// window cancels the delete instead.
     delete_pending: bool,
+    /// The consume-delete was HANDED OUT (`take_delete` passed) and its
+    /// store call is in flight. Past this point nothing can cancel it, so
+    /// an arm must not ride on the entry either — it pays a PUT, which the
+    /// executor sequences after the delete settles (concurrent same-key
+    /// writes have no order at the store).
+    deleting: bool,
 }
 
 /// The reified `WakeFlusher`: owned state, no lock, no I/O.
@@ -107,6 +113,13 @@ impl WakeCore {
         }
         let want = entry_key(next_alarm_ms, cell);
         match self.flushed.get_mut(cell) {
+            // The entry's delete is already on the wire: nothing can cancel
+            // it, so the entry covers nothing. Pay the PUT; the executor
+            // sequences it after the in-flight delete settles.
+            Some(e) if e.deleting => Some(Op::Put {
+                key: want,
+                due_ms: next_alarm_ms,
+            }),
             // Riding on an entry a consume is about to delete would ack an
             // alarm that ends up entryless. Cancel that delete instead: this
             // arm now owns the entry, and `take_delete` will refuse it.
@@ -148,7 +161,9 @@ impl WakeCore {
     pub fn decide(&mut self, cell: &str, next_alarm_ms: Ms, consume_durable: bool) -> Vec<Op> {
         if next_alarm_ms < 0 {
             return match self.flushed.get_mut(cell) {
-                Some(e) if consume_durable => {
+                // `!deleting`: the delete is already on the wire; a second
+                // one would race the first for nothing.
+                Some(e) if consume_durable && !e.deleting => {
                     // Arm the guard: an arm before this delete lands cancels
                     // it, and `take_delete` re-checks at execution time.
                     e.delete_pending = true;
@@ -161,6 +176,12 @@ impl WakeCore {
         let want = entry_key(next_alarm_ms, cell);
         match held {
             None => vec![Op::Put {
+                key: want,
+                due_ms: next_alarm_ms,
+            }],
+            // The tracked entry is vanishing: whatever its key, the armed
+            // alarm must be re-asserted. No delete op — one is in flight.
+            Some(e) if e.deleting => vec![Op::Put {
                 key: want,
                 due_ms: next_alarm_ms,
             }],
@@ -197,15 +218,24 @@ impl WakeCore {
                 key: entry_key(due_ms, cell),
                 verified: false,
                 delete_pending: false,
+                deleting: false,
             });
     }
 
     /// Is this exact committed alarm durably covered by a proven entry? The
     /// fail-closed gate: eviction of an alarm-bearing cell requires it.
     pub fn covered(&self, cell: &str, next_alarm_ms: Ms) -> bool {
-        self.flushed
-            .get(cell)
-            .is_some_and(|e| e.verified && e.key == entry_key(next_alarm_ms, cell))
+        self.flushed.get(cell).is_some_and(|e| {
+            e.verified && !e.deleting && e.key == entry_key(next_alarm_ms, cell)
+        })
+    }
+
+    /// Is a consume-delete for this cell's tracked entry on the wire? Any
+    /// PUT for the cell must be sequenced after it settles: the store gives
+    /// concurrent same-key writes no order, so a PUT racing the DELETE can
+    /// lose and leave a confirmed belief with no entry.
+    pub fn delete_in_flight(&self, cell: &str) -> bool {
+        self.flushed.get(cell).is_some_and(|e| e.deleting)
     }
 
     /// Entries whose cells this node hibernated and whose due time has arrived.
@@ -237,6 +267,7 @@ impl WakeCore {
                 key,
                 verified: true,
                 delete_pending: false,
+                deleting: false,
             },
         );
     }
@@ -248,6 +279,7 @@ impl WakeCore {
         match self.flushed.get_mut(cell) {
             Some(e) if e.key == key && e.delete_pending => {
                 e.delete_pending = false;
+                e.deleting = true;
                 true
             }
             // No entry (already retired) or a different key: the move-delete
