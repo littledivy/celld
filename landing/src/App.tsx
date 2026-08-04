@@ -633,7 +633,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and self-hosted Cells. Cells adds whole 8 GB nodes in 1,000-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that Cells is far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and self-hosted celld. celld adds whole 8 GB nodes in 1,000-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that celld is far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -737,7 +737,7 @@ function CostChart() {
             const ratio = Math.round(doC / cellsC) + "×";
             const t = `${commas(n)} resident cells — DO ${
               money(doC)
-            }/mo · Cells ${money(cellsC)}/mo`;
+            }/mo · celld ${money(cellsC)}/mo`;
             const doInv = ([
               [
                 `128 MB × wall-clock × ${commas(n)} − included`,
@@ -778,7 +778,7 @@ function CostChart() {
               data-inv={cellsInvFor(n)}
             >
               <title>
-                {`${commas(n)} resident Cells — ${money(CEm(n))}/mo`}
+                {`${commas(n)} resident cells — ${money(CEm(n))}/mo`}
               </title>
             </circle>
           ))}
@@ -839,7 +839,7 @@ function CostChart() {
               cly(CEm(10000)) - 11
             })`}
           >
-            CELLS
+            CELLD
           </text>
           <text
             className="g-title"
@@ -864,7 +864,7 @@ function CostChart() {
           cell-month; its free plan covers toy scale.
         </li>
         <li>
-          Cells: whole {money(SPEC.boxUSD)} / {SPEC.boxRamGB}{" "}
+          celld: whole {money(SPEC.boxUSD)} / {SPEC.boxRamGB}{" "}
           GB nodes (DigitalOcean us-east list), capped at {commas(cellsPerBox)}
           {" "}
           resident cells each; capacity is added in steps.
@@ -1027,7 +1027,7 @@ const KEYCHAR: {
         "ms",
       ],
       [
-        "Stateless throughput / worker",
+        "Stateless throughput / worker thread",
         `~${Math.round(SPEC.rps / 1000)}k`,
         "req/s",
       ],
@@ -1139,7 +1139,7 @@ export default function App() {
           <div className="dossier casefile">
             <span className="folder-tab">Reliability</span>
             <p className="lead mb8">
-              Durable Objects is a strong programming model. Cells keeps that
+              Durable Objects is a strong programming model. celld keeps that
               model while moving placement, state, and operational evidence into
               infrastructure you choose.
             </p>
@@ -1193,7 +1193,7 @@ export default function App() {
               best primitives distributed systems has been handed in years, and
               that design is <b>Kenton Varda</b>'s and the{" "}
               <b>Cloudflare Workers</b>{" "}
-              team's. Pointing at one bad day isn't hate; Cells is a love letter
+              team's. Pointing at one bad day isn't hate; celld is a love letter
               to their idea. We just think a primitive this good deserves to run
               anywhere.
             </div>
