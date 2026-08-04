@@ -77,53 +77,80 @@ The gap is that celld's *own* resource cleanup — the actor still hanging, the
 cell still pinned — was riding on JS-visible signal forwarding, which is the
 wrong layer for it.
 
-## Open question (do this first)
+## Resolved: what actually fails (measured 2026-08-04)
 
-Why does the client see a *resolved* response rather than a rejection? A
-cancelled run loop yields `Err("The client has disconnected")`, which the
-ingress boundary turns into a 500. The theory is that celld **answers** the
-aborted connection and the client resolves with that 500 before its own abort
-lands, where previously the connection was dropped. That is inferred from
-reading, not measured.
+The experiment this section originally called for has been run. An earlier
+draft guessed that celld *answers* the dead connection with a 500 and the client
+resolves with it. **That was wrong** — a dropped future never writes a response.
 
-**Experiment:** instrument the ingress path to log what is written on
-cancellation, run the scenario against 0.1.0 and against `05a31c0`, and diff. If
-confirmed, "do not write a response to a connection whose client is gone" is a
-second, independent defect worth fixing on its own merits — it turns a
-disconnect into a spurious 500 in logs and metrics.
+Instrumenting the assertion and running against the 0.1.0 binary:
 
-Resolve this before choosing among the options below; it may change which one is
-sufficient.
+```
+PROBE standalone: rejected Error: standalone client disconnected
+PROBE standalone: actor state {"aborted":false,"reason":null}
+```
+
+The client's fetch **does** reject. What leaks is the other end: the actor never
+observes the abort, so it runs to its 10s timeout still holding the cell. This
+is a **resource-cleanup defect, not a wrong-answer defect** — worth fixing (every
+disconnect through a DO pins a cell for 10s), but it does not corrupt a response.
+
+Note also that `assert.rejects(request)` reports "Missing expected rejection"
+for a promise observed rejecting a line earlier. The headline assertion is
+unreliable; `aborted: false` is the signal to trust, and the test should be
+rewritten to assert that directly (see Test plan).
+
+## How workerd does it: ownership, not identity
+
+Worth settling before choosing a mechanism. workerd does **not** link request
+ids. An incoming request gets an `abortSignal` (`global-scope.c++`), but
+propagation is kj structured concurrency: the request runs inside an
+`IoContext`, a subrequest to a Durable Object is a promise owned by that tree,
+and a client disconnect tears the context down so every promise in it dies by
+destruction. Cancellation follows **ownership**.
+
+celld cannot inherit that for free on this hop, because the DO call crosses a
+thread boundary through channels — the entry's future is dropped while the actor
+keeps running on another thread. That severed ownership chain *is* the bug. The
+fix should restore ownership, not rebuild the relationship by identity.
 
 ## Options
 
-### 1. Link ids in the core: an abort fans out to descendants — recommended
+### 1. Restore ownership: the host-side cancel guard is unconditional — recommended
 
-Give a dispatched call a recorded parent: when `dispatch_do_call` mints the
-DO-side `request_id`, record `(parent = ingress js_request, child)`. Have
-`abort_request` walk that map and mark descendants too, then drop the edge when
-the call answers.
+The mechanism already exists. `DoCallCancelGuard` fires the cancel oneshot when
+dropped, and `dispatch_do_call` already turns that into an ordered
+`Fetch`-then-`AbortFetch` so even a cold actor sees an aborted signal. It is
+simply gated on `cancellable`, which is gated on a JS signal — and for an
+ingress request `_signalForSubrequests` is deliberately null.
 
-- Fixes it at the layer that owns the problem (celld's own cleanup), leaving JS
-  `signal` semantics untouched — `_signalForSubrequests` stays null for ingress.
-- Reuses the existing `AbortFetch` delivery, including its cold-actor ordering.
-- Composes with the peer hop, which already has `AbortPeerFetchOnHangUp` and the
-  `/__abort/` endpoint: a remote child is aborted the same way, so same-node and
-  cross-node cancellation stop being separate stories.
-- Cost: one map insert/remove per cancellable DO call, off the core task. Must
-  be bounded — an entry that dispatches in a loop must not accumulate edges —
-  and removal has to be on a guard, not a happy path.
+Create the host-side guard **unconditionally**, independent of the JS signal.
+Dropping the entry's dispatch future then cancels the child by ownership, which
+is workerd's model rebuilt across the thread boundary that broke it.
 
-### 2. Always dispatch cancellably
+- No map, no id linkage, nothing to bound or garbage-collect — so no accumulation
+  risk from an entry that dispatches in a loop.
+- No measurable per-call cost: a guard that is already constructed on the
+  cancellable path becomes constructed on every path. Still measure DO
+  hello-world before and after; the claim is "no new allocation on the hot path,"
+  which should be checked rather than asserted.
+- JS `signal` semantics untouched: `_signalForSubrequests` stays null for
+  ingress, so a Worker still does not see its subrequests implicitly aborted.
+  The separation is the point — the **host** cleans up by ownership, while
+  **JS-visible** cancellation remains opt-in via an explicit signal.
+- Composes with the peer hop, which already cancels by drop
+  (`AbortPeerFetchOnHangUp`) plus the `/__abort/` endpoint.
 
-Drop the `signal`-conditioned choice and always use `__do_call_cancellable`,
-letting the host cancel channel — not the JS signal — carry celld's cleanup.
+### 2. Link parent/child request ids
 
-Simpler, and arguably where the design was heading. But it makes every DO call
-pay the cancel-channel registration, and it conflates "the JS caller asked for
-cancellation" with "the connection died," which is exactly the conflation that
-made this bug invisible. Acceptable as a fallback if option 1's map proves
-awkward to bound.
+Record `(parent = ingress js_request, child)` when the DO-side id is minted, and
+have `abort_request` walk the map to mark descendants.
+
+Rejected in favour of option 1. It rebuilds by identity what option 1 gets from
+ownership, costs a map insert/remove on the ~30k rps path, and needs bounding so
+a dispatch loop cannot accumulate edges. Keep it in reserve only if some path
+turns out to need an abort to reach a child whose future the parent does not own
+— which would itself be worth understanding before adding the map.
 
 ### 3. Revert `4329d55`
 
@@ -145,14 +172,16 @@ abort path, that is the signal it has crossed the line.
 
 ## Test plan
 
-The existing `assertWorkerdRequestCancellation` is the acceptance test and
-already discriminates — it passes on `05a31c0` and fails on `4329d55` with no
-flakiness across seven probes. Beyond it:
+`assertWorkerdRequestCancellation` discriminates at the suite level — it passes
+on `05a31c0` and fails on `4329d55` across seven probes — but its headline
+assertion is the wrong one and should be replaced, not built on:
 
-- A test that the actor observes the abort **and** that the cell is released,
-  not merely that the client's promise rejects. The current assertion would pass
-  if celld dropped the connection while the actor hung for its full 10s, which
-  is the state we are actually trying to prevent.
+- **Assert `aborted: true`, not `assert.rejects`.** The client's promise rejects
+  either way; `assert.rejects` was reporting a failure whose cause is elsewhere,
+  and it reported "missing rejection" for a promise measured rejecting. Assert
+  that the actor observed the abort, with the expected reason.
+- A test that the cell is **released**, not merely that the actor's flag flips.
+  The state we are preventing is a cell pinned for the handler's full timeout.
 - Assert the JS contract explicitly, so a future fix cannot "solve" this by
   forwarding the ingress signal into JS: a Worker that does *not* forward
   `request.signal` to a subrequest must still see that subrequest's own signal
