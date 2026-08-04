@@ -13416,3 +13416,52 @@ own oracle: the next increment must answer 21; anything less names how
 many acked writes died in the window. This is the fleet's manual rapid
 test (19/20 lost pre-fix) as a permanent gate. 52 runtime conformance
 green.
+
+## 2026-08-04 — three-node ewr fleet: correctness green, a 2x locality tax found
+
+Stood up a live 3-node Vultr **ewr** fleet (vc2-4c-8gb, dead-man reaper armed,
+current `main` built via `cross` + ungated `upload-celld`, in-process ltx +
+output gate default-on) and drove the durable-chatroom fixture from a WebSocket
+load+`/verify` oracle. Ungated experiment path: `preregister.json` re-declared
+`status:experiment` against the used dev bucket (`--reuse-storage`), reaper +
+6-hour lease intact. The instrumented build adds one `sync_cell_timing` line;
+everything else is stock `97ac0dc`-era.
+
+**Correctness — all green.** Concurrent fan-in (4 clients/1 room across 3 nodes):
+40/40 acked, cross-node `/verify` checksums identical (routing consistent).
+Cross-fleet 60 rooms × 2 × 20 = 2400/2400 acked, 0 error, all rooms exact.
+Idempotent dedup holds (replayed ids → duplicate-ack, no re-append). **RPO=0
+under a real hard kill:** loaded 40 rooms/1200 acked msgs, snapshotted every
+count+checksum, SIGKILL+stop n2; three rooms went briefly unreachable, survivors
+re-acquired n2's cells from R2, full recovery by ~20 s, and **all 40 rooms
+re-verified identical — zero acked loss.** n2 restarted and rejoined with no
+returning-owner corruption. Under shedding, 30/30 sampled evicted rooms
+re-activated from R2 intact.
+
+**The find: a bucket/compute region mismatch taxes every durable write ~2x.**
+The bucket is **WNAM**, the compute **ewr (ENAM)**; the node's CF edge is EWR, so
+each write pays edge→WNAM-primary→edge. Decomposed with `sync_cell_timing`: WAL→
+LTX capture ~1.3 ms, `replica.sync` (one R2 PUT) ~320 ms — the PUT *is* the whole
+cost, and celld does exactly one per write (`calc_pos` LIST is once-per-cell, not
+per-write). Same-tool warm A/B against the same bucket: San Diego (≈co-located
+with WNAM) PUT **165 ms**/GET 104 ms vs ewr PUT **320 ms**/GET 213 ms. So R2 has a
+~150 ms inherent durable-PUT floor *and* ewr adds ~155 ms crossing the continent.
+The tax compounds on cold activation (ownership read+acquire are R2 GET/CAS): a
+new room under a saturated, shedding fleet took >30 s to activate. **Action:
+co-locate — Vultr `lax`/`sea` for a WNAM bucket, or an ENAM bucket for ewr
+compute — roughly halving durable-write and cold-activation latency. Published lab
+latency is ~2x pessimistic from this mismatch alone.** The sub-floor path stays
+the fast durability tier (peer-NVMe quorum ack, [[designs/rpo-zero]] #2).
+
+**Scale/throughput.** ~760 acked msgs/s cross-fleet (3 nodes); single durable
+write ~462 ms server-side / ~650 ms from mac (network + the PUT). WebSockets: held
+~8,700 concurrent (~2,900/node, RSS ~2.5 GB, fds ~9k/1M, CPU idle) — failures
+tracked connect-burstiness, i.e. the single-mac driver, not a node cap (nodes
+accept in ~3-5 ms, no accept/limit errors). Pressure: ~2,500 rooms drove all three
+nodes across the 1,000 high watermark, latched, and held at the 900 low watermark
+(pressured=true, no OOM at ~4.4/8 GB) — the `pressure.rs` hysteresis live.
+Deployment: ~1.5 s bundle upload, then a serial rolling restart ~13 s/node (no hot
+deploy; only the restarting node is briefly down).
+
+Full ledger in the run's `scratchpad/FINDINGS.md`. Fleet left running under lease
+for follow-on optimization (activation-under-pressure, admission fan-out).

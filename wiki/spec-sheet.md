@@ -123,9 +123,13 @@ meters. Density changes the headline dramatically.
 | activation | ownership CAS plus replica discovery/restore; phase count varies with state |
 | dirty historical bucket | can contain hundreds of expired sessions/generations; valid robustness input, invalid clean performance baseline |
 | R2 under concurrency | tail latency is a measured risk; bound admission/reconciliation fan-out |
+| bucket/compute locality | MEASURED 2026-08-04: a WNAM bucket with ewr compute pays ~2x per durable PUT (165→320 ms) and cold GET (104→213 ms) vs a co-located client. Co-locate compute and bucket region |
 
 The final release report must count GET/PUT/LIST/delete, bytes, retries, and
-latency by purpose and reconcile them against provider observations.
+latency by purpose and reconcile them against provider observations. Durable-write
+and cold-activation latency are only meaningful with the bucket/compute region
+pair stated: the durable write is one R2 PUT (WAL capture ~1.3 ms), so its latency
+*is* the PUT latency, which the region pairing can double.
 
 ## Open measurements
 
