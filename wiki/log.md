@@ -14015,3 +14015,37 @@ coverage. What survives on purpose: `crates/ltx` itself with its
 vendored-from-Litestream provenance, its differential tests against a
 real litestream binary as a format oracle, and the uninstaller's
 cleanup of the link older installs created.
+
+## 2026-08-04 — the v0.1.0 blocker was the test starving, not the engine
+
+`assertWorkerdRequestCancellation` went red between v0.0.2 and v0.1.0 and held
+the release. Bisected to `4329d55` (Worker entry always runs in the pool), which
+is correct and stays.
+
+The mechanism took five wrong theories to reach, and the thing that finally
+found it was measurement infrastructure rather than more reading. Two pieces,
+both worth rebuilding if this recurs: a **one-variable switch** re-enabling the
+pre-`4329d55` landing-cell path behind an env var, so good and bad are one
+binary rather than two builds; and a **file-backed trace** of ingress, do_call,
+abort, and cancel events, because the harness discards celld's stdout — which is
+why every earlier probe had to be in-band and perturbed the race it measured.
+
+Keyed by URL, the diff was immediate. Good: the poll's ingress produces a
+`do_call` and is answered. Bad: the poll's ingress produces **no `do_call` at
+all** and times out. The parked 10s handler holds the only pool lane
+(`CELLD_WORKERS: "1"`), so polls never reach the actor. Before `4329d55` the
+entry landed on a cell and the test's prewarmed buddies bought it a lane — the
+test's own comment says so, which is what made the assumption legible once the
+trace pointed at it.
+
+Fix is four workers for that suite plus two corrected comments; no engine
+change. `dispatch` passes on a stock build and the full matrix now runs past the
+cancellation test to `liveOwnerRoutingDoesNotCauseTakeover`, the pre-existing red
+already confirmed identical on origin/main.
+
+Two things to carry forward. `CELLD_WORKERS` now bounds concurrent ingress
+entries in a way it did not when entries could land on cells, so one slow
+request head-of-line blocks ingress on a small pool — size it accordingly. And
+theory (5) was *right* and was discarded because the confirming run edited the
+wrong one of the file's forty `CELLD_WORKERS` settings: verify the knob actually
+moved before trusting a negative result.

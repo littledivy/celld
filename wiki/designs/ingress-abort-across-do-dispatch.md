@@ -1,9 +1,46 @@
 # Client disconnects stop at the pool/cell boundary
 
-**Status: DESIGN (2026-08-04).** Blocks the v0.1.0 release. Written after
-bisecting a `runtime_modes` regression to `4329d55`; the cause commit is
-measured, the final step of the mechanism is inferred and has a named
-experiment to confirm it before any code is written.
+**Status: RESOLVED (2026-08-04) — and the title is wrong.** They do not. The
+engine's cancellation is fine; the test starved. Kept because the harness it
+describes is reusable and five wrong theories are worth not repeating.
+
+## Resolution
+
+`4329d55` moved the Worker entry into the pool. The cancellation test parks a
+handler for up to 10s and then polls a *second* path to observe it. With
+`CELLD_WORKERS: "1"`, the parked entry holds the only pool lane, so every poll
+times out at ingress **without ever reaching the actor** — visible in the trace
+as an `ingress` event with no matching `do_call`. Nine timed-out polls, then a
+failed assertion.
+
+Before `4329d55` the entry was routed round-robin to a resident cell, so the
+test's two prewarmed buddies bought it a free entry lane. The test says exactly
+this in its own comment, which is how the assumption became visible once the
+trace showed polls never reaching the actor.
+
+**Fix: `CELLD_WORKERS: "4"` for that suite, and correct the two now-false
+comments.** With it, the pool path passes and the abort count drops from nine to
+six — one per mode-pass, identical to the landing-cell run. No engine change.
+
+The engine behaviour is correct by design: a Worker handler that blocks holds
+its pool worker, and that is what `CELLD_WORKERS=1` means. But note the product
+consequence, which is real and new: with the entry always in the pool,
+`CELLD_WORKERS` now bounds concurrent ingress entries in a way it did not when
+entries could land on cells, so one slow request can head-of-line block ingress
+on a small pool. Worth remembering when sizing it.
+
+## Theories that were wrong (five)
+
+Recorded because each cost real time. In order: (1) celld answers the dead
+connection with a 500 — impossible, a dropped future writes nothing; (2) the
+actor never observes the abort — `aborted: false` is identical on the
+known-good binary; (3) making the host-side cancel guard unconditional —
+implemented, measured, strictly worse, reverted; (4) parent/child request-id
+linkage — unnecessary; (5) pool starvation *ruled out* by a `CELLD_WORKERS=4`
+run — that run edited the wrong one of the file's forty `CELLD_WORKERS`
+settings and was a no-op, so a correct theory was discarded on a bad
+measurement. The lesson that generalises: verify the knob moved before trusting
+a negative result.
 
 ## What broke
 

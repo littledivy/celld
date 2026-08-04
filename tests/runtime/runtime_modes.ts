@@ -3618,12 +3618,12 @@ async function assertWorkerdRequestCancellation(
 ): Promise<void> {
   const name = `${mode}-request-cancellation`;
   // Entry capacity: the hang below pins whichever isolate serves its entry
-  // request for the whole test, and a busy cell refuses reentrant entry
-  // work ("reentrant worker-fetch unsupported"). With resident cells the
-  // node routes every entry request inline to a cell (round-robin), so two
-  // prewarmed buddies guarantee a free entry lane for the state polls and
-  // keep the hang entry off both the single pool worker and the target
-  // actor's own isolate (whose in-isolate fast path is not under test).
+  // request for the whole test, and a busy cell refuses reentrant entry work
+  // ("reentrant worker-fetch unsupported"). The prewarmed buddies keep the
+  // hang off the target actor's own isolate, whose in-isolate fast path is
+  // not under test. They no longer buy an entry lane: entries used to be
+  // routed round-robin to resident cells, but the entry is stateless and now
+  // always runs in the pool, so the lane comes from CELLD_WORKERS above.
   for (const buddy of ["-warm-a", "-warm-b"]) {
     const warm = await fetch(
       workerdFetchUrl(port, `${name}${buddy}`, "/request-signal-state"),
@@ -4356,7 +4356,12 @@ async function workerdCompatibilityRunsAcrossRuntimeModes(
 
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    CELLD_WORKERS: "1",
+    // Entry capacity, not a perf knob. The cancellation test below parks a
+    // handler for up to 10s and then polls a second path to observe it, and
+    // since the Worker entry always runs in the pool, one worker means the
+    // parked entry holds the only lane and every poll times out at ingress
+    // without ever reaching the actor.
+    CELLD_WORKERS: "4",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
