@@ -4321,8 +4321,8 @@ ENVIRONMENT:
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `on` permits a literal public peer IP
   CELLD_NODE                      Node-session ID (default: generated)
-  CELLD_WATCH                     Local SQLite/Litestream working directory
-  LITESTREAM_BIN, CELLD_ESBUILD   Override helper executable paths
+  CELLD_WATCH                     Local SQLite/replication working directory
+  CELLD_ESBUILD                   Override esbuild executable path
   CELLD_WORKERS                   Stateless Worker pool size
   CELLD_ACTIVATIONS               Concurrent cold activations
   CELLD_HIBERNATIONS              Concurrent evictions (default: 4)
@@ -4346,7 +4346,6 @@ TUNING:
   CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
   CELLD_TOKIO_THREADS             Tokio runtime worker threads
-  GOMEMLIMIT                      Litestream Go heap limit
   RUST_LOG                        Runtime log filter (default: info)
 
 EXPERIMENTAL:

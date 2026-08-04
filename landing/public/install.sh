@@ -81,8 +81,7 @@ mv -f "$swap" "$bin_dir/celld"
 
 echo
 echo "Installed celld $version at $bin_dir/celld"
-echo "celld also needs litestream (https://litestream.io) on PATH to run"
-echo "a node, and esbuild for 'celld deploy'."
+echo "'celld deploy' needs esbuild (https://esbuild.github.io) on PATH."
 echo
 echo "Next:"
 echo "  $bin_dir/celld --help"

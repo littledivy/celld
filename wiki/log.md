@@ -13793,3 +13793,36 @@ Credential chain narrows to env / static / IMDS / web identity — no
 snapshots in celld.ts gained a settle poll: with residents capped at 1,
 any activation latches the indicator until the async sampler ticks, and
 the strict snapshots raced it on a loaded host.
+
+## 2026-08-04 — website/docs pass: intro, testing page, internal knobs scrubbed
+
+A public-surface day, no engine behavior changes.
+
+- Landing: "- or -" divider between the install boxes, a docs CTA on the
+  chalkboard, pricing section deleted (a single $0 tier said less than the
+  hero already does), primary button drops the paper-sheen inset shadow,
+  "Stateless throughput" row renamed "Worker throughput".
+- Docs intro rewritten around the model rather than the mechanism: cells
+  defined in plain terms ("tiny single-threaded servers", the Durable
+  Object equation as an aside), WebSockets/real-time named, the nickel
+  economics stated with the density that backs it, bucket-as-coordinator
+  kept from the landing copy.
+- docs/simulations.md → docs/testing.md, rewritten in the FoundationDB
+  register as three layers: differential conformance against workerd, DST
+  over celld-logic (seeds, safety + liveness, sabotaged-checker
+  meta-tests), and the standing fleet lab with per-run evidence bundles.
+  Numbers carry their conditions; closes with a CTA to public issues.
+  The 100k-cell working-set figure was deliberately excluded — only the
+  20k pilot has run, and it was a useful red.
+- Support matrix page removed; limitations tightened to celld-specific
+  operational bullets that defer API detail to cloudflare-compat.md.
+- Internal knobs scrubbed from every public surface: CELLD_REPLICATOR,
+  LITESTREAM_BIN, GOMEMLIMIT, and CELLD_OUTPUT_GATE are gone from help
+  text and docs (still functional; tests keep using them). The Litestream
+  build stage is out of the Dockerfile, the installer message no longer
+  claims a node needs Litestream, and docker examples use the bare image
+  name. uninstall.sh keeps its litestream-symlink cleanup for pre-0.0.2
+  installs.
+- URL breakage to know about: /docs/simulations and /docs/support die with
+  this deploy; no redirect mechanism exists in landing/public.
+

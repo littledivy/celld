@@ -141,7 +141,6 @@ async function publicHelpListsConfigurationSurface(): Promise<void> {
       "S3_ENDPOINT",
       "AWS_ACCESS_KEY_ID",
       "CELLD_ADVERTISE",
-      "LITESTREAM_BIN",
       "CELLD_ESBUILD",
       "CELLD_MAX_RESIDENT_CELLS",
       "CELLD_PRESSURE_OWNERSHIP",
