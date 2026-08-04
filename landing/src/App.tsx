@@ -1059,7 +1059,7 @@ const KEYCHAR: {
   {
     g: "Compatibility",
     rows: [
-      ["Supported Workers/DO APIs", "matrix →", "", "/docs/cloudflare-compat"],
+      ["Supported Workers/DO APIs", "docs →", "", "/docs/cloudflare-compat"],
     ],
   },
 ];
