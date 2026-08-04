@@ -341,7 +341,7 @@ function SchPortrait() {
   return (
     <svg
       className="sch-p"
-      viewBox="0 0 420 480"
+      viewBox="0 0 420 502"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -351,7 +351,7 @@ function SchPortrait() {
         x="10"
         y="62"
         width="400"
-        height="412"
+        height="428"
         rx="10"
       />
       <text className="sch-lbl" x="24" y="86">
@@ -406,24 +406,7 @@ function SchPortrait() {
       <text className="sch-wlbl" x="222" y="236">
         Litestream
       </text>
-      <rect
-        className="sch-bucket"
-        x="30"
-        y="256"
-        width="360"
-        height="208"
-        rx="8"
-      />
-      <text className="sch-lbl" x="210" y="282" textAnchor="middle">
-        YOUR S3 BUCKET
-      </text>
-      <text className="sch-sub" x="210" y="302" textAnchor="middle">
-        SQLite / LTX
-      </text>
-      <Grid v="p" x={50} y={310} cols={40} rows={16} idle />
-      <text className="sch-sub" x="210" y="452" textAnchor="middle">
-        10,000s of hibernated cells
-      </text>
+      <SchBucket v="p" x={30} y={256} w={360} cols={40} rows={16} />
     </svg>
   );
 }
