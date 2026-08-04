@@ -275,7 +275,7 @@ function SchLandscape() {
   return (
     <svg
       className="sch-l"
-      viewBox="0 0 880 358"
+      viewBox="0 0 880 478"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -285,7 +285,7 @@ function SchLandscape() {
         x="14"
         y="46"
         width="852"
-        height="296"
+        height="416"
         rx="10"
       />
       <text className="sch-lbl" x="30" y="72">YOUR INFRASTRUCTURE</text>
@@ -307,7 +307,7 @@ function SchLandscape() {
       />
       <text className="sch-wlbl" x="606" y="26">requests</text>
       <text className="sch-wlbl" x="718" y="26">responses</text>
-      <SchBucket v="l" x={70} y={112} w={312} cols={34} rows={15} />
+      <SchBucket v="l" x={70} y={112} w={312} cols={34} rows={30} />
       {
         /* the stack recedes down-left, leaving the top edge clear for traffic
           and request/response lines */
@@ -341,7 +341,7 @@ function SchPortrait() {
   return (
     <svg
       className="sch-p"
-      viewBox="0 0 420 416"
+      viewBox="0 0 420 480"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -351,7 +351,7 @@ function SchPortrait() {
         x="10"
         y="62"
         width="400"
-        height="348"
+        height="412"
         rx="10"
       />
       <text className="sch-lbl" x="24" y="86">
@@ -411,7 +411,7 @@ function SchPortrait() {
         x="30"
         y="256"
         width="360"
-        height="144"
+        height="208"
         rx="8"
       />
       <text className="sch-lbl" x="210" y="282" textAnchor="middle">
@@ -420,8 +420,8 @@ function SchPortrait() {
       <text className="sch-sub" x="210" y="302" textAnchor="middle">
         SQLite / LTX
       </text>
-      <Grid v="p" x={50} y={310} cols={40} rows={8} idle />
-      <text className="sch-sub" x="210" y="388" textAnchor="middle">
+      <Grid v="p" x={50} y={310} cols={40} rows={16} idle />
+      <text className="sch-sub" x="210" y="452" textAnchor="middle">
         10,000s of hibernated cells
       </text>
     </svg>
