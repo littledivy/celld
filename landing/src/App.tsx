@@ -1188,7 +1188,8 @@ export default function App() {
             </div>
             <div className="note">
               <b>And to be clear about the tone:</b>{" "}
-              we love Cloudflare. The Durable Objects model — a single-threaded
+              we love Cloudflare — this very page is served by a Cloudflare
+              Worker. The Durable Objects model — a single-threaded
               object with its own storage, addressed by name — is one of the
               best primitives distributed systems has been handed in years, and
               that design is <b>Kenton Varda</b>'s and the{" "}
