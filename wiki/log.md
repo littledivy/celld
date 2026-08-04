@@ -13153,3 +13153,20 @@ the async replication time to catch up before the verify; the rapid single-cell
   flaky. Design and the workerd comparison in
   `designs/wake-entry-consume.md`; the detector that found the twins in
   `finding-parallel-implementations.md`.
+
+## 2026-08-04 — coverage fix: the gate now covers co-hosted DO writes
+
+Closed the coverage gap. `__dispatchTo` with `inline=true` (the owned
+in-isolate fast path) now samples the cell's committed-write position around the
+handler and, on a write, awaits a gate op (`__gateWrite`) before returning the
+inline response. The op reuses the routed machinery — `dispatch_gate` does
+`app.request` (pins the cell) then `gate_write` (drives the core gate) — so the
+inline path is gated exactly like the routed one; a failure breaks the call.
+Reads stay ungated on the fast path.
+
+Validated on the fleet with `CELLD_REPLICATOR=ltx`: every write to a fresh cell
+now takes a real R2 round-trip (0.15–0.53s), no more 1ms ungated acks. The
+rapid test that lost 19 of 20 before — 20 back-to-back writes, immediate
+`SIGKILL`, wipe, cold restore — now recovers **all 20**. 50/50 runtime
+conformance green. Next: the structural position contract so the core rejects a
+short durable position, and a rapid-crash conformance test to guard the gap.
