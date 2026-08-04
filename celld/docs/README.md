@@ -1,17 +1,30 @@
 # celld documentation
 
-celld runs Cloudflare Workers and Durable Objects on your own machines.
-Each Durable Object is its own SQLite database with a single writer, addressed
-by name and replicated to an S3-compatible bucket you own. Writes are durable
-before they are acknowledged (RPO=0, like Durable Objects): a synchronous output
-gate holds a write's response until it is replicated, so losing a node cannot
-lose an acknowledged write. A fleet of celld nodes coordinates through that
-bucket alone — no control plane, no membership service, no consensus.
+celld is a stateful distributed system that rests entirely on S3: it runs
+server-side JavaScript, written against the same Workers and Durable Objects
+API that Cloudflare runs, on your own machines — with an S3-compatible
+bucket you own as the only shared infrastructure.
 
-Because state is partitioned into one small database per object from the first
-line of code, applications shard by construction. The contention, hot spots,
-and blast-radius failures of a single shared database are designed out rather
-than managed: a runaway object can only affect its own cell.
+You write **cells**: tiny single-threaded servers, each addressed by name,
+each owning its own private SQLite database (if you know Cloudflare, a cell
+is a Durable Object). One cell per user, per document, per chat room, per AI
+agent. A cell serves HTTP, holds open WebSockets, and sets alarms, so
+real-time apps are ordinary code against local state. Requests run one at a
+time, so state is strongly consistent; across cells there is no shared
+bottleneck — the model is sharded by construction, and there is no other
+database in the stack.
+
+It is serverless in the literal sense: an idle cell hibernates to the bucket
+and costs approximately nothing — an object in S3 — while a resident cell,
+live in memory, works out to about a nickel per month, because a thousand
+of them fit on one 8 GB node.
+
+The bucket is the coordinator — no membership protocol, no failure
+detector, no consensus. Ownership of a cell is one atomic write; replication
+continuously ships each cell's SQLite state to the bucket, and a write is
+not acknowledged until its state is there (RPO=0), so losing a node cannot
+lose an acknowledged write. Point a new node at the bucket and it joins the
+fleet.
 
 ## Contents
 
@@ -23,17 +36,14 @@ than managed: a runaway object can only affect its own cell.
 - [Diagnose a fleet](#diagnose-a-fleet)
 - [Environment variables](#environment-variables)
 - [Cloudflare compatibility](cloudflare-compat.md)
-- [Support matrix](support.md)
 - [limitations](limitations.md)
 - [Security](security.md)
-- [Simulations](simulations.md)
+- [Testing](testing.md)
 
 ## Install
 
-The installer downloads the `celld` binary. Replication is in-process, so a node
-needs no external replicator by default; the optional Litestream backend
-(`CELLD_REPLICATOR=litestream`) needs [Litestream](https://litestream.io) on
-`PATH` (or `LITESTREAM_BIN`). Worker projects deployed with `celld deploy` need
+The installer downloads the `celld` binary. Replication is in-process; a node
+needs no external replicator. Worker projects deployed with `celld deploy` need
 esbuild; asset-only projects do not:
 
 ```sh
@@ -42,7 +52,7 @@ curl -fsSL https://celld.dev/install.sh | sh
 
 Put `~/.local/bin` on `PATH` if the installer asks you to. Install an exact
 immutable release by setting `CELLD_VERSION` to its tag, such as `v0.0.1`.
-Rerun the installer with a previous tag to roll back both binaries. Releases
+Rerun the installer with a previous tag to roll back. Releases
 are published on [GitHub](https://github.com/denoland/celld/releases) with
 GitHub Actions build attestations; verify any downloaded asset with
 `gh attestation verify <asset> --repo denoland/celld`.
@@ -151,9 +161,6 @@ unreachable peers, authentication failures, and protocol incompatibility.
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Permit a literal public peer IP when set to `on` |
 | `CELLD_NODE` | Explicit node-session ID |
 | `CELLD_WATCH` | Local SQLite and replication working directory |
-| `CELLD_OUTPUT_GATE` | `0` disables the synchronous durability gate (RPO=0), trading it for lower write latency; on by default |
-| `CELLD_REPLICATOR` | `litestream` selects the external Litestream backend; in-process replication otherwise |
-| `LITESTREAM_BIN` | Litestream executable path (Litestream backend only) |
 | `CELLD_ESBUILD` | esbuild executable path |
 | `CELLD_WORKERS` | Stateless Worker pool size (default: 16) |
 | `CELLD_ACTIVATIONS` | Concurrent cold-cell activation limit (default: the smaller of Worker count and 128) |
@@ -162,7 +169,6 @@ unreachable peers, authentication failures, and protocol incompatibility.
 | `CELLD_MAX_RESIDENT_CELLS`, `CELLD_RESIDENT_LOW_WATER` | Resident-cell pressure thresholds |
 | `CELLD_MAX_RSS_MB`, `CELLD_MAX_CPU_PERCENT` | Linux process-pressure thresholds |
 | `CELLD_VAR_*`, `CELLD_VARS_FILE` | Worker variable overrides |
-| `GOMEMLIMIT` | Litestream Go heap limit (default child: `512MiB`) |
 | `RUST_LOG` | Runtime log filter |
 
 The help output also names the advanced runtime tuning switches and their

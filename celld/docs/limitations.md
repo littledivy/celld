@@ -1,51 +1,32 @@
 # Limitations
 
-celld is an alpha of the standalone engine, not a drop-in replacement
-for the entire Cloudflare Workers platform.
+The boundaries of the current alpha:
 
-- A fleet runs one application deployment. There is no public multi-tenant
+- A fleet runs one application deployment. There is no multi-tenant
   scheduler, account service, managed ingress, or global placement layer.
-- celld's peer HTTP does not terminate TLS. Use a private network or encrypted
-  overlay and terminate public TLS in a separate ingress proxy.
-- The fleet bucket is administrative authority. celld does not make shared or
-  broadly scoped object-store credentials safe.
+- Peer HTTP does not terminate TLS. Run the fleet on a private network or
+  encrypted overlay, and terminate public TLS in an ingress proxy.
+- The fleet bucket is administrative authority. Scope its credentials
+  accordingly; celld does not make shared object-store credentials safe.
 - Bucket credentials come from the `AWS_*` environment (or explicit managed
   credentials), including instance metadata and web identity tokens. `~/.aws`
   config profiles and SSO logins are not read.
-- `celld deploy` requires `esbuild` on `PATH` for Worker code, accepts
-  `wrangler.json` or `wrangler.jsonc`, and deliberately rejects unsupported
-  configuration instead of silently ignoring it. Static assets are supported,
-  including asset-only projects; symlinks and special files are refused, and
-  `.assetsignore` still requires Wrangler. `wrangler.toml` and routes remain
-  outside the native deploy path.
-- The implemented Worker surface focuses on modules, Durable Objects, SQLite
-  storage, alarms, service bindings, fetch, and hibernatable WebSockets. It
-  does not promise every Web API, Node API, Cloudflare binding, compatibility
-  flag, or arbitrary untrusted tenant program. The definitive API-by-API
-  reference is [Cloudflare compatibility](cloudflare-compat.md).
-- WebSocket upgrades and messages route across nodes through the signed
-  peer tunnel, so any node can serve as ingress for any cell. Close-code
-  propagation and reconnect edge cases across nodes have thinner coverage
-  than same-node WebSockets; latency-sensitive deployments still benefit
-  from owner-sticky ingress.
-- Outbound WebSockets work from both Workers and Durable Objects. A Worker
-  socket lives and dies with its request, as it does on Cloudflare: when the
-  request and its `waitUntil` work finish, the socket is closed. A Durable
-  Object socket outlives individual events and keeps its cell resident for the
-  life of the connection; it does not hibernate or preserve a live transport
-  across node migration, so applications needing failover must persist
-  connection intent and reconnect after activation. A node bounds how much of
-  its residency outbound sockets may pin.
-- R2 Worker bindings are not implemented. The S3-compatible fleet bucket is
-  celld infrastructure, not an application R2 binding.
-- Linux is the production target. See [support](support.md) for the macOS
-  replication limitation and exact prebuilt targets.
+- What celld runs of the Workers platform — the implemented APIs, the deploy
+  contract, and what is out of scope (KV, R2, `wrangler.toml`, routes) — is
+  documented API-by-API in
+  [Cloudflare compatibility](cloudflare-compat.md). Unsupported keys and APIs
+  fail loudly; silent gaps are bugs.
+- Any node can serve as WebSocket ingress for any cell via the signed peer
+  tunnel, but close-code propagation and reconnect edge cases across nodes
+  have thinner coverage than same-node sockets; latency-sensitive
+  deployments benefit from owner-sticky ingress.
+- An outbound Durable Object WebSocket keeps its cell resident and does not
+  survive node migration: persist connection intent and reconnect after
+  activation. (A Worker's outbound socket dies with its request, as on
+  Cloudflare.) A node bounds how much residency outbound sockets may pin.
 - Pressure shedding is opt-in until release measurements establish safe
-  defaults. A new node receives released cells through ordinary traffic; there
-  is no central placement controller.
-- Updates are explicit. There is no unattended update agent. The installer
-  retains immutable releases and switches one `current` pointer, so installing
-  an exact previous SHA performs a runtime-pair rollback.
-
-If an unsupported deployment key or runtime API is encountered, celld should
-fail loudly. Silent compatibility gaps are bugs.
+  defaults. New nodes receive cells through ordinary traffic; there is no
+  central placement controller.
+- Updates are explicit: the installer keeps immutable releases behind one
+  `current` pointer, so installing a previous SHA is the rollback. There is
+  no unattended update agent.
