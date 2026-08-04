@@ -30,6 +30,7 @@ pub mod runtime;
 pub mod startup;
 pub mod storage;
 pub mod wake;
+pub mod ws_client;
 
 #[cfg(all(test, celld_internal_tests))]
 mod conformance_main_tests {

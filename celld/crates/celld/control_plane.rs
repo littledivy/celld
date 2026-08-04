@@ -2,7 +2,8 @@ use crate::bucket::Bucket;
 use crate::protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
 use anyhow::{anyhow, Context};
 use celld_logic::PresenceSnapshot;
-use futures_util::{SinkExt, StreamExt};
+use fastwebsockets::{FragmentCollector, Frame, OpCode};
+use hyper::header::HeaderMap;
 use rand::RngCore;
 use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -889,22 +890,22 @@ async fn presence_session(
     runtime: &PresenceRuntime,
     hostname: &str,
 ) -> anyhow::Result<()> {
-    let request = presence_request(
+    let (url, headers) = presence_request(
         config,
         &runtime.node_session_id,
         &runtime.advertise,
         &runtime.listen,
         hostname,
     )?;
-    let (mut socket, _) = match tokio_tungstenite::connect_async(request).await {
-        Ok(connected) => connected,
-        Err(tokio_tungstenite::tungstenite::Error::Http(response))
-            if matches!(response.status().as_u16(), 401 | 403) =>
+    let mut socket = match crate::ws_client::connect(&url, headers).await {
+        Ok(connection) => FragmentCollector::new(connection.socket),
+        Err(crate::ws_client::Error::Declined(declined))
+            if matches!(declined.status.as_u16(), 401 | 403) =>
         {
             return Err(ManagedControlCredentialRevoked.into());
         }
         Err(error) => {
-            return Err(error).context("connect Managed Control Plane presence");
+            return Err(anyhow!("{error}")).context("connect Managed Control Plane presence");
         }
     };
     report_managed_runtime_state(ManagedRuntimeState::Connected);
@@ -973,19 +974,15 @@ async fn presence_session(
                         lazy_lease_shadow_json(&snapshot.lazy_lease_shadow);
                 }
                 socket
-                    .send(tokio_tungstenite::tungstenite::Message::Text(
-                        message.to_string().into(),
-                    ))
+                    .write_frame(Frame::text(message.to_string().into_bytes().into()))
                     .await?;
             }
-            message = socket.next() => {
-                match message {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
-                        socket.send(
-                            tokio_tungstenite::tungstenite::Message::Pong(payload)
-                        ).await?;
-                    }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+            // Ping and Close are answered by the collector's auto-pong and
+            // auto-close; only Text carries anything to act on.
+            frame = socket.read_frame() => {
+                match frame {
+                    Ok(frame) if frame.opcode == OpCode::Text => {
+                        let text = String::from_utf8_lossy(&frame.payload);
                         let message = serde_json::from_str::<serde_json::Value>(&text).ok();
                         let message_type = message.as_ref()
                             .and_then(|value| value.get("type"))
@@ -998,8 +995,8 @@ async fn presence_session(
                                     runtime,
                                 ).await;
                                 socket
-                                    .send(tokio_tungstenite::tungstenite::Message::Text(
-                                        response.to_string().into(),
+                                    .write_frame(Frame::text(
+                                        response.to_string().into_bytes().into(),
                                     ))
                                     .await?;
                             }
@@ -1021,11 +1018,12 @@ async fn presence_session(
                             _ => {}
                         }
                     }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
+                    Ok(frame) if frame.opcode == OpCode::Close => {
                         return Err(anyhow!("Managed Control Plane closed presence"));
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Err(error.into()),
+                    Ok(_) => {}
+                    Err(error) => return Err(anyhow!("{error}"))
+                        .context("read Managed Control Plane presence"),
                 }
             }
         }
@@ -1452,9 +1450,8 @@ fn presence_request(
     advertise: &str,
     listen: &str,
     hostname: &str,
-) -> anyhow::Result<tokio_tungstenite::tungstenite::http::Request<()>> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
+) -> anyhow::Result<(String, HeaderMap)> {
+    use hyper::header::{HeaderName, HeaderValue, AUTHORIZATION};
 
     let token = config
         .installation_token
@@ -1468,32 +1465,32 @@ fn presence_request(
         .append_pair("node_session_id", node_session_id)
         .append_pair("advertise", advertise)
         .append_pair("listen", listen);
-    let mut request = url.as_str().into_client_request()?;
-    request.headers_mut().insert(
+    let mut headers = HeaderMap::new();
+    headers.insert(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {token}"))?,
     );
-    request.headers_mut().insert(
+    headers.insert(
         HeaderName::from_static("x-cells-version"),
         HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
     );
-    request.headers_mut().insert(
+    headers.insert(
         HeaderName::from_static("x-cells-capabilities"),
         HeaderValue::from_static("assets-v1,sqlite-explorer-v1,sqlite-explorer-v2"),
     );
-    request.headers_mut().insert(
+    headers.insert(
         HeaderName::from_static("x-cells-hostname"),
         HeaderValue::from_str(hostname)?,
     );
-    request.headers_mut().insert(
+    headers.insert(
         HeaderName::from_static("x-cells-os"),
         HeaderValue::from_static(std::env::consts::OS),
     );
-    request.headers_mut().insert(
+    headers.insert(
         HeaderName::from_static("x-cells-arch"),
         HeaderValue::from_static(std::env::consts::ARCH),
     );
-    Ok(request)
+    Ok((url.into(), headers))
 }
 
 pub fn start_deploy_agent(bucket: Bucket, runtime_ready: Arc<AtomicBool>) -> bool {

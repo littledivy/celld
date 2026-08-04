@@ -13918,3 +13918,38 @@ runtime suites drive it through `CELLD_REPLICATOR=litestream`. That is one
 removal worth two orders of magnitude more than everything above, and it is
 a test-migration decision — already scoped in
 `designs/retire-fake-litestream.md`, not a dependency one.
+
+## 2026-08-04 — one WebSocket implementation, not two
+
+celld served WebSockets with fastwebsockets and connected with
+tokio-tungstenite, so a frame proxied from a client to its cell's owner was
+framed and closed by one implementation on the way in and a different one on
+the way out. `remote_websocket_task` held the seam: ~90 lines translating
+`WsMessage` to `Frame` and back, including a close-code round trip through
+`CloseCode::from` that had to re-derive what `websocket_close_details` had
+just parsed. Now both halves are fastwebsockets and the relay forwards the
+frame it read; the only rewrite left is 1005 → 1000, which is real (1005
+means "no code was sent" and cannot go on the wire).
+
+`ws_client.rs` replaces the client library in ~200 lines: TCP or rustls,
+handshake headers, the 101, and `WebSocket::after_handshake`.
+`fastwebsockets::handshake::client` is deliberately *not* called — it
+discards the response on a non-101, and `new WebSocket()` has to report a
+declined upgrade with its status, headers, and body. That path is now
+better than before, since tungstenite capped the error body.
+
+Roots are webpki, matching what tokio-tungstenite compiled in, so a
+downloaded celld still reaches `wss://` on a host with no `/etc/ssl/certs`.
+tokio-rustls and webpki-roots become direct dependencies but compile
+nothing new — reqwest already pulled both — and tungstenite,
+tokio-tungstenite, and the duplicate webpki-roots 0.26 leave the tree.
+
+Not done for size: the two stacks were 25 KiB of a 32.4 MiB .text, measured
+before starting. Done because the proxy path had two sets of edge cases.
+
+Verified: `outbound-ws`, `ws-stress` (3/3), `routing`'s cross-node
+broadcast, `explorer`, `managed-failover`, `managed-startup`; celld.ts 52/1;
+`runtime_modes all` byte-identical to main modulo ports. Three reds
+survive and were each confirmed identical on origin/main before and after —
+`never redispatches a truncated peer response`,
+`assertWorkerdRequestCancellation`, and `liveOwnerRoutingDoesNotCauseTakeover`.

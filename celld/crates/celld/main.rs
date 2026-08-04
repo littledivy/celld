@@ -3104,12 +3104,8 @@ async fn outbound_websocket_task(
     app: AppHandle,
     request: celld::js::OutboundWsReq,
 ) -> anyhow::Result<()> {
-    use futures_util::{SinkExt, StreamExt as _};
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
-    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use fastwebsockets::OpCode;
+    use hyper::header::{HeaderMap, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 
     let celld::js::OutboundWsReq {
         scope,
@@ -3128,9 +3124,7 @@ async fn outbound_websocket_task(
             scope: scope.clone(),
         },
     };
-    let mut handshake = url
-        .into_client_request()
-        .context("build outbound WebSocket request")?;
+    let mut handshake = HeaderMap::new();
     for (name, value) in &headers {
         if matches!(
             name.to_ascii_lowercase().as_str(),
@@ -3144,30 +3138,29 @@ async fn outbound_websocket_task(
             continue;
         }
         let (Ok(name), Ok(value)) = (
-            tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
         ) else {
             continue;
         };
-        handshake.headers_mut().insert(name, value);
+        handshake.insert(name, value);
     }
     if !protocols.is_empty() {
-        handshake.headers_mut().insert(
+        handshake.insert(
             SEC_WEBSOCKET_PROTOCOL,
             HeaderValue::from_str(&protocols.join(", "))
                 .context("invalid WebSocket subprotocol")?,
         );
     }
     let timeout = std::time::Duration::from_secs(10);
-    let connected =
-        tokio::time::timeout(timeout, tokio_tungstenite::connect_async(handshake)).await;
-    let (mut socket, response) = match connected {
-        Ok(Ok(value)) => value,
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(http))) if want_response => {
+    let connected = tokio::time::timeout(timeout, celld::ws_client::connect(&url, handshake)).await;
+    let connection = match connected {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(celld::ws_client::Error::Declined(declined))) if want_response => {
             let declined = celld::js::DeclinedUpgrade {
-                status: http.status().as_u16(),
-                headers: http
-                    .headers()
+                status: declined.status.as_u16(),
+                headers: declined
+                    .headers
                     .iter()
                     .map(|(name, value)| {
                         (
@@ -3176,7 +3169,7 @@ async fn outbound_websocket_task(
                         )
                     })
                     .collect(),
-                body: http.body().clone().unwrap_or_default(),
+                body: declined.body,
             };
             let _ = reply.send(Ok(celld::js::OutboundWsOpen {
                 protocol: None,
@@ -3185,7 +3178,7 @@ async fn outbound_websocket_task(
             return Ok(());
         }
         Ok(Err(error)) => {
-            let _ = reply.send(Err(anyhow::anyhow!(error)));
+            let _ = reply.send(Err(anyhow::anyhow!("{error}")));
             return Ok(());
         }
         Err(_) => {
@@ -3196,8 +3189,9 @@ async fn outbound_websocket_task(
             return Ok(());
         }
     };
-    let protocol = response
-        .headers()
+    let mut socket = fastwebsockets::FragmentCollector::new(connection.socket);
+    let protocol = connection
+        .headers
         .get(SEC_WEBSOCKET_PROTOCOL)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
@@ -3241,46 +3235,35 @@ async fn outbound_websocket_task(
     let mut close = (1006, String::new(), false);
     loop {
         tokio::select! {
-            incoming = socket.next() => match incoming {
-                Some(Ok(WsMessage::Text(text))) => {
-                    if sink.message(id, celld::js::WsIn::Text(text.to_string())).await.is_err() {
+            // Ping is answered by the collector's auto-pong, as the previous
+            // client library also did unprompted.
+            incoming = socket.read_frame() => {
+                let Ok(frame) = incoming else { break };
+                let delivered = match frame.opcode {
+                    OpCode::Text => sink.message(
+                        id,
+                        celld::js::WsIn::Text(
+                            String::from_utf8_lossy(&frame.payload).into_owned(),
+                        ),
+                    ).await,
+                    OpCode::Binary => sink.message(
+                        id,
+                        celld::js::WsIn::Binary(frame.payload.to_vec()),
+                    ).await,
+                    OpCode::Close => {
+                        close = websocket_close_details(&frame.payload);
                         break;
                     }
+                    _ => Ok(()),
+                };
+                if delivered.is_err() { break; }
+            }
+            output = outputs.recv() => {
+                let Some(output) = output else { break };
+                if let celld::js::WsOut::Close(code, reason) = &output {
+                    close = (*code, reason.clone(), true);
                 }
-                Some(Ok(WsMessage::Binary(bytes))) => {
-                    if sink.message(id, celld::js::WsIn::Binary(bytes.to_vec())).await.is_err() {
-                        break;
-                    }
-                }
-                Some(Ok(WsMessage::Ping(payload))) => {
-                    if socket.send(WsMessage::Pong(payload)).await.is_err() { break; }
-                }
-                Some(Ok(WsMessage::Close(frame))) => {
-                    close = frame
-                        .map(|frame| (u16::from(frame.code), frame.reason.to_string(), true))
-                        .unwrap_or((1005, String::new(), true));
-                    break;
-                }
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => break,
-            },
-            output = outputs.recv() => match output {
-                Some(celld::js::WsOut::Text(text)) => {
-                    if socket.send(WsMessage::Text(text.into())).await.is_err() { break; }
-                }
-                Some(celld::js::WsOut::Binary(bytes)) => {
-                    if socket.send(WsMessage::Binary(bytes.into())).await.is_err() { break; }
-                }
-                Some(celld::js::WsOut::Close(code, reason)) => {
-                    let frame = CloseFrame {
-                        code: CloseCode::from(code),
-                        reason: reason.clone().into(),
-                    };
-                    let _ = socket.send(WsMessage::Close(Some(frame))).await;
-                    close = (code, reason, true);
-                    break;
-                }
-                None => break,
+                if !write_ws_out(&mut socket, output).await { break; }
             }
         }
     }
@@ -3411,11 +3394,6 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use fastwebsockets::{FragmentCollector, Frame as WsFrame, OpCode};
-    use futures_util::{SinkExt, StreamExt as _};
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-    use tokio_tungstenite::tungstenite::Message as WsMessage;
 
     let mut node = target
         .peer_node
@@ -3429,22 +3407,17 @@ where
         .peer_epoch
         .context("remote WebSocket target has no owner epoch")?;
     let mut dispatcher = celld_logic::routing::Dispatcher::default();
-    let peer = loop {
+    let mut peer = loop {
         let path = format!("/__ws/{}?id={}&epoch={epoch}", target.scope, target.id);
-        let mut request = format!("ws://{addr}{path}")
-            .into_client_request()
-            .context("build peer WebSocket request")?;
-        request
-            .headers_mut()
-            .extend(app.peer_auth.signed_headers("GET", &path, &[], &node)?);
-        match tokio_tungstenite::connect_async(request).await {
-            Ok((peer, response)) => {
-                peer_auth::validate_response(response.headers())?;
-                break peer;
+        let signed = app.peer_auth.signed_headers("GET", &path, &[], &node)?;
+        match celld::ws_client::connect(&format!("ws://{addr}{path}"), signed).await {
+            Ok(peer) => {
+                peer_auth::validate_response(&peer.headers)?;
+                break peer.socket;
             }
-            Err(tokio_tungstenite::tungstenite::Error::Http(response))
-                if response
-                    .headers()
+            Err(celld::ws_client::Error::Declined(declined))
+                if declined
+                    .headers
                     .get(STALE_ROUTE_HEADER)
                     .is_some_and(|value| value == STALE_ROUTE_VALUE) =>
             {
@@ -3483,38 +3456,34 @@ where
                 }
             }
             Err(error) => {
-                return Err(error)
+                return Err(anyhow::anyhow!("{error}"))
                     .with_context(|| format!("connect WebSocket tunnel to peer {node} at {addr}"));
             }
         }
     };
 
+    // Both halves speak the same implementation, so a frame crosses the hop
+    // as itself. The one rewrite left is the close code: 1005 means "no code
+    // was sent" and is not transmissible, so it becomes a plain 1000.
     client.set_auto_close(false);
+    peer.set_auto_close(false);
     let mut client = FragmentCollector::new(client);
-    let (mut peer_write, mut peer_read) = peer.split();
+    let mut peer = FragmentCollector::new(peer);
     let mut client_open = true;
     loop {
         tokio::select! {
             frame = client.read_frame(), if client_open => {
                 let frame = frame.context("read client WebSocket frame")?;
-                let message = match frame.opcode {
-                    OpCode::Text => WsMessage::Text(
-                        String::from_utf8_lossy(&frame.payload).into_owned().into(),
-                    ),
-                    OpCode::Binary => WsMessage::Binary(frame.payload.to_vec().into()),
-                    OpCode::Ping => WsMessage::Ping(frame.payload.to_vec().into()),
-                    OpCode::Pong => WsMessage::Pong(frame.payload.to_vec().into()),
+                let frame = match frame.opcode {
+                    OpCode::Text | OpCode::Binary | OpCode::Ping | OpCode::Pong => frame,
                     OpCode::Close => {
-                        let (code, reason, _) = websocket_close_details(&frame.payload);
                         client_open = false;
-                        WsMessage::Close(Some(CloseFrame {
-                            code: CloseCode::from(if code == 1005 { 1000 } else { code }),
-                            reason: reason.into(),
-                        }))
+                        let (code, reason, _) = websocket_close_details(&frame.payload);
+                        WsFrame::close(if code == 1005 { 1000 } else { code }, reason.as_bytes())
                     }
                     _ => continue,
                 };
-                if peer_write.send(message).await.is_err() {
+                if peer.write_frame(frame).await.is_err() {
                     if client_open {
                         let _ = client
                             .write_frame(WsFrame::close(1012, b"owner unavailable"))
@@ -3523,50 +3492,31 @@ where
                     break;
                 }
             }
-            message = peer_read.next() => {
-                let message = match message {
-                    Some(Ok(message)) => message,
-                    Some(Err(error)) => {
+            frame = peer.read_frame() => {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => {
                         if client_open {
                             let _ = client
                                 .write_frame(WsFrame::close(1012, b"owner unavailable"))
                                 .await;
                         }
-                        return Err(error).context("read owner WebSocket frame");
-                    }
-                    None => {
-                        if client_open {
-                            let _ = client
-                                .write_frame(WsFrame::close(1012, b"owner unavailable"))
-                                .await;
-                        }
-                        break;
+                        return Err(anyhow::anyhow!("{error}"))
+                            .context("read owner WebSocket frame");
                     }
                 };
-                let (frame, keep_open) = match message {
-                    WsMessage::Text(text) => (WsFrame::text(text.as_bytes().to_vec().into()), true),
-                    WsMessage::Binary(bytes) => (WsFrame::binary(bytes.to_vec().into()), true),
-                    WsMessage::Ping(bytes) => (
-                        WsFrame::new(true, OpCode::Ping, None, bytes.to_vec().into()),
-                        true,
-                    ),
-                    WsMessage::Pong(bytes) => (
-                        WsFrame::new(true, OpCode::Pong, None, bytes.to_vec().into()),
-                        true,
-                    ),
-                    WsMessage::Close(frame) => {
-                        let (code, reason) = frame
-                            .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
-                            .unwrap_or((1000, String::new()));
-                        (WsFrame::close(code, reason.as_bytes()), false)
-                    }
-                    WsMessage::Frame(_) => continue,
+                let closing = frame.opcode == OpCode::Close;
+                let frame = if closing {
+                    let (code, reason, _) = websocket_close_details(&frame.payload);
+                    WsFrame::close(if code == 1005 { 1000 } else { code }, reason.as_bytes())
+                } else {
+                    frame
                 };
                 client
                     .write_frame(frame)
                     .await
                     .context("write client WebSocket frame")?;
-                if !keep_open {
+                if closing {
                     break;
                 }
             }

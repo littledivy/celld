@@ -34,7 +34,7 @@ getrandom = "0.3"
 hex = "0.4"
 hmac = "0.12"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 lz4_flex = { version = "0.11", features = ["frame"] }
@@ -56,11 +56,12 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-stream = "0.1"
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["io", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 urlpattern = "=0.4.2"
 v8 = "152"
+webpki-roots = "1"
