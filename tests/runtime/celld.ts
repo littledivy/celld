@@ -32,7 +32,6 @@ async function start(
       // These are Litestream-backend conformance tests (the fake speaks the
       // control socket); the engine now defaults to the in-process ltx backend,
       // so select Litestream explicitly.
-      CELLD_REPLICATOR: "litestream",
       ...extraEnv,
     },
     stdout: "null",
