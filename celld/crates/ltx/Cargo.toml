@@ -3,15 +3,16 @@
 # Vendored 2026-08-03 from rustyriver (github.com/mikenomitch/rustyriver,
 # Apache-2.0), itself a Rust reimplementation of Litestream v0.5
 # (github.com/benbjohnson/litestream, Apache-2.0) and the LTX format
-# (github.com/superfly/ltx, Apache-2.0). See NOTICE. celld owns and evolves
-# this snapshot; it does not track an upstream branch. The durability goal it
-# serves is RPO=0 for every cell write (wiki/designs/rpo-zero.md).
+# (github.com/superfly/ltx, Apache-2.0). See README.md. celld owns and evolves
+# this snapshot; it does not track an upstream branch. It serves celld's RPO=0
+# durability goal for every cell write.
 [package]
 name = "celld-ltx"
 version = "0.0.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "In-process SQLite WAL replication to object storage (LTX format) for celld."
+readme = "README.md"
 publish = false
 
 [features]

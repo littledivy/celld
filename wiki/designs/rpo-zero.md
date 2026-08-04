@@ -104,7 +104,7 @@ and restore halves of Litestream. It was seeded on 2026-08-03 from a read-only
 snapshot of rustyriver (github.com/mikenomitch/rustyriver, Apache-2.0) — a
 from-scratch Rust reimplementation of Litestream v0.5 and the LTX format
 (github.com/superfly/ltx) — which celld now owns and evolves; it does not track
-an upstream branch. All three works are attributed in the crate's `NOTICE`.
+an upstream branch. All three works are attributed in the crate's `README.md`.
 
 The decisive reason to seed from rustyriver rather than port fresh is its test
 suite: a `differential_xtool` oracle that checks our LTX read and write

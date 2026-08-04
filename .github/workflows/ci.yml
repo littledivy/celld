@@ -106,6 +106,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+      # The celld-ltx replication crate links a large debug test-binary set
+      # (object-store, rustls, aws, bundled sqlite), which overran the runner's
+      # ~14 GB free disk — the build and its own logs both failed to write.
+      # Reclaim the preinstalled toolchains celld's build never touches.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - uses: actions/cache@v5

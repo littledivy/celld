@@ -64,6 +64,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # celld-ltx's debug test-binary set is large; reclaim preinstalled
+      # toolchains celld never uses so the whole-workspace build fits the disk.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - id: litestream
         name: Read the public Litestream pin
         run: |
