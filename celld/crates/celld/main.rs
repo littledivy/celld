@@ -15,14 +15,11 @@ use celld::js::{
 };
 use celld::ownership_store::{now_ms, S3Ownership};
 use celld::peer_auth::{self, PeerAuth};
-use celld::runtime::{
-    CohostedWorker, Replication, RuntimeFetch, RuntimeManager, RuntimeOptions,
-};
+use celld::runtime::{CohostedWorker, Replication, RuntimeFetch, RuntimeManager, RuntimeOptions};
 use celld_logic::{
-    OwnershipOnEvict,
-    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome, OpId,
-    NodeLeaseMode, NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, Phase, RequestError, Route, State,
-    StopCause, Timer, WebSocketKind, WorkerRoute,
+    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome, NodeLeaseMode,
+    NodeLeaseRecord, NodeLeaseSpec, OpId, OwnerRecord, OwnershipOnEvict, Phase, RequestError,
+    Route, State, StopCause, Timer, WebSocketKind, WorkerRoute,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -172,10 +169,9 @@ impl Ownership {
             Self::Memory(memory) => {
                 let mut memory = memory.lock().await;
                 let node = memory.node.clone();
-                let releasable = memory
-                    .owners
-                    .get(cell)
-                    .is_some_and(|owner| owner.node.as_deref() == Some(node.as_str()) && owner.epoch == epoch);
+                let releasable = memory.owners.get(cell).is_some_and(|owner| {
+                    owner.node.as_deref() == Some(node.as_str()) && owner.epoch == epoch
+                });
                 if releasable {
                     let etag = format!("e{}", memory.next_etag);
                     memory.next_etag += 1;
@@ -1080,9 +1076,15 @@ impl Actor {
                     // The handler wrote: open a barrier holding these frames and
                     // gate on durability. A later `ReleaseResponse` settles it.
                     Some(position) => {
-                        self.ws_gates.entry(scope.clone()).or_default().barriers.push_back(
-                            WsBarrier { request, settled: None, frames },
-                        );
+                        self.ws_gates
+                            .entry(scope.clone())
+                            .or_default()
+                            .barriers
+                            .push_back(WsBarrier {
+                                request,
+                                settled: None,
+                                frames,
+                            });
                         self.ws_gated.insert(request, scope);
                         self.drive(Event::Wrote { request, position }, in_flight);
                     }
@@ -1264,7 +1266,11 @@ impl Actor {
             if gate.barriers.iter().any(|b| b.settled == Some(false)) {
                 true
             } else {
-                while gate.barriers.front().is_some_and(|b| b.settled == Some(true)) {
+                while gate
+                    .barriers
+                    .front()
+                    .is_some_and(|b| b.settled == Some(true))
+                {
                     flush.push(gate.barriers.pop_front().unwrap().frames);
                 }
                 false
@@ -1279,7 +1285,11 @@ impl Actor {
         for frames in flush {
             celld::js::ws_emit_batch(frames);
         }
-        if self.ws_gates.get(&scope).is_some_and(|g| g.barriers.is_empty()) {
+        if self
+            .ws_gates
+            .get(&scope)
+            .is_some_and(|g| g.barriers.is_empty())
+        {
             self.ws_gates.remove(&scope);
         }
     }
@@ -1486,9 +1496,7 @@ impl Actor {
                     // cell moves. Gating the CONSUME side on tracking is
                     // what keeps alarm-less cells op-quiescent: untracked
                     // with no alarm, there is nothing to delete.
-                    if next_alarm_ms >= 0
-                        || celld::js::wake_entry_tracked(&cell)
-                    {
+                    if next_alarm_ms >= 0 || celld::js::wake_entry_tracked(&cell) {
                         let epoch = runtime.published_epoch(&cell).unwrap_or(1);
                         tokio::spawn(async move {
                             // Only a consumed alarm needs the replication
@@ -1496,14 +1504,10 @@ impl Actor {
                             // Removing the hint while the commit that consumed
                             // the alarm is still local would lose both the
                             // alarm and the record that could revive it.
-                            let consume_durable = next_alarm_ms >= 0
-                                || !runtime.sync_refused(&cell, epoch).await;
-                            celld::js::reconcile_wake_entry(
-                                &cell,
-                                next_alarm_ms,
-                                consume_durable,
-                            )
-                            .await;
+                            let consume_durable =
+                                next_alarm_ms >= 0 || !runtime.sync_refused(&cell, epoch).await;
+                            celld::js::reconcile_wake_entry(&cell, next_alarm_ms, consume_durable)
+                                .await;
                         });
                     }
                 }
@@ -1540,7 +1544,10 @@ impl Actor {
                     });
                     immediate.push_back(Event::RestoreCompleted {
                         op,
-                        result: Ok(celld_logic::RestoreOutcome { restored: false, alarm: None }),
+                        result: Ok(celld_logic::RestoreOutcome {
+                            restored: false,
+                            alarm: None,
+                        }),
                     });
                 }
             }
@@ -1651,7 +1658,10 @@ impl Actor {
                         CompletedEffect::plain(Event::DurableReached { op, result })
                     }));
                 } else {
-                    immediate.push_back(Event::DurableReached { op, result: Ok(position) });
+                    immediate.push_back(Event::DurableReached {
+                        op,
+                        result: Ok(position),
+                    });
                 }
             }
             Effect::ReleaseResponse { request, result } => {
@@ -2252,9 +2262,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         Ok(response) => match response.write_position.filter(|_| app.output_gate) {
                             Some(position) => match app.gate_write(request, position).await {
                                 Ok(()) => Ok(response),
-                                Err(error) => {
-                                    Err(anyhow::Error::new(RoutedRequestError(error)))
-                                }
+                                Err(error) => Err(anyhow::Error::new(RoutedRequestError(error))),
                             },
                             None => Ok(response),
                         },
@@ -2306,11 +2314,8 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     &encoded,
                     &node,
                 )?;
-                let response = request
-                    .body(encoded)
-                    .send()
-                    .await
-                    .map_err(|error| {
+                let response =
+                    request.body(encoded).send().await.map_err(|error| {
                         owner_unreachable(&scope, &addr, anyhow::Error::new(error))
                     })?;
                 peer_auth::validate_response(response.headers())?;
@@ -2365,7 +2370,10 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 let (body, stream) = if websocket.is_some() {
                     (Vec::new(), None)
                 } else if streamed {
-                    (Vec::new(), Some(celld::js::reqwest_response_stream(response)))
+                    (
+                        Vec::new(),
+                        Some(celld::js::reqwest_response_stream(response)),
+                    )
                 } else {
                     // A body that fails mid-read is a truncated response, not
                     // an empty one. Reading it here is what tells those apart:
@@ -2970,8 +2978,13 @@ async fn dispatch_ws_message(
     if !app.output_gate {
         celld::js::ws_emit_batch(dispatch.frames);
     } else if !dispatch.frames.is_empty() || dispatch.write_position.is_some() {
-        app.ws_output(request, scope.to_string(), dispatch.frames, dispatch.write_position)
-            .await;
+        app.ws_output(
+            request,
+            scope.to_string(),
+            dispatch.frames,
+            dispatch.write_position,
+        )
+        .await;
     }
     drop(activity);
     Ok(())
@@ -3299,10 +3312,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use fastwebsockets::Frame;
-    let keep_open = matches!(
-        out,
-        celld::js::WsOut::Text(_) | celld::js::WsOut::Binary(_)
-    );
+    let keep_open = matches!(out, celld::js::WsOut::Text(_) | celld::js::WsOut::Binary(_));
     let frame = match out {
         celld::js::WsOut::Text(text) => Frame::text(text.into_bytes().into()),
         celld::js::WsOut::Binary(data) => Frame::binary(data.into()),
@@ -3383,16 +3393,10 @@ async fn websocket_task<S>(
             break;
         }
     }
-    if let Some(code) = celld_logic::schedule::websocket_echo_close(
-        close.0,
-        close.2,
-        handler_sent_close,
-    ) {
-        let _ = write_ws_out(
-            &mut socket,
-            celld::js::WsOut::Close(code, close.1),
-        )
-        .await;
+    if let Some(code) =
+        celld_logic::schedule::websocket_echo_close(close.0, close.2, handler_sent_close)
+    {
+        let _ = write_ws_out(&mut socket, celld::js::WsOut::Close(code, close.1)).await;
     }
     app.websocket_closed(target.scope.clone(), target.id);
     celld::js::ws_unregister(target.id);
@@ -4400,8 +4404,7 @@ async fn async_main() -> anyhow::Result<()> {
     celld::asyncrt::set_host_handle(tokio::runtime::Handle::current());
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     let mut settings = match action_from_process()? {
@@ -4471,13 +4474,12 @@ async fn async_main() -> anyhow::Result<()> {
                 .bucket
                 .ok_or_else(|| anyhow::anyhow!("celld diagnose requires --bucket"))?;
             let client = fleet::s3_client_with_credentials(
+                &bucket,
                 settings.endpoint.as_deref(),
                 &settings.region,
                 managed_storage.as_ref(),
-            )
-            .await;
-            return fleet::diagnose(&client, &bucket, peers, settings.unsafe_public_advertise)
-                .await;
+            )?;
+            return fleet::diagnose(&client, peers, settings.unsafe_public_advertise).await;
         }
         Action::Run(settings) => settings,
     };
@@ -4577,28 +4579,28 @@ async fn async_main() -> anyhow::Result<()> {
     let (runtime, ownership, peer_key, wake_scan, assets, asset_script) =
         if let Some(bucket) = settings.bucket.clone().filter(|_| settings.load_deployment) {
             let client = fleet::s3_client_with_credentials(
+                &bucket,
                 settings.endpoint.as_deref(),
                 &settings.region,
                 managed_storage.as_ref(),
-            )
-            .await;
+            )?;
             if settings.control_plane {
-                fleet::validate_managed_bucket(&client, &bucket).await?;
+                fleet::validate_managed_bucket(&client).await?;
             } else {
-                fleet::validate_bucket(&client, &bucket).await?;
+                fleet::validate_bucket(&client).await?;
             }
             let lease_client = fleet::s3_lease_client_with_credentials(
+                &bucket,
                 settings.endpoint.as_deref(),
                 &settings.region,
                 managed_storage.as_ref(),
-            )
-            .await;
+            )?;
             if settings.control_plane {
-                celld::control_plane::wait_for_initial_deployment(&client, &bucket).await?;
-                deploy_agent = Some((client.clone(), bucket.clone()));
+                celld::control_plane::wait_for_initial_deployment(&client).await?;
+                deploy_agent = Some(client.clone());
             }
-            let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
-            let mut deployment = fleet::load_current_worker(&client, &bucket, node.clone()).await?;
+            let peer_key = peer_auth::load_or_create(&client).await?;
+            let mut deployment = fleet::load_current_worker(&client, node.clone()).await?;
             let primary_script = deployment.script_name.clone();
             let mut asset_resolvers = HashMap::new();
             if let Some(resolver) = deployment.assets.take() {
@@ -4624,7 +4626,7 @@ async fn async_main() -> anyhow::Result<()> {
                     "service binding graph exceeds CELLD_MAX_COHOSTED={max_cohosted} at {target}"
                 );
                 }
-                let mut loaded = fleet::load_named_worker(&client, &bucket, &target, node.clone())
+                let mut loaded = fleet::load_named_worker(&client, &target, node.clone())
                     .await
                     .with_context(|| format!("load service binding target {target}"))?;
                 if loaded.script_name != target {
@@ -4646,8 +4648,7 @@ async fn async_main() -> anyhow::Result<()> {
             }
             let wake = Arc::new(celld::wake::WakeFlusher::new());
             celld::js::set_arm_gate(ArmGate {
-                c: client.clone(),
-                bucket: bucket.clone(),
+                bucket: client.clone(),
                 flusher: wake.clone(),
             });
             // celld treats Litestream as a node dependency, not as a property
@@ -4658,7 +4659,6 @@ async fn async_main() -> anyhow::Result<()> {
             let replication = Some(Replication::start(
                 client.clone(),
                 &data_dir,
-                bucket.clone(),
                 settings.endpoint.clone(),
                 settings.region.clone(),
                 storage_credentials.clone(),
@@ -4679,15 +4679,16 @@ async fn async_main() -> anyhow::Result<()> {
                 node: node.clone(),
                 region: settings.region.clone(),
             })?;
-            let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
-            let ownership = Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
-                client,
-                lease_client,
-                bucket,
-                node.clone(),
-                probe_public_key.clone(),
-            )
-            .with_lease_ttl_ms(lease_ttl_ms_from_environment())));
+            let wake_scan = Some((client.clone(), wake.clone()));
+            let ownership = Ownership::S3(Arc::new(
+                S3Ownership::with_probe_public_key(
+                    client,
+                    lease_client,
+                    node.clone(),
+                    probe_public_key.clone(),
+                )
+                .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
+            ));
             (
                 Some(runtime),
                 Some(ownership),
@@ -4727,34 +4728,34 @@ async fn async_main() -> anyhow::Result<()> {
             let (ownership, peer_key, wake, wake_scan) = match settings.bucket.clone() {
                 Some(bucket) => {
                     let client = fleet::s3_client_with_credentials(
+                        &bucket,
                         settings.endpoint.as_deref(),
                         &settings.region,
                         managed_storage.as_ref(),
-                    )
-                    .await;
+                    )?;
                     let lease_client = fleet::s3_lease_client_with_credentials(
+                        &bucket,
                         settings.endpoint.as_deref(),
                         &settings.region,
                         managed_storage.as_ref(),
-                    )
-                    .await;
-                    let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+                    )?;
+                    let peer_key = peer_auth::load_or_create(&client).await?;
                     let wake = Arc::new(celld::wake::WakeFlusher::new());
                     celld::js::set_arm_gate(ArmGate {
-                        c: client.clone(),
-                        bucket: bucket.clone(),
+                        bucket: client.clone(),
                         flusher: wake.clone(),
                     });
-                    let wake_scan = Some((client.clone(), bucket.clone(), wake.clone()));
+                    let wake_scan = Some((client.clone(), wake.clone()));
                     (
-                        Some(Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
-                            client,
-                            lease_client,
-                            bucket,
-                            node.clone(),
-                            probe_public_key.clone(),
-                        )
-                        .with_lease_ttl_ms(lease_ttl_ms_from_environment())))),
+                        Some(Ownership::S3(Arc::new(
+                            S3Ownership::with_probe_public_key(
+                                client,
+                                lease_client,
+                                node.clone(),
+                                probe_public_key.clone(),
+                            )
+                            .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
+                        ))),
                         peer_key,
                         Some(wake),
                         wake_scan,
@@ -4787,27 +4788,28 @@ async fn async_main() -> anyhow::Result<()> {
             let (ownership, peer_key) = match settings.bucket.clone() {
                 Some(bucket) => {
                     let client = fleet::s3_client_with_credentials(
+                        &bucket,
                         settings.endpoint.as_deref(),
                         &settings.region,
                         managed_storage.as_ref(),
-                    )
-                    .await;
+                    )?;
                     let lease_client = fleet::s3_lease_client_with_credentials(
+                        &bucket,
                         settings.endpoint.as_deref(),
                         &settings.region,
                         managed_storage.as_ref(),
-                    )
-                    .await;
-                    let peer_key = peer_auth::load_or_create(&client, &bucket).await?;
+                    )?;
+                    let peer_key = peer_auth::load_or_create(&client).await?;
                     (
-                        Some(Ownership::S3(Arc::new(S3Ownership::with_probe_public_key(
-                            client,
-                            lease_client,
-                            bucket,
-                            node.clone(),
-                            probe_public_key.clone(),
-                        )
-                        .with_lease_ttl_ms(lease_ttl_ms_from_environment())))),
+                        Some(Ownership::S3(Arc::new(
+                            S3Ownership::with_probe_public_key(
+                                client,
+                                lease_client,
+                                node.clone(),
+                                probe_public_key.clone(),
+                            )
+                            .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
+                        ))),
                         peer_key,
                     )
                 }
@@ -4911,7 +4913,7 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
 
-    if let Some((client, bucket, wake)) = wake_scan {
+    if let Some((client, wake)) = wake_scan {
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         while !app.healthy().await {
             if Instant::now() >= deadline {
@@ -4919,7 +4921,7 @@ async fn async_main() -> anyhow::Result<()> {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        for (cell, due_ms) in celld::wake::due_scan(&client, &bucket, now_ms() as i64).await {
+        for (cell, due_ms) in celld::wake::due_scan(&client, now_ms() as i64).await {
             wake.adopt(&cell, due_ms);
             let _ = app.tx.send(Message::WakeHint { cell });
         }
@@ -4949,11 +4951,9 @@ async fn async_main() -> anyhow::Result<()> {
             loop {
                 tick.tick().await;
                 dead_node_gc
-                    .run_elected_pass(&client, &bucket, &waker_node, tick_ms)
+                    .run_elected_pass(&client, &waker_node, tick_ms)
                     .await;
-                for (cell, due_ms) in
-                    celld::wake::due_scan(&client, &bucket, now_ms() as i64).await
-                {
+                for (cell, due_ms) in celld::wake::due_scan(&client, now_ms() as i64).await {
                     wake.adopt(&cell, due_ms);
                     if scan_app.tx.send(Message::WakeHint { cell }).is_err() {
                         return;
@@ -4963,16 +4963,11 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
 
-    if let Some((client, bucket)) = deploy_agent {
-        celld::control_plane::start_deploy_agent(
-            client.clone(),
-            bucket.clone(),
-            Arc::new(AtomicBool::new(true)),
-        );
+    if let Some(client) = deploy_agent {
+        celld::control_plane::start_deploy_agent(client.clone(), Arc::new(AtomicBool::new(true)));
         let presence_app = app.clone();
         celld::control_plane::start_presence_agent(celld::control_plane::PresenceRuntime {
             s3: client,
-            bucket,
             replication: explorer_replication,
             node_session_id: node,
             advertise,
@@ -5197,7 +5192,10 @@ impl ProcessLoadSampler {
 #[cfg(target_os = "linux")]
 fn process_cpu_ticks() -> Option<u64> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let fields = stat.get(stat.rfind(')')? + 2..)?.split_whitespace().collect::<Vec<_>>();
+    let fields = stat
+        .get(stat.rfind(')')? + 2..)?
+        .split_whitespace()
+        .collect::<Vec<_>>();
     Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
 }
 
@@ -5209,7 +5207,10 @@ fn process_cpu_ticks() -> Option<u64> {
 #[cfg(unix)]
 fn clock_ticks_per_second() -> u64 {
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    u64::try_from(ticks).ok().filter(|ticks| *ticks > 0).unwrap_or(100)
+    u64::try_from(ticks)
+        .ok()
+        .filter(|ticks| *ticks > 0)
+        .unwrap_or(100)
 }
 
 #[cfg(not(unix))]
@@ -5234,7 +5235,10 @@ fn resident_memory_bytes() -> u64 {
 #[cfg(target_os = "linux")]
 fn page_size() -> u64 {
     let bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    u64::try_from(bytes).ok().filter(|bytes| *bytes > 0).unwrap_or(4096)
+    u64::try_from(bytes)
+        .ok()
+        .filter(|bytes| *bytes > 0)
+        .unwrap_or(4096)
 }
 
 /// Watermarks from celld's public environment contract.
@@ -5249,8 +5253,7 @@ const DEFAULT_MAX_OUTBOUND_WEBSOCKETS: usize = 32;
 /// Matches the fleet and ownership-store clients. Long enough to survive a
 /// slow but live peer, short enough that a stale address does not hold a
 /// request for the kernel's own connect timeout.
-const PEER_CONNECT_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(3);
+const PEER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn lease_ttl_ms_from_environment() -> u64 {
     std::env::var("CELLD_TTL_MS")
@@ -5320,12 +5323,9 @@ fn local_cache_max_bytes_from_environment() -> anyhow::Result<Option<u64>> {
     let Ok(value) = std::env::var("CELLD_LOCAL_CACHE_MAX_BYTES") else {
         return Ok(Some(DEFAULT_LOCAL_CACHE_MAX_BYTES));
     };
-    let bytes = value
-        .trim()
-        .parse::<u64>()
-        .map_err(|error| {
-            anyhow::anyhow!("CELLD_LOCAL_CACHE_MAX_BYTES must be a byte count: {error}")
-        })?;
+    let bytes = value.trim().parse::<u64>().map_err(|error| {
+        anyhow::anyhow!("CELLD_LOCAL_CACHE_MAX_BYTES must be a byte count: {error}")
+    })?;
     Ok((bytes > 0).then_some(bytes))
 }
 
@@ -5339,7 +5339,6 @@ impl Drop for HangUp {
         }
     }
 }
-
 
 /// Abandons a forwarded fetch on the owner when the peer connection carrying
 /// it goes away. Disarmed by clearing the id once the fetch has answered.

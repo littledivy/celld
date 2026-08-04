@@ -9,6 +9,9 @@ for the entire Cloudflare Workers platform.
   overlay and terminate public TLS in a separate ingress proxy.
 - The fleet bucket is administrative authority. celld does not make shared or
   broadly scoped object-store credentials safe.
+- Bucket credentials come from the `AWS_*` environment (or explicit managed
+  credentials), including instance metadata and web identity tokens. `~/.aws`
+  config profiles and SSO logins are not read.
 - `celld deploy` requires `esbuild` on `PATH` for Worker code, accepts
   `wrangler.json` or `wrangler.jsonc`, and deliberately rejects unsupported
   configuration instead of silently ignoring it. Static assets are supported,

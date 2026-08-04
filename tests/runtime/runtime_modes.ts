@@ -1357,6 +1357,7 @@ async function standaloneNeverContactsControlPlane(): Promise<void> {
 interface StoredObject {
   body: ArrayBuffer;
   etag: string;
+  mtime: Date;
 }
 
 function managedBucket(
@@ -1447,6 +1448,7 @@ function managedBucket(
     objects.set(key, {
       body: encoder.encode(body).buffer as ArrayBuffer,
       etag: `"test-${etagSequence++}"`,
+      mtime: new Date(),
     });
   };
   put(
@@ -1502,7 +1504,7 @@ function managedBucket(
     }
     if (
       request.method === "GET" &&
-      url.pathname === "/managed-test/" &&
+      (url.pathname === "/managed-test/" || url.pathname === "/managed-test") &&
       url.searchParams.get("list-type") === "2"
     ) {
       const prefix = url.searchParams.get("prefix") ?? "";
@@ -1549,11 +1551,16 @@ function managedBucket(
   <Name>managed-test</Name><Prefix>${prefix}</Prefix><KeyCount>${keyCount}</KeyCount>
   <MaxKeys>${maxKeys}</MaxKeys><IsTruncated>false</IsTruncated>
   ${
-          entries.map((key) =>
-            `<Contents><Key>${key}</Key><Size>${
-              objects.get(key)?.body.byteLength ?? 0
-            }</Size></Contents>`
-          ).join("")
+          entries.map((key) => {
+            const object = objects.get(key);
+            return `<Contents><Key>${key}</Key><Size>${
+              object?.body.byteLength ?? 0
+            }</Size><LastModified>${
+              (object?.mtime ?? new Date()).toISOString()
+            }</LastModified><ETag>${
+              (object?.etag ?? '"test-0"').replaceAll('"', "&quot;")
+            }</ETag></Contents>`;
+          }).join("")
         }
   ${
           commonPrefixes.map((value) =>
@@ -1604,6 +1611,7 @@ function managedBucket(
           headers: {
             "Content-Type": "application/octet-stream",
             "ETag": object.etag,
+            "Last-Modified": object.mtime.toUTCString(),
           },
         });
       });
@@ -1642,6 +1650,7 @@ function managedBucket(
         const object = {
           body,
           etag: `"test-${etagSequence++}"`,
+          mtime: new Date(),
         };
         objects.set(key, object);
         return new Response(null, { status: 200, headers: { "ETag": object.etag } });
@@ -1659,8 +1668,18 @@ function managedBucket(
       }
       const current = objects.get(key);
       const ifMatch = request.headers.get("If-Match");
-      if (key.startsWith("nodes/") && !ifMatch) {
-        return new Response(null, { status: 428 });
+      if (key.startsWith("nodes/") && !ifMatch && current !== undefined) {
+        // The engine fences retirement with a CAS tombstone (expires_ms 0)
+        // and then deletes plain — object_store has no conditional DELETE
+        // (real S3 ignores If-Match on DELETE anyway). Unguarded deletion
+        // of a live lease is still a protocol violation.
+        let dead = false;
+        try {
+          dead = JSON.parse(decoder.decode(current.body)).expires_ms === 0;
+        } catch {
+          // Not a lease record; keep the guard.
+        }
+        if (!dead) return new Response(null, { status: 428 });
       }
       if (ifMatch && current?.etag !== ifMatch) {
         return new Response(null, { status: 412 });
@@ -6203,7 +6222,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     assert.equal(
       freshRequests.filter((request) =>
         request.method === "GET" &&
-        request.pathname === "/managed-test/" &&
+        (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
         new URLSearchParams(request.search).get("prefix") ===
           `cells/${freshScope}/ltx/`
       ).length,
@@ -7129,7 +7148,7 @@ async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<void> {
     const slowSweepStarted = () =>
       bucket.requests.some((request) =>
         request.method === "GET" &&
-        request.pathname === "/managed-test/" &&
+        (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
         (new URLSearchParams(request.search).get("prefix") ?? "").includes(
           "/ltx/e",
         )
@@ -7261,7 +7280,7 @@ async function idleEvictionRechecksAfterSlowReplicaVerification(): Promise<void>
     const slowSweepStarted = () =>
       bucket.requests.some((request) =>
         request.method === "GET" &&
-        request.pathname === "/managed-test/" &&
+        (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
         (new URLSearchParams(request.search).get("prefix") ?? "").includes(
           "/ltx/e",
         )
@@ -10305,7 +10324,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     assert.equal(
       bucket.requests.filter((request) =>
         request.method === "GET" &&
-        request.pathname === "/managed-test/" &&
+        (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
         new URLSearchParams(request.search).get("prefix") === "cells/"
       ).length,
       0,
@@ -10314,7 +10333,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     assert.equal(
       bucket.requests.filter((request) =>
         request.method === "GET" &&
-        request.pathname === "/managed-test/" &&
+        (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
         new URLSearchParams(request.search).get("prefix") === "node-cells/"
       ).length,
       1,
@@ -10416,7 +10435,7 @@ async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise<void> 
     assert.equal(
       legacyRequests.filter((request) =>
         request.method === "GET" &&
-        request.pathname === "/managed-test/" &&
+        (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
         new URLSearchParams(request.search).get("prefix") === "cells/"
       ).length,
       0,
@@ -10641,7 +10660,7 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
   const indexScans = () =>
     bucket.requests.filter((request) =>
       request.method === "GET" &&
-      request.pathname === "/managed-test/" &&
+      (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
       new URLSearchParams(request.search).get("prefix") === "node-cells/"
     ).length;
   try {

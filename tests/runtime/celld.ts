@@ -92,6 +92,19 @@ async function json(origin: string, path: string) {
   return { response, body: await response.json() as Json };
 }
 
+/// /state once transient resident-cell shedding has cleared. The harness
+/// caps residents at 1, so any activation latches the shed indicator until
+/// the async pressure sampler ticks; strict snapshots must not race it.
+async function settledState(origin: string): Promise<Json> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const { body } = await json(origin, "/state");
+    if ((body as { shedding: unknown }).shedding === null) return body;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return (await json(origin, "/state")).body;
+}
+
 function socketEvent(
   socket: WebSocket,
   name: "open" | "message" | "close",
@@ -197,6 +210,7 @@ Deno.test("celld reserves and validates the production listener boundary", async
 interface StoredObject {
   body: Uint8Array;
   etag: string;
+  mtime: Date;
 }
 
 class S3Fixture {
@@ -240,6 +254,7 @@ class S3Fixture {
     this.objects.set(key, {
       body: new TextEncoder().encode(JSON.stringify(value)),
       etag: `"seed-${this.#etag++}"`,
+      mtime: new Date(),
     });
   }
 
@@ -247,6 +262,7 @@ class S3Fixture {
     this.objects.set(key, {
       body: new TextEncoder().encode(value),
       etag: `"seed-${this.#etag++}"`,
+      mtime: new Date(),
     });
   }
 
@@ -284,8 +300,13 @@ class S3Fixture {
     }
     const url = new URL(request.url);
     const prefix = "/managed-test/";
-    if (!url.pathname.startsWith(prefix)) return new Response(null, { status: 404 });
-    const key = decodeURIComponent(url.pathname.slice(prefix.length));
+    // object_store addresses the bucket root without a trailing slash.
+    if (url.pathname !== "/managed-test" && !url.pathname.startsWith(prefix)) {
+      return new Response(null, { status: 404 });
+    }
+    const key = url.pathname === "/managed-test"
+      ? ""
+      : decodeURIComponent(url.pathname.slice(prefix.length));
     this.requests.push({ method: request.method, key });
     if (request.method === "GET" && url.searchParams.get("list-type") === "2") {
       const requestedPrefix = url.searchParams.get("prefix") ?? "";
@@ -304,11 +325,19 @@ class S3Fixture {
           })),
         ]
         : [];
+      // object_store's parser requires Size and LastModified on every entry
+      // (aws-sdk tolerated their absence).
       const contents = matching
         .filter((storedKey) =>
           !delimiter || !storedKey.slice(requestedPrefix.length).includes(delimiter)
         )
-        .map((storedKey) => `<Contents><Key>${storedKey}</Key></Contents>`)
+        .map((storedKey) => {
+          const object = this.objects.get(storedKey)!;
+          return `<Contents><Key>${storedKey}</Key>` +
+            `<Size>${object.body.length}</Size>` +
+            `<LastModified>${object.mtime.toISOString()}</LastModified>` +
+            `<ETag>${object.etag.replaceAll('"', "&quot;")}</ETag></Contents>`;
+        })
         .join("");
       const prefixes = commonPrefixes
         .map((storedKey) => `<CommonPrefixes><Prefix>${storedKey}</Prefix></CommonPrefixes>`)
@@ -331,6 +360,7 @@ class S3Fixture {
         headers: {
           ETag: object.etag,
           "Content-Length": String(object.body.length),
+          "Last-Modified": object.mtime.toUTCString(),
         },
       });
     }
@@ -346,7 +376,10 @@ class S3Fixture {
         });
       }
       return new Response(object.body.slice().buffer as ArrayBuffer, {
-        headers: { ETag: object.etag },
+        headers: {
+          ETag: object.etag,
+          "Last-Modified": object.mtime.toUTCString(),
+        },
       });
     }
     if (request.method === "PUT") {
@@ -379,6 +412,7 @@ class S3Fixture {
       const stored = {
         body: new Uint8Array(await request.arrayBuffer()),
         etag: `"put-${this.#etag++}"`,
+        mtime: new Date(),
       };
       this.objects.set(key, stored);
       if (this.failAfterCommitKey === key) {
@@ -389,6 +423,10 @@ class S3Fixture {
         });
       }
       return new Response(null, { headers: { ETag: stored.etag } });
+    }
+    if (request.method === "DELETE") {
+      this.objects.delete(key);
+      return new Response(null, { status: 204 });
     }
     return new Response(null, { status: 405 });
   }
@@ -3031,7 +3069,7 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
     const denied = await json(origin, "/do/counter-a");
     assertEquals(denied.response.status, 503);
     assertEquals(denied.body, { error: "PublishFailed" });
-    assertEquals((await json(origin, "/state")).body, {
+    assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 0,
       shedding: null,
@@ -3455,8 +3493,7 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
     assert(first.response.ok);
     assertEquals(first.body, { route: "local", cell: "a" });
 
-    const activated = await json(origin, "/state");
-    assertEquals(activated.body, {
+    assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 1,
       shedding: null,
@@ -3471,7 +3508,7 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
     assertEquals((await json(origin, "/state")).body.publishes, 1);
 
     assert((await fetch(`${origin}/evict/a`)).ok);
-    assertEquals((await json(origin, "/state")).body, {
+    assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 0,
       shedding: null,

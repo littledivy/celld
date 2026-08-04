@@ -128,8 +128,7 @@ pub fn submit_do_call(call: DoCallReq) -> bool {
 /// has landed. Invariant: an arm the caller has OBSERVED acknowledged
 /// (received the response) is covered by a durable entry.
 pub struct ArmGate {
-    pub c: aws_sdk_s3::Client,
-    pub bucket: String,
+    pub bucket: crate::bucket::Bucket,
     pub flusher: Arc<crate::wake::WakeFlusher>,
 }
 static ARM_GATE: OnceLock<ArmGate> = OnceLock::new();
@@ -139,9 +138,7 @@ pub fn set_arm_gate(gate: ArmGate) {
 
 /// Whether this node still holds a wake entry for `cell`.
 pub fn wake_entry_tracked(cell: &str) -> bool {
-    ARM_GATE
-        .get()
-        .is_some_and(|gate| gate.flusher.tracks(cell))
+    ARM_GATE.get().is_some_and(|gate| gate.flusher.tracks(cell))
 }
 
 /// Adopt the wake entry a restored alarm implies, so consuming that alarm
@@ -165,7 +162,7 @@ pub async fn reconcile_wake_entry(cell: &str, next_alarm_ms: i64, consume_durabl
         return;
     };
     gate.flusher
-        .reconcile(&gate.c, &gate.bucket, cell, next_alarm_ms, consume_durable)
+        .reconcile(&gate.bucket, cell, next_alarm_ms, consume_durable)
         .await;
 }
 
@@ -207,12 +204,8 @@ fn spawn_arm_gate(cell: &str, at_ms: i64) {
         gate.flusher.await_no_inflight_delete(&cell_).await;
         let body = format!("{{\"cell\":{cell_:?},\"due_ms\":{due_ms}}}");
         let result = gate
-            .c
-            .put_object()
-            .bucket(&gate.bucket)
-            .key(&key)
-            .body(aws_sdk_s3::primitives::ByteStream::from(body.into_bytes()))
-            .send()
+            .bucket
+            .put(&key, body.into_bytes())
             .await
             .map(|_| gate.flusher.confirm_arm(&cell_, due_ms, key))
             .map_err(|e| format!("setAlarm wake entry: {e}"));
@@ -801,7 +794,10 @@ fn ws_capture_take() -> Vec<(u64, WsOut)> {
 /// sockets go straight out, as they did before the gate existed.
 fn ws_gate_may_hold(id: u64) -> bool {
     let registry = ws_registry().lock().unwrap();
-    registry.metadata.get(&id).is_some_and(|meta| meta.hibernatable)
+    registry
+        .metadata
+        .get(&id)
+        .is_some_and(|meta| meta.hibernatable)
 }
 
 fn ws_emit(id: u64, out: WsOut) {
@@ -838,7 +834,6 @@ pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
         registry.emit(id, WsOut::Close(code, reason.to_string()));
     }
 }
-
 
 thread_local! {
     // JS promise resolvers awaiting an async op, keyed by the op's id.
@@ -1284,7 +1279,10 @@ fn complete_fetch_event<'s>(
                 // Gate on durability only if this handler advanced the cell's
                 // committed-write position past where it was before the handler
                 // ran -- a per-request write, not celld's activation writes.
-                response.write_position = match (writes_before, critical_scope.and_then(storage::write_position)) {
+                response.write_position = match (
+                    writes_before,
+                    critical_scope.and_then(storage::write_position),
+                ) {
                     (Some(before), Some(after)) if after > before => Some(after),
                     _ => None,
                 };
@@ -3465,11 +3463,22 @@ fn op_gate_write(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let position = args.get(1).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let position = args
+        .get(1)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
     let (tx, receive) = tokio::sync::oneshot::channel();
     let sent = GATE_TX
         .get()
-        .map(|gate| gate.send(GateReq { scope: cell, position, reply: tx }).is_ok())
+        .map(|gate| {
+            gate.send(GateReq {
+                scope: cell,
+                position,
+                reply: tx,
+            })
+            .is_ok()
+        })
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
         if !sent {

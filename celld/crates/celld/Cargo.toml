@@ -23,12 +23,9 @@ check-cfg = ["cfg(celld_internal_tests)", "cfg(celld_proxy_internals)"]
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true
-aws-config.workspace = true
-aws-credential-types.workspace = true
-aws-sdk-s3.workspace = true
-aws-smithy-http-client.workspace = true
 axum.workspace = true
 base64.workspace = true
+bytes.workspace = true
 celld-logic.workspace = true
 celld-ltx = { workspace = true, features = ["s3"] }
 encoding_rs.workspace = true
@@ -44,6 +41,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 md-5.workspace = true
+object_store = { workspace = true, features = ["aws"] }
 percent-encoding.workspace = true
 p256.workspace = true
 rand.workspace = true

@@ -47,8 +47,9 @@ impl PressureConfig {
 
     /// Back under every low watermark (80% of each high) — the latch release.
     pub fn relieved(self, s: Load) -> bool {
-        let resident_ok =
-            self.resident_high.is_none_or(|_| s.resident_cells <= self.resident_low);
+        let resident_ok = self
+            .resident_high
+            .is_none_or(|_| s.resident_cells <= self.resident_low);
         let rss_ok = self
             .rss_high_bytes
             .is_none_or(|h| s.rss_bytes <= h.saturating_mul(4) / 5);
@@ -70,11 +71,7 @@ impl PressureConfig {
     /// The resource whose low watermark still holds the shedding latch. An
     /// instantaneous trigger wins; inside a hysteresis band, preserve the
     /// resource-specific reason until every configured low watermark clears.
-    pub fn shedding_trigger(
-        self,
-        s: Load,
-        was_shedding: bool,
-    ) -> Option<&'static str> {
+    pub fn shedding_trigger(self, s: Load, was_shedding: bool) -> Option<&'static str> {
         if let Some(trigger) = self.trigger(s) {
             return Some(trigger);
         }
@@ -105,10 +102,13 @@ impl PressureConfig {
         let trigger = self.trigger(s);
         let admission_blocked = trigger.is_some();
         let shedding = self.shedding_trigger(s, was_shedding).is_some();
-        PressureState { admission_blocked, shedding, trigger }
+        PressureState {
+            admission_blocked,
+            shedding,
+            trigger,
+        }
     }
 }
-
 
 /// May one more cell be admitted to residency right now?
 ///

@@ -13757,3 +13757,39 @@ the DST cannot police). Micro-optimization can't move it. The only remaining lev
 that keeps the pin in the DST-covered core is parallelism — shard the core by cell
 — which is parked as a future idea (and gated on extending the DST to multi-shard
 first). Documented; not started.
+## 2026-08-04 — one S3 client: aws-sdk out, object_store in
+
+`wiki/designs/s3-client-dedup.md` executed: the engine's aws-sdk-s3 /
+aws-config / smithy tree is gone, replaced by the `object_store` client
+`celld-ltx` already links, behind a ~250-line `bucket.rs` adapter
+(get / head / put / put_cas / delete / list / common_prefixes /
+validate). The measured surface was six operations plus etag CAS; the
+13 `SdkError` matches reduced to three typed patterns. 64 → 61 MB
+stripped, 24.1 → 22.3 MB download.
+
+The port earned its conformance corpus three times over. First, the
+`error arrives after commit` CAS test caught object_store's retry
+layer converting ambiguity into a false clean rejection: a retried
+conditional PUT lands on the *first attempt's own* etag change, reads
+the 412, and reports Rejected for a write that committed. aws-sdk
+simply never retried the PUT. `put_cas` now rides a second, retry-free
+transport; every ambiguous failure surfaces as the `Err` the reconcile
+logic requires. Second, the fixture 428s unguarded `nodes/` deletes,
+and object_store has no conditional DELETE — real S3 ignores If-Match
+on DELETE anyway, so the old guard was fixture-deep. Retirement is now
+a fenced CAS tombstone (`expires_ms: 0`) then a plain delete; the
+fixture accepts unconditional deletion only of an already-dead record,
+so unguarded live-lease deletion stays a violation. Third,
+native-deploy pinned the asset-blob `sha256` user metadata the first
+port dropped; restored via put attributes and a `head: true` GET.
+
+The fake-S3 fixtures needed fidelity work the aws client never asked
+of them: `Size`/`LastModified`/`ETag` in list XML, `Last-Modified`
+headers, bucket-root requests without the trailing slash, a DELETE
+handler at all. The lease safety lane keeps its black-box observability
+through a `celld app/celld-lease` User-Agent replacing the aws AppName.
+Credential chain narrows to env / static / IMDS / web identity — no
+`~/.aws` profiles, no SSO (`docs/limitations.md`). Two shedding-latch
+snapshots in celld.ts gained a settle poll: with residents capped at 1,
+any activation latches the indicator until the async sampler ticks, and
+the strict snapshots raced it on a loaded host.

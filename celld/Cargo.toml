@@ -4,7 +4,7 @@
 resolver = "2"
 members = ["crates/*"]
 
-# Size-tuned: fat LTO prunes aws-sdk's unused operations, panic=abort drops
+# Size-tuned: fat LTO prunes unused dependency code, panic=abort drops
 # unwind tables. opt-level "s" (not "z") — measure RPS before trading further.
 [profile.release]
 lto = "fat"
@@ -19,14 +19,6 @@ strip = true
 aes-gcm = "0.10"
 anyhow = "1"
 async-trait = "0.1"
-# aws default features drag in the legacy hyper 0.14 + rustls 0.21 + ring
-# stack (via "rustls"/"tls-rustls") next to the hyper 1 + aws-lc one celld
-# uses, and aws-config's "sso" links two more whole SDK crates. Trim to what
-# runs.
-aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process"] }
-aws-credential-types = "1"
-aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "default-https-client", "rt-tokio"] }
-aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
 axum = { version = "0.7", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"

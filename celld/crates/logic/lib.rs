@@ -2730,12 +2730,7 @@ impl State {
         for request in handoffs {
             cell.requests.remove(&request);
             self.request_cells.remove(&request);
-            self.complete_request(
-                id,
-                request,
-                Err(RequestError::CapacityExhausted),
-                effects,
-            );
+            self.complete_request(id, request, Err(RequestError::CapacityExhausted), effects);
         }
 
         if cell.requests.is_empty() || !self.config.require_node_lease {
@@ -3608,7 +3603,11 @@ impl State {
         // A write still on the output gate keeps its request pinned, so the
         // cell cannot be evicted before the write is proven durable. The unpin
         // moves to whichever path drains the last gate for this request.
-        if self.gated_writes.values().any(|gate| gate.request == request) {
+        if self
+            .gated_writes
+            .values()
+            .any(|gate| gate.request == request)
+        {
             self.gate_pinned.insert(request);
             return;
         }

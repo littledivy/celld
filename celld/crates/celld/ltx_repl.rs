@@ -24,8 +24,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use tokio::sync::Notify;
-use tokio::sync::Semaphore;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
 use celld_ltx::Db;
@@ -33,6 +31,8 @@ use celld_ltx::ObjectStoreClient;
 use celld_ltx::ObjectStoreConfig;
 use celld_ltx::Replica;
 use celld_ltx::TXID;
+use tokio::sync::Notify;
+use tokio::sync::Semaphore;
 use tracing::info;
 use tracing::warn;
 
@@ -257,7 +257,12 @@ impl LtxRepl {
         epoch: u64,
         position: u64,
     ) -> anyhow::Result<u64> {
-        let Some(handle) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)).cloned()
+        let Some(handle) = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned()
         else {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
@@ -281,7 +286,12 @@ impl LtxRepl {
     /// gates (not the hot write path). Also advances the cell's durable position
     /// so any output-gate waiters ride it.
     pub async fn sync_wait(&self, cell: &str, epoch: u64, _timeout: Duration) -> SyncWait {
-        let Some(handle) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)).cloned()
+        let Some(handle) = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned()
         else {
             return SyncWait::Unsupported;
         };
@@ -296,7 +306,10 @@ impl LtxRepl {
         // A final durability pass so no acknowledged write is stranded, then
         // drop the managed Db (releasing the WAL) before touching the file.
         let _ = self.sync_wait(cell, epoch, Duration::from_secs(10)).await;
-        self.cells.lock().unwrap().remove(&(cell.to_string(), epoch));
+        self.cells
+            .lock()
+            .unwrap()
+            .remove(&(cell.to_string(), epoch));
         let db = self.db_path(cell, epoch);
         if preserve_local {
             let preserved = db.with_extension("hibernated");

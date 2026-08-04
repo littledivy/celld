@@ -10,7 +10,7 @@
 //! (~250ms debounce). `hibernate` deliberately does NOT checkpoint (litestream
 //! owns the WAL); it waits out the sync interval, then removes the file;
 //! litestream unregisters it and frees the per-database process memory. One directory-watching process serves every cell on a node.
-use aws_sdk_s3::Client;
+use crate::bucket::Bucket;
 use fs2::FileExt;
 use rusqlite::Connection;
 use std::fs::{File, OpenOptions};
@@ -102,9 +102,8 @@ pub struct StorageCredentials {
 }
 
 pub struct ActivationOptions<'a> {
-    pub client: &'a Client,
+    pub bucket: &'a Bucket,
     pub litestream: &'a str,
-    pub bucket: &'a str,
     pub cell: &'a str,
     pub epoch: u64,
     /// The epoch-one ownership record was created conditionally by this
@@ -233,17 +232,10 @@ async fn register_db(
 /// this cell at this epoch? Hibernation deletes the local files; doing that
 /// with an empty replica strands the cell (restore finds "no matching backup
 /// files"). One LIST per eviction attempt — evictions are rare.
-pub async fn epoch_replicated(c: &Client, bucket: &str, cell: &str, epoch: u64) -> bool {
+pub async fn epoch_replicated(bucket: &Bucket, cell: &str, epoch: u64) -> bool {
     let prefix = format!("cells/{cell}/ltx/e{epoch}/");
-    match c
-        .list_objects_v2()
-        .bucket(bucket)
-        .prefix(prefix)
-        .max_keys(1)
-        .send()
-        .await
-    {
-        Ok(page) => !page.contents().is_empty(),
+    match bucket.list_any(&prefix).await {
+        Ok(any) => any,
         Err(error) => {
             tracing::warn!(%error, cell, epoch, "replica check failed");
             false
@@ -251,39 +243,16 @@ pub async fn epoch_replicated(c: &Client, bucket: &str, cell: &str, epoch: u64) 
     }
 }
 
-async fn highest_nonempty_epoch(
-    c: &Client,
-    bucket: &str,
-    cell: &str,
-) -> anyhow::Result<Option<u64>> {
+async fn highest_nonempty_epoch(bucket: &Bucket, cell: &str) -> anyhow::Result<Option<u64>> {
     let base = format!("cells/{cell}/ltx/");
     let mut best: Option<u64> = None;
-    let mut continuation_token: Option<String> = None;
-    loop {
-        let mut request = c
-            .list_objects_v2()
-            .bucket(bucket)
-            .prefix(&base)
-            .delimiter("/");
-        if let Some(token) = continuation_token.as_deref() {
-            request = request.continuation_token(token);
-        }
-        let response = request.send().await?;
-        for prefix in response.common_prefixes() {
-            if let Some(epoch) = prefix
-                .prefix()
-                .and_then(|value| value.trim_end_matches('/').rsplit("/e").next())
-                .and_then(|value| value.parse::<u64>().ok())
-            {
-                best = Some(best.map_or(epoch, |current| current.max(epoch)));
-            }
-        }
-        if !response.is_truncated().unwrap_or(false) {
-            break;
-        }
-        continuation_token = response.next_continuation_token().map(str::to_owned);
-        if continuation_token.is_none() {
-            anyhow::bail!("truncated replication listing omitted its continuation token");
+    for prefix in bucket.common_prefixes(&base).await? {
+        if let Some(epoch) = prefix
+            .rsplit("/e")
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            best = Some(best.map_or(epoch, |current| current.max(epoch)));
         }
     }
     Ok(best)
@@ -293,9 +262,8 @@ async fn highest_nonempty_epoch(
 /// inspection. This does not claim ownership, create a new epoch, place the
 /// database under the watched replication tree, or activate Worker code.
 pub async fn restore_snapshot(
-    c: &Client,
+    bucket: &Bucket,
     litestream: &str,
-    bucket: &str,
     cell: &str,
     endpoint: Option<&str>,
     region: &str,
@@ -303,7 +271,7 @@ pub async fn restore_snapshot(
 ) -> anyhow::Result<Option<RestoredSnapshot>> {
     use anyhow::Context;
 
-    let Some(epoch) = highest_nonempty_epoch(c, bucket, cell).await? else {
+    let Some(epoch) = highest_nonempty_epoch(bucket, cell).await? else {
         return Ok(None);
     };
     let directory = std::env::temp_dir().join(format!(
@@ -319,7 +287,7 @@ pub async fn restore_snapshot(
     }
     builder.create(&directory)?;
     let path = directory.join("snapshot.sqlite");
-    let url = restore_url(bucket, cell, epoch, endpoint, region);
+    let url = restore_url(&bucket.name, cell, epoch, endpoint, region);
     let mut command = Command::new(litestream);
     command
         .args(["restore", "-o"])
@@ -621,9 +589,8 @@ dbs:
         options: ActivationOptions<'_>,
     ) -> anyhow::Result<ActivationResult> {
         let ActivationOptions {
-            client,
-            litestream,
             bucket,
+            litestream,
             cell,
             epoch,
             fresh,
@@ -663,7 +630,7 @@ dbs:
         let remote = if fresh || local_hibernated.is_some() {
             None
         } else {
-            highest_nonempty_epoch(client, bucket, cell).await?
+            highest_nonempty_epoch(bucket, cell).await?
         };
         let local = if local_hibernated.is_some() {
             None
@@ -672,7 +639,7 @@ dbs:
         };
         let replica_discovery_us = discovery_started.elapsed().as_micros() as u64;
         let litestream = litestream.to_owned();
-        let bucket = bucket.to_owned();
+        let bucket = bucket.name.clone();
         let cell_ = cell.to_owned();
         let cell = cell.to_owned();
         let endpoint = endpoint.map(str::to_owned);
@@ -681,88 +648,87 @@ dbs:
         let restore_started = Instant::now();
         let (path, restored) =
             tokio::task::spawn_blocking(move || -> anyhow::Result<(PathBuf, bool)> {
-            std::fs::create_dir_all(dst.parent().unwrap())?;
-            if let Some(hibernated) = local_hibernated {
-                std::fs::rename(&hibernated, &dst)?;
-                info!(
-                    cell,
-                    epoch,
-                    source = %hibernated.display(),
-                    "restored local hibernation snapshot + activated"
-                );
-                return Ok((dst, true));
-            }
-            if let Some(local) = local
-                .as_ref()
-                .filter(|local| celld_logic::restore::local_epoch_wins(local.epoch, remote))
-            {
-                let _ = std::fs::remove_file(&tmp);
-                match sqlite_snapshot(&local.path, &tmp) {
-                    Ok(()) => {
+                std::fs::create_dir_all(dst.parent().unwrap())?;
+                if let Some(hibernated) = local_hibernated {
+                    std::fs::rename(&hibernated, &dst)?;
+                    info!(
+                        cell,
+                        epoch,
+                        source = %hibernated.display(),
+                        "restored local hibernation snapshot + activated"
+                    );
+                    return Ok((dst, true));
+                }
+                if let Some(local) = local
+                    .as_ref()
+                    .filter(|local| celld_logic::restore::local_epoch_wins(local.epoch, remote))
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    match sqlite_snapshot(&local.path, &tmp) {
+                        Ok(()) => {
+                            std::fs::rename(&tmp, &dst)?;
+                            info!(
+                                cell,
+                                from = local.epoch,
+                                to = epoch,
+                                source = %local.path.display(),
+                                "restored local crash epoch + activated"
+                            );
+                            return Ok((dst, true));
+                        }
+                        Err(error) if remote.is_some() => {
+                            let _ = std::fs::remove_file(&tmp);
+                            warn!(
+                                cell,
+                                from = local.epoch,
+                                %error,
+                                "local crash recovery failed; falling back to replicated epoch"
+                            );
+                        }
+                        Err(error) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            anyhow::bail!(
+                                "local crash recovery failed for cell {cell} epoch {}: {error}",
+                                local.epoch
+                            );
+                        }
+                    }
+                }
+                if let Some(src) = remote {
+                    let url = restore_url(&bucket, &cell, src, endpoint.as_deref(), &region);
+                    let mut command = Command::new(litestream);
+                    command
+                        .args(["restore", "-o"])
+                        .arg(&tmp)
+                        .arg(&url)
+                        .env("AWS_REGION", &region);
+                    apply_credentials(&mut command, credentials.as_ref());
+                    let out = command.output()?;
+                    if out.status.success() {
                         std::fs::rename(&tmp, &dst)?;
-                        info!(
-                            cell,
-                            from = local.epoch,
-                            to = epoch,
-                            source = %local.path.display(),
-                            "restored local crash epoch + activated"
-                        );
-                        return Ok((dst, true));
-                    }
-                    Err(error) if remote.is_some() => {
-                        let _ = std::fs::remove_file(&tmp);
-                        warn!(
-                            cell,
-                            from = local.epoch,
-                            %error,
-                            "local crash recovery failed; falling back to replicated epoch"
-                        );
-                    }
-                    Err(error) => {
+                        info!(cell, from = src, to = epoch, "restored + activated");
+                        Ok((dst, true))
+                    } else {
                         let _ = std::fs::remove_file(&tmp);
                         anyhow::bail!(
-                            "local crash recovery failed for cell {cell} epoch {}: {error}",
-                            local.epoch
+                            "restore failed for cell {cell} epoch {src}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim(),
                         );
                     }
-                }
-            }
-            if let Some(src) = remote {
-                let url = restore_url(&bucket, &cell, src, endpoint.as_deref(), &region);
-                let mut command = Command::new(litestream);
-                command
-                    .args(["restore", "-o"])
-                    .arg(&tmp)
-                    .arg(&url)
-                    .env("AWS_REGION", &region);
-                apply_credentials(&mut command, credentials.as_ref());
-                let out = command.output()?;
-                if out.status.success() {
-                    std::fs::rename(&tmp, &dst)?;
-                    info!(cell, from = src, to = epoch, "restored + activated");
-                    Ok((dst, true))
                 } else {
-                    let _ = std::fs::remove_file(&tmp);
-                    anyhow::bail!(
-                        "restore failed for cell {cell} epoch {src}: {}",
-                        String::from_utf8_lossy(&out.stderr).trim(),
-                    );
+                    Connection::open(&dst)?; // no prior LTX: fresh db in place
+                    info!(cell, epoch, "fresh cell activated");
+                    Ok((dst, false))
                 }
-            } else {
-                Connection::open(&dst)?; // no prior LTX: fresh db in place
-                info!(cell, epoch, "fresh cell activated");
-                Ok((dst, false))
-            }
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("activation restore task failed: {error}"))??;
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("activation restore task failed: {error}"))??;
         // Deterministic registration backstop. The watcher usually wins the
         // race during its ~250ms debounce and keeps the tuned per-db config;
         // the delayed idempotent register closes its misses so every
         // activated cell replicates. The test override exists so the process
         // suite can prove sync_wait's own 404 repair in isolation.
-        if self.socket.exists()
-            && std::env::var_os("CELLD_TEST_SKIP_ACTIVATION_REGISTER").is_none()
+        if self.socket.exists() && std::env::var_os("CELLD_TEST_SKIP_ACTIVATION_REGISTER").is_none()
         {
             let socket = self.socket.clone();
             let db = path.clone();

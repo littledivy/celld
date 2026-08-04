@@ -13,7 +13,6 @@ use crate::replication::{ActivationOptions, NodeRepl, StorageCredentials, SyncWa
 use crate::storage;
 use crate::wake::WakeFlusher;
 use anyhow::{anyhow, Context};
-use aws_sdk_s3::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -108,9 +107,8 @@ enum Backend {
 #[derive(Clone)]
 pub struct Replication {
     backend: Backend,
-    client: Client,
+    bucket: crate::bucket::Bucket,
     litestream: Arc<str>,
-    bucket: Arc<str>,
     endpoint: Option<Arc<str>>,
     region: Arc<str>,
     credentials: Option<StorageCredentials>,
@@ -118,9 +116,8 @@ pub struct Replication {
 
 impl Replication {
     pub fn start(
-        client: Client,
+        bucket: crate::bucket::Bucket,
         watch: &Path,
-        bucket: String,
         endpoint: Option<String>,
         region: String,
         credentials: Option<StorageCredentials>,
@@ -129,19 +126,20 @@ impl Replication {
         // The in-process `celld-ltx` replicator is the default (RPO=0 proved on
         // the fleet, no cold-start window). `CELLD_REPLICATOR=litestream` keeps
         // the external process reachable for comparison and fallback.
-        let use_litestream =
-            std::env::var("CELLD_REPLICATOR").as_deref() == Ok("litestream");
+        let use_litestream = std::env::var("CELLD_REPLICATOR").as_deref() == Ok("litestream");
         let backend = if use_litestream {
             let version = std::process::Command::new(&litestream)
                 .arg("version")
                 .output()
                 .with_context(|| format!("litestream not found at {litestream:?}"))?;
             let _version = String::from_utf8_lossy(&version.stdout);
-            let watch_str = watch.to_str().context("replication watch path is not UTF-8")?;
+            let watch_str = watch
+                .to_str()
+                .context("replication watch path is not UTF-8")?;
             Backend::Litestream(Arc::new(NodeRepl::start(
                 &litestream,
                 watch_str,
-                &bucket,
+                &bucket.name,
                 endpoint.as_deref(),
                 &region,
                 credentials.as_ref(),
@@ -149,7 +147,7 @@ impl Replication {
         } else {
             Backend::Ltx(Arc::new(LtxRepl::start(
                 watch,
-                bucket.clone(),
+                bucket.name.clone(),
                 endpoint.clone(),
                 region.clone(),
                 credentials.clone(),
@@ -157,9 +155,8 @@ impl Replication {
         };
         Ok(Self {
             backend,
-            client,
+            bucket,
             litestream: Arc::from(litestream),
-            bucket: Arc::from(bucket),
             endpoint: endpoint.map(Arc::from),
             region: Arc::from(region),
             credentials,
@@ -172,9 +169,8 @@ impl Replication {
         spec: &celld_logic::RestoreSpec,
     ) -> anyhow::Result<(PathBuf, bool)> {
         let options = ActivationOptions {
-            client: &self.client,
-            litestream: &self.litestream,
             bucket: &self.bucket,
+            litestream: &self.litestream,
             cell,
             epoch: spec.epoch,
             fresh: spec.fresh,
@@ -244,9 +240,8 @@ impl Replication {
         match &self.backend {
             Backend::Litestream(_) => {
                 crate::replication::restore_snapshot(
-                    &self.client,
-                    &self.litestream,
                     &self.bucket,
+                    &self.litestream,
                     cell,
                     self.endpoint.as_deref(),
                     &self.region,
@@ -274,7 +269,7 @@ impl Replication {
         // before it goes has to be the artifact itself rather than a report.
         let replicated = match &self.backend {
             Backend::Litestream(_) => {
-                crate::replication::epoch_replicated(&self.client, &self.bucket, cell, epoch).await
+                crate::replication::epoch_replicated(&self.bucket, cell, epoch).await
             }
             Backend::Ltx(ltx) => ltx.epoch_replicated(cell, epoch).await,
         };
@@ -567,7 +562,11 @@ impl RuntimeManager {
     /// The alarm the restored database already had armed, read directly by
     /// path. Read-only, and the connection is dropped here -- the isolate
     /// opens the same file moments later through `spawn_cell`.
-    fn restored_alarm(&self, cell: &str, path: &std::path::Path) -> Option<celld_logic::RestoredAlarm> {
+    fn restored_alarm(
+        &self,
+        cell: &str,
+        path: &std::path::Path,
+    ) -> Option<celld_logic::RestoredAlarm> {
         let (at_ms, ..) = crate::storage::persisted_alarm(&path.to_string_lossy(), cell)?;
         // The entry this alarm already has in the bucket was written by
         // whoever armed it, which is not this process once the cell has
@@ -590,7 +589,6 @@ impl RuntimeManager {
         }
     }
 
-
     /// Did the replicator refuse to prove this commit durable? Distinct from
     /// `ensure_durable`: an absent control socket is not a refusal here, it is
     /// the historical ungated behaviour.
@@ -611,7 +609,12 @@ impl RuntimeManager {
     /// The output-gate durability wait (see `Replication::await_durable`).
     /// Returns the proved durable position; with no replicator every position is
     /// trivially durable.
-    pub async fn await_durable(&self, cell: &str, epoch: u64, position: u64) -> anyhow::Result<u64> {
+    pub async fn await_durable(
+        &self,
+        cell: &str,
+        epoch: u64,
+        position: u64,
+    ) -> anyhow::Result<u64> {
         match &self.replication {
             Some(replication) => replication.await_durable(cell, epoch, position).await,
             None => Ok(position),
