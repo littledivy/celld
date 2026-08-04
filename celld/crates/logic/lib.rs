@@ -953,11 +953,16 @@ pub struct State {
     /// These are eviction pins: the adapter may still be running user code.
     active_requests: BTreeMap<RequestId, CellId>,
     /// Local write responses withheld by the output gate until their cell is
-    /// proven durable to the written position, keyed by the durability op. The
-    /// gated request stays in `active_requests`, so the cell cannot be evicted
-    /// underneath the gate; a fence drains these to a failed response so a
-    /// write is never acknowledged after the node loses authority.
+    /// proven durable to the written position, keyed by the durability op. An
+    /// open gate makes its cell active, so the cell cannot be evicted
+    /// underneath it; a fence drains these to a failed response so a write is
+    /// never acknowledged after the node loses authority.
     gated_writes: BTreeMap<OpId, GatedWrite>,
+    /// Requests whose activity ended while a write of theirs was still on the
+    /// output gate. The pin outlives the activity: it keeps the cell from being
+    /// evicted under the gate, and keeps a later write of the same request able
+    /// to open one. See `activity_finished`.
+    gate_pinned: BTreeSet<RequestId>,
     /// Last resident selected for top-level Worker execution. Cell IDs are
     /// ordered, so this is enough to replay a fair round-robin without shell
     /// atomics or registry iteration order leaking into behavior.
@@ -1058,6 +1063,7 @@ impl State {
             request_cells: BTreeMap::new(),
             active_requests: BTreeMap::new(),
             gated_writes: BTreeMap::new(),
+            gate_pinned: BTreeSet::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
             activation_waiters: VecDeque::new(),
@@ -1350,7 +1356,8 @@ impl State {
         }
         for (op, gate) in &self.gated_writes {
             // A held write keeps its request pinned, so the cell cannot be
-            // evicted underneath the gate.
+            // evicted underneath the gate and a later write of the same
+            // request can still find it.
             if self.active_requests.get(&gate.request) != Some(&gate.cell) {
                 return Err(format!(
                     "gated write op {op} for request {} is not pinned on {:?}",
@@ -3598,6 +3605,13 @@ impl State {
     }
 
     fn activity_finished(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
+        // A write still on the output gate keeps its request pinned, so the
+        // cell cannot be evicted before the write is proven durable. The unpin
+        // moves to whichever path drains the last gate for this request.
+        if self.gated_writes.values().any(|gate| gate.request == request) {
+            self.gate_pinned.insert(request);
+            return;
+        }
         if let Some(id) = self.active_requests.remove(&request) {
             let now = self.now_mono_ms;
             if let Some(cell) = self.cells.get_mut(&id) {
@@ -3663,6 +3677,14 @@ impl State {
             Ok(durable) if durable >= gate.position => Ok(()),
             _ => Err(RequestError::DurabilityUnproven),
         };
+        // Unpin before releasing: the cleanup this ends -- shedding, eviction --
+        // is queued ahead of the response, so a caller that sees its write
+        // acknowledged sees the residency it released too. `activity_finished`
+        // re-checks the gate map, so a request holding a second gated write
+        // simply re-pins itself here.
+        if self.gate_pinned.remove(&gate.request) {
+            self.activity_finished(gate.request, effects);
+        }
         effects.push(Effect::ReleaseResponse {
             request: gate.request,
             result,
@@ -3779,6 +3801,7 @@ impl State {
         // Any write still waiting on the output gate loses its cell here, so it
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
+        self.gate_pinned.clear();
         for (_, gate) in std::mem::take(&mut self.gated_writes) {
             effects.push(Effect::ReleaseResponse {
                 request: gate.request,
@@ -3983,7 +4006,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
     }
     state.pump_activations(&mut effects);
     state.update_node_lease_dependencies(state.now_mono_ms);
-    debug_assert!(state.validate().is_ok());
+    if cfg!(debug_assertions) {
+        state.validate().expect("state invariant");
+    }
     state.arm_operation_deadlines(&mut effects);
     effects
 }
