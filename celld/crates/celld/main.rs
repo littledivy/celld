@@ -220,6 +220,15 @@ enum Message {
     ActivityFinished {
         request: u64,
     },
+    /// A local request finished with its cell's write position at `position`.
+    /// If that advanced past the cell's high-water it wrote: open the output
+    /// gate and hold the response until durable; otherwise release immediately.
+    GateWrite {
+        request: u64,
+        cell: String,
+        position: u64,
+        reply: oneshot::Sender<Result<(), RequestError>>,
+    },
     WebSocketOpened {
         cell: String,
         websocket: u64,
@@ -446,6 +455,11 @@ struct AppHandle {
     peer_auth: Arc<PeerAuth>,
     advertise: String,
     websockets: mpsc::UnboundedSender<WebSocketFuture>,
+    /// Whether the RPO=0 output gate is armed: hold a local write's response
+    /// until its cell is proven durable. Opt-in (`CELLD_OUTPUT_GATE=1`) while
+    /// the durability-latency behavior is validated on the fleet; the core and
+    /// its DST are unconditional. When off, writes acknowledge as before.
+    output_gate: bool,
 }
 
 impl AppHandle {
@@ -541,6 +555,28 @@ impl AppHandle {
         }
     }
 
+    /// The output gate. If the finished local request advanced its cell's write
+    /// position, hold its response until the core proves the cell durable;
+    /// `Ok(())` releases the response, `Err` fails it. A read returns `Ok(())`
+    /// immediately. Called before the activity guard drops, so the request
+    /// stays pinned across the wait.
+    async fn gate_write(&self, request: u64, cell: String, position: u64) -> Result<(), RequestError> {
+        let (reply, receive) = oneshot::channel();
+        if self
+            .tx
+            .send(Message::GateWrite {
+                request,
+                cell,
+                position,
+                reply,
+            })
+            .is_err()
+        {
+            return Err(RequestError::NodeFenced);
+        }
+        receive.await.unwrap_or(Err(RequestError::NodeFenced))
+    }
+
     async fn websocket_opened(
         &self,
         cell: String,
@@ -626,9 +662,12 @@ struct Actor {
     durability_waiters: BTreeMap<u64, (String, Vec<oneshot::Sender<()>>)>,
     eviction_stops: BTreeMap<u64, Vec<oneshot::Sender<()>>>,
     /// Local write responses held open by the output gate, keyed by request,
-    /// released when the core emits `ReleaseResponse`. Populated once the
-    /// request path samples the write position and emits `Event::Wrote`.
+    /// released when the core emits `ReleaseResponse`.
     gated_responses: BTreeMap<u64, oneshot::Sender<Result<(), RequestError>>>,
+    /// Per-cell high-water mark of the last committed-write position the gate
+    /// acted on. A response whose sampled position exceeds it wrote; reset when
+    /// the cell reactivates (a fresh connection restarts the counter at zero).
+    last_write_position: BTreeMap<String, u64>,
     published: BTreeSet<String>,
     next_request: u64,
     fail_publish_once: bool,
@@ -750,6 +789,7 @@ impl Actor {
             eviction_waiters: BTreeMap::new(),
             durability_waiters: BTreeMap::new(),
             gated_responses: BTreeMap::new(),
+            last_write_position: BTreeMap::new(),
             eviction_stops: BTreeMap::new(),
             published: BTreeSet::new(),
             next_request: 1,
@@ -880,6 +920,23 @@ impl Actor {
                 };
                 let now_mono_ms = self.started_at.elapsed().as_millis() as u64;
                 self.drive(Event::LoadSampled { load, now_mono_ms }, in_flight);
+            }
+            Message::GateWrite {
+                request,
+                cell,
+                position,
+                reply,
+            } => {
+                let last = self.last_write_position.get(&cell).copied().unwrap_or(0);
+                if position > last {
+                    // A write: hold the response and prove durability first.
+                    self.last_write_position.insert(cell, position);
+                    self.gated_responses.insert(request, reply);
+                    self.drive(Event::Wrote { request, position }, in_flight);
+                } else {
+                    // A read (no new committed writes): release immediately.
+                    let _ = reply.send(Ok(()));
+                }
             }
             Message::ActivityFinished { request } => {
                 self.drive(Event::ActivityFinished { request }, in_flight);
@@ -1285,6 +1342,9 @@ impl Actor {
                 };
                 if result.is_ok() {
                     self.published.insert(cell.clone());
+                    // Fresh connection: its write counter restarts at zero, so
+                    // the gate's high-water mark for this cell must too.
+                    self.last_write_position.remove(&cell);
                 }
                 self.record_effect_timing(EffectTiming {
                     cell: cell.clone(),
@@ -1325,7 +1385,7 @@ impl Actor {
             } => {
                 if let Some(runtime) = self.runtime.clone() {
                     in_flight.push(Box::pin(async move {
-                        let result = runtime.ensure_durable(&cell, epoch).await.map_err(|error| {
+                        let result = runtime.await_durable(&cell, epoch).await.map_err(|error| {
                             eprintln!(
                                 "celld output-gate durability proof failed for {cell} \
                                  epoch {epoch}: {error:#}"
@@ -1845,6 +1905,26 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         Ok(response)
                     }
                     .await;
+                    // Output gate (RPO=0): a handler that advanced the cell's
+                    // write position has its response held until the core proves
+                    // the cell durable. The request is still pinned (the
+                    // activity guard has not dropped), so it fails rather than
+                    // acknowledges a write the node cannot prove durable.
+                    let result = match result {
+                        Ok(response) => match response.write_position.filter(|_| app.output_gate) {
+                            Some(position) => match app
+                                .gate_write(request, scope.clone(), position)
+                                .await
+                            {
+                                Ok(()) => Ok(response),
+                                Err(error) => {
+                                    Err(anyhow::Error::new(RoutedRequestError(error)))
+                                }
+                            },
+                            None => Ok(response),
+                        },
+                        Err(error) => Err(error),
+                    };
                     if let Some(timing) = websocket_timing.as_mut() {
                         timing.dispatch_us = timing
                             .dispatch_us
@@ -1947,6 +2027,8 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     body: Vec::new(),
                     ws: websocket,
                     stream,
+                    // A proxied remote response wrote on the owner, not here.
+                    write_position: None,
                 })
             };
             let remote = match cancel.as_mut() {
@@ -4397,6 +4479,7 @@ async fn async_main() -> anyhow::Result<()> {
         peer_auth,
         advertise: advertise.clone(),
         websockets: websocket_tx,
+        output_gate: std::env::var_os("CELLD_OUTPUT_GATE").is_some(),
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);

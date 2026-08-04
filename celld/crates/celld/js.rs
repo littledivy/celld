@@ -412,6 +412,11 @@ pub struct HttpResponse {
     pub stream: Option<HttpChunkStream>,
     pub headers: Vec<(String, String)>,
     pub ws: Option<WsTarget>,
+    /// The cell's committed-write position after the handler ran, for a local
+    /// Durable Object request. The shell gates the response on durability when
+    /// this advanced past the cell's last seen position. `None` for responses
+    /// with no cell storage (Worker, asset, or proxied remote).
+    pub write_position: Option<u64>,
 }
 
 /// Jobs accepted by one resident cell isolate. While a handler awaits an
@@ -1180,7 +1185,10 @@ fn complete_fetch_event<'s>(
                 if let Some(error) = critical_scope.and_then(storage::sql_critical_error) {
                     return Err(anyhow!(error));
                 }
-                let response = read_response(tc, value, cell_rx)?;
+                let mut response = read_response(tc, value, cell_rx)?;
+                // Sample the cell's committed-write position so the shell can
+                // gate this response on durability if the handler wrote.
+                response.write_position = critical_scope.and_then(storage::write_position);
                 let wait_until = end_event_context(tc)?;
                 if let Some(reply) = reply.take() {
                     let _ = reply.send(Ok(response));
@@ -7621,6 +7629,7 @@ fn read_response(
         stream,
         headers,
         ws,
+        write_position: None,
     })
 }
 

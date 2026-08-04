@@ -338,6 +338,7 @@ impl AssetResolver {
                 stream: None,
                 headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
                 ws: None,
+                write_position: None,
             });
         }
         let path = url::Url::parse(url).context("invalid assets binding URL")?;
@@ -391,6 +392,7 @@ impl AssetResolver {
                 })
                 .collect(),
             ws: None,
+            write_position: None,
         })
     }
 

@@ -1611,7 +1611,6 @@ fn a_write_response_is_withheld_until_durable() {
         &mut state,
         Event::Wrote {
             request: 7,
-            epoch: 1,
             position: 5,
         },
     ));
@@ -1652,7 +1651,6 @@ fn a_failed_durability_proof_fails_the_write_rather_than_acking() {
         &mut state,
         Event::Wrote {
             request: 7,
-            epoch: 1,
             position: 5,
         },
     ));
@@ -1680,7 +1678,6 @@ fn fencing_fails_an_inflight_output_gate() {
         &mut state,
         Event::Wrote {
             request: 7,
-            epoch: 1,
             position: 5,
         },
     ));
@@ -1710,7 +1707,6 @@ fn an_output_gate_does_not_stall_a_coresident_request() {
         &mut state,
         Event::Wrote {
             request: 7,
-            epoch: 1,
             position: 5,
         },
     ));
@@ -1742,7 +1738,6 @@ fn a_gated_write_blocks_eviction_until_released() {
         &mut state,
         Event::Wrote {
             request: 7,
-            epoch: 1,
             position: 5,
         },
     ));
@@ -1776,7 +1771,6 @@ fn a_swallowed_durability_proof_releases_the_client_on_deadline() {
         &mut state,
         Event::Wrote {
             request: 7,
-            epoch: 1,
             position: 5,
         },
     ));
@@ -1808,7 +1802,6 @@ fn a_stale_durable_reached_is_ignored() {
         &mut state,
         Event::Wrote {
             request: 7,
-            epoch: 1,
             position: 5,
         },
     ));
@@ -1841,7 +1834,6 @@ fn a_write_for_an_unpinned_request_fails_rather_than_gating() {
         &mut state,
         Event::Wrote {
             request: 7,
-            epoch: 1,
             position: 5,
         },
     ));

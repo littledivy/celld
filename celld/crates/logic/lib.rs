@@ -370,10 +370,11 @@ pub enum Event {
     /// `position`. Its response is withheld — the output gate — until that
     /// position is replicated, so celld never acknowledges a write it could
     /// still lose. Read-only requests emit [`Event::ActivityFinished`] instead
-    /// and pay no durability latency.
+    /// and pay no durability latency. The epoch is not carried: the core reads
+    /// it from the pinned cell's resident phase, which cannot change while the
+    /// request holds it.
     Wrote {
         request: RequestId,
-        epoch: Epoch,
         position: u64,
     },
     /// The shell finished proving (or failing to prove) a gated write durable.
@@ -3411,23 +3412,14 @@ impl State {
     /// be a live local activity on its cell, resident at the epoch that
     /// committed the write; otherwise durability cannot be proven for it and
     /// the response fails rather than falsely acknowledging the write.
-    fn wrote(
-        &mut self,
-        request: RequestId,
-        epoch: Epoch,
-        position: u64,
-        effects: &mut Vec<Effect>,
-    ) {
-        let held = self
-            .active_requests
-            .get(&request)
-            .cloned()
-            .filter(|id| {
-                self.cells
-                    .get(id)
-                    .is_some_and(|cell| matches!(cell.phase, Phase::Resident { epoch: e } if e == epoch))
-            });
-        let Some(cell) = held else {
+    fn wrote(&mut self, request: RequestId, position: u64, effects: &mut Vec<Effect>) {
+        let held = self.active_requests.get(&request).and_then(|id| {
+            match self.cells.get(id).map(|cell| &cell.phase) {
+                Some(Phase::Resident { epoch }) => Some((id.clone(), *epoch)),
+                _ => None,
+            }
+        });
+        let Some((cell, epoch)) = held else {
             effects.push(Effect::ReleaseResponse {
                 request,
                 result: Err(RequestError::DurabilityUnproven),
@@ -3723,11 +3715,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
-        Event::Wrote {
-            request,
-            epoch,
-            position,
-        } => state.wrote(request, epoch, position, &mut effects),
+        Event::Wrote { request, position } => state.wrote(request, position, &mut effects),
         Event::DurableReached { op, result } => state.durable_reached(op, result, &mut effects),
         Event::WebSocketOpened {
             cell,

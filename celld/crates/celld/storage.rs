@@ -474,6 +474,14 @@ fn total_changes(connection: &Connection) -> u64 {
     unsafe { total_changes_for_handle(connection.handle()) }
 }
 
+/// The cell's committed-write position: SQLite's total completed row changes on
+/// this connection, monotonic for the life of the activation. The output gate
+/// samples it around a handler to tell a write from a read. `None` when the
+/// scope has no open connection (a Worker with no Durable Object storage).
+pub fn write_position(scope: &str) -> Option<u64> {
+    with(scope, total_changes)
+}
+
 unsafe fn total_changes_for_handle(database: *mut rusqlite::ffi::sqlite3) -> u64 {
     rusqlite::ffi::sqlite3_total_changes64(database) as u64
 }

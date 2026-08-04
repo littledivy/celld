@@ -12882,3 +12882,29 @@ emit `Event::Wrote` (write) versus `ActivityFinished` (read), populating that
 registry. That is the next commit; the deterministic core it drives is proven
 here. Runs on the current Litestream; celld-ltx replaces the primitive later
 without changing the core ([[designs/rpo-zero]]).
+
+## 2026-08-03 — Track 1 end-to-end: the output gate wired through the request path
+
+Closed the RPO=0 output gate from core to client. The DO request path now
+samples the cell's committed-write position across the handler (SQLite's
+`sqlite3_total_changes64` on the cell connection, an O(1) monotonic counter
+exposed as `storage::write_position`) and carries it on `HttpResponse`. When it
+advances past the cell's high-water, the shell holds the response and drives
+`Event::Wrote`; the core opens the gate and, once `AwaitDurable` proves the
+cell durable, releases the response. A read leaves the position unchanged and
+acknowledges immediately, paying no durability latency. The high-water resets
+when a cell reactivates (a fresh connection restarts the counter).
+
+The gate's durability proof is `sync_wait{wait:true}` (a new `await_durable`),
+not the hibernation-time `ensure_durable`: the gate must *drive* replication and
+wait, where `ensure_durable` additionally requires pre-existing bucket objects
+and so wrongly failed a just-written cell. Verified: with the gate armed, DO
+write modes (`local-reuse`, `lazy`) pass against the fake replicator with no
+durability failures; with it off, behavior is unchanged.
+
+The gate is opt-in behind `CELLD_OUTPUT_GATE=1` while its durability-latency
+behavior is validated on a real-Litestream fleet; the deterministic core and
+its nine DST tests are unconditional. Flipping the default to on — RPO=0 for
+every write by default — follows a fleet run measuring the gated write latency.
+Next it moves onto celld-ltx's in-process replicated-position await, replacing
+`sync_wait` without touching the core ([[designs/rpo-zero]]).
