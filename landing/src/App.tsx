@@ -1046,7 +1046,7 @@ const KEYCHAR: {
         "ms",
       ],
       [
-        "Worker throughput / thread",
+        "Stateless throughput / worker",
         `~${Math.round(SPEC.rps / 1000)}k`,
         "req/s",
       ],
