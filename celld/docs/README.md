@@ -1,32 +1,33 @@
 # celld documentation
 
-celld is a stateful distributed system. It keeps all shared data in an
-S3-compatible bucket that you own. It runs server-side JavaScript on your
-machines. The JavaScript API is the same API that Cloudflare Workers and
+celld is a stateful distributed system. It runs server-side JavaScript on
+your machines and keeps all shared data in an S3-compatible bucket that
+you own. The JavaScript API is the same API that Cloudflare Workers and
 Durable Objects supply.
 
-In Cloudflare terms, a cell is a Durable Object. You write cells. A cell
-is a small server. Each cell has a name and a private SQLite database.
-You can make one cell for each user, each document, each chat room, or
-each AI agent. A cell can serve HTTP, hold WebSocket connections, set
-alarms, and make outbound connections. A cell runs on one thread. Two
-requests to the same cell never run at the same instant. A second request
-can interleave only while the first request awaits. Storage operations are synchronous
-and never interleave. Thus the data in a cell stays consistent. Cells do
-not share a database. The application divides into cells from the start.
+In Cloudflare terms, a cell is a Durable Object: a small server with a
+name and a private SQLite database. You make one cell for each user, each
+document, each chat room, or each AI agent. A cell serves HTTP, holds
+WebSocket connections, sets alarms, and makes outbound connections. Each
+cell runs on one thread, so two requests to the same cell never run at
+the same instant. A second request can interleave only while the first
+awaits, and storage operations are synchronous, so a storage operation
+never interleaves at all. The data in a cell therefore stays consistent.
+Cells share no database, and the application divides into cells from the
+start.
 
-An idle cell hibernates to the bucket. A hibernated cell is an object in
-S3. Its cost is almost zero. A resident cell is in memory. One 8 GB node
-holds 1,000 resident cells. Thus one resident cell costs approximately
-$0.05 each month.
+An idle cell hibernates to the bucket, where it is only an object in S3
+and costs almost zero. A resident cell is in memory. One 8 GB node holds
+1,000 resident cells, so one resident cell costs approximately $0.05 each
+month.
 
-The bucket is the coordinator. There is no membership protocol, no failure
-detector, and no consensus service. One atomic write to the bucket gives a
-node the ownership of a cell. Replication sends the SQLite data of each
-cell to the bucket. celld does not acknowledge a write before the data is
-in the bucket (RPO=0). Thus the loss of a node cannot cause the loss of an
-acknowledged write. To add a node to the fleet, point the node at the
-bucket.
+The bucket is the coordinator. There is no membership protocol, no
+failure detector, and no consensus service. One atomic write to the
+bucket gives a node the ownership of a cell. Replication sends the SQLite
+data of each cell to the bucket, and celld does not acknowledge a write
+before the data is there (RPO=0). The loss of a node therefore cannot
+lose an acknowledged write. To add a node to the fleet, point the node at
+the bucket.
 
 ## Contents
 
