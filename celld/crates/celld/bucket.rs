@@ -303,3 +303,70 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
         text.contains("status 403") || text.contains("status 401")
     })
 }
+
+#[cfg(test)]
+mod live_cas {
+    use super::{Bucket, StaticCredentials};
+
+    // Live CAS contract against a real S3-compatible bucket (R2). Gated on
+    // CELLD_CAS_LIVE=1 so it never runs in CI; a mock cannot answer whether
+    // object_store maps R2's precondition failures to Ok(None) (the fencing
+    // contract) rather than Err. Run:
+    //   CELLD_CAS_LIVE=1 CELLD_CAS_BUCKET=<b> CELLD_CAS_ENDPOINT=<ep> AWS_*=... \
+    //     cargo test -p celld put_cas_contract -- --nocapture
+    #[tokio::test]
+    async fn put_cas_contract_against_real_bucket() {
+        if std::env::var("CELLD_CAS_LIVE").as_deref() != Ok("1") {
+            return;
+        }
+        let name = std::env::var("CELLD_CAS_BUCKET").expect("CELLD_CAS_BUCKET");
+        let endpoint = std::env::var("CELLD_CAS_ENDPOINT").ok();
+        let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "auto".into());
+        let creds = StaticCredentials {
+            access_key_id: std::env::var("AWS_ACCESS_KEY_ID").unwrap(),
+            secret_access_key: std::env::var("AWS_SECRET_ACCESS_KEY").unwrap(),
+            session_token: std::env::var("AWS_SESSION_TOKEN").ok(),
+        };
+        let bucket =
+            Bucket::open(&name, endpoint.as_deref(), &region, Some(creds), Some("cas-test"))
+                .expect("open bucket");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let key = format!("cas-probe/{nanos}");
+
+        // 1. Create on an absent key applies.
+        let e1 = bucket
+            .put_cas(&key, b"v1".to_vec(), None)
+            .await
+            .expect("create must not error")
+            .expect("fresh create must apply (Ok(Some))");
+        // 2. Create over an existing key is cleanly rejected.
+        assert!(
+            bucket
+                .put_cas(&key, b"v1b".to_vec(), None)
+                .await
+                .expect("create-again must not error")
+                .is_none(),
+            "create over an existing key must be Ok(None)"
+        );
+        // 3. Update with the current etag applies.
+        bucket
+            .put_cas(&key, b"v3".to_vec(), Some(&e1))
+            .await
+            .expect("update must not error")
+            .expect("update with current etag must apply (Ok(Some))");
+        // 4. Update with the now-stale etag is cleanly rejected — the fencing case.
+        assert!(
+            bucket
+                .put_cas(&key, b"v4".to_vec(), Some(&e1))
+                .await
+                .expect("stale update must not error")
+                .is_none(),
+            "update with a stale etag must be Ok(None) — the fencing contract"
+        );
+        bucket.delete(&key).await.expect("cleanup delete");
+        eprintln!("CAS verified on {name}: create / reject-create / update / reject-stale");
+    }
+}
