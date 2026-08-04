@@ -77,28 +77,48 @@ The gap is that celld's *own* resource cleanup — the actor still hanging, the
 cell still pinned — was riding on JS-visible signal forwarding, which is the
 wrong layer for it.
 
-## Resolved: what actually fails (measured 2026-08-04)
+## What is NOT the mechanism (two disproved theories, 2026-08-04)
 
-The experiment this section originally called for has been run. An earlier
-draft guessed that celld *answers* the dead connection with a 500 and the client
-resolves with it. **That was wrong** — a dropped future never writes a response.
+Both recorded because each cost real time and the next person should not repeat
+them.
 
-Instrumenting the assertion and running against the 0.1.0 binary:
+**Theory 1 — celld answers the dead connection with a 500.** Wrong: a dropped
+future never writes a response.
+
+**Theory 2 — the actor never observes the abort.** Also wrong, and this one was
+briefly written into this document as the finding. Instrumenting the assertion
+gives, on the 0.1.0 binary:
 
 ```
-PROBE standalone: rejected Error: standalone client disconnected
+PROBE standalone: rejected
 PROBE standalone: actor state {"aborted":false,"reason":null}
 ```
 
-The client's fetch **does** reject. What leaks is the other end: the actor never
-observes the abort, so it runs to its 10s timeout still holding the cell. This
-is a **resource-cleanup defect, not a wrong-answer defect** — worth fixing (every
-disconnect through a DO pins a cell for 10s), but it does not corrupt a response.
+`aborted: false` looks damning until the same probe runs against the **known-good
+published v0.0.2 binary**, which passes the suite and reports `aborted: false`
+for all six mode-passes. So `aborted` does not discriminate at all — the
+handler's `ctx.waitUntil(setTimeout(…, 1))` never completes before teardown, in
+good and bad alike. Any fix validated against that flag is validated against
+noise.
 
-Note also that `assert.rejects(request)` reports "Missing expected rejection"
-for a promise observed rejecting a line earlier. The headline assertion is
-unreliable; `aborted: false` is the signal to trust, and the test should be
-rewritten to assert that directly (see Test plan).
+**The only signal measured to discriminate is the suite-level pass/fail of
+`assertWorkerdRequestCancellation`.** Under instrumentation both binaries report
+`rejected`, which means the probe itself perturbs the timing enough to change the
+outcome. That is the core difficulty: the failure is a race, the obvious
+observable is constant across good and bad, and observing it disturbs it.
+
+**A fix attempt that failed.** Making the host-side cancel guard unconditional
+(so a vanished caller's dropped sender cancels the dispatched fetch) plus
+treating that drop as cancellation in `fetch_cell` — the recommendation below —
+was implemented and measured. It moved the instrumented probe from `rejected` to
+`RESOLVED`, i.e. strictly worse, with `aborted` still false. Reverted. The idea
+may still be right in principle; it is not supported by evidence, and it did not
+fix the acceptance test.
+
+**Before any further attempt**, get an observable that discriminates without
+perturbing: something the engine records (a counter or log of dispatched-fetch
+abandonment) read *after* the run, rather than an in-band probe that adds an
+await into the race.
 
 ## How workerd does it: ownership, not identity
 
@@ -116,7 +136,7 @@ fix should restore ownership, not rebuild the relationship by identity.
 
 ## Options
 
-### 1. Restore ownership: the host-side cancel guard is unconditional — recommended
+### 1. Restore ownership: the host-side cancel guard is unconditional — TRIED, FAILED
 
 The mechanism already exists. `DoCallCancelGuard` fires the cancel oneshot when
 dropped, and `dispatch_do_call` already turns that into an ordered
@@ -140,6 +160,16 @@ is workerd's model rebuilt across the thread boundary that broke it.
   **JS-visible** cancellation remains opt-in via an explicit signal.
 - Composes with the peer hop, which already cancels by drop
   (`AbortPeerFetchOnHangUp`) plus the `/__abort/` endpoint.
+
+**Outcome: implemented, measured, reverted.** See the disproved-theories section.
+It made the instrumented probe worse (`rejected` → `RESOLVED`) and did not fix
+the acceptance test. Two things it did surface and that any future attempt needs:
+`fetch_cell` aborts only on an explicit `send(())` (`cancelled.is_ok()`), so a
+dropped sender is silently ignored today; and `dispatch_do_call` is a **spawned
+task**, so it outlives the caller's future — the caller vanishing is not by
+itself observable there. `abort_fetch`'s own doc comment states the general
+problem: "`fetch_cell`'s own cancellation needs someone still awaiting it, which
+is exactly what a dropped connection does not leave behind."
 
 ### 2. Link parent/child request ids
 
