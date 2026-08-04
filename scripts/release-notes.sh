@@ -91,12 +91,34 @@ Requirements:
 - Understated and factual. No marketing language, no superlatives, no emoji.
 - Claim nothing you cannot point to in the diff. Omitting a change is fine;
   describing one wrongly is not.
+
+Print the notes and nothing else. No preamble, no code fences, no closing
+note about what you checked or left out, no file:line references. What you
+print is committed verbatim as the release commit message.
 EOF
 
-timeout "$DEADLINE_S" claude -p "$prompt" \
+raw=$(timeout "$DEADLINE_S" claude -p "$prompt" \
   --add-dir "$work" \
   --max-budget-usd "$BUDGET_USD" \
-  --allowedTools Read Grep Glob "Bash(git:*)" "Bash(rg:*)"
+  --allowedTools Read Grep Glob "Bash(git:*)" "Bash(rg:*)")
+
+# The agent is told to print the notes alone, but wrapping them in a
+# preamble and a code fence is the common failure, and this text is
+# committed verbatim. Prefer the fenced block when there is one.
+if printf '%s\n' "$raw" | grep -q '^```'; then
+  notes=$(printf '%s\n' "$raw" | awk '/^```/ { fence++; next } fence == 1')
+else
+  notes=$raw
+fi
+
+# Commentary is what makes a body run long, so the word limit doubles as
+# the check that only the notes survived.
+words=$(printf '%s' "$notes" | wc -w | tr -d ' ')
+if [ "$words" -gt "$WORDS" ]; then
+  echo "release-notes: $words words exceeds the $WORDS limit" >&2
+  exit 1
+fi
+printf '%s\n' "$notes"
 
 # Co-authors are whoever actually touched the engine since the last
 # release, minus the release author. Carrying a fixed list forward
