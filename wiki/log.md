@@ -13489,3 +13489,31 @@ replication-bound.** An ltx `cache_size`/connection-count optimization caps at
 `Db` connection sets `cache_size`/`mmap_size` (SQLite defaults), so hot cells can
 still balloon each connection's page cache — worth capping defensively, but it does
 not move idle-cell density. Spec-sheet density line updated with the pairing.
+
+## 2026-08-04 — fleet fault-correctness: self-fence + alarms confirmed live
+
+Two more live-fleet correctness checks close out the 3-node ewr experiment run.
+
+**R2-partition self-fence — PASS, confirms the spec-sheet claim on real infra.**
+Surgically blocked one node's R2 endpoint IPs (tailnet + SSH left intact) and
+verified R2 was unreachable. The node fired the *graceful* self-fence within the
+10 s TTL — first exit `code=3`, log `node_lease_watchdog_fence` /
+"SELF-FENCE: node lease not renewed within TTL — halting". Zero data loss: the two
+survivors served all 30 corpus rooms with identical count+checksum, and no
+double-writer is possible because a partitioned node cannot win the R2 ownership
+CAS. When R2 returned, the node recovered clean. The only wart is observability:
+while R2 stays down the node cannot *start* (its init R2 call times out), so it
+fail-fast loops on `code=1` with a raw "dispatch failure / HTTP connect timeout
+after 3s" instead of a clear "object store unreachable at startup" — a
+wrap-with-context fix, not a safety gap.
+
+**Alarms — PASS.** A resident recurring alarm (6 generations, 2 s interval) fired
+6/6 with lateness [55, 3, 2, 2, 2, 2] ms — 55 ms on the cold arm, ~2 ms after —
+and cleared its pending state. Each fire is a gated durable write, so alarm
+delivery is RPO=0 like every other write.
+
+That closes the empirical sweep (correctness, throughput, WebSocket scale,
+pressure, deployment, density, self-fence, alarms). The standing optimization
+leads are unchanged: co-locate bucket/compute (the ~2x latency tax, config-level),
+and the workerd isolate is the resident-density floor (~3.7 MB/cell), not
+replication. Full ledger in the run's scratchpad FINDINGS.md.
