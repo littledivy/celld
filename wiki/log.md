@@ -13577,8 +13577,13 @@ caller could always tell a truncation from an empty body. But reverting
 the commit outright breaks `exerciseBatchAtomicityInsideTransaction` with
 an empty body, so the buffering is load-bearing for a reason the commit
 message does not give — a streamed proxied body arrives empty on some
-path. That test stays red (500 where it wants a 200 with a failing body):
-delivering partial-bytes-then-error needs the stream, and `.bytes()`
-discards the partial data on failure. Worth chasing separately; the
-question is why a streamed proxied body is ever empty, which is the bug
-the buffering hides.
+path. That test stays red: 500 where it wants a 200 whose body read rejects.
+Tried and rejected — reading the body chunk-wise so the bytes that did
+arrive go out ahead of the error, plus dropping the forwarded
+`content-length`. It does not work, and the reason is structural rather
+than a matter of keeping the partial data: nothing is flushed until the
+read finishes, so the status and the error reach hyper together and the
+connection resets before the head goes out. Only streaming through gives
+the client a status before the failure is known, and streaming through is
+what breaks batch atomicity. The question to chase is that one — why a
+streamed proxied body is ever empty — not the truncation path.
