@@ -26,7 +26,8 @@ checkout). Engine-only: `cargo test --locked` inside `celld/`.
 Use conventional commit titles. Read `wiki/dev-environment.md` and the latest `wiki/log.md` entries
 before broad changes.
 
-Write all public documentation (`celld/docs/`, `celld/README.md`) in ASD-STE100 Simplified Technical
-English: one statement per sentence, at most ~20 words, active voice, present tense, "can"/"must"
-(never "may"/"should"), an article on every noun, no idioms or metaphors, causation explicit.
-Technical names pass through as-is. Edits to existing STE pages must keep the register.
+Write all public documentation (`celld/docs/`, `celld/README.md`) in ASD-STE100-style Simplified
+Technical English: short sentences (~20-25 words), one claim each, active voice, present tense,
+"can"/"must" (never "may"/"should"), an article on every noun, no idioms or metaphors, causation
+explicit. Join related claims with "so"/"therefore"/"and" and vary sentence subjects — simple must
+not read as staccato. Technical names pass through as-is. Edits must keep the register.
