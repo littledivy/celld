@@ -1113,31 +1113,6 @@ impl Actor {
                 at_ms,
                 covered,
             } => {
-                // The bucket's wake entry has to follow the alarm. Arming
-                // writes one; this is what takes it away once the alarm has
-                // been consumed, so a later due scan does not keep finding a
-                // hint for an alarm that already fired. Off the actor, because
-                // the delete is a bucket round trip and may first have to wait
-                // on the replicator.
-                if let Some(runtime) = self.runtime.clone() {
-                    if celld::js::wake_entry_tracked(&cell) {
-                        let epoch = runtime.published_epoch(&cell).unwrap_or(1);
-                        let reconcile_cell = cell.clone();
-                        tokio::spawn(async move {
-                            // Only a consumed alarm needs the replication
-                            // gate; an armed one is just re-stating its entry.
-                            let consume_durable =
-                                at_ms.is_some_and(|at_ms| at_ms >= 0)
-                                    || !runtime.sync_refused(&reconcile_cell, epoch).await;
-                            celld::js::reconcile_wake_entry(
-                                &reconcile_cell,
-                                at_ms.unwrap_or(-1),
-                                consume_durable,
-                            )
-                            .await;
-                        });
-                    }
-                }
                 let retired_durability = match self.state.phase(&cell) {
                     Some(Phase::EnsuringDurability { op, .. }) => Some(*op),
                     _ => None,
@@ -1447,6 +1422,31 @@ impl Actor {
                         started,
                     )
                 }));
+            }
+            Effect::ReconcileWakeEntry {
+                cell,
+                next_alarm_ms,
+            } => {
+                if let Some(runtime) = self.runtime.clone() {
+                    if celld::js::wake_entry_tracked(&cell) {
+                        let epoch = runtime.published_epoch(&cell).unwrap_or(1);
+                        tokio::spawn(async move {
+                            // Only a consumed alarm needs the replication
+                            // gate; an armed one is just re-stating its entry.
+                            // Removing the hint while the commit that consumed
+                            // the alarm is still local would lose both the
+                            // alarm and the record that could revive it.
+                            let consume_durable = next_alarm_ms >= 0
+                                || !runtime.sync_refused(&cell, epoch).await;
+                            celld::js::reconcile_wake_entry(
+                                &cell,
+                                next_alarm_ms,
+                                consume_durable,
+                            )
+                            .await;
+                        });
+                    }
+                }
             }
             Effect::ReleaseOwner { op, cell, epoch } => {
                 let ownership = self.ownership.clone();

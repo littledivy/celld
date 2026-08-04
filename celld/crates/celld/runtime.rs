@@ -557,6 +557,10 @@ impl RuntimeManager {
     /// opens the same file moments later through `spawn_cell`.
     fn restored_alarm(&self, cell: &str, path: &std::path::Path) -> Option<celld_logic::RestoredAlarm> {
         let (at_ms, ..) = crate::storage::persisted_alarm(&path.to_string_lossy(), cell)?;
+        // The entry this alarm already has in the bucket was written by
+        // whoever armed it, which is not this process once the cell has
+        // hibernated. Claim it now, while the alarm is in hand.
+        crate::js::adopt_wake_entry(cell, at_ms);
         (at_ms >= 0).then(|| celld_logic::RestoredAlarm {
             at_ms,
             covered: self.alarm_covered(cell, Some(at_ms)),

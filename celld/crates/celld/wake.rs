@@ -151,9 +151,19 @@ impl WakeFlusher {
         }
     }
 
-    /// Take responsibility for the entry a restored alarm implies (delegated).
+    /// Take responsibility for the entry a restored alarm implies.
+    ///
+    /// Hibernation forgets the cell, so whichever process revives it holds no
+    /// record of the entry its alarm still has in the bucket -- consuming the
+    /// alarm would delete nothing, and every later due scan would find the
+    /// entry and wake a cell with nothing to do. Only when nothing is tracked,
+    /// per `should_adopt_hint`: re-adopting what this process already knows
+    /// about resurrects an entry it is in the middle of deleting.
     pub fn adopt(&self, cell: &str, due_ms: i64) {
-        self.core.lock().unwrap().adopt(cell, due_ms);
+        let mut core = self.core.lock().unwrap();
+        if celld_logic::wake::should_adopt_hint(core.tracks(cell), due_ms) {
+            core.adopt(cell, due_ms);
+        }
     }
 
     /// Is this cell's entry state already known to this process?

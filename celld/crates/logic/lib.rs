@@ -607,6 +607,17 @@ pub enum Effect {
         epoch: Epoch,
         takeover: bool,
     },
+    /// Bring the bucket's wake entry for this cell into line with its alarm.
+    ///
+    /// Emitted wherever the alarm settles, which is the only place that
+    /// knows. An arm needs an entry; a consumed alarm needs its entry gone,
+    /// or every later due scan finds a hint for an alarm that already fired
+    /// and wakes a cell with nothing to do. `next_alarm_ms` is -1 when no
+    /// alarm remains.
+    ReconcileWakeEntry {
+        cell: CellId,
+        next_alarm_ms: i64,
+    },
     /// Publish an evicted cell as unowned, keeping its epoch, so the next
     /// node to want it can take it without waiting for this one to notice.
     ReleaseOwner {
@@ -2236,6 +2247,10 @@ impl State {
         if let Phase::EnsuringDurability { epoch, .. } = cell.phase {
             cell.phase = Phase::Resident { epoch };
         }
+        let observed_before = match cell.alarm {
+            Some(AlarmState::Armed { at_ms, .. }) | Some(AlarmState::Firing { at_ms, .. }) => at_ms,
+            None => -1,
+        };
         cell.alarm = at_ms.filter(|at_ms| *at_ms >= 0).map(|at_ms| {
             let generation = self.next_timer_generation;
             self.next_timer_generation = self
@@ -2251,6 +2266,20 @@ impl State {
         });
         if cell.alarm.is_none() {
             cell.alarm_wake = false;
+        }
+        // Both ways an alarm settles arrive here -- a request that changed it
+        // and a firing that consumed it (`alarm_finished` routes through this
+        // function). Saying so once, here, is what keeps the bucket entry
+        // from depending on the shell noticing each path separately. Only on
+        // a change: an activity that left the alarm alone has nothing to
+        // mirror, and re-stating it would put a bucket round trip on the end
+        // of every request.
+        let settled = at_ms.filter(|at_ms| *at_ms >= 0).unwrap_or(-1);
+        if settled != observed_before {
+            effects.push(Effect::ReconcileWakeEntry {
+                cell: id.to_string(),
+                next_alarm_ms: settled,
+            });
         }
         self.cells.insert(id.to_string(), cell);
     }
@@ -2404,7 +2433,11 @@ impl State {
         };
         match result {
             Ok((at_ms, covered)) => {
-                cell.alarm = None;
+                // Leave the fired alarm in place for `alarm_observed` to
+                // replace: it assigns unconditionally, and it compares against
+                // what was there to decide whether the bucket entry has to
+                // follow. Clearing it here first makes a consumed alarm look
+                // like it was never armed, and the entry is never deleted.
                 self.cells.insert(id.clone(), cell);
                 self.alarm_observed(&id, at_ms, covered, now_ms, now_mono_ms, effects);
             }

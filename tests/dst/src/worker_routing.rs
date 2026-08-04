@@ -106,16 +106,13 @@ fn worker_selection_never_lands_on_an_isolate_firing_an_alarm() {
     let mut state = State::new("n1", config(2));
     resident(&mut state, 1, "a");
     resident(&mut state, 2, "b");
-    let scheduled = one(on_event(
-        &mut state,
-        Event::AlarmObserved {
+    let scheduled = one(crate::without_wake_entry_effects(on_event(&mut state, Event::AlarmObserved {
             cell: "a".into(),
             at_ms: Some(100),
             covered: true,
             now_ms: 0,
             now_mono_ms: 0,
-        },
-    ));
+        })));
     let timer = match scheduled {
         Effect::ScheduleTimer { timer, .. } => timer,
         other => panic!("expected alarm timer, got {other:?}"),

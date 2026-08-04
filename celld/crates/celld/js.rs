@@ -128,6 +128,14 @@ pub fn wake_entry_tracked(cell: &str) -> bool {
         .is_some_and(|gate| gate.flusher.tracks(cell))
 }
 
+/// Adopt the wake entry a restored alarm implies, so consuming that alarm
+/// deletes it rather than orphaning it.
+pub fn adopt_wake_entry(cell: &str, at_ms: i64) {
+    if let Some(gate) = ARM_GATE.get() {
+        gate.flusher.adopt(cell, at_ms);
+    }
+}
+
 /// Bring the bucket's wake entry for `cell` into line with its alarm.
 ///
 /// Arming writes an entry; something has to take it away again once the alarm

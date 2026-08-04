@@ -59,6 +59,29 @@ use celld_logic::{
 };
 use std::collections::{BTreeMap, VecDeque};
 
+/// A settled alarm emits its wake-entry effect alongside whatever else the
+/// settle produced. Tests asserting a lifecycle effect drop it here; the ones
+/// that care about the entry assert it directly.
+pub(crate) fn without_wake_entry_effects(effects: Vec<Effect>) -> Vec<Effect> {
+    effects
+        .into_iter()
+        .filter(|effect| !matches!(effect, Effect::ReconcileWakeEntry { .. }))
+        .collect()
+}
+
+/// Every wake-entry effect in `effects`, as (cell, next_alarm_ms).
+pub(crate) fn wake_entry_effects(effects: &[Effect]) -> Vec<(String, i64)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::ReconcileWakeEntry { cell, next_alarm_ms } => {
+                Some((cell.clone(), *next_alarm_ms))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn one(effects: Vec<Effect>) -> Effect {
     assert_eq!(effects.len(), 1, "expected exactly one effect: {effects:?}");
     effects.into_iter().next().unwrap()
@@ -181,6 +204,7 @@ fn establish_node_lease(state: &mut State, ttl_ms: u64) -> Vec<Effect> {
 fn op(effect: &Effect) -> OpId {
     match effect {
         Effect::CloseWebSocket { .. } => panic!("a refused socket carries no op"),
+        Effect::ReconcileWakeEntry { .. } => panic!("a wake-entry mirror carries no op"),
         Effect::ReadSelfNodeLease { op }
         | Effect::CasNodeLease { op, .. }
         | Effect::ReadOwner { op, .. }
@@ -731,6 +755,92 @@ fn hibernatable_websockets_do_not_pin_residency() {
 }
 
 #[test]
+fn a_settled_alarm_always_says_what_the_bucket_entry_should_be() {
+    // The bucket's wake entry has to follow the alarm, and an alarm settles
+    // two ways: a request changes it, or a firing consumes it. Both arrive at
+    // the same place in the core, so the core is the only thing that can say
+    // "the entry should now be X" once rather than the shell remembering to
+    // ask on each path separately. It forgot the firing path once, and the
+    // entry outlived its alarm: every later due scan found a hint for an
+    // alarm that had already fired and woke a cell with nothing to do.
+    let mut state = State::new("n", config(4));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(&mut state, Event::Published { op: op(&publish), result: Ok(()) });
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+
+    // Arming says the entry should exist, at the due time.
+    let armed = on_event(
+        &mut state,
+        Event::AlarmObserved {
+            cell: "a".into(),
+            at_ms: Some(1_500),
+            covered: false,
+            now_ms: 1_000,
+            now_mono_ms: 50,
+        },
+    );
+    assert_eq!(
+        wake_entry_effects(&armed),
+        vec![("a".to_string(), 1_500)],
+        "an armed alarm must tell the shell to write its entry"
+    );
+    let _ = &armed;
+
+    // An activity that leaves the alarm alone says nothing: re-stating it
+    // would put a bucket round trip on the end of every request.
+    let unchanged = on_event(
+        &mut state,
+        Event::AlarmObserved {
+            cell: "a".into(),
+            at_ms: Some(1_500),
+            covered: false,
+            now_ms: 1_100,
+            now_mono_ms: 60,
+        },
+    );
+    assert_eq!(
+        wake_entry_effects(&unchanged),
+        vec![],
+        "an unchanged alarm must not re-state its entry"
+    );
+
+    // Fire it, then consume it. This is the path the shell used to miss.
+    // Settling always re-versions the timer, so take the live one from the
+    // most recent settle rather than the arm.
+    let timer = unchanged
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ScheduleTimer {
+                timer: Timer::CellAlarm { cell, generation },
+                ..
+            } if cell == "a" => Some(Timer::CellAlarm {
+                cell: cell.clone(),
+                generation: *generation,
+            }),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected an alarm timer: {unchanged:?}"));
+    let fire = one(on_event(
+        &mut state,
+        Event::TimerFired { timer, now_ms: 1_500, now_mono_ms: 551 },
+    ));
+    let consumed = on_event(
+        &mut state,
+        Event::AlarmFinished {
+            op: op(&fire),
+            now_ms: 1_510,
+            now_mono_ms: 561,
+            result: Ok((None, false)),
+        },
+    );
+    assert_eq!(
+        wake_entry_effects(&consumed),
+        vec![("a".to_string(), -1)],
+        "a consumed alarm must tell the shell to delete its entry"
+    );
+}
+
+#[test]
 fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
     let mut state = State::new("n1", config(1));
     let publish = drive_to_publish(&mut state, 1, "a");
@@ -743,7 +853,7 @@ fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
     );
     on_event(&mut state, Event::ActivityFinished { request: 1 });
 
-    let scheduled = one(on_event(
+    let scheduled = one(without_wake_entry_effects(on_event(
         &mut state,
         Event::AlarmObserved {
             cell: "a".into(),
@@ -752,7 +862,7 @@ fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
             now_ms: 1_000,
             now_mono_ms: 50,
         },
-    ));
+    )));
     let Effect::ScheduleTimer { timer, at_mono_ms } = scheduled else {
         panic!("expected alarm timer")
     };
@@ -801,7 +911,7 @@ fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
     .is_empty());
 
     assert!(matches!(
-        one(on_event(
+        one(without_wake_entry_effects(on_event(
             &mut state,
             Event::AlarmFinished {
                 op: op(&fire),
@@ -809,7 +919,7 @@ fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
                 now_mono_ms: 561,
                 result: Ok((Some(2_000), false)),
             },
-        )),
+        ))),
         Effect::ScheduleTimer {
             at_mono_ms: 1_051,
             ..
@@ -832,7 +942,7 @@ fn observing_an_alarm_retires_a_racing_eviction() {
     let durability = one(on_event(&mut state, Event::Evict { cell: "a".into() }));
 
     assert!(matches!(
-        one(on_event(
+        one(without_wake_entry_effects(on_event(
             &mut state,
             Event::AlarmObserved {
                 cell: "a".into(),
@@ -841,7 +951,7 @@ fn observing_an_alarm_retires_a_racing_eviction() {
                 now_ms: 1_000,
                 now_mono_ms: 0,
             },
-        )),
+        ))),
         Effect::ScheduleTimer { .. }
     ));
     assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
@@ -867,7 +977,7 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
         },
     );
     on_event(&mut state, Event::ActivityFinished { request: 1 });
-    let alarm_timer = one(on_event(
+    let alarm_timer = one(without_wake_entry_effects(on_event(
         &mut state,
         Event::AlarmObserved {
             cell: "a".into(),
@@ -876,7 +986,7 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
             now_ms: 1_000,
             now_mono_ms: 0,
         },
-    ));
+    )));
     let Effect::ScheduleTimer { timer, .. } = alarm_timer else {
         panic!("expected alarm timer")
     };
@@ -1895,6 +2005,9 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             | Effect::Halt { .. } => {
                 return Err("unexpected node-authority effect in lease-disabled simulation".into());
             }
+            // The mirror has no completion the core waits on: the entry lands
+            // or the next settle re-states it. Nothing to schedule.
+            Effect::ReconcileWakeEntry { .. } => return Ok(()),
             Effect::ReadOwner { op, cell } => Event::OwnerRead {
                 op,
                 now_ms: 0,
