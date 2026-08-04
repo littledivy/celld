@@ -14079,3 +14079,38 @@ second editing pass to remove awkward translations — that pass also
 caught a meaning error the first conversion introduced ("causes damage"
 where the truth is "the service degrades"). The controlled register is an
 experiment; AGENTS.md keeps it consistent if it stays.
+## 2026-08-04 — the capacity red traced to the replicator default flip
+
+`concurrentCapacityHandoffsReserveBeforeActivation` ("target A must stop at its
+four-cell resident watermark", 3 !== 4) bisects cleanly to **`ea41761 feat(celld):
+default to the in-process celld-ltx replicator`** — parent `f9c6d79` good,
+`ea41761` bad, over 83 commits in seven probes with `tests/` pinned at HEAD and
+only `celld/` moving.
+
+That commit is **four lines in `runtime.rs`** and touches no capacity, residency,
+or admission code. So the test is not observing a capacity regression; it is
+observing that its expectation was calibrated to Litestream-era activation
+timing. Its own setup says as much — `cellOwnershipDelayMs: 250` exists to "keep
+both target admissions in the ownership window together," a window whose width
+changed when activation stopped waiting on an external process. `ea41761`'s
+message names the mechanism directly: under ltx there are "no cold-start
+refusals, since the managed Db registers a cell in-process the instant it
+activates."
+
+Target A ending at 3 is under-fill, not overshoot: neither burst request
+consumed its final slot. The test's stated intent is that "the resident
+reservation, not lucky activation completion order, must decide which request
+consumes the target's final slot" — so the open question is whether faster
+activation is legitimately placing both burst cells on B/C, or whether it
+exposes a real reservation-ordering gap that Litestream's slower activation used
+to mask. That distinction decides test-fix versus engine-fix, and it is the next
+thing to settle.
+
+Note the constraint on any fix: the Litestream backend was removed in `a408050`,
+so the passing configuration is no longer reachable and the test cannot simply
+be pinned to it.
+
+This is the third stale-assumption failure of the day and the third distinct
+cause: entry capacity, a log target, and now activation timing. All three were
+hidden behind each other because the suite exits on first failure and the
+nightly has been red since 2026-08-02.
