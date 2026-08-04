@@ -19,6 +19,7 @@ pub mod dead_node_gc;
 pub mod deploy;
 pub mod fleet;
 pub mod js;
+pub mod ltx_repl;
 pub mod ownership_store;
 pub mod peer_auth;
 pub mod peer_probe;

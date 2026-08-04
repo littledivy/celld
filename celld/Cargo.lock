@@ -807,6 +807,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "celld-logic",
+ "celld-ltx",
  "deno_core_icudata",
  "ed25519-dalek",
  "encoding_rs",

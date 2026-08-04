@@ -242,7 +242,11 @@ impl ObjectStoreConfig {
     /// `Init` (s3/replica_client.go:322-477): bucket validation, region default,
     /// custom endpoint, path-style toggle, static credentials, and `allow_http`
     /// for plaintext/local endpoints.
-    fn build_store(&self) -> Result<Arc<dyn ObjectStore>> {
+    /// Build the backing `Arc<dyn ObjectStore>` for this config. Public so a host
+    /// can build one store for a bucket and share it across many
+    /// [`ObjectStoreClient::with_store`] clients that differ only by key prefix
+    /// — one connection pool for every cell on a node.
+    pub fn build_store(&self) -> Result<Arc<dyn ObjectStore>> {
         if self.bucket.is_empty() {
             return Err(Error::Other("s3: bucket name is required".into()));
         }

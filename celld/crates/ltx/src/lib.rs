@@ -84,6 +84,11 @@ pub use client::object_store::ObjectStoreClient;
 #[cfg(feature = "s3")]
 pub use client::object_store::ObjectStoreConfig;
 
+/// The underlying `object_store` crate, re-exported so a host can name the
+/// shared `Arc<dyn ObjectStore>` that [`ObjectStoreConfig::build_store`] returns
+/// and hand it to [`ObjectStoreClient::with_store`].
+pub use object_store;
+
 // ── Naming constants ──────────────────────────────────────────────────────────
 
 /// Suffix appended to a database path to obtain the Litestream metadata

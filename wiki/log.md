@@ -13002,3 +13002,31 @@ end to end. Follow-up: frames a `fetch`/`alarm` handler broadcasts while a
 write is pending are not yet gated (only `webSocketMessage` is); and the
 capture defers a single message's frames to end-of-handler, so a message that
 streams across `await`s is not incremental. Neither affects the chatroom.
+
+## 2026-08-04 — an in-process replicator behind a backend flag (celld-ltx)
+
+The external Litestream process is the source of the cold-start durability gap:
+a just-created cell is not registered until the directory watcher next scans
+(~10s), and the on-demand register+`/sync` races and 500s, so the output gate
+fail-safes writes it cannot yet prove. Replacing it with `celld-ltx` in-process
+removes that window — a cell is registered the instant it activates.
+
+Introduced `crates/celld/ltx_repl.rs`: `LtxRepl` builds one shared
+`object_store` client for the node and holds a managed `celld_ltx::Db` per
+resident cell that shadows the cell's WAL. `sync_wait` captures the committed
+WAL (`Db::sync`) and uploads it (`Replica::sync`) in one blocking pass, driving
+replication rather than observing it — the same durability primitive the gate
+already uses. Because the replica's `rusqlite` handle is `!Sync`, the whole
+capture+upload runs inside a `spawn_blocking` with `block_on` for the async
+upload, so nothing `!Sync` crosses an await in a `Send` future; different cells
+run on different blocking threads.
+
+`Replication` (runtime.rs) now hides a `Backend` enum — `Litestream(NodeRepl)`
+or `Ltx(LtxRepl)` — behind its existing verbs (`activate`/`sync_wait`/
+`hibernate`/`snapshot`/`prune`/`epoch_replicated`), selected once by
+`CELLD_REPLICATOR`. Litestream stays the default until ltx is proved on the
+fleet; then the default flips and Litestream stays reachable behind the flag.
+The Litestream path is byte-for-byte unchanged (49/50 runtime conformance green,
+the one miss a known parallel-load flake that passes alone). Next: run the RPO
+kill test with `CELLD_REPLICATOR=ltx` and confirm 0 lost writes *and* no
+cold-start refusals, then flip the default.
