@@ -319,18 +319,21 @@ fn node_config(
     region: &str,
     credentials: Option<&StorageCredentials>,
 ) -> ObjectStoreConfig {
+    let endpoint = endpoint.unwrap_or_default().to_string();
     ObjectStoreConfig {
         bucket: bucket.to_string(),
         path: String::new(),
         region: region.to_string(),
-        endpoint: endpoint.unwrap_or_default().to_string(),
+        // A custom endpoint (R2/MinIO) uses path-style addressing, matching
+        // `ObjectStoreConfig::from_url`'s default for non-AWS hosts.
+        force_path_style: !endpoint.is_empty(),
+        endpoint,
         access_key_id: credentials
             .map(|c| c.access_key_id.clone())
             .unwrap_or_default(),
         secret_access_key: credentials
             .map(|c| c.secret_access_key.clone())
             .unwrap_or_default(),
-        force_path_style: false,
         skip_verify: false,
         part_size: 0,
         concurrency: 0,
