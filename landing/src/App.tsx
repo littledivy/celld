@@ -503,11 +503,11 @@ const SPEC = {
   // snapshot restore ~1 ms, zero bucket ops. Whole-path wake, not the old bare
   // isolate 1.28 ms. Fleet vCPUs are slower: activation p50 35.9 ms on vc2.
   wakeMs: 4,
-  // MEASURED (wiki/log.md 2026-08-04 ewr fleet): WAL→LTX capture ~1.3 ms plus
-  // one R2 PUT — 165 ms co-located warm A/B (320 ms with a cross-continent
-  // bucket/compute mismatch). One round-trip *is* the RPO=0 floor
-  // (celld/docs/testing.md).
-  durableWriteMs: 200,
+  // MEASURED (ry, 2026-08-04): ~90 ms against a region-local object store —
+  // WAL→LTX capture ~1.3 ms plus one R2 PUT. The earlier ~200 ms figure came
+  // from a non-region-local bucket (320 ms cross-continent). One round-trip
+  // *is* the RPO=0 floor (celld/docs/testing.md).
+  durableWriteMs: 90,
   // MEASURED (celld/docs/testing.md): a ten-node 4 vCPU / 8 GB fleet held
   // 20,000 concurrent WebSockets — 2,000/node sustained. A single ewr node
   // held ~2,900, limited by the driver, not the node.
@@ -1014,7 +1014,11 @@ const KEYCHAR: {
     rows: [
       ["Writers per cell (epoch-fenced)", "1", ""],
       ["Acknowledged writes lost on kill", "0", "RPO=0"],
-      ["Durable write latency (to bucket)", `~${SPEC.durableWriteMs}`, "ms"],
+      [
+        "Durable write latency (to region-local bucket)",
+        `~${SPEC.durableWriteMs}`,
+        "ms",
+      ],
       ["Failover after node loss, 0 lost", `~${SPEC.failoverS}`, "s"],
     ],
   },
