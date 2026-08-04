@@ -1,8 +1,5 @@
 # Testing
 
-celld is new — a couple of releases old — so it cannot point at years in
-production. This page is what it points at instead.
-
 celld makes a small number of hard promises: an acknowledged write is durable,
 a cell has at most one writer, and code written for Cloudflare Workers and
 Durable Objects behaves the same here. Each promise is tested by trying to
