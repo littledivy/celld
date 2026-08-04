@@ -10,8 +10,8 @@ is a small server. Each cell has a name and a private SQLite database.
 You can make one cell for each user, each document, each chat room, or
 each AI agent. A cell can serve HTTP, hold WebSocket connections, set
 alarms, and make outbound connections. A cell runs on one thread. Two
-requests never run at the same instant. A second request can interleave
-only while the first request awaits. Storage operations are synchronous
+requests to the same cell never run at the same instant. A second request
+can interleave only while the first request awaits. Storage operations are synchronous
 and never interleave. Thus the data in a cell stays consistent. Cells do
 not share a database. The application divides into cells from the start.
 
