@@ -14152,3 +14152,28 @@ concurrent-handoff shape, so it does not settle it.
 
 Next: check whether the ltx replicator reports a replication error against the
 suite's fake bucket, which separates the two readings directly.
+
+## 2026-08-04 — retraction: the DurabilityUnproven entry above measured a stale binary
+
+The preceding entry is wrong and is retracted. The final bisect probe left
+`target/debug/celld` built at `f9c6d79`, and the investigation that produced
+`DurabilityUnproven` ran against that binary without a rebuild. Rebuilt at HEAD,
+the failure is the original `3 !== 4` with no durability error anywhere. The tell
+was available and missed: the error text `"output-gate durability could not be
+proved"` does not exist in HEAD's source.
+
+What survives from that entry: instrumenting the ownership map showed target A
+reaching four cells, so the count the assertion reports and the count in the
+bucket disagree — but that observation was also made against the stale binary
+and must be redone.
+
+What survives overall is the bisect itself (`ea41761`, seven probes), because
+each probe rebuilt before running and the script fails loudly on a build error.
+
+Third instance today of one failure mode: measuring something other than the
+thing under test. The others were editing one of forty `CELLD_WORKERS`
+settings and a build error swallowed by a pipe. Each produced a confident,
+specific, wrong conclusion. **Any probe script must end by asserting the binary
+under test is the intended one** — mtime against the source tree, or a version
+or commit string the binary itself reports — not merely that a build was
+attempted.
