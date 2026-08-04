@@ -13056,3 +13056,37 @@ managed `Db` registers in-process the instant the cell activates.
 `celld-ltx` is now the default replicator; `CELLD_REPLICATOR=litestream` keeps
 the external process. The Litestream-backend conformance tests set it explicitly
 (the fake speaks the control socket) — 50/50 green on the flipped default.
+
+## 2026-08-04 — P0: the gate's per-write durability leaks under rapid crash
+
+Gated-write latency analysis (fresh, locally-owned cell, sequential writes,
+warmup excluded) turned up a correctness gap, not just a latency number:
+
+    celld-ltx    p50=147ms  p95=298ms  p99=362ms  (bimodal: ~half ~150ms, ~half <2ms)
+    litestream   p50=0.4ms  p99=1.3ms  (all sub-2ms)
+
+Litestream looked 300x faster — because it does not upload on the gate's path.
+Its `/sync` returns after local capture and lets its ~1s background loop push to
+S3. Proof: 20 rapid writes, immediate `SIGKILL` before the loop ran, wipe, cold
+restore -> **0 of 20 survived**. The earlier "0 loss" Litestream run passed only
+because it had ~14s of warmup/drain for the loop to catch up.
+
+celld-ltx uploads on the gate's path, so it is far closer — but not airtight.
+Its `sync_wait` latencies **alternate** upload/coalesce, and the coalesced
+(~2ms) acks are not individually durable: a write committed then acked in ~2ms,
+killed immediately, is lost. Paced 8 writes -> restore recovered 7 (lost the
+last fast ack); 20 rapid -> recovered 1. The pattern is structural: the first
+write after a commit uploads (`db.sync` captures a new L0), the next returns
+Durable having captured nothing. Likely a WAL-visibility/cadence issue — the
+isolate commits with `synchronous=NORMAL`, and the managed `Db`'s next `db.sync`
+does not always see the freshly appended frame, so it uploads nothing yet
+reports durable.
+
+This is a real RPO violation under adversarial crash timing, present in BOTH
+backends (Litestream fully async; ltx on alternate writes). The DST and the
+paced multi-cell fleet runs masked it — they never crashed in the narrow window
+between a fast ack and its upload. The fix must make `sync_wait` prove the
+*specific* committed write reached the replica before releasing the gate
+(capture-until-WAL-tail-drained, or a forced WAL flush on the gated commit),
+rather than trusting a single `db.sync` pass. Next: debug-trace `db.pos` across
+`sync_wait` to confirm the capture-cadence cause, then close it.
