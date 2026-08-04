@@ -4479,7 +4479,10 @@ async fn async_main() -> anyhow::Result<()> {
         peer_auth,
         advertise: advertise.clone(),
         websockets: websocket_tx,
-        output_gate: std::env::var_os("CELLD_OUTPUT_GATE").is_some(),
+        // RPO=0 is the default: a write is not acknowledged until durable.
+        // `CELLD_OUTPUT_GATE=0` opts out for the degraded case where no
+        // replication is configured.
+        output_gate: std::env::var("CELLD_OUTPUT_GATE").as_deref() != Ok("0"),
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);
