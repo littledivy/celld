@@ -14243,3 +14243,27 @@ conclusions and one retracted entry: assert the binary under test is the one you
 meant, assert the edit applied, assert the knob moved, and use `pipefail` in
 probe scripts. A negative result is only as good as the proof that the
 intervention happened.
+
+## 2026-08-04 — LTX activation listing eliminated
+
+A fleet run against a
+rate-limiting object store (Vultr) collapsed to zero write throughput while
+the logs flooded with `calc pos: max ltx file` — 32,685 listing failures in
+60 s. The replicator lists the LTX prefix (`calc_pos`) whenever its cached
+position is zero, which is every cell's first sync and every re-activation.
+Under 429s the listing itself fails, so the position never leaves zero and the
+listing re-runs forever. celld already knows the position at activation — a
+fresh cell is 0, a restored cell is the max it just read, and both equal the
+remote under epoch fencing — so `LtxRepl::activate` now seeds it
+(`Replica::seed_pos`) and `sync` lists only when the position is genuinely
+unknown. A first prototype (keep the position across transient errors instead
+of clearing it on any error) was measured insufficient: it fixed only the
+minority case where the position was already non-zero, cutting the storm
+32,685 → 22,112, so the listing is now skipped at its source. Same store, same
+load, one variable: `calc pos` lines 32,685 → 0. The residual failures are
+Vultr throttling the writes themselves (`write ltx file`), which no engine
+change touches. RPO=0 re-verified on R2 with the change live: 600 acknowledged
+writes across 20 rooms, every one present after a double `SIGKILL` and
+recovery. New ltx tests: `seeded_position_skips_calc_pos_listing`,
+`transient_upload_error_keeps_position`,
+`pos_untrustworthy_splits_divergence_from_transient`.

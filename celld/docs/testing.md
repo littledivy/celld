@@ -91,12 +91,15 @@ nodes, and unfreeze it: the node sees that its lease moved and refuses to
 serve the old state, and each write from the other nodes lands exactly
 one time. One epoch has at most one writer. We cut a node off from the
 bucket, and it fences itself, because a node that cannot replicate must
-not own cells. We stop a full host at the provider level in the middle of
-a workload: its cells move to the other nodes, and when the host returns,
-it joins again with no duplicate residency. Across every run of every
-scenario, no acknowledged write was lost and no committed state was
-damaged; the verification sweeps show zero body faults, zero status
-faults, and zero lost messages.
+not own cells. We throttle the bucket, so it answers each request with a
+429: the engine slows to the write rate of the store and does not amplify
+the throttle, because a node that knows its replicated position does not
+ask a slow store for extra listings. We stop a full host at the provider
+level in the middle of a workload: its cells move to the other nodes, and
+when the host returns, it joins again with no duplicate residency. Across
+every run of every scenario, no acknowledged write was lost and no
+committed state was damaged; the verification sweeps show zero body
+faults, zero status faults, and zero lost messages.
 
 ## A few numbers we trust
 

@@ -213,12 +213,24 @@ impl LtxRepl {
 
         // Open the managed Db (creates a fresh WAL db when nothing was restored)
         // and pair it with this epoch's client. Registration is immediate: the
-        // cell can be proved durable on its very first write.
+        // cell can be proved durable on its very first write. The just-opened
+        // db's position is the replica's seed -- 0 for a fresh cell, the
+        // restored max otherwise, and equal to the remote under epoch fencing --
+        // so the first sync skips the `calc_pos` listing that otherwise storms a
+        // rate-limiting store. On the rare decode error we leave it unseeded and
+        // fall back to that listing.
         let dst_ = dst.clone();
-        let db = tokio::task::spawn_blocking(move || Db::open(&dst_))
-            .await?
-            .map_err(|error| anyhow!("open managed db {}: {error}", dst.display()))?;
-        let replica = Replica::new(db, self.client_for(cell, epoch));
+        let (db, seed) = tokio::task::spawn_blocking(move || {
+            let mut db = Db::open(&dst_)?;
+            let seed = db.pos().ok();
+            anyhow::Ok((db, seed))
+        })
+        .await?
+        .map_err(|error| anyhow!("open managed db {}: {error}", dst.display()))?;
+        let mut replica = Replica::new(db, self.client_for(cell, epoch));
+        if let Some(pos) = seed {
+            replica.seed_pos(pos);
+        }
         self.cells.lock().unwrap().insert(
             (cell.to_string(), epoch),
             Arc::new(Cell {
