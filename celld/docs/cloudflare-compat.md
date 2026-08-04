@@ -1,19 +1,19 @@
 # Cloudflare compatibility
 
-celld runs the Workers runtime: module Workers, fetch, JS RPC, service
-bindings, and static assets. Durable Objects are the stateful core. This
-page shows that Worker surface, API by API. celld does not run the rest
-of the Cloudflare platform. The scope rule is simple. If Cloudflare
-builds a function on Durable Objects, celld can get that function. If a
-function uses a different primitive, that function is out of scope.
-Cloudflare builds D1 on Durable Objects. Thus a D1 binding is a thin
-layer over what celld already has. KV is a global cache with eventual
-consistency. R2 is blob storage. They are different systems. They are not
-on the roadmap.
+celld runs the Workers runtime, with Durable Objects as the stateful
+core: module Workers, fetch, JS RPC, service bindings, and static assets.
+This page shows that Worker surface, API by API. celld does not run the
+rest of the Cloudflare platform, and the scope rule is simple: if
+Cloudflare builds a function on Durable Objects, celld can get that
+function, and a function on a different primitive is out of scope.
+Cloudflare builds D1 on Durable Objects, so a D1 binding is a thin layer
+over what celld already has. KV is a global cache with eventual
+consistency, and R2 is blob storage: different systems, not on the
+roadmap.
 
-A configuration or binding that is not available must fail loudly. The
-failure must occur at deploy or at first use. A silent compatibility gap
-is a bug. The known gaps have marks below.
+A configuration or binding that is not available must fail loudly, at
+deploy or at first use. A silent compatibility gap is a bug; the known
+gaps have marks below.
 
 ## Services
 
@@ -76,8 +76,8 @@ Arguments and returns use structured clone. Functions, streams, and
 stubs, and stubs in DO storage are available.
 
 The current limits: a cross-isolate service binding with a named
-entrypoint can do single method calls. It cannot do `fetch()`, awaitable
-properties, or pipelined paths. A same-isolate binding has the full
+entrypoint can do single method calls, but not `fetch()`, awaitable
+properties, or pipelined paths; a same-isolate binding has the full
 surface.
 
 ## Dynamic Worker loading (Code Mode)
@@ -96,7 +96,7 @@ Fetcher, capability stubs in `env`, awaitable or pipelined properties.
 
 ## node: imports
 
-`node:` specifiers are always available. The `nodejs_compat` flag is not
+`node:` specifiers are always available; the `nodejs_compat` flag is not
 necessary, and celld does not read it. `celld deploy` externalizes
 `node:*` at bundle time. The runtime supplies its own subset (it does not
 use the Wrangler-style unenv polyfills):
@@ -121,20 +121,20 @@ use the Wrangler-style unenv polyfills):
 switches that celld models: `delete_all_deletes_alarm`, `js_rpc`,
 `fetcher_no_get_put_delete`, `websocket_standard_binary_type`, and the
 assets navigation behavior. `Cloudflare.compatibilityFlags` reports only
-the flags that celld honors. A flag that celld does not model is absent.
-It is not reported as enabled. celld accepts such a flag without effect.
+the flags that celld honors. A flag that celld does not model is absent
+rather than reported as enabled, and celld accepts it without effect.
 
 ## Wrangler configuration
 
-`celld deploy` builds a standard Wrangler project (esbuild on `PATH`). It
-accepts `wrangler.jsonc` or `wrangler.json`. It does not accept
-`wrangler.toml`. The available config keys are `name`, `main`,
+`celld deploy` builds a standard Wrangler project (esbuild on `PATH`)
+and accepts `wrangler.jsonc` or `wrangler.json`, not `wrangler.toml`.
+The available config keys are `name`, `main`,
 `compatibility_date`, `compatibility_flags`, `durable_objects`,
 `migrations`, `assets`, `services`, and `vars`. An asset-only project can
 omit `main`. celld refuses symlinks and special files in the asset
-directory. `.assetsignore` still needs Wrangler. Each other key —
+directory, and `.assetsignore` still needs Wrangler. Each other key —
 `routes`, `kv_namespaces`, `triggers`, and the rest — stops the deploy
-with an error that names the key. Remove the key, or deploy that project
+with an error that names the key: remove the key, or deploy that project
 with Wrangler.
 
 This page is the reference for the implemented Worker surface. For the
