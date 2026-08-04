@@ -78,14 +78,18 @@ function QuickStart() {
     <div className="quickstart">
       <div className="install">
         <code>
-          <span className="p">$</span> curl -fsSL celld.dev/install.sh | sh
+          <span className="p">$</span> curl -fsSL{" "}
+          <a href="/install.sh">celld.dev/install.sh</a> | sh
         </code>
         <Copy />
       </div>
       <div className="install-or">- or -</div>
       <div className="install">
         <code>
-          <span className="p">$</span> docker run ghcr.io/denoland/celld
+          <span className="p">$</span> docker run{" "}
+          <a href="https://github.com/denoland/celld/pkgs/container/celld">
+            ghcr.io/denoland/celld
+          </a>
         </code>
         <Copy />
       </div>

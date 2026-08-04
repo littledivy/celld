@@ -307,6 +307,13 @@ a {
 .install code .p {
   color: var(--ink-faint);
 }
+/* links inside a command read as plain text until hovered */
+.install code a {
+  text-decoration: none;
+}
+.install code a:hover {
+  text-decoration: underline;
+}
 /* subtle copy affordance inside the white command region, not a button block.
    Its panel-coloured background masks any text scrolled under it. */
 .copy {
