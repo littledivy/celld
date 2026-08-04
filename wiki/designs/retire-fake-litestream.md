@@ -127,18 +127,25 @@ operator-provided binary), the lab artifact chain (`prepare-artifacts.sh`,
 assertions) now packages celld only. `uninstall.sh` keeps removing the
 `bin/litestream` link older installs created, marked as legacy cleanup.
 
-## Still queued as its own decision
+## Full retirement — DONE 2026-08-04 (second pass)
 
-Full retirement of the external litestream path in the engine and lab:
-`CELLD_REPLICATOR=litestream` and the supervisor/control-socket/register
-machinery in `replication.rs`, `LITESTREAM_BIN` discovery, `GOMEMLIMIT` in
-the help text, `fleet.sh`'s `upload-celld` optional litestream arg and the
-node coverage scripts' `litestream list/sync` helpers, the landing
-schematic's "Litestream" labels, and deleting `real_litestream.ts` + the
-`real-litestream` run.ts mode outright. Two things survive any retirement:
-`crates/ltx`'s differential tests against a real litestream binary (an
-oracle for LTX-format compatibility, pinned v0.5.11 there — align pins if
-kept), and the LTX wire format itself.
+Executed same-day on ry's call ("kinda nice to have — but if it induces
+massive complexity then get rid of it"): the external litestream backend is
+gone from the engine — `replication.rs` went 1130 → 133 lines (`NodeRepl`,
+the supervisor, control socket, register API, YAML config, GOMEMLIMIT and
+log plumbing all deleted; `Backend` collapsed to ltx-only, `CELLD_REPLICATOR`
+and `LITESTREAM_BIN` no longer read). The lab fleet machinery is
+celld-only (upload flows, docker image extraction, status/inventory
+sampling, and the litestream-socket `sync-loaded`/`replication-coverage`
+commands deleted — per-write gating makes a pre-handoff drain moot).
+`real_litestream.ts` and the `real-litestream` run.ts mode are deleted.
+The landing schematic labels the replication wire "SQLite → LTX", the
+chalkboard credits the LTX format, and the copy names celld's built-in
+replicator. Binary effect: ~80 KB — the complexity was the point.
+Surviving on purpose: `crates/ltx` (the replicator itself, vendored
+lineage documented), its differential tests against a real litestream
+binary, `uninstall.sh`'s legacy link cleanup, and `install_test.sh`'s
+foreign-entrypoint refusal check.
 
 ## Risks
 

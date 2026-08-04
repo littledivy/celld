@@ -19,7 +19,7 @@ Deno.test("celld lab stages remote builder artifacts without Docker", async () =
 
   try {
     const incomplete = await new Deno.Command(script, {
-      args: ["--build-only", "--from-binaries", Deno.execPath()],
+      args: ["--build-only", "--from-binaries"],
       cwd: repo,
       env: { LAB_STATE_DIR: state },
       stdout: "piped",
@@ -37,12 +37,7 @@ Deno.test("celld lab stages remote builder artifacts without Docker", async () =
     );
     await Deno.chmod(fakeFile, 0o700);
     const wrongFormat = await new Deno.Command(script, {
-      args: [
-        "--build-only",
-        "--from-binaries",
-        Deno.execPath(),
-        Deno.execPath(),
-      ],
+      args: ["--build-only", "--from-binaries", Deno.execPath()],
       cwd: repo,
       env: { LAB_STATE_DIR: state, PATH: path },
       stdout: "piped",
@@ -60,13 +55,7 @@ Deno.test("celld lab stages remote builder artifacts without Docker", async () =
     );
 
     const result = await new Deno.Command(script, {
-      args: [
-        "--build-only",
-        "--from-binaries",
-        Deno.execPath(),
-        Deno.execPath(),
-        "HEAD",
-      ],
+      args: ["--build-only", "--from-binaries", Deno.execPath(), "HEAD"],
       cwd: repo,
       env: { LAB_STATE_DIR: state, PATH: path },
       stdout: "piped",
@@ -142,39 +131,6 @@ Deno.test("release lab faults loaded processes serially and waits for new author
     /kill_loaded\(\) \{[\s\S]*for node in "\$\{LOADED_NODES\[@\]\}"; do[\s\S]*systemctl kill --kill-who=main --signal=SIGKILL celld[\s\S]*"\$new" != "\$old"[\s\S]*wait_ready 180 "\$\{#LOADED_NODES\[@\]\}"/,
   );
   assert.match(fleet, /kill-loaded\) kill_loaded ;;/);
-});
-
-Deno.test("release lab proves every loaded database reached remote replication", async () => {
-  const fleet = await Deno.readTextFile(
-    new URL("./fleet.sh", import.meta.url),
-  );
-  assert.match(fleet, /sync-loaded\s+force remote sync of every loaded database/);
-  assert.match(
-    fleet,
-    /sync_loaded\(\) \{[\s\S]*litestream list -json -socket "\$socket"[\s\S]*status == "replicating"[\s\S]*litestream sync[\s\\]+-wait -timeout 120 -socket "\$socket" "\$database"/,
-  );
-  assert.match(fleet, /sync-loaded\) sync_loaded ;;/);
-});
-
-Deno.test("release lab rejects published cells missing from Litestream", async () => {
-  const fleet = await Deno.readTextFile(
-    new URL("./fleet.sh", import.meta.url),
-  );
-  const start = fleet.indexOf("\nreplication_coverage() {");
-  const end = fleet.indexOf("\nwait_ready() {", start);
-  assert.notEqual(start, -1);
-  assert.notEqual(end, -1);
-  const coverage = fleet.slice(start, end);
-  assert.match(
-    fleet,
-    /replication-coverage\s+prove every published cell is watched by Litestream/,
-  );
-  assert.match(coverage, /\.published\[\]/);
-  assert.match(coverage, /litestream list -json -socket "\$socket"/);
-  assert.match(coverage, /status == "replicating"/);
-  assert.match(coverage, /comm -23/);
-  assert.match(coverage, /missing_count > 0/);
-  assert.match(fleet, /replication-coverage\) replication_coverage ;;/);
 });
 
 Deno.test("release lab restores the OS resolver before enabling it", async () => {
@@ -1342,11 +1298,6 @@ Deno.test("release lab stages runtime candidates without stopping live services"
       functionBody("upload_celld"),
       /npm install --global --prefix \/opt\/cells-lab.*esbuild/,
       "direct binary upload must make fixture deployment usable on a fresh node",
-    );
-    assert.match(
-      functionBody("upload_celld"),
-      /has no Litestream companion/,
-      "direct binary upload must refuse an incomplete runtime on a fresh node",
     );
     assert.match(
       functionBody("deploy_fixture"),

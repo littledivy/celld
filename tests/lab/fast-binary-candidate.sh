@@ -9,10 +9,9 @@ REPO=$(cd "$ROOT/../.." && pwd)
 STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
 upload=1
 prebuilt_binary=
-prebuilt_litestream=
 commitish=
 usage() {
-  echo "usage: ./fast-binary-candidate.sh [--build-only] [--from-binaries CELLD LITESTREAM] [COMMITISH]" >&2
+  echo "usage: ./fast-binary-candidate.sh [--build-only] [--from-binaries CELLD] [COMMITISH]" >&2
   exit 2
 }
 while (($#)); do
@@ -22,10 +21,9 @@ while (($#)); do
       shift
       ;;
     --from-binaries)
-      (($# >= 3)) || usage
+      (($# >= 2)) || usage
       prebuilt_binary=$2
-      prebuilt_litestream=$3
-      shift 3
+      shift 2
       ;;
     -*) usage ;;
     *)
@@ -45,7 +43,6 @@ image="celld-binary-release-lab:$commit"
 mkdir -p "$artifact_dir"
 artifact_dir=$(cd "$artifact_dir" && pwd)
 binary="$artifact_dir/celld"
-litestream="$artifact_dir/litestream"
 mode=celld-binary-ungated-fast-loop
 
 if [[ -n "$prebuilt_binary" ]]; then
@@ -53,9 +50,9 @@ if [[ -n "$prebuilt_binary" ]]; then
     echo "file(1) is required to validate prebuilt artifacts" >&2
     exit 1
   fi
-  for file in "$prebuilt_binary" "$prebuilt_litestream"; do
+  for file in "$prebuilt_binary"; do
     if [[ ! -f "$file" || ! -x "$file" ]]; then
-      echo "--from-binaries requires executable celld and Litestream files" >&2
+      echo "--from-binaries requires an executable celld file" >&2
       exit 2
     fi
     format=$(file -b "$file")
@@ -65,10 +62,7 @@ if [[ -n "$prebuilt_binary" ]]; then
     fi
   done
   prebuilt_binary=$(cd "$(dirname "$prebuilt_binary")" && pwd)/$(basename "$prebuilt_binary")
-  prebuilt_litestream=$(cd "$(dirname "$prebuilt_litestream")" && pwd)/$(basename "$prebuilt_litestream")
   [[ "$prebuilt_binary" == "$binary" ]] || install -m 755 "$prebuilt_binary" "$binary"
-  [[ "$prebuilt_litestream" == "$litestream" ]] || \
-    install -m 755 "$prebuilt_litestream" "$litestream"
   image=
   mode=celld-prebuilt-fast-loop
 else
@@ -100,12 +94,11 @@ else
     exit 1
   fi
 
-  if [[ ! -x "$binary" || ! -x "$litestream" ]]; then
+  if [[ ! -x "$binary" ]]; then
     container=$(docker create --entrypoint /bin/true "$image")
     trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
     docker cp "$container:/usr/local/bin/celld" "$binary"
-    docker cp "$container:/usr/local/bin/litestream" "$litestream"
-    chmod 755 "$binary" "$litestream"
+    chmod 755 "$binary"
     docker rm "$container" >/dev/null
     trap - EXIT
   fi
@@ -118,7 +111,6 @@ jq -n \
   --arg mode "$mode" \
   --arg image "$image" \
   --arg binary_sha256 "$(shasum -a 256 "$binary" | cut -d' ' -f1)" \
-  --arg litestream_sha256 "$(shasum -a 256 "$litestream" | cut -d' ' -f1)" \
   '{
     schema: ($schema | tonumber),
     mode: $mode,
@@ -126,12 +118,11 @@ jq -n \
     built_at: $built_at,
     target: "x86_64-unknown-linux-gnu",
     image: (if $image == "" then null else $image end),
-    celld: {binary_sha256: $binary_sha256},
-    litestream: {binary_sha256: $litestream_sha256}
+    celld: {binary_sha256: $binary_sha256}
   }' >"$artifact_dir/inventory.json"
 
 if ((upload)); then
-  "$ROOT/fleet.sh" upload-celld "$binary" "$commit" "$litestream"
+  "$ROOT/fleet.sh" upload-celld "$binary" "$commit"
 else
   echo "built without uploading; rerun without --build-only after provisioning"
 fi

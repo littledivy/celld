@@ -331,7 +331,7 @@ function SchLandscape() {
         markerEnd="url(#ah-l)"
       />
       <text className="sch-wlbl" x="429" y="202" textAnchor="middle">
-        Litestream
+        SQLite → LTX
       </text>
     </svg>
   );
@@ -404,7 +404,7 @@ function SchPortrait() {
         markerEnd="url(#ah-p)"
       />
       <text className="sch-wlbl" x="222" y="236">
-        Litestream
+        SQLite → LTX
       </text>
       <SchBucket v="p" x={30} y={256} w={360} cols={40} rows={16} />
     </svg>
@@ -953,7 +953,7 @@ const receipts = [
 const CHALK_PARTS = [
   { n: "V8", c: "c-v8", href: "https://v8.dev" },
   { n: "SQLite", c: "c-sqlite", href: "https://www.sqlite.org" },
-  { n: "Litestream", c: "c-lite", href: "https://litestream.io" },
+  { n: "LTX", c: "c-lite", href: "https://github.com/superfly/ltx" },
 ];
 
 function Chalkboard() {
@@ -1131,9 +1131,8 @@ export default function App() {
         <p className="lead mb24">
           The bucket is the coordinator — no membership protocol, no failure
           detector, no consensus. Ownership is a record in your bucket, claimed
-          with one atomic write. Litestream does the durable replication heavy
-          lifting, continuously shipping each cell's SQLite state to that
-          bucket.
+          with one atomic write. celld's built-in replicator continuously
+          ships each cell's SQLite state to that bucket as LTX segments.
         </p>
         <BlockDiagram />
       </Section>

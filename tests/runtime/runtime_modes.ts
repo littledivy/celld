@@ -5778,7 +5778,7 @@ async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
     const logsA = await nodeALogs;
     const logsB = await nodeBLogs;
     // ltx restores the taken-over cell from the bucket's replica objects
-    // (the fake-litestream era matched its local-crash wording here).
+    // (the litestream era matched its local-crash wording here).
     assert.match(logsB, /restored remote replica/);
     assert.match(logsA, /managed_state="connected"/);
     assert.match(logsB, /managed_state="connected"/);
@@ -6231,7 +6231,7 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     // correctly advances the cell's fencing epoch on activation. The first
     // accepted WebSocket must tunnel with that new epoch, not the ingress's
     // cached pre-restart epoch. This is the same transition as idle
-    // hibernation without pretending the in-memory S3 fixture is Litestream.
+    // hibernation against the in-memory S3 fixture.
     const coldName = "cross-node-websocket-after-owner-restart";
     const coldScope = await (
       await fetch(
@@ -9538,10 +9538,9 @@ async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
 /// The consume-delete of a wake entry is gated on the consuming commit being
 /// replicated: deleting the entry while the commit that consumed the alarm is
 /// still only local means a crash loses both the alarm and the durable hint
-/// that would have revived it. Production runs that gate through litestream's
-/// control socket. Until the fake replicator grew a socket, every test took
-/// the `SyncWait::Unsupported` fallback instead, so the gate itself had no
-/// coverage at all and a regression disabling it would have been invisible.
+/// that would have revived it. The gate proves durability through the
+/// in-process ltx replicator; the fixture's replica-write fault turns the
+/// proof off after arming, which is the state this test observes.
 ///
 /// `sync` selects the modelled replicator: "ok" reports the commit durable,
 /// "reject" answers 500 so celld sees `SyncWait::Failed`, and "unregistered"

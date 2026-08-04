@@ -62,7 +62,9 @@ impl From<anyhow::Error> for Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Declined(declined) => write!(f, "server refused the upgrade: {}", declined.status),
+            Error::Declined(declined) => {
+                write!(f, "server refused the upgrade: {}", declined.status)
+            }
             Error::Failed(error) => write!(f, "{error}"),
         }
     }
@@ -153,10 +155,9 @@ pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
         .context("build WebSocket handshake")?;
     request.headers_mut().extend(extra);
 
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .with_context(|| format!("HTTP handshake with {authority}"))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .with_context(|| format!("HTTP handshake with {authority}"))?;
     // The upgrade is completed by polling this, so it has to outlive the
     // response -- and keep running afterwards to drive the upgraded stream.
     tokio::spawn(async move {
@@ -182,7 +183,10 @@ pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
             body,
         }));
     }
-    if response.headers().get(SEC_WEBSOCKET_ACCEPT).map(HeaderValue::as_bytes)
+    if response
+        .headers()
+        .get(SEC_WEBSOCKET_ACCEPT)
+        .map(HeaderValue::as_bytes)
         != Some(accept_key(&key).as_bytes())
     {
         return Err(anyhow!("server returned an invalid Sec-WebSocket-Accept").into());

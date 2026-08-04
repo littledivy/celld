@@ -764,7 +764,7 @@ pub struct PresenceRuntime {
     pub node_session_id: String,
     pub advertise: String,
     pub listen: String,
-    /// Credential version used to construct S3, lease, Litestream, explorer,
+    /// Credential version used to construct S3, lease, replication, explorer,
     /// and deployment adapters. This intentionally comes from the same config
     /// snapshot as those credentials, not from a later presence-agent read.
     pub credential_version: u64,
@@ -841,7 +841,7 @@ fn restart_for_credential_rotation(previous_version: u64, credential_version: u6
 /// presence agent. `celld credentials refresh` persists the replacement before
 /// acknowledging its handoff; seeing that version is therefore enough to
 /// rebuild the complete adapter graph. Replacing only one S3 client here would
-/// leave the lease pool, Litestream, explorer, or deploy agent on revoked
+/// leave the lease pool, replication, explorer, or deploy agent on revoked
 /// credentials.
 async fn wait_for_credential_rotation(current_version: u64) -> u64 {
     let mut tick = tokio::time::interval(Duration::from_secs(1));

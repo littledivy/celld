@@ -13992,3 +13992,26 @@ Two reds remain, both pre-existing: the truncated-peer response test
 (documented) and the workerd request-cancellation check, which fails
 on main with either engine and either test file — invisible until now
 because the truncated-peer red stops run.ts before runtime_modes.
+
+## 2026-08-04 — the external litestream path is gone
+
+Second pass on [[designs/retire-fake-litestream]]: the escape hatch
+followed the fake out. `replication.rs` shrank 1130 → 133 lines — the
+supervisor, control socket, register API, YAML generation, GOMEMLIMIT
+and log plumbing existed only for the external process, and the
+`Backend` enum collapsed to the in-process ltx replicator that has been
+the default since the flip. `CELLD_REPLICATOR` and `LITESTREAM_BIN` are
+no longer read. The lab fleet tooling is celld-only: the litestream
+socket commands (`sync-loaded`, `replication-coverage`) are deleted
+outright — per-write gating means there is nothing to drain before a
+handoff and registration coverage is intrinsic in-process — and the
+upload/image/status flows stopped shipping and sampling a second
+binary. The real-litestream CI lane went with them. The landing now
+says what is true: celld's built-in replicator ships SQLite state as
+LTX; the chalkboard credits the LTX format. Binary delta ~80 KB — the
+payoff was never size, it was deleting a parallel replication
+implementation that could not meet RPO=0 and had just lost its test
+coverage. What survives on purpose: `crates/ltx` itself with its
+vendored-from-Litestream provenance, its differential tests against a
+real litestream binary as a format oracle, and the uninstaller's
+cleanup of the link older installs created.

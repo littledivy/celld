@@ -2,18 +2,14 @@
 
 //! In-process replication backend built on `celld-ltx`.
 //!
-//! The Litestream backend ([`crate::replication::NodeRepl`]) runs an external
-//! process that watches a directory and answers durability over a control
-//! socket. `LtxRepl` does the same job inside celld: one shared `object_store`
-//! client for the whole node, and a managed `celld_ltx::Db` per resident cell
-//! that captures the cell's committed WAL and uploads it on demand. No process,
-//! no directory-watch lag — a just-written cell is registered the instant it
-//! activates, so the output gate can prove a fresh cell durable with no
-//! cold-start window. Litestream stays reachable behind `CELLD_REPLICATOR`.
+//! One shared `object_store` client for the whole node, and a managed
+//! `celld_ltx::Db` per resident cell that captures the cell's committed WAL
+//! and uploads it on demand. No external process, no directory-watch lag — a
+//! just-written cell is registered the instant it activates, so the output
+//! gate can prove a fresh cell durable with no cold-start window.
 //!
-//! The object layout mirrors the Litestream tree (`cells/<cell>/ltx/e<epoch>/`)
-//! but the files are LTX, not Litestream generations — the two are not
-//! interoperable, so a bucket is written by one backend or the other.
+//! The object layout is `cells/<cell>/ltx/e<epoch>/` in the bucket, mirroring
+//! the local `<watch>/<cell>/ltx/e<epoch>/db.sqlite` tree.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -72,8 +68,7 @@ struct Cell {
 type CellHandle = Arc<Cell>;
 
 pub struct LtxRepl {
-    /// Local root: cell dbs live at `watch/<cell>/ltx/e<epoch>/db.sqlite`, the
-    /// same layout the Litestream backend uses.
+    /// Local root: cell dbs live at `watch/<cell>/ltx/e<epoch>/db.sqlite`.
     watch: PathBuf,
     bucket: String,
     endpoint: Option<String>,
@@ -139,8 +134,7 @@ impl LtxRepl {
     }
 
     /// Highest epoch under `cells/<cell>/ltx/` that holds any LTX — the newest
-    /// durable copy to restore on takeover. Mirrors the Litestream backend's
-    /// `highest_nonempty_epoch`.
+    /// durable copy to restore on takeover.
     async fn highest_nonempty_epoch(&self, cell: &str) -> anyhow::Result<Option<u64>> {
         use celld_ltx::object_store::path::Path as ObjPath;
         let base = ObjPath::from(format!("cells/{cell}/ltx"));
@@ -178,14 +172,13 @@ impl LtxRepl {
             epoch,
             fresh,
             took_over,
-            ..
         } = options;
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
 
         // Reuse a preserved local hibernation snapshot when it is safe to: the
         // same epoch always, the previous epoch only when we did not take the
-        // cell from another node. Mirrors the Litestream backend.
+        // cell from another node.
         let same_epoch = dst.with_extension("hibernated");
         let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over)
             .then(|| self.db_path(cell, epoch - 1).with_extension("hibernated"));
@@ -240,8 +233,6 @@ impl LtxRepl {
         Ok(ActivationResult {
             path: dst,
             restored,
-            replica_discovery_us: 0,
-            restore_us: 0,
         })
     }
 
@@ -491,11 +482,11 @@ fn node_config(
     credentials: Option<&StorageCredentials>,
 ) -> ObjectStoreConfig {
     let endpoint = endpoint.unwrap_or_default().to_string();
-    // Static credentials come from the managed control plane when present, else
-    // the `AWS_*` env the node already carries for Litestream. Without this,
-    // `build_store` sees empty keys and object_store falls back to the instance
-    // credential provider, which off-EC2 sends unsigned requests (R2 answers
-    // "404 page not found").
+    // Static credentials come from the managed control plane when present,
+    // else the `AWS_*` env the node already carries. Without this,
+    // `build_store` sees empty keys and object_store falls back to the
+    // instance credential provider, which off-EC2 sends unsigned requests (R2
+    // answers "404 page not found").
     let env = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
     let access_key_id = credentials
         .map(|c| c.access_key_id.clone())

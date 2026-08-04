@@ -38,7 +38,7 @@ Commands:
   overlay                      print a login URL for each unauthenticated node
   overlay-status               verify all nodes and print their MagicDNS names
   upload [ARTIFACT_DIR]        install the preregistered gated pair and fixtures
-  upload-celld FILE COMMIT [LITESTREAM]
+  upload-celld FILE COMMIT
                                stage one ungated runtime pair without restart
   upload-image FILE IMAGE SHA  stage one ungated OCI image without restart
   pull-image IMAGE REVISION SOURCE_COMMIT
@@ -57,8 +57,6 @@ Commands:
   start-loaded                 start the configured loaded nodes
   restart-loaded               restart loaded nodes serially and wait ready
   kill-loaded                  SIGKILL loaded nodes serially and wait ready
-  sync-loaded                  force remote sync of every loaded database
-  replication-coverage        prove every published cell is watched by Litestream
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
   wait-ready [SECONDS] [PEERS] wait for fresh load metrics from the active fleet
@@ -102,7 +100,6 @@ need_config() {
   : "${LAB_ACTIVATIONS:=}"
   : "${LAB_HIBERNATIONS:=4}"
   : "${LAB_PRESSURE_OWNERSHIP:=release}"
-  : "${LAB_LITESTREAM_GOMEMLIMIT:=runtime-default}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   : "${LAB_VULTR_LEASE_HOURS:=6}"
   : "${LAB_VULTR_REAPER_LEASE_HOURS:=7}"
@@ -1819,8 +1816,7 @@ upload() {
 upload_celld() {
   local file=${1:-}
   local commit=${2:-}
-  local litestream=${3:-}
-  local node remote_dir expected actual litestream_expected
+  local node remote_dir expected actual
   if [[ ! -f "$file" || ! -x "$file" ]]; then
     echo "upload-celld requires an executable celld file" >&2
     exit 2
@@ -1831,15 +1827,6 @@ upload_celld() {
   fi
   file=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
   expected=$(shasum -a 256 "$file" | cut -d' ' -f1)
-  litestream_expected=
-  if [[ -n "$litestream" ]]; then
-    if [[ ! -f "$litestream" || ! -x "$litestream" ]]; then
-      echo "upload-celld Litestream companion must be executable" >&2
-      exit 2
-    fi
-    litestream=$(cd "$(dirname "$litestream")" && pwd)/$(basename "$litestream")
-    litestream_expected=$(shasum -a 256 "$litestream" | cut -d' ' -f1)
-  fi
   for node in "${ALL_NODES[@]}"; do
     echo "uploading fast-loop celld to $node"
     remote_dir="/opt/cells-lab/dev/$commit"
@@ -1853,23 +1840,6 @@ upload_celld() {
       "sha256sum '$remote_dir/celld' | cut -d' ' -f1")
     if [[ "$actual" != "$expected" ]]; then
       echo "$node celld checksum mismatch" >&2
-      exit 1
-    fi
-    if [[ -n "$litestream" ]]; then
-      scp "${SSH_OPTS[@]}" -q "$litestream" "$(target "$node"):/tmp/litestream-$commit"
-      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-        "sudo install -o root -g root -m 755 '/tmp/litestream-$commit' '$remote_dir/litestream' &&
-         rm -f '/tmp/litestream-$commit' &&
-         sudo ln -sfn '$remote_dir/litestream' /usr/local/bin/litestream"
-      actual=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-        "sha256sum '$remote_dir/litestream' | cut -d' ' -f1")
-      if [[ "$actual" != "$litestream_expected" ]]; then
-        echo "$node litestream checksum mismatch" >&2
-        exit 1
-      fi
-    elif ! ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-      'test -x /usr/local/bin/litestream'; then
-      echo "$node has no Litestream companion; pass it as upload-celld's third argument" >&2
       exit 1
     fi
   done
@@ -1977,20 +1947,17 @@ revision=$(sudo docker image inspect \
 test "$revision" = "$commit"
 container=$(sudo docker create "$image")
 trap 'sudo docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-sudo rm -f "/tmp/celld-$commit" "/tmp/litestream-$commit" "/tmp/esbuild-$commit"
+sudo rm -f "/tmp/celld-$commit" "/tmp/esbuild-$commit"
 sudo docker cp "$container:/usr/local/bin/celld" "/tmp/celld-$commit"
-sudo docker cp "$container:/usr/local/bin/litestream" "/tmp/litestream-$commit"
 sudo docker cp "$container:/usr/local/bin/esbuild" "/tmp/esbuild-$commit"
 remote_dir="/opt/cells-lab/dev/$commit"
 sudo install -d -o root -g root -m 755 "$remote_dir"
 sudo install -o root -g root -m 755 "/tmp/celld-$commit" "$remote_dir/celld"
-sudo install -o root -g root -m 755 "/tmp/litestream-$commit" "$remote_dir/litestream"
 sudo install -o root -g root -m 755 "/tmp/esbuild-$commit" "$remote_dir/esbuild"
 sudo install -d -o root -g root -m 755 /opt/cells-lab/bin
 sudo ln -sfn "$remote_dir/celld" /usr/local/bin/celld
-sudo ln -sfn "$remote_dir/litestream" /usr/local/bin/litestream
 sudo ln -sfn "$remote_dir/esbuild" /opt/cells-lab/bin/esbuild
-sudo rm -f "/tmp/celld-$commit" "/tmp/litestream-$commit" "/tmp/esbuild-$commit"
+sudo rm -f "/tmp/celld-$commit" "/tmp/esbuild-$commit"
 REMOTE
     ) &
     pids+=("$!")
@@ -2064,28 +2031,20 @@ container=$(sudo docker create "$image")
 trap 'sudo docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 sudo rm -f \
   "/tmp/celld-$source_commit" \
-  "/tmp/litestream-$source_commit" \
   "/tmp/esbuild-$source_commit"
 sudo docker cp "$container:/usr/local/bin/celld" "/tmp/celld-$source_commit"
-sudo docker cp \
-  "$container:/usr/local/bin/litestream" \
-  "/tmp/litestream-$source_commit"
 sudo docker cp "$container:/usr/local/bin/esbuild" "/tmp/esbuild-$source_commit"
 remote_dir="/opt/cells-lab/dev/$source_commit"
 sudo install -d -o root -g root -m 755 "$remote_dir"
 sudo install -o root -g root -m 755 \
   "/tmp/celld-$source_commit" "$remote_dir/celld"
 sudo install -o root -g root -m 755 \
-  "/tmp/litestream-$source_commit" "$remote_dir/litestream"
-sudo install -o root -g root -m 755 \
   "/tmp/esbuild-$source_commit" "$remote_dir/esbuild"
 sudo install -d -o root -g root -m 755 /opt/cells-lab/bin
 sudo ln -sfn "$remote_dir/celld" /usr/local/bin/celld
-sudo ln -sfn "$remote_dir/litestream" /usr/local/bin/litestream
 sudo ln -sfn "$remote_dir/esbuild" /opt/cells-lab/bin/esbuild
 sudo rm -f \
   "/tmp/celld-$source_commit" \
-  "/tmp/litestream-$source_commit" \
   "/tmp/esbuild-$source_commit"
 REMOTE
     ) &
@@ -2108,7 +2067,7 @@ REMOTE
        sudo tar -xf - -C '/opt/cells-lab/source/$source_commit'"
   local component_hashes
   component_hashes=$(ssh "${SSH_OPTS[@]}" "$(target "${LOADED_NODES[0]}")" \
-    'sha256sum /usr/local/bin/celld /usr/local/bin/litestream /opt/cells-lab/bin/esbuild')
+    'sha256sum /usr/local/bin/celld /opt/cells-lab/bin/esbuild')
   local artifact_dir="$STATE/ghcr-artifacts/$source_commit"
   mkdir -p "$artifact_dir"
   jq -n \
@@ -2117,8 +2076,6 @@ REMOTE
     --arg version "$version" \
     --arg image "$image" \
     --arg celld_sha256 "$(awk '$2 == "/usr/local/bin/celld" { print $1 }' \
-      <<<"$component_hashes")" \
-    --arg litestream_sha256 "$(awk '$2 == "/usr/local/bin/litestream" { print $1 }' \
       <<<"$component_hashes")" \
     --arg esbuild_sha256 "$(awk '$2 == "/opt/cells-lab/bin/esbuild" { print $1 }' \
       <<<"$component_hashes")" \
@@ -2133,7 +2090,6 @@ REMOTE
       image:{reference:$image},
       components:{
         celld:{sha256:$celld_sha256},
-        litestream:{sha256:$litestream_sha256},
         esbuild:{sha256:$esbuild_sha256}
       }
     }' >"$artifact_dir/inventory.json"
@@ -2226,11 +2182,7 @@ configure() {
         "CELLD_ACTIVATIONS=$LAB_ACTIVATIONS" \
         "CELLD_HIBERNATIONS=$LAB_HIBERNATIONS" \
         "CELLD_PRESSURE_OWNERSHIP=$LAB_PRESSURE_OWNERSHIP" \
-        "RUST_LOG=info,timing=debug" \
-        "LITESTREAM_BIN=/usr/local/bin/litestream"
-      if [[ "$LAB_LITESTREAM_GOMEMLIMIT" != runtime-default ]]; then
-        printf '%s\n' "GOMEMLIMIT=$LAB_LITESTREAM_GOMEMLIMIT"
-      fi
+        "RUST_LOG=info,timing=debug"
       if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
         printf '%s\n' \
           "CELLD_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS" \
@@ -2388,96 +2340,6 @@ REMOTE
   done
 }
 
-sync_loaded() {
-  local node
-  for node in "${LOADED_NODES[@]}"; do
-    echo "syncing $node"
-    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' <<'REMOTE'
-set -euo pipefail
-main=$(systemctl show -p MainPID --value celld)
-child=$(pgrep -P "$main" -x litestream | head -1)
-if [[ ! "$child" =~ ^[1-9][0-9]*$ ]]; then
-  echo "celld has no Litestream child" >&2
-  exit 1
-fi
-config=$(tr '\0' '\n' <"/proc/$child/cmdline" |
-  awk 'previous == "-config" { print; exit } { previous = $0 }')
-if [[ -z "$config" ]]; then
-  echo "Litestream child has no config argument" >&2
-  exit 1
-fi
-socket=$(sudo awk '$1 == "path:" { print $2; exit }' "$config")
-if [[ -z "$socket" ]]; then
-  echo "Litestream config has no control socket" >&2
-  exit 1
-fi
-listing=$(sudo -u celld /usr/local/bin/litestream list -json -socket "$socket")
-mapfile -t databases < <(jq -r '.databases[] | select(.status == "replicating") | .path' <<<"$listing")
-if ((${#databases[@]} == 0)); then
-  echo "Litestream has no replicating databases" >&2
-  exit 1
-fi
-for database in "${databases[@]}"; do
-  sudo -u celld /usr/local/bin/litestream sync \
-    -wait -timeout 120 -socket "$socket" "$database"
-done
-echo "synced_databases=${#databases[@]}"
-REMOTE
-  done
-}
-
-replication_coverage() {
-  local node output failed=0
-  for node in "${LOADED_NODES[@]}"; do
-    echo "=== $node ==="
-    if ! output=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'bash -s' <<'REMOTE'
-set -euo pipefail
-main=$(systemctl show -p MainPID --value celld)
-if [[ ! "$main" =~ ^[1-9][0-9]*$ ]]; then
-  echo "celld has no main process" >&2
-  exit 1
-fi
-child=$(pgrep -P "$main" -x litestream | head -1)
-if [[ ! "$child" =~ ^[1-9][0-9]*$ ]]; then
-  echo "celld has no Litestream child" >&2
-  exit 1
-fi
-config=$(tr '\0' '\n' <"/proc/$child/cmdline" |
-  awk 'previous == "-config" { print; exit } { previous = $0 }')
-socket=$(awk '$1 == "path:" { print $2; exit }' "$config")
-if [[ -z "$socket" ]]; then
-  echo "Litestream config has no control socket" >&2
-  exit 1
-fi
-state=$(curl --fail --silent --show-error http://127.0.0.1:8080/state)
-listing=$(sudo -u celld /usr/local/bin/litestream list -json -socket "$socket")
-mapfile -t published < <(jq -r '.published[]' <<<"$state" | sort -u)
-mapfile -t registered < <(
-  jq -r '.databases[] | select(.status == "replicating") | .path' <<<"$listing" |
-    sed -n 's#^.*/\([^/]*\)/ltx/e[0-9][0-9]*/db\.sqlite$#\1#p' |
-    sort -u
-)
-missing=$(comm -23 \
-  <(printf '%s\n' "${published[@]}") \
-  <(printf '%s\n' "${registered[@]}"))
-missing_count=$(grep -c . <<<"$missing" || true)
-printf 'published=%s registered=%s missing=%s\n' \
-  "${#published[@]}" "${#registered[@]}" "$missing_count"
-if ((missing_count > 0)); then
-  sed -n '1,10s/^/missing /p' <<<"$missing"
-  exit 1
-fi
-REMOTE
-    ); then
-      printf '%s\n' "$output" >&2
-      failed=1
-    else
-      printf '%s\n' "$output"
-    fi
-  done
-  return "$failed"
-}
-
 wait_ready() {
   local timeout=${1:-120}
   local expected=${2:-${#LOADED_NODES[@]}}
@@ -2568,12 +2430,6 @@ status() {
       if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
         grep -E "^(VmRSS|VmSize|Threads):" "/proc/$pid/status"
         printf "fds: "; sudo find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 | wc -l
-        litestream_pid=$(pgrep -P "$pid" -x litestream 2>/dev/null | head -1 || true)
-        if [[ "$litestream_pid" =~ ^[1-9][0-9]*$ &&
-              -r "/proc/$litestream_pid/status" ]]; then
-          printf "litestream_threads: "
-          awk "/^Threads:/{print \$2}" "/proc/$litestream_pid/status"
-        fi
       fi
       docker stats --no-stream \
         --format "container: memory={{.MemUsage}} memory_percent={{.MemPerc}} pids={{.PIDs}}" \
@@ -2745,11 +2601,7 @@ active=$(systemctl is-active celld 2>/dev/null || true)
 rss_kb=0
 threads=0
 fds=0
-litestream_rss_kb=0
-litestream_threads=0
 local_sqlite_files=0
-active_sqlite_files=0
-active_watch=
 if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
   rss_kb=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status")
   threads=$(awk '/^Threads:/{print $2}' "/proc/$pid/status")
@@ -2757,35 +2609,12 @@ if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/status" ]]; then
 fi
 container_stats=$(docker stats --no-stream --format '{{json .}}' celld 2>/dev/null || true)
 container_processes=$(docker top celld -eo pid,ppid,rss,comm 2>/dev/null || true)
-litestream_pid=
-if [[ -n "$container_processes" ]]; then
-  litestream_rss_kb=$(awk 'NR > 1 && $4 == "litestream" { total += $3 } END { print total + 0 }' \
-    <<<"$container_processes")
-  litestream_pid=$(awk 'NR > 1 && $4 == "litestream" { print $1; exit }' \
-    <<<"$container_processes")
-fi
-if [[ -z "$litestream_pid" && "$pid" =~ ^[1-9][0-9]*$ ]]; then
-  litestream_pid=$(pgrep -P "$pid" -x litestream 2>/dev/null | head -1 || true)
-fi
-if [[ "$litestream_pid" =~ ^[1-9][0-9]*$ ]]; then
-  litestream_threads=$(awk '/^Threads:/{print $2}' "/proc/$litestream_pid/status")
-  litestream_config=$(sudo sh -c "tr '\\000' '\\n' < /proc/$litestream_pid/cmdline" \
-    2>/dev/null | awk 'previous == "-config" { print; exit } { previous = $0 }')
-  if [[ "$litestream_config" == /*/node.litestream.yml ]]; then
-    active_watch=$(dirname "$litestream_config")
-    active_sqlite_files=$(sudo find "$active_watch" -type f -name db.sqlite 2>/dev/null | wc -l)
-  fi
-fi
 local_sqlite_files=$(
   sudo find /var/lib/celld -type f -name db.sqlite 2>/dev/null | wc -l || true
 )
 installed_celld=$(readlink -f /usr/local/bin/celld 2>/dev/null || true)
-installed_litestream=$(readlink -f /usr/local/bin/litestream 2>/dev/null || true)
 celld_sha256=$(
   sha256sum "$installed_celld" 2>/dev/null | awk '{print $1}' || true
-)
-litestream_sha256=$(
-  sha256sum "$installed_litestream" 2>/dev/null | awk '{print $1}' || true
 )
 systemd_state=$(systemctl show celld \
   -p NRestarts -p ExecMainCode -p ExecMainStatus -p Result \
@@ -2797,13 +2626,9 @@ jq -n \
   --arg active "$active" \
   --argjson pid "${pid:-0}" \
   --argjson rss_kb "$rss_kb" \
-  --argjson litestream_rss_kb "$litestream_rss_kb" \
-  --argjson litestream_threads "$litestream_threads" \
   --argjson threads "$threads" \
   --argjson fds "$fds" \
   --argjson local_sqlite_files "$local_sqlite_files" \
-  --argjson active_sqlite_files "$active_sqlite_files" \
-  --arg active_watch "$active_watch" \
   --arg container_stats "$container_stats" \
   --arg container_processes "$container_processes" \
   --arg load "$(cut -d' ' -f1-3 /proc/loadavg)" \
@@ -2814,9 +2639,7 @@ jq -n \
   --arg tailscale_dns "$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // "" | rtrimstr(".")')" \
   --arg candidate_commit "$candidate_commit" \
   --arg celld_sha256 "$celld_sha256" \
-  --arg litestream_sha256 "$litestream_sha256" \
   --arg installed_celld "$installed_celld" \
-  --arg installed_litestream "$installed_litestream" \
   --arg systemd_state "$systemd_state" \
   '{
     captured_at:$captured_at,
@@ -2825,16 +2648,12 @@ jq -n \
     service:$active,
     pid:$pid,
     celld:{rss_kb:$rss_kb,threads:$threads,fds:$fds},
-    litestream:{rss_kb:$litestream_rss_kb,threads:$litestream_threads},
     container:{stats:$container_stats,processes:$container_processes},
     local_sqlite_files:$local_sqlite_files,
-    active_watch:{path:$active_watch,sqlite_files:$active_sqlite_files},
     runtime:{
       candidate_commit:$candidate_commit,
       celld_sha256:$celld_sha256,
-      litestream_sha256:$litestream_sha256,
-      installed_celld:$installed_celld,
-      installed_litestream:$installed_litestream
+      installed_celld:$installed_celld
     },
     systemd:$systemd_state,
     host:{load:$load,memory_total_used_available_bytes:$memory,disk_total_used_available_bytes:$disk},
@@ -2882,7 +2701,6 @@ REMOTE
     --argjson activations "$LAB_ACTIVATIONS" \
     --argjson hibernations "$LAB_HIBERNATIONS" \
     --arg pressure_ownership "$LAB_PRESSURE_OWNERSHIP" \
-    --arg litestream_gomemlimit "$LAB_LITESTREAM_GOMEMLIMIT" \
     --argjson ttl_ms "$LAB_TTL_MS" \
     --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \
     --arg max_resident_cells "${LAB_MAX_RESIDENT_CELLS:-}" \
@@ -2911,7 +2729,6 @@ REMOTE
         activations:$activations,
         hibernations:$hibernations,
         pressure_ownership:$pressure_ownership,
-        litestream_gomemlimit:$litestream_gomemlimit,
         ttl_ms:$ttl_ms,
         idle_evict_s:$idle_evict_s,
         max_resident_cells:$max_resident_cells,
@@ -3057,7 +2874,7 @@ case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-rpo-writer | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
-        deploy-worker-bench | deploy-stateful-cutover | deploy-example | start-loaded | restart-loaded | kill-loaded | sync-loaded | replication-coverage | start-spare | start-all | \
+        deploy-worker-bench | deploy-stateful-cutover | deploy-example | start-loaded | restart-loaded | kill-loaded | start-spare | start-all | \
         wait-ready | listener-backlog | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
@@ -3121,8 +2938,6 @@ case "$command" in
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       restart-loaded) restart_loaded ;;
       kill-loaded) kill_loaded ;;
-      sync-loaded) sync_loaded ;;
-      replication-coverage) replication_coverage ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
           echo "no spare nodes are provisioned" >&2

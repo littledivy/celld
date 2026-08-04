@@ -2,7 +2,7 @@ name: CI
 
 # The fast tier. Runs on every push and pull request so main is never
 # quietly broken; the full corpus (private conformance, deep simulation,
-# the real minio+litestream alarm e2e, four-platform builds) runs in
+# the real minio alarm e2e, four-platform builds) runs in
 # "Private release gate" before anything is published.
 #
 # Budget: this workflow should stay under ~5 minutes. Anything slower than

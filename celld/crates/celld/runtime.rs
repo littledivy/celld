@@ -11,7 +11,7 @@ use crate::js::{
     self, CellJob, FetchRequest, HttpResponse, Worker, WorkerConfig, WorkerConfigOptions,
 };
 use crate::ltx_repl::LtxRepl;
-use crate::replication::{ActivationOptions, NodeRepl, StorageCredentials, SyncWait};
+use crate::replication::{ActivationOptions, StorageCredentials, SyncWait};
 use crate::storage;
 use crate::wake::WakeFlusher;
 use anyhow::{anyhow, Context};
@@ -97,23 +97,11 @@ pub struct RuntimeFetch {
     pub request_id: Option<js::RequestId>,
 }
 
-/// The replication engine: the external Litestream process, or the in-process
-/// `celld-ltx` replicator. Selected once at start by `CELLD_REPLICATOR` and
-/// hidden behind the `Replication` wrapper so nothing else branches on it.
-#[derive(Clone)]
-enum Backend {
-    Litestream(Arc<NodeRepl>),
-    Ltx(Arc<LtxRepl>),
-}
-
+/// The node's replication engine: the in-process `celld-ltx` replicator,
+/// hidden behind this wrapper so nothing else touches the backend directly.
 #[derive(Clone)]
 pub struct Replication {
-    backend: Backend,
-    bucket: crate::bucket::Bucket,
-    litestream: Arc<str>,
-    endpoint: Option<Arc<str>>,
-    region: Arc<str>,
-    credentials: Option<StorageCredentials>,
+    ltx: Arc<LtxRepl>,
 }
 
 impl Replication {
@@ -124,44 +112,14 @@ impl Replication {
         region: String,
         credentials: Option<StorageCredentials>,
     ) -> anyhow::Result<Self> {
-        let litestream = std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into());
-        // The in-process `celld-ltx` replicator is the default (RPO=0 proved on
-        // the fleet, no cold-start window). `CELLD_REPLICATOR=litestream` keeps
-        // the external process reachable for comparison and fallback.
-        let use_litestream = std::env::var("CELLD_REPLICATOR").as_deref() == Ok("litestream");
-        let backend = if use_litestream {
-            let version = std::process::Command::new(&litestream)
-                .arg("version")
-                .output()
-                .with_context(|| format!("litestream not found at {litestream:?}"))?;
-            let _version = String::from_utf8_lossy(&version.stdout);
-            let watch_str = watch
-                .to_str()
-                .context("replication watch path is not UTF-8")?;
-            Backend::Litestream(Arc::new(NodeRepl::start(
-                &litestream,
-                watch_str,
-                &bucket.name,
-                endpoint.as_deref(),
-                &region,
-                credentials.as_ref(),
-            )?))
-        } else {
-            Backend::Ltx(Arc::new(LtxRepl::start(
-                watch,
-                bucket.name.clone(),
-                endpoint.clone(),
-                region.clone(),
-                credentials.clone(),
-            )?))
-        };
         Ok(Self {
-            backend,
-            bucket,
-            litestream: Arc::from(litestream),
-            endpoint: endpoint.map(Arc::from),
-            region: Arc::from(region),
-            credentials,
+            ltx: Arc::new(LtxRepl::start(
+                watch,
+                bucket.name,
+                endpoint,
+                region,
+                credentials,
+            )?),
         })
     }
 
@@ -171,31 +129,21 @@ impl Replication {
         spec: &celld_logic::RestoreSpec,
     ) -> anyhow::Result<(PathBuf, bool)> {
         let options = ActivationOptions {
-            bucket: &self.bucket,
-            litestream: &self.litestream,
             cell,
             epoch: spec.epoch,
             fresh: spec.fresh,
             took_over: spec.took_over,
-            endpoint: self.endpoint.as_deref(),
-            region: &self.region,
-            credentials: self.credentials.as_ref(),
         };
-        let activated = match &self.backend {
-            Backend::Litestream(node) => node.activate(options).await?,
-            Backend::Ltx(ltx) => ltx.activate(options).await?,
-        };
+        let activated = self.ltx.activate(options).await?;
         Ok((activated.path, activated.restored))
     }
 
     /// Drive/observe this cell's durability, the primitive shared by the two
     /// durability gates and the refusal check.
     async fn sync_wait(&self, cell: &str, epoch: u64) -> SyncWait {
-        let timeout = Duration::from_secs(10);
-        match &self.backend {
-            Backend::Litestream(node) => node.sync_wait(cell, epoch, timeout).await,
-            Backend::Ltx(ltx) => ltx.sync_wait(cell, epoch, timeout).await,
-        }
+        self.ltx
+            .sync_wait(cell, epoch, Duration::from_secs(10))
+            .await
     }
 
     /// True when the replicator actively refused to prove durability (as opposed
@@ -205,10 +153,7 @@ impl Replication {
     }
 
     pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        match &self.backend {
-            Backend::Litestream(node) => node.process_status(),
-            Backend::Ltx(ltx) => ltx.process_status(),
-        }
+        self.ltx.process_status()
     }
 
     /// Enforce the byte ceiling on preserved hibernation snapshots.
@@ -216,10 +161,7 @@ impl Replication {
     /// The directory walk is synchronous, so callers must run this on a
     /// blocking executor rather than the runtime's serving thread.
     pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
-        match &self.backend {
-            Backend::Litestream(node) => node.prune_local_cache(max_bytes),
-            Backend::Ltx(ltx) => ltx.prune_local_cache(max_bytes),
-        }
+        self.ltx.prune_local_cache(max_bytes)
     }
 
     /// Copy the exact published epoch into a private read-only snapshot.
@@ -228,10 +170,7 @@ impl Replication {
         cell: &str,
         epoch: u64,
     ) -> anyhow::Result<Option<crate::replication::RestoredSnapshot>> {
-        match &self.backend {
-            Backend::Litestream(node) => node.snapshot_active(cell, epoch),
-            Backend::Ltx(ltx) => ltx.snapshot_active(cell, epoch),
-        }
+        self.ltx.snapshot_active(cell, epoch)
     }
 
     /// Restore the newest completed replica without claiming or activating it.
@@ -239,20 +178,7 @@ impl Replication {
         &self,
         cell: &str,
     ) -> anyhow::Result<Option<crate::replication::RestoredSnapshot>> {
-        match &self.backend {
-            Backend::Litestream(_) => {
-                crate::replication::restore_snapshot(
-                    &self.bucket,
-                    &self.litestream,
-                    cell,
-                    self.endpoint.as_deref(),
-                    &self.region,
-                    self.credentials.as_ref(),
-                )
-                .await
-            }
-            Backend::Ltx(ltx) => ltx.restore_snapshot(cell).await,
-        }
+        self.ltx.restore_snapshot(cell).await
     }
 
     async fn ensure_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
@@ -269,12 +195,7 @@ impl Replication {
         // registration is not guaranteed to cover every published cell.
         // Hibernation deletes the only local copy, so the last thing checked
         // before it goes has to be the artifact itself rather than a report.
-        let replicated = match &self.backend {
-            Backend::Litestream(_) => {
-                crate::replication::epoch_replicated(&self.bucket, cell, epoch).await
-            }
-            Backend::Ltx(ltx) => ltx.epoch_replicated(cell, epoch).await,
-        };
+        let replicated = self.ltx.epoch_replicated(cell, epoch).await;
         if !replicated {
             return Err(anyhow!(
                 "no replica objects for {cell} epoch {epoch}; refusing to \
@@ -285,29 +206,15 @@ impl Replication {
     }
 
     /// The output-gate durability wait: return the committed-write position the
-    /// replica has proved durable, at least covering `position`. The ltx backend
-    /// batches concurrent writes to one cell behind a background sync and reports
-    /// the real durable position; Litestream drives a synchronous sync and, on
-    /// success, echoes `position` (its control socket exposes no finer point).
+    /// replica has proved durable, at least covering `position`. The replicator
+    /// batches concurrent writes to one cell behind a background sync and
+    /// reports the real durable position.
     async fn await_durable(&self, cell: &str, epoch: u64, position: u64) -> anyhow::Result<u64> {
-        match &self.backend {
-            Backend::Ltx(ltx) => ltx.await_durable(cell, epoch, position).await,
-            Backend::Litestream(node) => {
-                match node.sync_wait(cell, epoch, Duration::from_secs(10)).await {
-                    SyncWait::Durable => Ok(position),
-                    SyncWait::Unsupported | SyncWait::Failed => Err(anyhow!(
-                        "output-gate durability could not be proved for {cell} epoch {epoch}"
-                    )),
-                }
-            }
-        }
+        self.ltx.await_durable(cell, epoch, position).await
     }
 
     async fn hibernate(&self, cell: &str, epoch: u64, preserve_local: bool) {
-        match &self.backend {
-            Backend::Litestream(node) => node.hibernate(cell, epoch, preserve_local).await,
-            Backend::Ltx(ltx) => ltx.hibernate(cell, epoch, preserve_local).await,
-        }
+        self.ltx.hibernate(cell, epoch, preserve_local).await
     }
 }
 

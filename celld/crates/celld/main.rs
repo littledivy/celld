@@ -4350,9 +4350,6 @@ const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn main() -> anyhow::Result<()> {
-    if celld::replication::is_litestream_supervisor_invocation() {
-        return celld::replication::run_litestream_supervisor();
-    }
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -4619,11 +4616,10 @@ async fn async_main() -> anyhow::Result<()> {
                 bucket: client.clone(),
                 flusher: wake.clone(),
             });
-            // celld treats Litestream as a node dependency, not as a property
-            // of today's manifest. Start and health-check it even for a
-            // stateless deployment so a later deployment can introduce cells
-            // without changing the process-fencing contract underneath the
-            // node.
+            // celld treats replication as a node service, not as a property
+            // of today's manifest. Start it even for a stateless deployment
+            // so a later deployment can introduce cells without changing the
+            // durability contract underneath the node.
             let replication = Some(Replication::start(
                 client.clone(),
                 &data_dir,

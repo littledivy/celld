@@ -124,36 +124,8 @@ async function conformance() {
   );
 }
 
-// The real-Litestream suite is a separate mode, not part of `conformance`: it
-// drives real subprocesses (litestream) against a fake S3 and is timing-
-// sensitive, so the gate runs it in a reported-but-non-blocking lane while the
-// deterministic core stays blocking. See wiki/designs/dst.md.
-async function realLitestream() {
-  const bin = Deno.env.get("CELLD_REAL_LITESTREAM_BIN");
-  if (!bin) {
-    throw new Error("CELLD_REAL_LITESTREAM_BIN is required for the real-litestream suite");
-  }
-  await run("cargo", ["build", "-p", "celld", "--locked"], {
-    cwd: celldRepo,
-    env: privateTestEnv,
-  });
-  await run(
-    "deno",
-    [
-      "run",
-      "-A",
-      `${runtimeRoot}/runtime/real_litestream.ts`,
-      `${celldRepo}/target/debug/celld`,
-      bin,
-    ],
-    { cwd: celldRepo, env: privateTestEnv },
-  );
-}
-
 const mode = Deno.args[0] ?? "all";
-if (mode === "real-litestream") {
-  await realLitestream();
-} else if (mode === "conformance" || mode === "all") {
+if (mode === "conformance" || mode === "all") {
   // The DST harness (run inside `conformance`) subsumed the p0f simulator: it
   // drives the real `celld-logic` core under the same fault model, reproduces
   // every anti-vacuity tooth (`mnexec`), and holds the lazy-lease-shadow oracle
