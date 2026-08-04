@@ -885,7 +885,7 @@ const points = [
   <>
     Your Workers and Durable Objects code runs unchanged{" "}
     <a className="aside" href={`${DOCS}/cloudflare-compat`}>
-      (see differences)
+      (supported APIs →)
     </a>
   </>,
   "Your data lives in a bucket you own",
@@ -1055,7 +1055,7 @@ const KEYCHAR: {
   {
     g: "Compatibility",
     rows: [
-      ["Workers/DO API", "subset →", "", "/docs/cloudflare-compat"],
+      ["Workers/DO API", "supported APIs →", "", "/docs/cloudflare-compat"],
     ],
   },
 ];
