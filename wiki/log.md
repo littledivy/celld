@@ -13337,3 +13337,29 @@ keeps alarm-less cells op-quiescent. New unit pins:
 `a_reconcile_during_an_in_flight_delete_reasserts`. 3000-seed liveness
 green with both teeth biting; 170 DST; conformance unchanged (204/1, the
 known websocket failure).
+
+## 2026-08-04 — litestream oracle tests: the pin becomes a mechanism
+
+The celld-ltx differential suite (`differential_xtool`, the golden-restore
+anchor) documented "pinned v0.5.11" and dev-environment.md promised
+`LITESTREAM_BIN` — but `run_litestream` did a bare PATH lookup, so
+homebrew's v0.3.13 (pre-LTX) answered and every run died as "no matching
+backups found". The doc-with-no-reader class again: the pin was a comment.
+
+Both files now resolve the binary from `LITESTREAM_BIN` (PATH fallback)
+and preflight `litestream version`: a missing or wrong-era binary is a
+loud skip naming the fix, not a red that trains people to ignore red.
+With a v0.5.11 built from source (`go build -ldflags "-X
+main.Version=v0.5.11"` from the tag; stamped, since an unstamped build
+prints "(development build)" and would fail its own preflight), all 5
+differential tests and the golden anchor pass — including the
+byte-identical d3 pair, so a source build of the tag is byte-compatible
+with the goldens. Local binary: `~/.local/bin/litestream-v0.5.11`; run
+with `LITESTREAM_BIN=~/.local/bin/litestream-v0.5.11`.
+
+Also closed today, no action needed: the standing 204/1 conformance
+failure (`workerd_regular_and_hibernatable_websockets_use_distinct_
+event_paths`) was real on pre-sync-loop HEADs and was fixed by the
+background-sync-loop ticket rework — the old `sync_refused` probe
+refused when it caught a database mid-registration, eating the reply
+frame. Full test:private is green at HEAD.

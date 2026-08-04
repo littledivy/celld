@@ -70,6 +70,41 @@ fn db_equal(mode: &str, a: &Path, b: &Path) -> Result<(), String> {
     }
 }
 
+/// The real binary under test: `$LITESTREAM_BIN`, or `litestream` on PATH.
+/// The oracle is pinned to the v0.5 replica format (v0.5.11); a v0.3-era
+/// binary knows nothing of LTX and fails as a baffling "no matching
+/// backups found", so a wrong-era binary skips loudly instead.
+fn litestream_bin() -> String {
+    std::env::var("LITESTREAM_BIN").unwrap_or_else(|_| "litestream".into())
+}
+
+/// True when the resolved binary exists AND speaks the pinned replica era.
+fn litestream_usable(test: &str) -> bool {
+    let out = Command::new(litestream_bin()).arg("version").output();
+    match out {
+        Err(_) => {
+            eprintln!(
+                "skipping {test}: `{}` not runnable; set LITESTREAM_BIN or \
+                 put litestream on PATH",
+                litestream_bin()
+            );
+            false
+        }
+        Ok(o) => {
+            let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if v.starts_with("v0.5") {
+                true
+            } else {
+                eprintln!(
+                    "skipping {test}: litestream {v:?} is the wrong era \
+                     (pinned v0.5.11); point LITESTREAM_BIN at a v0.5 binary"
+                );
+                false
+            }
+        }
+    }
+}
+
 /// True if `bin` resolves on PATH (exits with any status code when run with a
 /// help-ish flag). Mirrors the probe used by the other integration suites.
 fn has_bin(bin: &str) -> bool {
@@ -80,11 +115,11 @@ fn has_bin(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `true` and logs a skip note if either required tool is missing. The
-/// differential gate is meaningless without BOTH the real binary and `sqlite3`.
+/// Returns `true` and logs a skip note if either required tool is missing or
+/// the wrong era. The differential gate is meaningless without BOTH the real
+/// binary and `sqlite3`.
 fn skip_if_tools_missing(test: &str) -> bool {
-    if !has_bin("litestream") {
-        eprintln!("skipping {test}: `litestream` binary not on PATH (PLAN.md D-3 env required)");
+    if !litestream_usable(test) {
         return true;
     }
     if !has_bin("sqlite3") {
@@ -195,7 +230,7 @@ fn litestream_replicate(src_path: &Path, replica_root: &Path) {
 
 /// Runs `litestream <args...>`, asserting success and surfacing stderr on failure.
 fn run_litestream(args: &[&str]) {
-    let out = Command::new("litestream")
+    let out = Command::new(litestream_bin())
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("spawn litestream {args:?}: {e}"));
