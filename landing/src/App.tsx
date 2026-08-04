@@ -256,7 +256,7 @@ function SchBucket({ v, x, y, w, cols, rows }: {
         YOUR S3 BUCKET
       </text>
       <text className="sch-sub" x={cx} y={y + 48} textAnchor="middle">
-        cell state · SQLite
+        SQLite / LTX
       </text>
       <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} idle />
       <text
@@ -307,7 +307,7 @@ function SchLandscape() {
       />
       <text className="sch-wlbl" x="606" y="26">requests</text>
       <text className="sch-wlbl" x="718" y="26">responses</text>
-      <SchBucket v="l" x={70} y={112} w={360} cols={40} rows={15} />
+      <SchBucket v="l" x={70} y={112} w={312} cols={34} rows={15} />
       {
         /* the stack recedes down-left, leaving the top edge clear for traffic
           and request/response lines */
@@ -316,21 +316,21 @@ function SchLandscape() {
         v="l"
         x={538}
         y={160}
-        w={252}
-        cols={27}
+        w={312}
+        cols={34}
         rows={5}
         stack={2}
       />
       <line
         className="sch-wire"
-        x1="430"
+        x1="382"
         y1="212"
         x2="516"
         y2="212"
         markerStart="url(#ah-l)"
         markerEnd="url(#ah-l)"
       />
-      <text className="sch-wlbl" x="473" y="202" textAnchor="middle">
+      <text className="sch-wlbl" x="449" y="202" textAnchor="middle">
         Litestream
       </text>
     </svg>
@@ -418,7 +418,7 @@ function SchPortrait() {
         YOUR S3 BUCKET
       </text>
       <text className="sch-sub" x="210" y="302" textAnchor="middle">
-        ownership lease · SQLite + LTX
+        SQLite / LTX
       </text>
       <Grid v="p" x={50} y={310} cols={40} rows={8} idle />
       <text className="sch-sub" x="210" y="388" textAnchor="middle">
