@@ -2822,6 +2822,95 @@ Deno.test("celld fires an alarm the caller was promised even if the node is kill
   }
 });
 
+Deno.test("celld cold-restores every acknowledged write after a SIGKILL", async () => {
+  // The output gate's whole claim is that a write response is withheld until
+  // the write is recoverable from the bucket, so a 200 carrying `count: N` is
+  // a durability statement about all N increments. The honest test is the
+  // fleet's rapid one, in miniature: burst concurrent writes at one cell,
+  // destroy the process the instant the last ack returns — nothing evicted,
+  // nothing flushed — and cold-restore on a node with an empty data dir. The
+  // counter is its own oracle: if any acked write died in the ack→upload
+  // window, the next increment lands on stale state and answers with a count
+  // smaller than what was already acknowledged.
+  //
+  // The DST cannot hold this line: a write path that skips the gate emits no
+  // `Wrote` event at all, so only real I/O against a real bucket can. The
+  // fleet run that motivated it lost 19 of 20 acked writes.
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(
+    new URL("../lab/stateful-cutover", import.meta.url).pathname,
+  );
+  const firstData = await Deno.makeTempDir({ prefix: "celld-kill-window-a-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-kill-window-b-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    LITESTREAM_BIN: fakeLitestream,
+    CELLD_REPLICATOR: "litestream",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  const first = await start({
+    ...credentials,
+    CELLD_NODE: "kill-window-a",
+    CELLD_TEST_DATA_DIR: firstData,
+  }, args);
+  const WRITES = 20;
+  const counts = await Promise.all(
+    Array.from({ length: WRITES }, async () => {
+      const response = await fetch(`${first.origin}/kill-window`);
+      assertEquals(response.status, 200);
+      return ((await response.json()) as { count: number }).count;
+    }),
+  );
+  // Input gates make the read-modify-write atomic per event, so the acks are
+  // exactly 1..WRITES — every one of them a durability claim.
+  assertEquals(
+    [...counts].sort((a, b) => a - b),
+    Array.from({ length: WRITES }, (_, i) => i + 1),
+  );
+
+  // No eviction, no shutdown, no chance to flush anything.
+  first.child.kill("SIGKILL");
+  await first.child.status;
+
+  const lease = s3.read("nodes/kill-window-a.json");
+  s3.seed("nodes/kill-window-a.json", { ...lease, expires_ms: Date.now() - 1 });
+
+  const second = await start({
+    ...credentials,
+    CELLD_NODE: "kill-window-b",
+    CELLD_TEST_DATA_DIR: secondData,
+  }, args);
+  try {
+    const response = await fetch(`${second.origin}/kill-window`);
+    assertEquals(response.status, 200);
+    const body = (await response.json()) as { count: number };
+    assertEquals(
+      body.count,
+      WRITES + 1,
+      `cold restore answered count=${body.count}: ` +
+        `${WRITES + 1 - body.count} acknowledged write(s) died in the ` +
+        "ack→upload window",
+    );
+  } finally {
+    await stop(second.child, second.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
 Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(new URL("../lab/chatroom", import.meta.url).pathname);

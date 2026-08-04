@@ -13401,3 +13401,18 @@ section — warm resident request p50 ~1.1 ms / zero bucket ops, the
 one-round-trip durable-write floor, and the 10k-cell / 20k-WebSocket
 ten-node fleet — each carried with its conditions, nothing from the noisy
 laptop throughput.
+=======
+## 2026-08-04 — the rapid-kill conformance test lands
+
+The open item from the durability-position entry ("a real-IO conformance
+test — rapid writes + crash in the ack→upload window — the class the DST
+structurally cannot") is closed. `celld cold-restores every acknowledged
+write after a SIGKILL` in tests/runtime/celld.ts: 20 concurrent
+increments to one `CutoverCounter` cell (the co-hosted burst the coverage
+fix gated), acks asserted gap-free 1..20 — each a durability claim — then
+SIGKILL the instant the last ack returns, expire the node lease, and
+cold-restore on a second node with an empty data dir. The counter is its
+own oracle: the next increment must answer 21; anything less names how
+many acked writes died in the window. This is the fleet's manual rapid
+test (19/20 lost pre-fix) as a permanent gate. 52 runtime conformance
+green.
