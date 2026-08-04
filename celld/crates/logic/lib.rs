@@ -250,6 +250,16 @@ pub enum OwnershipOnEvict {
     Sticky,
 }
 
+/// Why the node is halting. The shell writes this down: a process that
+/// self-fences and exits without saying why leaves an operator with an exit
+/// code and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HaltReason {
+    /// The node lease was not renewed inside its TTL, so this node can no
+    /// longer prove it owns anything it is serving.
+    NodeLeaseExpired,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CasOutcome {
     Applied,
@@ -683,6 +693,7 @@ pub enum Effect {
     },
     Halt {
         code: i32,
+        reason: HaltReason,
     },
 }
 
@@ -2466,7 +2477,10 @@ impl State {
     fn fence_node(&mut self, effects: &mut Vec<Effect>) {
         self.node_authority = NodeAuthority::Fenced;
         self.fence(effects);
-        effects.push(Effect::Halt { code: 3 });
+        effects.push(Effect::Halt {
+            code: 3,
+            reason: HaltReason::NodeLeaseExpired,
+        });
     }
 
     fn lazy_node_lease_spec(&self) -> Option<NodeLeaseSpec> {

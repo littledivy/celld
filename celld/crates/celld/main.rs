@@ -1752,7 +1752,18 @@ impl Actor {
                 celld::js::ws_unregister(websocket);
                 immediate.push_back(Event::WebSocketClosed { cell, websocket });
             }
-            Effect::Halt { code } => {
+            Effect::Halt { code, reason } => {
+                // Say why before going. Self-fencing is the most drastic thing
+                // this process does, and an exit code on its own leaves an
+                // operator to guess between a lease it could not renew, a
+                // replicator that died, and a crash.
+                match reason {
+                    celld_logic::HaltReason::NodeLeaseExpired => tracing::warn!(
+                        event = "node_lease_watchdog_fence",
+                        code,
+                        "SELF-FENCE: node lease not renewed within TTL — halting"
+                    ),
+                }
                 let _ = self.fence.send(code);
             }
         }

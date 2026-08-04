@@ -5099,7 +5099,17 @@ async function sameWorkerServesAcrossRuntimeModes(
     assert.equal(shadow.node, onlineNode);
     assert.equal(shadow.advertise, `127.0.0.1:${onlineRestartPort}`);
     assert.ok(Number(shadow.expires_ms) > Number(shadow.checked_at_ms));
-    const controlRequestsBeforeDiagnostic = onlineRequests.length;
+    // Count only what diagnose could be responsible for. The node under test
+    // keeps its own agent loop running against this control plane, and that
+    // loop retries on a two-second backoff, so a poll lands inside almost any
+    // window. `celld diagnose` reads the installation record off disk and
+    // never calls the control plane at all, so attributing an agent retry to
+    // it measures the node's schedule rather than diagnose's behaviour.
+    const controlRequests = () =>
+      onlineRequests.filter((request) =>
+        !request.pathname.endsWith("/api/agent/commands/next")
+      ).length;
+    const controlRequestsBeforeDiagnostic = controlRequests();
     const diagnosed = await new Deno.Command(binary, {
       args: [
         "diagnose",
@@ -5133,7 +5143,7 @@ async function sameWorkerServesAcrossRuntimeModes(
       ),
     );
     assert.equal(
-      onlineRequests.length,
+      controlRequests(),
       controlRequestsBeforeDiagnostic,
       "managed diagnostics must use the cached installation and stay off CMCP",
     );

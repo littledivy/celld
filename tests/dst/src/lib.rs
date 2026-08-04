@@ -1686,7 +1686,7 @@ fn hung_renewal_cannot_block_the_monotonic_fence() {
     assert!(fenced
         .iter()
         .any(|effect| matches!(effect, Effect::StopRuntime { cell, .. } if cell == "a")));
-    assert!(fenced.contains(&Effect::Halt { code: 3 }));
+    assert!(fenced.contains(&Effect::Halt { code: 3, reason: celld_logic::HaltReason::NodeLeaseExpired }));
     assert!(on_event(
         &mut state,
         Event::NodeLeaseCasCompleted {
@@ -1810,7 +1810,7 @@ fn ambiguous_renewal_that_did_not_land_keeps_the_original_fence_deadline() {
             now_mono_ms: 91,
         },
     );
-    assert!(fenced.contains(&Effect::Halt { code: 3 }));
+    assert!(fenced.contains(&Effect::Halt { code: 3, reason: celld_logic::HaltReason::NodeLeaseExpired }));
 }
 
 struct Rng(u64);
