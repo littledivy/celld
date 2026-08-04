@@ -180,7 +180,7 @@ with or without attribution.
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
 
 See the [limitations](docs/limitations.md) and
 [security](docs/security.md) pages before operating a public fleet.

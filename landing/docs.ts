@@ -111,7 +111,7 @@ function pageTemplate(
     </article>
   </main>
   <footer class="docs-footer">
-    <div class="wrap">celld is MIT licensed. Documentation is generated from
+    <div class="wrap">celld is Apache-2.0 licensed. Documentation is generated from
       <code>celld/docs/</code>.</div>
   </footer>
 </body>
