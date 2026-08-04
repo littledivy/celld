@@ -1844,9 +1844,9 @@ impl Engine {
         // statically links the complete ICU data (full locale tables and
         // regex property-of-strings, e.g. /\p{RGI_Emoji}/v — verified
         // empirically), so overriding it with an embedded icudtl.dat only
-        // duplicated 10.8 MB in the binary. The conformance corpus pins this
-        // coverage; a future v8 bump that reduces the builtin data fails
-        // there, and the fix is to re-embed rusty_v8's
+        // duplicated 10.8 MB in the binary. A test pins that coverage, so a
+        // future v8 bump that reduces the builtin data fails rather than
+        // silently narrowing it; the fix would be to re-embed rusty_v8's
         // `third_party/icu/common/icudtl.dat`, 16-byte-aligned.
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
