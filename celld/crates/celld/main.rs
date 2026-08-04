@@ -2022,6 +2022,37 @@ impl WebSocketRouteTiming {
     }
 }
 
+/// The output gate for the co-hosted (same-isolate) Durable Object fast path.
+/// That path runs a resident DO's `fetch` inline, bypassing `dispatch_do_call`;
+/// when it writes, the inline handler calls here to hold its response until the
+/// cell is durable. Reuses the routed machinery: `request` pins the cell (no
+/// eviction mid-wait) and `gate_write` drives the core gate. `Ok` releases the
+/// inline response; `Err` breaks the call, as a routed gate failure would.
+async fn dispatch_gate(app: AppHandle, req: celld::js::GateReq) {
+    if !app.output_gate {
+        let _ = req.reply.send(Ok(()));
+        return;
+    }
+    let routed = match app.request(req.scope.clone()).await {
+        Ok(routed) => routed,
+        Err(error) => {
+            let _ = req.reply.send(Err(error));
+            return;
+        }
+    };
+    // The guard pins the cell and releases the request on drop, so the else
+    // branch does not leak the just-acquired request.
+    let _activity = app.activity(routed.request, req.scope.clone());
+    let result = if routed.route == Route::Local {
+        app.gate_write(routed.request, req.position).await
+    } else {
+        // The owning isolate should route the cell locally; if it moved off the
+        // node mid-call, fail closed rather than acknowledge an unproven write.
+        Err(RequestError::NodeFenced)
+    };
+    let _ = req.reply.send(result);
+}
+
 async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
     let DoCallReq {
         request_id,
@@ -4704,6 +4735,8 @@ async fn async_main() -> anyhow::Result<()> {
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);
+    let (gate_tx, mut gate_rx) = mpsc::unbounded_channel();
+    celld::js::set_gate_tx(gate_tx);
     let (rpc_call_tx, mut rpc_call_rx) = mpsc::unbounded_channel();
     celld::js::set_rpc_call_tx(rpc_call_tx);
     let (service_call_tx, mut service_call_rx) = mpsc::unbounded_channel();
@@ -4820,6 +4853,7 @@ async fn async_main() -> anyhow::Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
+    let mut gate_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut service_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut asset_calls: FuturesUnordered<AssetCallFuture> = FuturesUnordered::new();
     let mut websockets: FuturesUnordered<WebSocketFuture> = FuturesUnordered::new();
@@ -4857,6 +4891,13 @@ async fn async_main() -> anyhow::Result<()> {
                 do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
             }
             Some(()) = do_calls.next(), if !do_calls.is_empty() => {}
+            req = gate_rx.recv() => {
+                let Some(req) = req else {
+                    anyhow::bail!("output-gate channel closed");
+                };
+                gate_calls.push(Box::pin(dispatch_gate(app.clone(), req)));
+            }
+            Some(()) = gate_calls.next(), if !gate_calls.is_empty() => {}
             call = service_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("service call channel closed");

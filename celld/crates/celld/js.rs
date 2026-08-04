@@ -46,6 +46,22 @@ pub struct DoCallReq {
 }
 static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
 
+/// An output-gate request for the co-hosted (same-isolate) Durable Object fast
+/// path. That path runs a resident DO's `fetch` inline, bypassing
+/// `dispatch_do_call` where the gate lives; the inline handler samples the
+/// cell's committed-write position and, on a write, asks the actor to hold the
+/// inline response here until the cell is durable. `position` is the sampled
+/// committed-write position (the same signal the routed gate uses).
+pub struct GateReq {
+    pub scope: String,
+    pub position: u64,
+    pub reply: tokio::sync::oneshot::Sender<Result<(), celld_logic::RequestError>>,
+}
+static GATE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<GateReq>> = OnceLock::new();
+pub fn set_gate_tx(tx: tokio::sync::mpsc::UnboundedSender<GateReq>) {
+    let _ = GATE_TX.set(tx);
+}
+
 /// A service-binding call: `env.NAME.fetch()`. Unlike a Durable Object call
 /// there is no identity to resolve — any isolate running `script` will do — so
 /// the runtime hands this straight to that script's worker pool.
@@ -2863,6 +2879,8 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__loader_rpc" => op_loader_rpc,
         "__loader_drop" => op_loader_drop,
         "__do_call" => op_do_call,
+        "__writePosition" => op_write_position,
+        "__gateWrite" => op_gate_write,
         "__svc_call" => op_svc_call,
         "__svc_call_cancellable" => op_svc_call_cancellable,
         "__svc_rpc" => op_svc_rpc,
@@ -3386,6 +3404,51 @@ fn op_loader_count(
 ) {
     let n = loader_registry().lock().unwrap().len();
     rv.set(v8::Number::new(scope, n as f64).into());
+}
+
+/// `__writePosition(scope)` -> the cell's committed-write position (a number),
+/// or `null` when the scope has no open connection. The co-hosted DO fast path
+/// samples this around an inline `fetch` to tell a write from a read.
+fn op_write_position(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    match storage::write_position(&cell) {
+        Some(position) => rv.set(v8::Number::new(scope, position as f64).into()),
+        None => rv.set(v8::null(scope).into()),
+    }
+}
+
+/// `__gateWrite(scope, position)` -> a promise that resolves once the cell is
+/// durable and rejects if durability cannot be proved. The co-hosted DO fast
+/// path awaits this before returning an inline write's response, so the caller
+/// never observes a write the node cannot prove durable — the routed output
+/// gate, applied where the inline write actually happens.
+fn op_gate_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let position = args.get(1).to_integer(scope).map(|n| n.value() as u64).unwrap_or(0);
+    let (tx, receive) = tokio::sync::oneshot::channel();
+    let sent = GATE_TX
+        .get()
+        .map(|gate| gate.send(GateReq { scope: cell, position, reply: tx }).is_ok())
+        .unwrap_or(false);
+    let id = asyncrt::enqueue(async move {
+        if !sent {
+            return Err("no output-gate channel".into());
+        }
+        match receive.await {
+            Ok(Ok(())) => Ok(String::new()),
+            Ok(Err(error)) => Err(format!("{error:?}")),
+            Err(_) => Err("output gate dropped".into()),
+        }
+    });
+    rv.set(promise_for(scope, id));
 }
 
 fn op_do_call(

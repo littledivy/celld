@@ -2877,6 +2877,10 @@ globalThis.__dispatchTo = async (
       String(requestId), requestController.signal);
   __actorEventStack.push(scope);
   try {
+    // Output gate for the co-hosted fast path: the routed path is gated in the
+    // host, but an owned in-isolate dispatch bypasses it, so sample the cell's
+    // committed-write position here and hold the response below until durable.
+    const gateBefore = inline ? __writePosition(scope) : null;
     const dispatch = (async () => {
       const inst = await _readyInstance(scope);
       return await __ctxRun(undefined, () => inst.fetch(
@@ -2918,6 +2922,12 @@ globalThis.__dispatchTo = async (
         __sockets.set(socket._id, socket);
         socket._flushPending();
       }
+    }
+    // Hold the inline response until the write is durable (rejects if it can
+    // not be proved, breaking the call as a routed gate failure would).
+    if (inline && gateBefore !== null) {
+      const after = __writePosition(scope);
+      if (after !== null && after > gateBefore) await __gateWrite(scope, after);
     }
     return response;
   } finally {
