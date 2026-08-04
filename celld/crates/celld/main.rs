@@ -625,6 +625,10 @@ struct Actor {
     eviction_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
     durability_waiters: BTreeMap<u64, (String, Vec<oneshot::Sender<()>>)>,
     eviction_stops: BTreeMap<u64, Vec<oneshot::Sender<()>>>,
+    /// Local write responses held open by the output gate, keyed by request,
+    /// released when the core emits `ReleaseResponse`. Populated once the
+    /// request path samples the write position and emits `Event::Wrote`.
+    gated_responses: BTreeMap<u64, oneshot::Sender<Result<(), RequestError>>>,
     published: BTreeSet<String>,
     next_request: u64,
     fail_publish_once: bool,
@@ -745,6 +749,7 @@ impl Actor {
             pending_workers: BTreeMap::new(),
             eviction_waiters: BTreeMap::new(),
             durability_waiters: BTreeMap::new(),
+            gated_responses: BTreeMap::new(),
             eviction_stops: BTreeMap::new(),
             published: BTreeSet::new(),
             next_request: 1,
@@ -1309,6 +1314,35 @@ impl Actor {
                     immediate.push_back(Event::DurabilityChecked { op, result: Ok(()) });
                 }
             }
+            // The output gate: prove the cell durable, then let the core release
+            // the held write response. Reuses the same recency-proving primitive
+            // as EnsureDurable — a proof issued after the write covers it.
+            Effect::AwaitDurable {
+                op,
+                cell,
+                epoch,
+                position: _,
+            } => {
+                if let Some(runtime) = self.runtime.clone() {
+                    in_flight.push(Box::pin(async move {
+                        let result = runtime.ensure_durable(&cell, epoch).await.map_err(|error| {
+                            eprintln!(
+                                "celld output-gate durability proof failed for {cell} \
+                                 epoch {epoch}: {error:#}"
+                            );
+                            Failure::Ambiguous
+                        });
+                        CompletedEffect::plain(Event::DurableReached { op, result })
+                    }));
+                } else {
+                    immediate.push_back(Event::DurableReached { op, result: Ok(()) });
+                }
+            }
+            Effect::ReleaseResponse { request, result } => {
+                if let Some(reply) = self.gated_responses.remove(&request) {
+                    let _ = reply.send(result);
+                }
+            }
             Effect::StopRuntime {
                 op,
                 cell,
@@ -1528,6 +1562,7 @@ fn request_error_phase(error: RequestError) -> &'static str {
         RequestError::RestoreFailed => "restore",
         RequestError::RuntimeFailed => "isolate_startup",
         RequestError::PublishFailed => "registry_insert",
+        RequestError::DurabilityUnproven => "output_gate",
     }
 }
 

@@ -366,6 +366,21 @@ pub enum Event {
     ActivityFinished {
         request: RequestId,
     },
+    /// A request that ran locally advanced its cell's committed WAL to
+    /// `position`. Its response is withheld — the output gate — until that
+    /// position is replicated, so celld never acknowledges a write it could
+    /// still lose. Read-only requests emit [`Event::ActivityFinished`] instead
+    /// and pay no durability latency.
+    Wrote {
+        request: RequestId,
+        epoch: Epoch,
+        position: u64,
+    },
+    /// The shell finished proving (or failing to prove) a gated write durable.
+    DurableReached {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
     WebSocketOpened {
         cell: CellId,
         websocket: WebSocketId,
@@ -496,6 +511,9 @@ pub enum RequestError {
     NodeFenced,
     PeerIncompatible,
     CapacityExhausted,
+    /// A local write ran but its durability could not be proven, so the
+    /// response must fail rather than falsely acknowledge the write.
+    DurabilityUnproven,
 }
 
 /// Work performed outside the core. Every asynchronous effect is versioned;
@@ -567,6 +585,16 @@ pub enum Effect {
         cell: CellId,
         epoch: Epoch,
     },
+    /// The output gate: prove the cell's committed `position` is replicated so
+    /// a withheld local write response can be released. Unlike
+    /// [`Effect::EnsureDurable`] this is per-request and changes no cell phase,
+    /// so the cell keeps serving co-resident requests while one response waits.
+    AwaitDurable {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
+        position: u64,
+    },
     StopRuntime {
         op: OpId,
         cell: CellId,
@@ -582,6 +610,13 @@ pub enum Effect {
     Complete {
         request: RequestId,
         result: Result<Route, RequestError>,
+    },
+    /// Release a withheld local write response now that its durability is
+    /// decided: `Ok` acknowledges the write, `Err` fails it. Emitted only for a
+    /// request the shell held open via [`Event::Wrote`].
+    ReleaseResponse {
+        request: RequestId,
+        result: Result<(), RequestError>,
     },
     /// Complete the synchronous resident-selection decision. `None` means
     /// the executor must use the ordinary stateless Worker pool.
@@ -720,6 +755,15 @@ pub enum Phase {
     Fenced,
 }
 
+/// One local write response held open by the output gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GatedWrite {
+    request: RequestId,
+    cell: CellId,
+    epoch: Epoch,
+    position: u64,
+}
+
 #[derive(Clone, Debug)]
 struct Cell {
     phase: Phase,
@@ -833,6 +877,12 @@ pub struct State {
     /// Local routes handed to the executor but not yet reported complete.
     /// These are eviction pins: the adapter may still be running user code.
     active_requests: BTreeMap<RequestId, CellId>,
+    /// Local write responses withheld by the output gate until their cell is
+    /// proven durable to the written position, keyed by the durability op. The
+    /// gated request stays in `active_requests`, so the cell cannot be evicted
+    /// underneath the gate; a fence drains these to a failed response so a
+    /// write is never acknowledged after the node loses authority.
+    gated_writes: BTreeMap<OpId, GatedWrite>,
     /// Last resident selected for top-level Worker execution. Cell IDs are
     /// ordered, so this is enough to replay a fair round-robin without shell
     /// atomics or registry iteration order leaking into behavior.
@@ -925,6 +975,7 @@ impl State {
             cells: BTreeMap::new(),
             request_cells: BTreeMap::new(),
             active_requests: BTreeMap::new(),
+            gated_writes: BTreeMap::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
             activation_waiters: VecDeque::new(),
@@ -1190,6 +1241,16 @@ impl State {
             }) {
                 return Err(format!(
                     "active request {request} has no resident cell {id:?}"
+                ));
+            }
+        }
+        for (op, gate) in &self.gated_writes {
+            // A held write keeps its request pinned, so the cell cannot be
+            // evicted underneath the gate.
+            if self.active_requests.get(&gate.request) != Some(&gate.cell) {
+                return Err(format!(
+                    "gated write op {op} for request {} is not pinned on {:?}",
+                    gate.request, gate.cell
                 ));
             }
         }
@@ -1872,6 +1933,9 @@ impl State {
                 | Effect::StartRuntime { op, .. }
                 | Effect::Publish { op, .. }
                 | Effect::EnsureDurable { op, .. }
+                // A held write response: a swallowed durability proof must not
+                // hang a client forever.
+                | Effect::AwaitDurable { op, .. }
                 | Effect::FireAlarm { op, .. } => Some(*op),
                 _ => None,
             })
@@ -1908,6 +1972,14 @@ impl State {
         }) {
             let now_mono_ms = self.now_mono_ms;
             self.alarm_finished(op, now_ms, now_mono_ms, Err(Failure::Ambiguous), effects);
+            return;
+        }
+        // A gated write is tracked in `gated_writes`, not a cell phase, so it
+        // is resolved here before the phase scan. Ambiguous is the only safe
+        // class: the write may or may not be durable, so the client must not be
+        // told it succeeded.
+        if self.gated_writes.contains_key(&op) {
+            self.durable_reached(op, Err(Failure::Ambiguous), effects);
             return;
         }
         let Some(id) = self.find_cell(|phase| match phase {
@@ -3334,6 +3406,75 @@ impl State {
         self.shed_one(effects);
     }
 
+    /// Open the output gate for a local write: hold its response until the
+    /// cell's committed `position` is proven replicated. The request must still
+    /// be a live local activity on its cell, resident at the epoch that
+    /// committed the write; otherwise durability cannot be proven for it and
+    /// the response fails rather than falsely acknowledging the write.
+    fn wrote(
+        &mut self,
+        request: RequestId,
+        epoch: Epoch,
+        position: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let held = self
+            .active_requests
+            .get(&request)
+            .cloned()
+            .filter(|id| {
+                self.cells
+                    .get(id)
+                    .is_some_and(|cell| matches!(cell.phase, Phase::Resident { epoch: e } if e == epoch))
+            });
+        let Some(cell) = held else {
+            effects.push(Effect::ReleaseResponse {
+                request,
+                result: Err(RequestError::DurabilityUnproven),
+            });
+            return;
+        };
+        let op = self.op();
+        self.gated_writes.insert(
+            op,
+            GatedWrite {
+                request,
+                cell: cell.clone(),
+                epoch,
+                position,
+            },
+        );
+        effects.push(Effect::AwaitDurable {
+            op,
+            cell,
+            epoch,
+            position,
+        });
+    }
+
+    /// A gated write's durability proof completed. Release its response: `Ok`
+    /// acknowledges the write, anything else fails it. A completion for a gate
+    /// already drained (fence or deadline) is ignored — the versioned-op
+    /// discipline used throughout the core.
+    fn durable_reached(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(gate) = self.gated_writes.remove(&op) else {
+            return;
+        };
+        let result = match result {
+            Ok(()) => Ok(()),
+            Err(_) => Err(RequestError::DurabilityUnproven),
+        };
+        effects.push(Effect::ReleaseResponse {
+            request: gate.request,
+            result,
+        });
+    }
+
     /// How many cells are currently held resident by a non-hibernatable
     /// transport.
     fn outbound_pinned(&self) -> usize {
@@ -3431,6 +3572,15 @@ impl State {
         self.activation_permits.clear();
         self.capacity_waiters.clear();
         self.active_requests.clear();
+        // Any write still waiting on the output gate loses its cell here, so it
+        // must fail rather than be acknowledged — the fence and the fail are
+        // atomic. A late DurableReached for a drained op is ignored.
+        for (_, gate) in std::mem::take(&mut self.gated_writes) {
+            effects.push(Effect::ReleaseResponse {
+                request: gate.request,
+                result: Err(RequestError::NodeFenced),
+            });
+        }
         for (request, _) in std::mem::take(&mut self.node_lease_waiters) {
             effects.push(Effect::Complete {
                 request,
@@ -3573,6 +3723,12 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
+        Event::Wrote {
+            request,
+            epoch,
+            position,
+        } => state.wrote(request, epoch, position, &mut effects),
+        Event::DurableReached { op, result } => state.durable_reached(op, result, &mut effects),
         Event::WebSocketOpened {
             cell,
             websocket,

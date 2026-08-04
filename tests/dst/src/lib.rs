@@ -187,12 +187,14 @@ fn op(effect: &Effect) -> OpId {
         | Effect::StartRuntime { op, .. }
         | Effect::Publish { op, .. }
         | Effect::EnsureDurable { op, .. }
+        | Effect::AwaitDurable { op, .. }
         | Effect::StopRuntime { op, .. }
         | Effect::FireAlarm { op, .. } => *op,
         Effect::ScheduleTimer { .. }
         | Effect::ObserveNodeLeaseShadowRelease { .. }
         | Effect::ObserveNodeLeaseReleased
         | Effect::Complete { .. }
+        | Effect::ReleaseResponse { .. }
         | Effect::CompleteWorker { .. }
         | Effect::Halt { .. } => {
             panic!("effect has no operation id")
@@ -1510,6 +1512,348 @@ impl Rng {
     }
 }
 
+// ── Output gate (RPO=0) ──────────────────────────────────────────────────────
+// A local write's response is withheld until its cell is proven durable. The
+// gate is modeled per request (Wrote → AwaitDurable → DurableReached →
+// ReleaseResponse), not as a cell phase: the write commits inside the handler,
+// after the route completed, and the cell must keep serving co-resident
+// requests while one response is held.
+
+/// The single non-timer effect. Deadline configs also emit a `ScheduleTimer`
+/// alongside the operation effect; the tests care about the operation.
+#[cfg(test)]
+fn only_effect(effects: Vec<Effect>) -> Effect {
+    let mut real: Vec<Effect> = effects
+        .into_iter()
+        .filter(|effect| !matches!(effect, Effect::ScheduleTimer { .. }))
+        .collect();
+    assert_eq!(real.len(), 1, "expected one non-timer effect: {real:?}");
+    real.pop().unwrap()
+}
+
+/// Drive a fresh cell to `Resident` with `request` completed locally, so the
+/// request pins the cell in the active set. The fresh activation is epoch 1.
+#[cfg(test)]
+fn resident_local(state: &mut State, request: u64, cell: &str) {
+    let resolve = only_effect(on_event(
+        state,
+        Event::Request {
+            request,
+            cell: cell.into(),
+        },
+    ));
+    let acquire = only_effect(on_event(
+        state,
+        Event::OwnerRead {
+            op: op(&resolve),
+            now_ms: 0,
+            result: Ok(None),
+        },
+    ));
+    let restore = only_effect(on_event(
+        state,
+        Event::OwnerCasCompleted {
+            op: op(&acquire),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    let start = only_effect(on_event(
+        state,
+        Event::RestoreCompleted {
+            op: op(&restore),
+            result: Ok(RestoreOutcome { restored: false }),
+        },
+    ));
+    let publish = only_effect(on_event(
+        state,
+        Event::RuntimeStarted {
+            op: op(&start),
+            result: Ok(()),
+        },
+    ));
+    let complete = only_effect(on_event(
+        state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    ));
+    assert_eq!(
+        complete,
+        Effect::Complete {
+            request,
+            result: Ok(Route::Local)
+        }
+    );
+    assert_eq!(state.phase(cell), Some(&Phase::Resident { epoch: 1 }));
+}
+
+#[test]
+fn a_read_only_request_is_never_gated() {
+    let mut state = State::new("n1", config(1));
+    resident_local(&mut state, 7, "a");
+    // The shell reports a read with ActivityFinished, not Wrote: no durability
+    // effect, no latency, and the request unpins.
+    let effects = on_event(&mut state, Event::ActivityFinished { request: 7 });
+    assert!(!effects.iter().any(|effect| matches!(
+        effect,
+        Effect::AwaitDurable { .. } | Effect::ReleaseResponse { .. }
+    )));
+    assert!(!state.is_active("a"));
+    state.validate().unwrap();
+}
+
+#[test]
+fn a_write_response_is_withheld_until_durable() {
+    let mut state = State::new("n1", config(1));
+    resident_local(&mut state, 7, "a");
+    let gate = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            epoch: 1,
+            position: 5,
+        },
+    ));
+    let gate_op = op(&gate);
+    // The only effect is the durability await -- the response is not released.
+    assert_eq!(
+        gate,
+        Effect::AwaitDurable {
+            op: gate_op,
+            cell: "a".into(),
+            epoch: 1,
+            position: 5,
+        }
+    );
+    // Success is emitted strictly after durability is proven. This is RPO=0.
+    let release = one(on_event(
+        &mut state,
+        Event::DurableReached {
+            op: gate_op,
+            result: Ok(()),
+        },
+    ));
+    assert_eq!(
+        release,
+        Effect::ReleaseResponse {
+            request: 7,
+            result: Ok(())
+        }
+    );
+    state.validate().unwrap();
+}
+
+#[test]
+fn a_failed_durability_proof_fails_the_write_rather_than_acking() {
+    let mut state = State::new("n1", config(1));
+    resident_local(&mut state, 7, "a");
+    let gate = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            epoch: 1,
+            position: 5,
+        },
+    ));
+    let release = one(on_event(
+        &mut state,
+        Event::DurableReached {
+            op: op(&gate),
+            result: Err(Failure::Ambiguous),
+        },
+    ));
+    assert_eq!(
+        release,
+        Effect::ReleaseResponse {
+            request: 7,
+            result: Err(RequestError::DurabilityUnproven)
+        }
+    );
+}
+
+#[test]
+fn fencing_fails_an_inflight_output_gate() {
+    let mut state = State::new("n1", config(1));
+    resident_local(&mut state, 7, "a");
+    let gate = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            epoch: 1,
+            position: 5,
+        },
+    ));
+    let gate_op = op(&gate);
+    let fence = on_event(&mut state, Event::NodeFenced);
+    assert!(fence.contains(&Effect::ReleaseResponse {
+        request: 7,
+        result: Err(RequestError::NodeFenced)
+    }));
+    assert_eq!(state.phase("a"), Some(&Phase::Fenced));
+    // A late durability answer for the drained gate does nothing.
+    assert!(on_event(
+        &mut state,
+        Event::DurableReached {
+            op: gate_op,
+            result: Ok(())
+        }
+    )
+    .is_empty());
+}
+
+#[test]
+fn an_output_gate_does_not_stall_a_coresident_request() {
+    let mut state = State::new("n1", config(3));
+    resident_local(&mut state, 7, "a");
+    let _gate = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            epoch: 1,
+            position: 5,
+        },
+    ));
+    // A second request to the same resident cell completes immediately, even
+    // while request 7's response is held.
+    let complete = one(on_event(
+        &mut state,
+        Event::Request {
+            request: 8,
+            cell: "a".into(),
+        },
+    ));
+    assert_eq!(
+        complete,
+        Effect::Complete {
+            request: 8,
+            result: Ok(Route::Local)
+        }
+    );
+    assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
+    state.validate().unwrap();
+}
+
+#[test]
+fn a_gated_write_blocks_eviction_until_released() {
+    let mut state = State::new("n1", config(1));
+    resident_local(&mut state, 7, "a");
+    let gate = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            epoch: 1,
+            position: 5,
+        },
+    ));
+    // While the gate holds request 7 active, the cell is not an eviction
+    // candidate -- no durability proof or stop is begun.
+    let evict = on_event(&mut state, Event::Evict { cell: "a".into() });
+    assert!(!evict.iter().any(|effect| matches!(
+        effect,
+        Effect::EnsureDurable { .. } | Effect::StopRuntime { .. }
+    )));
+    assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
+    // Releasing and finishing the request unpins the cell.
+    let _ = on_event(
+        &mut state,
+        Event::DurableReached {
+            op: op(&gate),
+            result: Ok(()),
+        },
+    );
+    let _ = on_event(&mut state, Event::ActivityFinished { request: 7 });
+    assert!(!state.is_active("a"));
+    state.validate().unwrap();
+}
+
+#[test]
+fn a_swallowed_durability_proof_releases_the_client_on_deadline() {
+    let mut state = State::new("n1", deadline_config(1, 100));
+    resident_local(&mut state, 7, "a");
+    // Opening the gate arms an operation deadline for its op.
+    let gate = only_effect(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            epoch: 1,
+            position: 5,
+        },
+    ));
+    let gate_op = op(&gate);
+    // The proof never answers; its deadline fires. The client is released as
+    // failed -- ambiguous durability must never be reported as success.
+    let release = one(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: Timer::OperationDeadline { op: gate_op },
+            now_ms: 200,
+            now_mono_ms: 200,
+        },
+    ));
+    assert_eq!(
+        release,
+        Effect::ReleaseResponse {
+            request: 7,
+            result: Err(RequestError::DurabilityUnproven)
+        }
+    );
+}
+
+#[test]
+fn a_stale_durable_reached_is_ignored() {
+    let mut state = State::new("n1", config(1));
+    resident_local(&mut state, 7, "a");
+    let gate = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            epoch: 1,
+            position: 5,
+        },
+    ));
+    let _ = on_event(
+        &mut state,
+        Event::DurableReached {
+            op: op(&gate),
+            result: Ok(()),
+        },
+    );
+    // A duplicate answer for the same drained op produces nothing.
+    assert!(on_event(
+        &mut state,
+        Event::DurableReached {
+            op: op(&gate),
+            result: Ok(())
+        }
+    )
+    .is_empty());
+}
+
+#[test]
+fn a_write_for_an_unpinned_request_fails_rather_than_gating() {
+    let mut state = State::new("n1", config(1));
+    resident_local(&mut state, 7, "a");
+    // The request already finished, so it no longer pins its cell.
+    let _ = on_event(&mut state, Event::ActivityFinished { request: 7 });
+    // A stray write signal cannot prove durability for it: fail, do not gate.
+    let release = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            epoch: 1,
+            position: 5,
+        },
+    ));
+    assert_eq!(
+        release,
+        Effect::ReleaseResponse {
+            request: 7,
+            result: Err(RequestError::DurabilityUnproven)
+        }
+    );
+}
+
 #[derive(Clone, Copy)]
 enum Bug {
     None,
@@ -1665,6 +2009,19 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     Ok(())
                 },
             },
+            Effect::AwaitDurable { op, .. } => Event::DurableReached {
+                op,
+                result: if fail {
+                    Err(Failure::Ambiguous)
+                } else {
+                    Ok(())
+                },
+            },
+            // The gate's terminal signal. This lease-disabled schedule never
+            // opens a gate (it emits no Wrote), so reaching it is a bug.
+            Effect::ReleaseResponse { .. } => {
+                return Err("unexpected ReleaseResponse without an opened output gate".into());
+            }
             Effect::StopRuntime { op, cell, .. } => {
                 published.insert(cell, false);
                 Event::RuntimeStopped { op }

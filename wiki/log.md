@@ -12851,3 +12851,34 @@ URL/CLI surface, then build the cross-database node-level `Replicator`
 (shared object-store client, event-driven on-commit sync, bounded upload pool,
 fsync elimination) and the `await_durable` gate — the part rustyriver lacks and
 [[designs/rpo-zero]]'s throughput/memory goals require.
+
+## 2026-08-03 — Track 1: the RPO=0 output gate in celld-logic, with DST
+
+Modeled the output gate deterministically in `celld-logic`, the correctness
+half of RPO=0. A local write's response is now held until its cell is proven
+durable, as a per-request interaction rather than a cell phase — because the
+write commits inside the handler, after the route completed, and the cell must
+keep serving co-resident requests while one response waits:
+
+    Event::Wrote{request, epoch, position}   (shell: a request advanced the WAL)
+      -> Effect::AwaitDurable{op, cell, epoch, position}
+    Event::DurableReached{op, result}         (shell proved it, or could not)
+      -> Effect::ReleaseResponse{request, Ok | Err(DurabilityUnproven)}
+
+A read reports `ActivityFinished` as before and pays no durability latency. The
+gated request stays pinned in `active_requests`, so the cell cannot be evicted
+underneath it; `fence` drains outstanding gates to `Err(NodeFenced)`, and a
+swallowed proof is released as failed on the operation deadline — a write is
+never acknowledged when durability is unproven. Nine DST tests nail these
+invariants (response withheld until durable; failed/fenced/timed-out proofs
+fail rather than ack; co-resident requests unblocked; eviction blocked while
+gated; stale/duplicate answers ignored); the full DST suite is 167 green.
+
+The shell (crates/celld) wires `AwaitDurable` to the existing recency-proving
+`ensure_durable` primitive — a proof issued after the write covers it — and
+gains a held-response registry. What remains for end-to-end RPO=0 on the fleet:
+the request path must sample the cell's write position across the handler and
+emit `Event::Wrote` (write) versus `ActivityFinished` (read), populating that
+registry. That is the next commit; the deterministic core it drives is proven
+here. Runs on the current Litestream; celld-ltx replaces the primitive later
+without changing the core ([[designs/rpo-zero]]).
