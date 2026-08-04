@@ -528,12 +528,14 @@ const SPEC = {
   doPerCellMo: 4.15, //  marginal duration price at 128 MB × wall-clock
   doFreeCellMo: 1.2, //  free-plan cap AND paid-plan included, both ≈ 1.2
   doPlanUSD: 5, //       Workers Paid subscription
-  // stateless hello worker (ry, 2026-08-04). The 2026-07-23
-  // p0/RUNTIME-PERF.md bombardier run measured 90,357 single-cell/one-thread
-  // on the fixed host; the published figure is set conservatively below it.
-  rps: 56000,
-  p50ms: 0.21,
-  p99ms: 0.5,
+  // MEASURED, stateless worker-bench /worker/noop, mac localhost, oha, one JS
+  // thread (ry, 2026-08-04, after cutting per-request logging + the core routing
+  // hop — commit 05a31c0). ~94k flat across 1/4/8 workers; the old fixed-host
+  // bombardier figure was 90,357. Mac loopback-bound at this point; a 2 vCPU /
+  // 8 GB node localhost run is the follow-up for the labelled hardware.
+  rps: 94000,
+  p50ms: 0.2,
+  p99ms: 0.3,
   // MEASURED components, local M-series (wiki/log.md 2026-08-03 bytecode-cache
   // entry): cached bootstrap 1.2–1.5 ms + SQLite open ~1.3 ms + hibernation-
   // snapshot restore ~1 ms, zero bucket ops. Whole-path wake, not the old bare
