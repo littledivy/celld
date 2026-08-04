@@ -1026,7 +1026,7 @@ const KEYCHAR: {
     g: "Speed (warm)",
     rows: [
       [
-        "Request p50 / p99",
+        "Stateless request p50 / p99",
         `${SPEC.p50ms.toFixed(1)} / ${SPEC.p99ms.toFixed(1)}`,
         "ms",
       ],
