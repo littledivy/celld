@@ -1097,7 +1097,7 @@ impl Actor {
                 }
                 Some(Phase::Cleaning {
                     op,
-                    cause: StopCause::Evict,
+                    cause: StopCause::Evict { .. },
                     ..
                 }) => {
                     self.eviction_stops.entry(*op).or_default().push(reply);
@@ -1152,7 +1152,7 @@ impl Actor {
                     let stop = effects.iter().find_map(|effect| match effect {
                         Effect::StopRuntime {
                             op,
-                            cause: StopCause::Evict,
+                            cause: StopCause::Evict { .. },
                             ..
                         } => Some(*op),
                         _ => None,
@@ -1469,7 +1469,11 @@ impl Actor {
                 cause,
             } => {
                 self.stops += 1;
-                if cause == StopCause::Evict {
+                let evicting = matches!(cause, StopCause::Evict { .. });
+                // Handing the cell away makes the local snapshot dead weight;
+                // keeping it is the whole point of an idle hibernation.
+                let preserve_local = !matches!(cause, StopCause::Evict { rebalance: true });
+                if evicting {
                     if let Some(live) = &self.live_load {
                         live.shed_cells.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1478,7 +1482,7 @@ impl Actor {
                 if let Some(runtime) = self.runtime.clone() {
                     in_flight.push(Box::pin(async move {
                         runtime
-                            .stop_cell(&cell, epoch, cause == StopCause::Evict)
+                            .stop_cell(&cell, epoch, evicting, preserve_local)
                             .await;
                         CompletedEffect::plain(Event::RuntimeStopped { op })
                     }));
@@ -4375,7 +4379,8 @@ async fn async_main() -> anyhow::Result<()> {
                 bucket,
                 node.clone(),
                 probe_public_key.clone(),
-            )));
+            )
+            .with_lease_ttl_ms(lease_ttl_ms_from_environment())));
             (
                 Some(runtime),
                 Some(ownership),
@@ -4441,7 +4446,8 @@ async fn async_main() -> anyhow::Result<()> {
                             bucket,
                             node.clone(),
                             probe_public_key.clone(),
-                        )))),
+                        )
+                        .with_lease_ttl_ms(lease_ttl_ms_from_environment())))),
                         peer_key,
                         Some(wake),
                         wake_scan,
@@ -4493,7 +4499,8 @@ async fn async_main() -> anyhow::Result<()> {
                             bucket,
                             node.clone(),
                             probe_public_key.clone(),
-                        )))),
+                        )
+                        .with_lease_ttl_ms(lease_ttl_ms_from_environment())))),
                         peer_key,
                     )
                 }
@@ -4905,6 +4912,16 @@ fn page_size() -> u64 {
 
 /// Watermarks from celld's public environment contract.
 /// `CELLD_PRESSURE_OWNERSHIP`: `release` (the default) or `sticky`.
+/// The lease lifetime, as the capacity listing needs it to decide which node
+/// records are stale enough to skip reading. Same variable and default the
+/// lease itself uses.
+fn lease_ttl_ms_from_environment() -> u64 {
+    std::env::var("CELLD_TTL_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10_000)
+}
+
 fn ownership_on_evict_from_environment() -> anyhow::Result<OwnershipOnEvict> {
     match std::env::var("CELLD_PRESSURE_OWNERSHIP") {
         Err(_) => Ok(OwnershipOnEvict::Release),

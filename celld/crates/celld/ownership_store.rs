@@ -58,6 +58,18 @@ pub struct NodeLoadWire {
     pub shed_cells: u64,
 }
 
+/// A node record older than this is not worth reading. Three lease
+/// lifetimes, floored, so a fleet with a short TTL does not discard records
+/// a slow renewal would have refreshed.
+const CAPACITY_RECORD_RECENCY_FLOOR_MS: u64 = 60_000;
+
+fn capacity_record_is_recent(last_modified_secs: i64, now_ms: u64, lease_ttl_ms: u64) -> bool {
+    let window_ms = lease_ttl_ms
+        .saturating_mul(3)
+        .max(CAPACITY_RECORD_RECENCY_FLOOR_MS);
+    last_modified_secs >= (now_ms.saturating_sub(window_ms) / 1_000) as i64
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -75,6 +87,7 @@ pub struct S3Ownership {
     node: String,
     probe_public_key: String,
     live: Arc<LiveLoad>,
+    lease_ttl_ms: u64,
 }
 
 /// What this node currently looks like, for peers deciding where to place a
@@ -100,6 +113,7 @@ impl S3Ownership {
             node,
             probe_public_key: String::new(),
             live: Arc::new(LiveLoad::default()),
+            lease_ttl_ms: 0,
         }
     }
 
@@ -120,6 +134,7 @@ impl S3Ownership {
             node,
             probe_public_key,
             live: Arc::new(LiveLoad::default()),
+            lease_ttl_ms: 0,
         }
     }
 
@@ -150,6 +165,13 @@ impl S3Ownership {
             .force_path_style(endpoint.is_some())
             .build();
         Ok(Self::new(Client::from_conf(config), bucket, node))
+    }
+
+    /// The lease lifetime this fleet renews on, used to decide which node
+    /// records are still worth reading.
+    pub fn with_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.lease_ttl_ms = ttl_ms;
+        self
     }
 
     /// The counters this node publishes to its peers.
@@ -210,6 +232,7 @@ impl S3Ownership {
     /// every decoded observation and owns all filtering and selection policy.
     pub async fn read_capacity_peers(&self) -> anyhow::Result<Vec<CapacityPeer>> {
         const READ_CONCURRENCY: usize = 16;
+        let current_ms = now_ms();
         let mut nodes = Vec::new();
         let mut continuation = None;
         loop {
@@ -219,6 +242,17 @@ impl S3Ownership {
             }
             let page = request.send().await?;
             for object in page.contents() {
+                // A record nothing has rewritten in several lease lifetimes
+                // belongs to a node that is not coming back. Skipping it here
+                // is the difference between reading the live fleet and
+                // reading every node that has ever run: the listing is what
+                // the placement decision costs, and it is paid on every
+                // unowned cell.
+                if object.last_modified().is_some_and(|modified| {
+                    !capacity_record_is_recent(modified.secs(), current_ms, self.lease_ttl_ms)
+                }) {
+                    continue;
+                }
                 let Some(node) = object
                     .key()
                     .and_then(|key| key.strip_prefix("nodes/"))

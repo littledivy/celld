@@ -127,7 +127,7 @@ fn hibernate(state: &mut State, request: u64, cell: &str) {
     assert!(matches!(
         stop,
         Effect::StopRuntime {
-            cause: StopCause::Evict,
+            cause: StopCause::Evict { .. },
             ..
         }
     ));

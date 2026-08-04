@@ -689,7 +689,14 @@ pub enum Effect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopCause {
     Cleanup,
-    Evict,
+    /// `rebalance` means this eviction hands the cell to the fleet: its
+    /// ownership record is released and the local replica is not worth
+    /// keeping. An idle hibernation is the opposite on both counts -- it
+    /// keeps the record so the next activation here renames the file into
+    /// place instead of paying a full remote restore.
+    Evict {
+        rebalance: bool,
+    },
     Fence,
 }
 
@@ -824,6 +831,8 @@ struct Cell {
     waiting_activation: Option<ColdStart>,
     /// The in-flight release of this cell's ownership record, if any.
     releasing: Option<OpId>,
+    /// Whether the eviction now under way hands this cell to the fleet.
+    evict_rebalance: bool,
     alarm: Option<AlarmState>,
     alarm_wake: bool,
     /// When this cell's hibernation was last refused, if it has been.
@@ -911,6 +920,7 @@ impl Default for Cell {
             waiting_for: None,
             waiting_activation: None,
             releasing: None,
+            evict_rebalance: false,
             alarm: None,
             alarm_wake: false,
             hibernation_refused_mono_ms: None,
@@ -3252,14 +3262,14 @@ impl State {
                 cell.phase = Phase::OwnedDormant { epoch };
                 self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
             }
-            StopCause::Evict if cell.requests.is_empty() => {
+            StopCause::Evict { rebalance } if cell.requests.is_empty() => {
                 cell.phase = Phase::OwnedDormant { epoch };
                 self.hibernation_permits.remove(&id);
                 // The record still names this node, which is the whole cost of
                 // stopping here: every later request for the cell routes to a
                 // node that has already decided it has no room. Publishing it
                 // as unowned is what turns an eviction into shed load.
-                if self.config.ownership_on_evict == OwnershipOnEvict::Release {
+                if rebalance {
                     let op = self.op();
                     cell.releasing = Some(op);
                     effects.push(Effect::ReleaseOwner {
@@ -3269,7 +3279,7 @@ impl State {
                     });
                 }
             }
-            StopCause::Evict => {
+            StopCause::Evict { .. } => {
                 // A request arrived mid-eviction, so the cell turns straight
                 // back around. The eviction is over either way.
                 self.hibernation_permits.remove(&id);
@@ -3311,16 +3321,17 @@ impl State {
             Ok(()) => {
                 let stop = self.next_op;
                 self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
+                let rebalance = cell.evict_rebalance;
                 cell.phase = Phase::Cleaning {
                     op: stop,
                     epoch,
-                    cause: StopCause::Evict,
+                    cause: StopCause::Evict { rebalance },
                 };
                 effects.push(Effect::StopRuntime {
                     op: stop,
                     cell: id,
                     epoch,
-                    cause: StopCause::Evict,
+                    cause: StopCause::Evict { rebalance },
                 });
             }
             Err(_) => {
@@ -3331,11 +3342,18 @@ impl State {
         }
     }
 
+    /// Evict on demand. Local, like an idle hibernation: the caller asked
+    /// this node to drop the cell, not to give it away.
     fn evict(&mut self, id: &str, effects: &mut Vec<Effect>) {
-        self.begin_eviction(id, effects);
+        self.begin_eviction(id, false, effects);
     }
 
-    fn begin_eviction(&mut self, id: &str, effects: &mut Vec<Effect>) -> bool {
+    /// Does an eviction made for room hand the cell away?
+    fn rebalances(&self) -> bool {
+        self.config.ownership_on_evict == OwnershipOnEvict::Release
+    }
+
+    fn begin_eviction(&mut self, id: &str, rebalance: bool, effects: &mut Vec<Effect>) -> bool {
         // An alarm about to fire is not worth a hibernation: the wake costs
         // more than the residency it would save, so the cell is held even
         // though its entry is perfectly durable. Coverage says the alarm can
@@ -3372,6 +3390,7 @@ impl State {
         let Some(cell) = self.cells.get_mut(id) else {
             return false;
         };
+        cell.evict_rebalance = rebalance;
         cell.phase = Phase::EnsuringDurability { op, epoch };
         self.hibernation_permits.insert(id.to_string());
         effects.push(Effect::EnsureDurable {
@@ -3396,7 +3415,7 @@ impl State {
             return;
         }
         if let Some(victim) = self.shed_candidate() {
-            self.begin_eviction(&victim, effects);
+            self.begin_eviction(&victim, self.rebalances(), effects);
         }
     }
 
@@ -3449,7 +3468,8 @@ impl State {
             .get(&candidate)
             .is_some_and(|cell| now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms);
         if cold {
-            self.begin_eviction(&candidate, effects);
+            // Idle hibernation is a local residency decision, not a handoff.
+            self.begin_eviction(&candidate, false, effects);
         }
     }
 
@@ -3520,7 +3540,7 @@ impl State {
             let Some(victim) = self.shed_candidate() else {
                 return;
             };
-            if !self.begin_eviction(&victim, effects) {
+            if !self.begin_eviction(&victim, self.rebalances(), effects) {
                 return;
             }
         }

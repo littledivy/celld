@@ -250,8 +250,8 @@ impl Replication {
         }
     }
 
-    async fn hibernate(&self, cell: &str, epoch: u64) {
-        self.node.hibernate(cell, epoch, true).await;
+    async fn hibernate(&self, cell: &str, epoch: u64, preserve_local: bool) {
+        self.node.hibernate(cell, epoch, preserve_local).await;
     }
 }
 
@@ -668,7 +668,7 @@ impl RuntimeManager {
         Ok(())
     }
 
-    pub async fn stop_cell(&self, cell: &str, epoch: u64, hibernate: bool) {
+    pub async fn stop_cell(&self, cell: &str, epoch: u64, hibernate: bool, preserve_local: bool) {
         let mut stopped = Vec::new();
         {
             let mut cells = self.cells.lock().expect("cell registry poisoned");
@@ -698,7 +698,7 @@ impl RuntimeManager {
         }
         if stopped_runtime && hibernate {
             if let Some(replication) = &self.replication {
-                replication.hibernate(cell, epoch).await;
+                replication.hibernate(cell, epoch, preserve_local).await;
             }
         }
     }
