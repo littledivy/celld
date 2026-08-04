@@ -1576,12 +1576,10 @@ impl Actor {
             } => {
                 if let Some(runtime) = self.runtime.clone() {
                     in_flight.push(Box::pin(async move {
-                        // A successful proof drives replication to the current
-                        // commit, which covers this write, so it reports
-                        // `position` as the durable point. A replicator that
-                        // reported less would fail the core's coverage check.
-                        let result = match runtime.await_durable(&cell, epoch).await {
-                            Ok(()) => Ok(position),
+                        // The replicator reports the position it actually proved
+                        // durable; the core acks only if it covers this write.
+                        let result = match runtime.await_durable(&cell, epoch, position).await {
+                            Ok(durable) => Ok(durable),
                             Err(error) => {
                                 eprintln!(
                                     "celld output-gate durability proof failed for {cell} \

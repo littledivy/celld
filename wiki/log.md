@@ -13243,3 +13243,30 @@ delete lands and `retire` forgets the entry. Whether something upstream
 serializes the arm path against the flusher tick needs its own investigation;
 the liveness sim applies take_delete/delete/retire atomically in one tick, so
 it does not currently model this gap.
+## 2026-08-04 — celld-ltx background sync loop: ~10x per-cell write throughput
+
+Benched gated-write throughput (mac → real R2, N writers). The wall was
+per-cell: many writers to one cell each drove their own upload behind a per-cell
+mutex, so throughput capped ~16-20 writes/sec and the tail exploded — p99 of
+**6-13 seconds** at 32-64 writers. Cross-cell already scaled (~600 writes/sec)
+on the shared client.
+
+Fixed it with a background sync loop: a write reports a durability ticket and
+returns once a background sync has proved it, so concurrent writes to one cell
+ride a single batched upload instead of each driving one. Result on one cell:
+
+    32 writers: 16 -> 189 writes/sec, p99 5,974ms -> 823ms
+    64 writers: 20 -> 188 writes/sec, p99 13,614ms -> 974ms
+
+~10-12x throughput, tail down 6-14x. Cross-cell unchanged-to-better.
+
+The first cut LOST DATA — the kill test recovered 4 of 30 acked writes. The bug:
+it credited durability up to the write's `total_changes` position, but the
+upload advances in LTX-txid space, so it acked writes the sync never uploaded —
+the exact position-space mismatch the structural contract warned about. Fixed by
+crediting a **request generation** instead: a sync marks the tickets whose
+writes committed before it started (which its `db.sync` provably captures), and
+a write waits for `synced_seq >= its ticket`, never a position it can't compare.
+Kill test after the fix: **30 of 30 acked writes survive** cold restore. 169 DST,
+51 conformance green. This is why per-write durability is a ticket the replica
+issues on real upload, not a number the shell guesses.

@@ -287,17 +287,22 @@ impl Replication {
         Ok(())
     }
 
-    /// The output-gate durability wait: force this cell's latest commit to the
-    /// bucket and return once it is replicated. Unlike `ensure_durable` this
-    /// does not additionally require pre-existing bucket objects -- it *drives*
-    /// replication (`sync_wait` uploads before it answers) rather than checking
-    /// a point in time, which is what "hold the write until durable" needs.
-    async fn await_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
-        match self.sync_wait(cell, epoch).await {
-            SyncWait::Durable => Ok(()),
-            SyncWait::Unsupported | SyncWait::Failed => Err(anyhow!(
-                "output-gate durability could not be proved for {cell} epoch {epoch}"
-            )),
+    /// The output-gate durability wait: return the committed-write position the
+    /// replica has proved durable, at least covering `position`. The ltx backend
+    /// batches concurrent writes to one cell behind a background sync and reports
+    /// the real durable position; Litestream drives a synchronous sync and, on
+    /// success, echoes `position` (its control socket exposes no finer point).
+    async fn await_durable(&self, cell: &str, epoch: u64, position: u64) -> anyhow::Result<u64> {
+        match &self.backend {
+            Backend::Ltx(ltx) => ltx.await_durable(cell, epoch, position).await,
+            Backend::Litestream(node) => {
+                match node.sync_wait(cell, epoch, Duration::from_secs(10)).await {
+                    SyncWait::Durable => Ok(position),
+                    SyncWait::Unsupported | SyncWait::Failed => Err(anyhow!(
+                        "output-gate durability could not be proved for {cell} epoch {epoch}"
+                    )),
+                }
+            }
         }
     }
 
@@ -597,10 +602,12 @@ impl RuntimeManager {
     }
 
     /// The output-gate durability wait (see `Replication::await_durable`).
-    pub async fn await_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    /// Returns the proved durable position; with no replicator every position is
+    /// trivially durable.
+    pub async fn await_durable(&self, cell: &str, epoch: u64, position: u64) -> anyhow::Result<u64> {
         match &self.replication {
-            Some(replication) => replication.await_durable(cell, epoch).await,
-            None => Ok(()),
+            Some(replication) => replication.await_durable(cell, epoch, position).await,
+            None => Ok(position),
         }
     }
 

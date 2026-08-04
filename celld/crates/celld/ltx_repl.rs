@@ -16,11 +16,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::anyhow;
+use tokio::sync::Notify;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
 use celld_ltx::Db;
@@ -39,13 +42,23 @@ use crate::replication::RestoredSnapshot;
 use crate::replication::StorageCredentials;
 use crate::replication::SyncWait;
 
-/// One resident cell's managed replica: the `celld_ltx::Db` shadowing its WAL
-/// plus the client that uploads captured LTX. The `rusqlite` handle inside is
-/// `!Sync`, so the replica never crosses an `.await` in a `Send` future — every
-/// capture+upload runs wholly inside a `spawn_blocking` closure, and this
-/// `std::sync::Mutex` serializes a single cell's while different cells run on
-/// different blocking threads.
-type CellReplica = Arc<Mutex<Replica<ObjectStoreClient>>>;
+/// One resident cell's replication state: the `celld_ltx::Db` shadowing its WAL
+/// (behind a `std::sync::Mutex` because the `rusqlite` handle is `!Sync` and
+/// must never cross an `.await`, so every capture+upload runs inside a
+/// `spawn_blocking` closure) plus the durability tickets the output gate waits
+/// on. `req_seq` counts durability requests; `synced_seq` is the highest ticket
+/// a completed background sync captured. A write waits for `synced_seq >= its
+/// ticket`, so concurrent writes to one cell ride a single batched upload —
+/// and, because a sync credits only tickets whose writes committed before it
+/// started (which the sync's `db.sync` captures), never one it did not upload.
+struct Cell {
+    replica: Mutex<Replica<ObjectStoreClient>>,
+    req_seq: AtomicU64,
+    synced_seq: AtomicU64,
+    /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
+    ready: Notify,
+}
+type CellHandle = Arc<Cell>;
 
 pub struct LtxRepl {
     /// Local root: cell dbs live at `watch/<cell>/ltx/e<epoch>/db.sqlite`, the
@@ -57,7 +70,10 @@ pub struct LtxRepl {
     credentials: Option<StorageCredentials>,
     /// One connection pool for the whole node, shared by every cell client.
     store: Arc<dyn ObjectStore>,
-    cells: Mutex<HashMap<(String, u64), CellReplica>>,
+    cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
+    /// Woken when a cell's `committed` advances, so the background loop syncs
+    /// without polling; a slow tick backstops any missed notification.
+    dirty: Arc<Notify>,
 }
 
 impl LtxRepl {
@@ -71,6 +87,9 @@ impl LtxRepl {
         let store = node_config(&bucket, endpoint.as_deref(), &region, credentials.as_ref())
             .build_store()
             .map_err(|error| anyhow!("build shared object store: {error}"))?;
+        let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
+        let dirty = Arc::new(Notify::new());
+        tokio::spawn(sync_loop(cells.clone(), dirty.clone()));
         Ok(Self {
             watch: watch.to_path_buf(),
             bucket,
@@ -78,7 +97,8 @@ impl LtxRepl {
             region,
             credentials,
             store,
-            cells: Mutex::new(HashMap::new()),
+            cells,
+            dirty,
         })
     }
 
@@ -192,10 +212,15 @@ impl LtxRepl {
             .await?
             .map_err(|error| anyhow!("open managed db {}: {error}", dst.display()))?;
         let replica = Replica::new(db, self.client_for(cell, epoch));
-        self.cells
-            .lock()
-            .unwrap()
-            .insert((cell.to_string(), epoch), Arc::new(Mutex::new(replica)));
+        self.cells.lock().unwrap().insert(
+            (cell.to_string(), epoch),
+            Arc::new(Cell {
+                replica: Mutex::new(replica),
+                req_seq: AtomicU64::new(0),
+                synced_seq: AtomicU64::new(0),
+                ready: Notify::new(),
+            }),
+        );
 
         Ok(ActivationResult {
             path: dst,
@@ -205,40 +230,53 @@ impl LtxRepl {
         })
     }
 
-    /// Capture the cell's committed WAL and upload it, returning once the latest
-    /// commit is in the bucket. Drives replication rather than observing it, so
-    /// a call issued after a commit proves that commit durable — the output
-    /// gate's primitive. An unregistered cell is `Unsupported`; an I/O failure
-    /// is `Failed`.
+    /// The output gate's primitive: take a durability ticket and return once a
+    /// background sync that captured this write has completed, coalescing
+    /// concurrent writes to one cell into a single upload. The write committed
+    /// before this call, so any sync starting after our ticket captures it —
+    /// we wait for `synced_seq >= my ticket`, not for a position, sidestepping
+    /// the total_changes↔LTX-txid mismatch that a position compare would hit.
+    /// Returns `position` (which the completed sync provably covered) for the
+    /// core's coverage check.
+    pub async fn await_durable(
+        &self,
+        cell: &str,
+        epoch: u64,
+        position: u64,
+    ) -> anyhow::Result<u64> {
+        let Some(handle) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)).cloned()
+        else {
+            anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
+        };
+        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dirty.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // Register the waiter before checking, so a sync that completes
+            // between the check and the await is not missed.
+            let ready = handle.ready.notified();
+            if handle.synced_seq.load(Ordering::SeqCst) >= ticket {
+                return Ok(position);
+            }
+            if tokio::time::timeout_at(deadline, ready).await.is_err() {
+                anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
+            }
+        }
+    }
+
+    /// A direct, synchronous durability pass for the rare hibernation/eviction
+    /// gates (not the hot write path). Also advances the cell's durable position
+    /// so any output-gate waiters ride it.
     pub async fn sync_wait(&self, cell: &str, epoch: u64, _timeout: Duration) -> SyncWait {
-        let Some(replica) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)).cloned()
+        let Some(handle) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)).cloned()
         else {
             return SyncWait::Unsupported;
         };
-        let handle = tokio::runtime::Handle::current();
-        let cell_ = cell.to_string();
-        // The replica's rusqlite handle is `!Sync`; run capture + upload wholly
-        // on a blocking thread and drive the async upload with `block_on`, so no
-        // `!Sync` value ever crosses an await in this `Send` future.
-        tokio::task::spawn_blocking(move || {
-            let mut replica = replica.lock().unwrap();
-            let Some(db) = replica.db_mut() else {
-                return SyncWait::Unsupported;
-            };
-            if let Err(error) = db.sync() {
-                warn!(cell = cell_, epoch, %error, "ltx wal capture failed");
-                return SyncWait::Failed;
-            }
-            match handle.block_on(replica.sync()) {
-                Ok(()) => SyncWait::Durable,
-                Err(error) => {
-                    warn!(cell = cell_, epoch, %error, "ltx upload failed");
-                    SyncWait::Failed
-                }
-            }
-        })
-        .await
-        .unwrap_or(SyncWait::Failed)
+        match sync_cell(handle).await {
+            Some(true) => SyncWait::Durable,
+            Some(false) => SyncWait::Failed,
+            None => SyncWait::Unsupported,
+        }
     }
 
     pub async fn hibernate(&self, cell: &str, epoch: u64, preserve_local: bool) {
@@ -308,6 +346,68 @@ impl LtxRepl {
     /// long as celld is running.
     pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         Ok(None)
+    }
+}
+
+/// One capture+upload for a cell: advance its durable position on success and
+/// wake its waiters. Everything committed before the capture is durable once
+/// uploaded, so the target is read before `db.sync`. The `rusqlite` handle is
+/// `!Sync`, so the whole pass runs on a blocking thread with `block_on` for the
+/// async upload. `Some(true)` on success, `Some(false)` on failure, `None` if
+/// the replica lost its db.
+async fn sync_cell(handle: CellHandle) -> Option<bool> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        // Tickets taken before the capture: their writes committed before
+        // `db.sync` runs, so it captures them. Read before the capture so a
+        // ticket taken during the sync is credited by the next one, not this.
+        let captured = handle.req_seq.load(Ordering::SeqCst);
+        let mut replica = handle.replica.lock().unwrap();
+        let db = replica.db_mut()?;
+        if let Err(error) = db.sync() {
+            warn!(%error, "ltx wal capture failed");
+            handle.ready.notify_waiters();
+            return Some(false);
+        }
+        let ok = match runtime.block_on(replica.sync()) {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(%error, "ltx upload failed");
+                false
+            }
+        };
+        drop(replica);
+        if ok {
+            handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
+        }
+        handle.ready.notify_waiters();
+        Some(ok)
+    })
+    .await
+    .unwrap_or(Some(false))
+}
+
+/// The node's background sync loop: wake on a dirty cell (or a slow tick) and
+/// sync every cell whose committed position runs ahead of its durable one,
+/// concurrently across cells over the shared client. This is the batching win —
+/// a cell's writes reported between cycles all clear on one upload.
+async fn sync_loop(cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>, dirty: Arc<Notify>) {
+    loop {
+        tokio::select! {
+            _ = dirty.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+        let work: Vec<CellHandle> = {
+            let map = cells.lock().unwrap();
+            map.values()
+                .filter(|c| c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst))
+                .cloned()
+                .collect()
+        };
+        let tasks: Vec<_> = work.into_iter().map(|cell| tokio::spawn(sync_cell(cell))).collect();
+        for task in tasks {
+            let _ = task.await;
+        }
     }
 }
 
