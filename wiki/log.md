@@ -14602,3 +14602,19 @@ and shedding must act first) the guard is unreachable on healthy nodes; it
 exists for the small-container case where the floor is real. Fleet
 revalidation of the 500 MB scenario queues behind the running experiment
 chain.
+
+## 2026-08-05 — full scale: 20k cells on 12.5k slots, 0.31% failures where 5,052 timeouts lived
+
+The chain's full-scale leg ran the tenk overcommit shape — 20,000 durable
+cells against the 10-node, 12,500-slot fleet, 300-second phases, default RSS
+ceiling, the futility guard live. Seeding: 20,000/20,000, zero failures.
+Every phase held residency pinned at the ceiling (12,493–12,499 of 12,500 —
+the old engine's watermark model never exceeded its 10,000 low water) and
+the three phases together failed 132 of ~42,000 requests (0.31%),
+deadline-bounded tails rather than wedges; transient duplicate scopes stayed
+in single digits. The final 10,000-cell sample answered at p50 814 ms with
+163 failures (1.6%). The same overcommit on the old engine timed out 5,052
+requests. The driver's strict zero-failure proof gates still mark the run
+red, honestly — over-ceiling cold traffic pays seconds and sometimes the
+30-second deadline; that remaining tail is the backpressure story, now the
+only open shedding item. Bundle: `.state-shed/results/shed-fullscale-s1`.
