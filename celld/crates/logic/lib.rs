@@ -1036,6 +1036,10 @@ pub struct State {
     /// last measured rather than aiming at a cell count that means nothing to
     /// it.
     shed_floor: usize,
+    /// RSS measured when the current shed floor was set. A later latched
+    /// sample compares against this: a completed cut that left RSS flat
+    /// makes another cut futile.
+    shed_cut_rss: Option<u64>,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
@@ -1086,6 +1090,7 @@ impl State {
             now_ms: 0,
             now_mono_ms: 0,
             shed_floor: 0,
+            shed_cut_rss: None,
             shedding: false,
             shed_reason: None,
         }
@@ -3559,14 +3564,33 @@ impl State {
             .or(state.trigger);
         if !state.shedding {
             // Relieved. Whatever was queued for capacity may proceed.
+            self.shed_cut_rss = None;
             self.pump_capacity(effects);
             self.evict_idle(now_mono_ms, effects);
             return;
+        }
+        // Evicting only helps if it returns memory. When the last cut has
+        // fully landed and this sample's RSS sits within 5% of what that cut
+        // measured, another cut is futile: the latch holds -- the node
+        // genuinely is over its ceiling, so admission stays closed -- but the
+        // walk down stops spending the working set. Without this stopping
+        // condition an unsatisfiable ceiling (one below the process's memory
+        // floor) evicts a proportion of whatever remains on every sample and
+        // walks the node to zero: the ee447fd pathology, RSS-flavored. A
+        // sample that moves either way re-arms the walk down.
+        if let Some(cut_rss) = self.shed_cut_rss {
+            let cut_landed =
+                self.occupied() <= self.shed_floor && self.hibernation_permits.is_empty();
+            let flat = load.rss_bytes.abs_diff(cut_rss) <= cut_rss / 20;
+            if cut_landed && flat {
+                return;
+            }
         }
         // How far this resource sample asks the node to come down: a proportion
         // of what was just measured, because the effect of an eviction on RSS
         // or CPU is not visible until the next sample.
         self.shed_floor = self.config.pressure.release_target(load.resident_cells);
+        self.shed_cut_rss = Some(load.rss_bytes);
         self.shed_toward_floor(effects);
     }
 

@@ -192,6 +192,81 @@ mod tests {
         );
     }
 
+    /// An unsatisfiable ceiling must not empty the node. Evicting only
+    /// helps if it returns memory: when a completed cut leaves the next
+    /// sample's RSS flat, another cut is futile, and repeating it walks the
+    /// working set to zero while admission stays closed -- the ee447fd
+    /// pathology, RSS-flavored, observed live as 1,000 residents spiraling
+    /// to 48 under a ceiling below the process's memory floor. The latch
+    /// holds (the node genuinely is over its ceiling) but the walk down
+    /// stops until a sample moves; a rising sample re-arms it.
+    #[test]
+    fn a_cut_that_does_not_move_rss_stops_the_walk_down() {
+        let mut state = State::new("n1", shedding_config(1_000, 800));
+        for (request, cell) in
+            [(1_u64, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")]
+        {
+            resident_and_idle(&mut state, request, cell);
+        }
+        // Far over the ceiling: the first cut is legitimate.
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled { load: rss_load(5, 2_000), now_mono_ms: 0 },
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "the first over-ceiling sample must start a cut: {effects:?}"
+        );
+        settle(&mut state, effects);
+        let after_first_cut = state.occupied();
+        assert!(after_first_cut < 5, "the first cut must vacate something");
+
+        // The cut completed and RSS did not move: another cut is futile.
+        for _ in 0..3 {
+            let occupied = state.occupied();
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(occupied, 2_000),
+                    now_mono_ms: 0,
+                },
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+                "a flat sample after a completed cut must not evict again:                  {effects:?}"
+            );
+            settle(&mut state, effects);
+        }
+        assert_eq!(
+            state.occupied(),
+            after_first_cut,
+            "an unsatisfiable ceiling must hold residency, not empty it"
+        );
+        assert!(state.shedding(), "the node is still genuinely over its ceiling");
+
+        // The picture changed -- RSS rose -- so the walk down re-arms.
+        let occupied = state.occupied();
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: rss_load(occupied, 3_000),
+                now_mono_ms: 0,
+            },
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "a moving sample must resume the walk down: {effects:?}"
+        );
+        settle(&mut state, effects);
+        state.validate().unwrap();
+    }
+
     /// Admission and the hard cap are two different facts. A node holding the
     /// shedding latch refuses new residency even while it is under its hard
     /// cap, because the latch is the only thing entitled to say the node is
@@ -783,14 +858,17 @@ mod tests {
             settle(&mut state, effects);
         }
 
-        // The latched walk, sampled each second with RSS still over the mark,
-        // must now drain the freed cells.
+        // The latched walk, sampled each second, must now drain the freed
+        // cells. RSS tracks residency (each eviction returns memory), which
+        // keeps the walk down armed: a sample that does NOT move after a cut
+        // is the futility case, covered by
+        // a_cut_that_does_not_move_rss_stops_the_walk_down.
         for t in 1..10u64 {
             let occ = state.occupied();
             let effects = on_event(
                 &mut state,
                 Event::LoadSampled {
-                    load: rss_load(occ, 3),
+                    load: rss_load(occ, occ as u64 + 1),
                     now_mono_ms: t * 1_000,
                 },
             );
