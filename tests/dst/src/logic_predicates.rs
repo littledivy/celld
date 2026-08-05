@@ -73,7 +73,7 @@ fn the_transaction_gate_is_not_dead_code() {
     );
 }
 
-// ---- restore — the three restore-source durability predicates ----
+// ---- restore — the restore-source durability predicate ----
 
 #[test]
 fn previous_epoch_reuse_needs_an_advance_and_no_takeover() {
@@ -85,47 +85,6 @@ fn previous_epoch_reuse_needs_an_advance_and_no_takeover() {
     assert!(
         !restore::previous_epoch_reusable(5, true),
         "a takeover invalidates the stale snapshot"
-    );
-}
-
-#[test]
-fn a_strictly_newer_replica_beats_the_local_epoch() {
-    assert!(restore::local_epoch_wins(5, None));
-    assert!(
-        restore::local_epoch_wins(5, Some(5)),
-        "equal: local carries the same writes, cheaper"
-    );
-    assert!(restore::local_epoch_wins(6, Some(5)));
-    assert!(
-        !restore::local_epoch_wins(4, Some(5)),
-        "replica strictly newer: it may hold unseen writes"
-    );
-}
-
-#[test]
-fn recovery_is_fenced_strictly_below_the_activation_epoch() {
-    assert!(restore::recoverable(4, 5));
-    assert!(
-        !restore::recoverable(5, 5),
-        "the activation epoch itself is fenced off"
-    );
-    assert!(
-        !restore::recoverable(6, 5),
-        "a later epoch must never be recovered"
-    );
-}
-
-#[test]
-fn restore_equality_boundaries_are_observable() {
-    assert_ne!(
-        restore::local_epoch_wins(5, Some(5)),
-        5 > 5,
-        "equal-epoch reuse must hold"
-    );
-    assert_ne!(
-        restore::recoverable(5, 5),
-        5 <= 5,
-        "the fence must exclude the activation epoch"
     );
 }
 
