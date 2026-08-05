@@ -43,9 +43,15 @@ this behind a `Connection` abstraction.
 
 ## Why this forces a celld design decision
 
-Our model is "hibernation = eviction; the isolate is destroyed, SQLite persists"
-([[design-a-runtime]]). That works for request cells and for alarm cells
-(alarm wake fires on hibernated and unowned cells, [[alarms]]). **A WebSocket
+Eviction destroys the isolate and leaves SQLite ([[design-a-runtime]]). Note
+that eviction is the *transition*, not a state: it lands the cell in
+**hibernated** if its hibernatable sockets survived and it stays on this node,
+and in **inactive** once no node holds it ([[cell-state-nomenclature]]). This
+page said "hibernation = eviction" until 2026-08-05, and that equation is the
+source of the conflation the rest of the wiki inherited.
+
+Eviction works for request cells and for alarm cells (alarm wake fires on
+evicted and unowned cells, [[alarms]]). **A WebSocket
 cell adds a constraint we have not accounted for: the TCP connection must
 survive the isolate's destruction.** A destroyed V8 isolate cannot hold an
 open socket.

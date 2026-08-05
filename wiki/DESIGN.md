@@ -26,7 +26,7 @@ authority.
 6. **Hints stay advisory.** Presence, load, wake indexes, routing caches, and
    the fleet waker may be stale without creating a second writer.
 7. **Idle means evicted.** Durable state lives outside the V8 heap, so idle
-   cells can hibernate and reconstruct.
+   cells can leave memory and reconstruct.
 8. **Compatibility is behavioral.** Workers/DO APIs need their scheduling,
    storage, retry, cancellation, and WebSocket semantics, not only matching
    method names.
@@ -152,7 +152,7 @@ work rather than larger Worker pools.
 ## Alarms
 
 Alarm truth lives transactionally in the cell database. A resident scheduler
-fires it; hibernating cells publish durable time-bucketed wake hints and remain
+fires it; cells leaving memory publish durable time-bucketed wake hints and remain
 resident if that hint or replica cannot be verified. The owning-node heap,
 startup scan, and one advisory fleet waker cover normal due work.
 
@@ -236,7 +236,7 @@ The standalone release lab has demonstrated:
 
 - 10,000 resident cells and 20,000 concurrent WebSockets on ten nodes;
 - exact-ledger N-2 behavior with capacity reserve;
-- 1,000 recurring hibernated alarm schedules across three generations;
+- 1,000 recurring inactive-cell alarm schedules across three generations;
 - 1,000 simultaneous ten-cell actor rings;
 - distributed stateless Worker load; and
 - `celld deploy` plus static-asset rolling cutover.

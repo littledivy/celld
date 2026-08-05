@@ -8,8 +8,9 @@ addressed by name and replicated to an
 S3-compatible bucket you own; nodes coordinate through that bucket alone, with
 no control plane or consensus. Because every object is its own small database,
 applications shard by construction — the contention and blast-radius failures
-of one shared database are designed out, not managed. Idle cells hibernate to
-nearly nothing. Learn more at [celld.dev](https://celld.dev) or read the
+of one shared database are designed out, not managed. A cell that no node
+holds is inactive, and an inactive cell costs nearly nothing. Learn more at
+[celld.dev](https://celld.dev) or read the
 [documentation](https://celld.dev/docs).
 
 ## How it works
@@ -21,8 +22,9 @@ cell at a time, without a membership protocol, failure detector, or consensus
 service.
 
 celld continuously replicates each cell's SQLite database to the bucket.
-When a cell moves or wakes up, its new owner restores that database and resumes
-execution. The bucket is the durable source of truth; nodes are replaceable.
+When a cell moves, or when an inactive cell activates, its new owner restores
+that database and resumes execution. The bucket is the durable source of
+truth; nodes are replaceable.
 
 ## Install
 
@@ -138,9 +140,10 @@ celld --bucket s3://my-cells-bucket --listen 0.0.0.0:8080 \
 
 On Linux, `CELLD_MAX_RSS_MB` and `CELLD_MAX_CPU_PERCENT` add process-memory and
 CPU triggers; the resident-cell watermark is portable. Under pressure, celld
-durably replicates and fences least-recently used idle cells, publishes them as
-unowned without resetting their epoch, and refuses to reacquire new unowned
-cells until the low watermark is reached. A spare receives no assignment: it
+durably replicates and fences least-recently used idle cells, then publishes
+them as unowned without resetting their epoch. Those cells become inactive, and
+celld refuses to reacquire new unowned cells until the low watermark is
+reached. A spare receives no assignment: it
 acquires released cells through the same bucket protocol when normal traffic
 reaches it. Cells with active work or live host WebSockets are not shed.
 

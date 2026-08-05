@@ -25,7 +25,7 @@ cells/<cell-id>/ltx/e<epoch>/db.sqlite/...
 CMCP already has an authenticated, outbound WebSocket from each enrolled
 celld. An authenticated browser request asks the fleet's presence Durable
 Object to send a bounded explorer request to a compatible connected node.
-Restore and transport failures for a hibernated cell fail over across at most
+Restore and transport failures for an inactive cell fail over across at most
 three compatible nodes; authoritative results such as a missing snapshot or
 table do not. An active cell inspection is instead routed to the exact owning
 node reported by presence. The selected celld can:
@@ -33,7 +33,7 @@ node reported by presence. The selected celld can:
 1. list `cells/` with `/` as the delimiter for a page of durable identities;
 2. uses SQLite's online backup API to copy a resident database, including its
    committed WAL state, into a private temporary snapshot; or
-3. restores the highest non-empty replicated epoch for a hibernated identity
+3. restores the highest non-empty replicated epoch for an inactive identity
    to a temporary file.
 
 The temporary snapshot is opened with SQLite's read-only flags and returns
@@ -57,7 +57,7 @@ The first slice supports:
 - paginated durable cell discovery using S3 common prefixes;
 - an exact resident overlay when every connected node reports a complete
   inventory, otherwise an explicit `unknown` state rather than falsely calling
-  an unreported cell hibernated;
+  an unreported cell went inactive;
 - schema discovery from `sqlite_schema`; and
 - a bounded preview of a selected table.
 
@@ -85,12 +85,12 @@ WAL state without checkpointing, pausing application code, or interfering with
 Litestream. Writes committed after the backup begins may not appear. The UI
 calls this a **snapshot from the owning node**, not a live database connection.
 
-Inspection of a hibernated cell reads the latest completed bucket replica and
+Inspection of an inactive cell reads the latest completed bucket replica and
 may trail the final write by the documented replication window. The UI calls
 this a **replicated snapshot**. The response carries its source so these two
 consistency contracts cannot be confused.
 
-`own.json` identifies durable cells even after hibernation. The list need not
+`own.json` identifies durable cells even after they go inactive. The list need not
 GET every ownership record; details can restore the highest non-empty LTX epoch
 only for the selected cell. This keeps the list operation O(cell pages), not
 O(LTX objects) or one GET per cell.
@@ -108,7 +108,7 @@ O(LTX objects) or one GET per cell.
 - Active owner is disconnected or does not advertise the v2 explorer
   capability: ask the operator to update or reconnect that owner rather than
   misreporting the absence of a bucket replica.
-- A cell hibernates between presence selection and local backup: report the
+- A cell leaves memory between presence selection and local backup: report the
   residency race and ask the operator to retry from the refreshed inventory.
 - Timeout or disconnect: fail the browser request; do not retry a data-bearing
   response through D1.
@@ -123,7 +123,7 @@ O(LTX objects) or one GET per cell.
 ## Follow-ups
 
 1. Chunk an explicit active inventory request across every connected node so
-   fleets above the 50-cell heartbeat cap retain exact resident/hibernated
+   fleets above the 50-cell heartbeat cap retain exact resident/inactive
    labels.
 2. Add schema/search pagination and stable table pagination.
 3. Add an explicitly bounded read-only SQL console with SQLite authorizer and

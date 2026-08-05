@@ -34,7 +34,7 @@ Status labels:
 | concurrent WebSockets | 20,000 held across the same ten-node fleet | MEASURED |
 | trivial resident marginal | about 3.7 MB/cell including celld + the Litestream child at the earlier density measurement | MEASURED under the retired external Litestream replicator; needs re-measurement against `celld-ltx`; application heap is additional |
 | celld isolate share | about 1.19 MB/cell in the earlier decomposition | MEASURED |
-| hibernated database overhead | roughly 1 MB/registered DB in the retired external Litestream model | MEASURED under that replicator; needs re-measurement against `celld-ltx`; reason hibernated density is not “free” |
+| evicted database overhead | roughly 1 MB/registered DB in the retired external Litestream model | MEASURED under that replicator; needs re-measurement against `celld-ltx`; reason evicted density is not “free” |
 | availability reserve | hard ceiling must exceed normal occupancy | MEASURED; N-2 green at 1,563/1,250 high/low with 1,000 normal residents/node |
 
 Historical note: a 750-cell synchronized-upload OOM (MEASURED) drove a default
@@ -87,10 +87,10 @@ reserve policy.
 | workload | lateness p50 / p95 / p99 / max | result |
 | --- | --- | --- |
 | 1,000 resident cells, 3 generations | 0.260 / 0.472 / 0.494 / 0.500 s | exactly 3,000/3,000 |
-| 1,000 hibernating cells, 3 generations | 9.79 / 16.03 / 18.72 / 24.40 s | exactly 3,000/3,000 |
+| 1,000 inactive cells, 3 generations | 9.79 / 16.03 / 18.72 / 24.40 s | exactly 3,000/3,000 |
 
 No early, missing, duplicate, pending, room, message, or ledger error was found
-in the clean hibernated run. The roughly 19-second p99 is the measured
+in the clean inactive run. The roughly 19-second p99 is the measured
 restore/admission cost; resident scheduler precision follows the 500-ms poll.
 Alarm durability, like all cell writes, is RPO=0: the output gate holds a
 write's response until it is replicated, so an acknowledged write — alarm arm
@@ -107,7 +107,7 @@ is not part of the website denominator.
 | cost | current treatment | status |
 | --- | --- | --- |
 | compute / resident cell-month | $0.04 at the tested 1,000 cells/node and recorded $40 plan | DERIVED |
-| hibernated cell | replication memory + disk + bucket bytes/wake work | shape measured under the retired external Litestream replicator; needs re-measurement against `celld-ltx` and fresh dollar reconciliation |
+| inactive cell | replication memory + disk + bucket bytes/wake work | shape measured under the retired external Litestream replicator; needs re-measurement against `celld-ltx` and fresh dollar reconciliation |
 | warm request bucket cost | zero operations | MEASURED |
 | node leases and waker | per-node/per-fleet, not per-cell idle loop | implemented; provider-dollar report pending |
 | active LTX writes/compaction | workload and cadence dependent | must be counted by purpose in final report |

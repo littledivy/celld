@@ -9,15 +9,15 @@ subtraction. Second: "can you run cheap cells, or only at scale?" is a
 **residency** question, not a scale question. DO charges nothing for an idle
 object and ~$4.15/month for a resident one; a self-hosted box charges a fixed
 floor and nothing for residency. Self-hosting loses on price for light
-hibernating fleets _at any size_ — you cannot beat free with a VPS — and wins
+inactive fleets _at any size_ — you cannot beat free with a VPS — and wins
 by ~9-27x the moment cells must stay resident. Crossover: **~2 always-resident
 cells**.
 
 ## The shape of the cost model
 
 **Cost scales with activity and bytes — plus O(1) per fleet per wake tick
-while hibernated alarms are pending — never with cells × time.** That is the
-property DO cannot match on a self-hosted footprint, and it falls out of
+while inactive cells have alarms pending — never with cells × time.** That is
+the property DO cannot match on a self-hosted footprint, and it falls out of
 per-node (not per-cell) leases plus linger.
 
 ### The linger knob
@@ -34,8 +34,12 @@ a policy:
 | 0          | **zero** — cell is unowned when idle | cool (measured below)         | Cloud Run / Lambda / any scale-to-zero container |
 
 Cool-path latency is MEASURED
-([REMEASURE-2026-07-24](../history/p0/REMEASURE-2026-07-24.md)): wake from
-hibernation p50 1.9 ms / p99 68 ms; restore 0.72 s at 62 MB of state. Same
+([REMEASURE-2026-07-24](../history/p0/REMEASURE-2026-07-24.md)): activation of
+an evicted cell p50 1.9 ms / p99 68 ms; restore 0.72 s at 62 MB of state. The
+1.9 ms is a same-node activation that reuses the local snapshot, not a wake
+from hibernation — at `linger=0` the cell is unowned, which is *inactive*, and
+an inactive cell by definition kept no sockets and no host. Naming it
+hibernation contradicted the "unowned when idle" row directly above it. Same
 binary, same protocol, same bucket layout; shipped as `CELLS_LEASE_LINGER_MS`
 with the lazy-lease lifecycle.
 
@@ -53,7 +57,7 @@ durable index ([[alarms]]):
   precision, zero bucket ops.
 - **Hibernated, node up**: the committed next-alarm time is written as a
   durable wake entry (`wake/<YYYY-MM-DDTHH:MM>/<cell>`) that commits with the
-  truth replication itself; hibernation is replica-verified and fails closed.
+  truth replication itself; eviction is replica-verified and fails closed.
   A boot scan after restart and a SIGTERM drain cover deploys.
 - **Orphaned**: a per-fleet ADVISORY waker role — one O(due) LIST of the due
   time-bucket per tick, plus one waker-lease GET per node per tick — fires
@@ -65,7 +69,7 @@ The saving property: **the waker is allowed to be unreliable.** Alarm truth
 lives only in each cell's own SQLite, never in the waker. A waker down for
 five minutes fires alarms five minutes late: degraded, never lost, never
 early. Contract: at-least-once, never early (within clock skew); alarm
-durability inherits the fleet RPO. The simulator models hibernation, alarms,
+durability inherits the fleet RPO. The simulator models eviction, alarms,
 wake entries, and uncoordinated wakers
 ([P0F-SIMULATION](../history/p0/P0F-SIMULATION.md); the coverage now lives in
 `tests/dst`).
@@ -106,8 +110,10 @@ gate, not inherited from the old result.**
 ### Self-hosted floor, and why not to market it
 
 A fleet of ~6k mostly-idle cells — the measured density ceiling for one 8 GB
-box, memory-bound (REMEASURE-2026-07-24; hibernation frees threads, not RAM;
-hibernated RSS ~3.58 MB) — is one small box (~$5/mo) + ~$0.67 of bucket ops +
+box, memory-bound (REMEASURE-2026-07-24; eviction frees threads, not RAM;
+evicted RSS ~3.58 MB — measured on cells out of memory but still registered
+on the node, so neither hibernated nor cleanly inactive) — is one small box
+(~$5/mo) + ~$0.67 of bucket ops +
 $0.14 of storage: **under $6/month all in**. Checkable arithmetic, not a
 benchmark claim. Do not market it: DO does the same idle fleet for ~$1/month
 (5 GB storage free, then $0.20/GB-mo), and self-hosting cannot beat free on
@@ -155,8 +161,8 @@ Hibernating fleets, by contrast:
 | 10k idle cells (1 MB each)                   | **~$1/mo** (5 GB free + 5 GB × $0.20) | ~$6/mo      |
 | 10k cells, hourly wake, 50 rows written/wake | ~$310/mo (360M rows)                  | ~$20–60     |
 
-Both columns assume cells hibernate between wakes, and both sides now do:
-alarm-driven cells hibernate and are woken by the in-engine waker
+Both columns assume cells leave memory between wakes, and both sides now do:
+alarm-driven cells go inactive and are woken by the in-engine waker
 ([[alarms]]).
 
 > **History.** Until 2026-07-25 celld's scheduler pinned alarm-bearing cells
@@ -186,7 +192,7 @@ cell holding ~27 MB of app state," kept deliberately.
 
 **~9x is the number to quote**, not 100x. It survives a hostile memory
 assumption, a partial-residency workload, and paying for a box around the
-clock. It does not survive genuinely idle, hibernating agents — see above.
+clock. It does not survive genuinely idle, inactive agents — see above.
 Billing-unit gap, stated separately: DO charges 128 MB per object "regardless
 of actual usage"; at a 30 MB footprint you pay 4.3x the memory you use, at the
 measured 3.32 MB marginal ~39x.
@@ -210,7 +216,7 @@ measured 3.32 MB marginal ~39x.
 1. **The idle fleet is not the headline.** "10k mostly-idle cells for under
    $6/month" loses to DO's ~$1. The idle-cost work stands as engineering
    (reliability by subtraction); it fails as marketing.
-2. **DO's cheapness is entirely a hibernation subsidy.** The 128 MB ×
+2. **DO's cheapness is entirely a subsidy for leaving memory.** The 128 MB ×
    wall-clock meter is the real price; every DO best practice is downstream of
    dodging it.
 3. **Self-hosting has no duration meter at all.** Residency is free; density
@@ -224,7 +230,7 @@ measured 3.32 MB marginal ~39x.
    streaming, loops that cannot hibernate between turns. Density is measured:
    3.32 MB marginal, ~1,800 trivial resident cells on an 8 GB box; the binding
    limit is application state, which the customer controls.
-5. **Below the crossover, do not pitch price.** For a handful of hibernating
+5. **Below the crossover, do not pitch price.** For a handful of inactive
    cells DO is free and a VPS is $5. The honest pitch there is control, no
    lock-in, inspectable state, local dev, and legible failure
    ([[do-reliability]]) — never cost.
@@ -246,7 +252,7 @@ measured 3.32 MB marginal ~39x.
 
 Reads are free to 25 billion rows/month. Idle objects cost storage only. There
 is no box to patch, monitor, or back up — the operational floor, not the
-dollar floor, is DO's real moat. A read-heavy, cleanly-hibernating, low-write
+dollar floor, is DO's real moat. A read-heavy, cleanly-inactive, low-write
 workload under a few thousand cells has no cost argument for leaving, and
 pretending otherwise costs more than it gains.
 

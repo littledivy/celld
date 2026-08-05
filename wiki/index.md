@@ -49,7 +49,7 @@ outside reader produced.
 | durability | one SQLite database per cell, replicated in-process as LTX; an output gate holds a write's response until durable |
 | routing | cached owner record, then at most one authoritative reread |
 | peer security | private network plus versioned, HMAC-authenticated peer HTTP |
-| idle cells | hibernation; durable wake entries written at arm time |
+| idle cells | eviction to hibernated or inactive; durable wake entries written at arm time |
 | expired node session | elected waker reconciles indexed cell ownership and alarm truth |
 | capacity | admission forwarding plus LRU pressure shedding |
 | Managed Control Plane | commercial automation and visibility; never serving authority |
@@ -68,7 +68,7 @@ search.
 [`ownership.md`](engine/ownership.md) is the compare-and-swap authority.
 [`alarms.md`](engine/alarms.md) and
 [`alarm-index-convergence.md`](engine/alarm-index-convergence.md) cover alarm
-scheduling, hibernation, and dead-node reconciliation.
+scheduling, eviction, and dead-node reconciliation.
 [`replication.md`](engine/replication.md) holds the epoch invariant and the
 density numbers. [`adding-nodes.md`](engine/adding-nodes.md) and
 [`global-topology.md`](engine/global-topology.md) cover discovery, capacity,

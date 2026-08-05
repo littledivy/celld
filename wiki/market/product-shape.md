@@ -89,7 +89,9 @@ The durable constraints are more important than today's candidate number:
 
 - engine and standalone/BYO operation remain free;
 - pricing is published, linear, and self-serve;
-- hibernated cells should not be charged as resident compute;
+- inactive cells should not be charged as resident compute (a *hibernated*
+  cell still pins a node through its socket, so it is not free — see
+  [economics](../commercial/economics.md));
 - an allowance applies per billing account, not once per fragmented fleet;
 - managed storage is priced and exited separately from CMCP convenience; and
 - telemetry or billing is never runtime authority.

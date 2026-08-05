@@ -13,11 +13,11 @@ The candidate price is **$10 per 1,000 30-day resident cell-months**
 Apache-2.0 engine and standalone/BYO operation remain free. Managed-storage
 pricing is a separate decision.
 
-A resident cell consumes isolate, SQLite/Litestream, thread, and machine
-capacity for time. A hibernated cell consumes mostly durable bytes and
-sparse wake work. Charging both equally would make the managed fee largest
-for exactly the idle-heavy workloads where celld's hibernation story is
-strongest, so hibernated cells are free. The unit is a time integral:
+A resident cell consumes isolate, SQLite, thread, and machine capacity for
+time. An inactive cell consumes mostly durable bytes and sparse activation
+work. Charging both equally would make the managed fee largest for exactly
+the idle-heavy workloads where celld is strongest, so inactive cells are
+free. The unit is a time integral:
 
 ```text
 resident_cell_seconds = integral(authoritative resident logical cells, dt)
@@ -25,8 +25,15 @@ resident_cell_months  = resident_cell_seconds / 2,592,000
 ```
 
 Count one authoritative logical cell, not every process copy. Failed
-activations, fenced copies, internal cells, and hibernated cells do not
-count. Short activations retain fractional usage; round currency only at
+activations, fenced copies, internal cells, and inactive cells do not
+count.
+
+**A hibernated cell is not free, and must not be metered as if it were.**
+It left memory, but its host-held hibernatable WebSocket keeps the node
+lease renewing, so the cell pins a node
+(`tests/runtime/runtime_modes.ts`). Inactive cells are the free ones. Decide
+deliberately whether a hibernated cell bills as resident, at a reduced
+socket rate, or at zero; do not inherit the answer from the word. Short activations retain fractional usage; round currency only at
 the final invoice. The metric avoids charging per VM or seat: better
 density lowers the customer's infrastructure bill without erasing the value
 of the fleet, and shared logins do not evade it.
@@ -155,7 +162,7 @@ separate from bucket name so placement is not hard-coded.
 ## Evidence needed before choosing the rate
 
 - resident-cell-hours versus node/R2 cost across real fleet shapes;
-- ratio of resident to hibernated cells;
+- ratio of resident to inactive cells;
 - managed deployment/presence/storage COGS;
 - support and failed-payment operating cost;
 - customer comprehension of the unit; and

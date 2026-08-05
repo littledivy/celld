@@ -12,7 +12,7 @@ held as principles to test candidate designs against. These are OURS
    storage. Leases are CAS'd objects; nodes never talk to each other about
    ownership. No membership, no gossip, no consistent hashing, no failure
    detector. Storage-level fencing: stale writers' CAS fails at the bucket
-   ([[ownership]]). A hibernating per-fleet DO may carry deployment
+   ([[ownership]]). An inactive per-fleet DO may carry deployment
    commands and advisory presence, but cannot authorize takeover or cause
    self-fencing; a DO outage must remain an inconvenience (hosted exception
    evaluated and rejected 2026-07-24, [[economics]]).
@@ -67,8 +67,8 @@ held as principles to test candidate designs against. These are OURS
 7. **Idle must cost ~zero — but idle is not where the money is.** The idle
    invariant: zero bucket operations per cell (MEASURED, p0/RESULTS.md,
    re-confirmed p0/REMEASURE-2026-07-24), plus O(1) per fleet per wake tick
-   while hibernated alarms are pending ([[alarms]]); no cost term scales with
-   cells × time. Alarm-bearing cells hibernate with durable wake entries —
+   while inactive cells have alarms pending ([[alarms]]); no cost term scales with
+   cells × time. Alarm-bearing cells go inactive behind durable wake entries —
    alarm wake is always part of the runtime — instead of pinning resident.
    Hibernation frees the isolate/thread, but Litestream and local database
    state remain real per-cell costs. Density requires isolates, not

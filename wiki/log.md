@@ -15010,3 +15010,53 @@ place the project already had it right.
 
 Green: cargo build, clippy -D warnings, 171 DST cases, 53 runtime cases, the
 capacity and maintenance process matrices, deno task check.
+
+## 2026-08-05 — the docs stop saying cells hibernate to the bucket
+
+The public and wiki half of the state-nomenclature correction
+([[cell-state-nomenclature]]); the engine landed in 9ed3d0a.
+
+`celld/docs/README.md` said "An idle cell hibernates to the bucket", which
+names a state that does not exist — hibernation keeps the cell on its node,
+and a cell in the bucket has left it. That paragraph now defines all five
+states in the Durable Objects vocabulary and says the part that makes the
+distinction usable: memory holds nothing across the transition, so the
+constructor runs again either way, and only the parked sockets and the
+unchanged host separate hibernated from inactive.
+
+`celld/README.md` claimed "Idle cells hibernate to nearly nothing" (inactive
+cells do) and "When a cell moves or wakes up, its new owner restores that
+database" — false for a hibernated wake, which does zero bucket operations.
+Only an inactive cell's activation restores.
+
+The source of the whole confusion was `engine/websocket-hibernation.md`,
+which stated the model outright: *"hibernation = eviction; the isolate is
+destroyed, SQLite persists"*. Eviction is the transition; hibernated and
+inactive are the two states it lands in. That page now says so, and records
+that it was the origin.
+
+Two corrections were not word swaps.
+
+`market/cost.md` contradicted itself in four lines: the `linger=0` row says
+the cell is "unowned when idle", then the paragraph below priced its
+activation as "wake from hibernation p50 1.9 ms". Unowned is inactive by
+definition, so that number is a same-node activation reusing the local
+snapshot, not a hibernated wake. Relabelled with the reason.
+
+`commercial/economics.md` said "hibernated cells are free" and
+`market/product-shape.md` that they "should not be charged as resident
+compute". **Both are false.** A hibernated cell's host-held socket keeps the
+node lease renewing, so it pins a node; the free ones are inactive cells.
+That is a pricing claim, so it is now stated as an open decision rather than
+an inherited assumption.
+
+Density numbers in `engine/replication.md` and `release/spec-sheet.md`
+measured cells out of memory but still registered on the node — neither
+hibernated nor cleanly inactive. They are labelled "evicted", which is what
+was actually measured, rather than forced into a Durable Objects word.
+
+Left alone: `history/` and this log, per the archive rule; the genuine
+hibernatable-WebSocket material; and the design records under `designs/`
+whose "fail-closed hibernation gate" wording describes an engine mechanism
+now renamed — those are records of what was believed and are lower value to
+rewrite than to leave dated.

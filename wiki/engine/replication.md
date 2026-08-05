@@ -19,7 +19,7 @@ always registers a brand-new bucket prefix. The reason is a measured
 data loss, not hygiene: resuming replication into a bucket prefix that
 already holds data makes the replicator adopt the stale replica position
 and **silently drop subsequent writes**. Observed as cycle-2 data loss:
-the second hibernate/wake cycle restored the pre-wake value. The epoch
+the second evict/wake cycle restored the pre-wake value. The epoch
 prefix is the same fence mechanic that isolates a partitioned old owner
 (its writes land in a superseded prefix and cannot corrupt the surviving
 lineage); this invariant applies it to local wake too.
@@ -27,9 +27,9 @@ lineage); this invariant applies it to local wake too.
 ## Never externally checkpoint a replicator-managed db
 
 Do not run `wal_checkpoint(TRUNCATE)` from outside on a database the
-replicator manages. The first hibernate implementation did, truncating
+replicator manages. The first eviction implementation did, truncating
 WAL frames not yet copied — silently losing the last writes. The
-replicator owns the WAL; hibernation waits for the final flush and then
+replicator owns the WAL; eviction waits for the final flush and then
 releases the db.
 
 ## Measured density (road-crib, 2026-07-23/24)
@@ -41,7 +41,7 @@ pure on-demand:
 | ------------------------ | --------- | ------- |
 | baseline (pool + 1 warm) | 32 MB     | 7       |
 | 100 active cells         | 177 MB    | 106     |
-| after all hibernate      | 97 MB     | 6       |
+| after all evicted        | 97 MB     | 6       |
 
 - **celld ≈ 1.45 MB per active cell** (177−32 over 100): V8 isolate +
   OS thread + SQLite connection. With replication and the db, budget
@@ -49,10 +49,10 @@ pure on-demand:
   node ~600 active, 8 GB ~2500).
 - **Hibernated density: ~6k cells per 8 GB, memory-bound** (2026-07-24
   remeasure). The earlier 10k "disk-bound" figure was falsified by the
-  full-system remeasure; hibernation frees the isolate and its OS thread
+  full-system remeasure; eviction frees the isolate and its OS thread
   (177→97 MB, threads 106→6), not all RAM.
 - **~0.65 MB/cell does not return to the OS after churn** (97 vs 32 MB
-  baseline after 100 activate→hibernate cycles): Rust allocator
+  baseline after 100 activate→evict cycles): Rust allocator
   retention, not a leak — the isolates are gone. High churn warrants
   jemalloc with aggressive decay or periodic worker recycling; flagged,
   not addressed.
@@ -62,7 +62,7 @@ pure on-demand:
 - Worker pool base (2 isolates + tokio) ≈ 32 MB, ~1.5 MB per extra
   Worker isolate.
 
-The active/hibernated split is the density lever, and per-cell isolates
+The resident/evicted split is the density lever, and per-cell isolates
 roughly doubled the active cost (~1.4 MB db-only → ~2.9 MB with
 isolate) — the price of real DO isolation and cross-cell concurrency.
 
@@ -74,7 +74,7 @@ dead prefixes indefinitely. Needs periodic GC of superseded epochs.
 
 ## Sources
 
-Measured road-crib 2026-07-23, hibernated-density remeasure 2026-07-24.
+Measured road-crib 2026-07-23, evicted-density remeasure 2026-07-24.
 Cross-ref [../designs/rpo-zero.md](../designs/rpo-zero.md) (the ltx
 replicator and output gate), [[cost]], [[cost]],
 [[design-principles]] #6, [[ownership]], [[alarms]];

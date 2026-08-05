@@ -16,10 +16,21 @@ never interleaves at all. The data in a cell therefore stays consistent.
 Cells share no database, and the application divides into cells from the
 start.
 
-An idle cell hibernates to the bucket, where it is only an object in S3
-and costs almost zero. A resident cell is in memory. One 8 GB node holds
-1,000 resident cells, so one resident cell costs approximately $0.05 each
-month.
+A cell has the same states as a Durable Object. A **resident** cell is in
+memory: it is **active** while it does work, and **idle** when it waits.
+celld removes an idle cell from memory. A cell that then keeps its
+hibernatable WebSocket clients, and stays on its node, is **hibernated**.
+A cell that no node holds is **inactive**. An inactive cell is only an
+object in S3, so it costs almost zero, and every cell starts in this
+state.
+
+Memory holds nothing across these transitions, so the constructor runs
+again on the next event. A hibernated cell therefore starts as a cold
+start does, and only two facts separate the two states: the WebSocket
+clients stay connected, and the cell stays on its node.
+
+One 8 GB node holds 1,000 resident cells, so one resident cell costs
+approximately $0.05 each month.
 
 The bucket is the coordinator. There is no membership protocol, no
 failure detector, and no consensus service. One atomic write to the

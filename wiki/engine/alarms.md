@@ -1,9 +1,9 @@
 # Alarms
 
-celld implements Durable Object alarms for resident and hibernated cells. Alarm
+celld implements Durable Object alarms for resident and inactive cells. Alarm
 truth stays in the cell's SQLite transaction domain; durable bucket objects are
 discovery hints. The design is intentionally fail-closed: if celld cannot prove
-that a hibernated alarm is discoverable and its replica is current, it keeps the
+that an inactive cell's alarm is discoverable and its replica is current, it keeps the
 cell resident.
 
 The alarm path is shipped and has been exercised across ten nodes with 1,000
@@ -32,7 +32,7 @@ The supported Durable Objects semantics are:
 - one `alarm()` invocation at a time per object;
 - constructor execution before an alarm wakes a new isolate;
 - `getAlarm()` appears clear during its own handler unless the handler re-arms;
-- pending alarms do not prevent hibernation; and
+- pending alarms do not prevent eviction; and
 - an alarm may fire late, but never before its scheduled time.
 
 Ordinary writes and alarms share one durability contract now: the output gate
@@ -58,7 +58,7 @@ the runtime applies the configured retry policy when necessary.
 
 ### 2. Owning-node heap
 
-An alarm sufficiently far in the future may hibernate. Before closing the
+A cell whose alarm is sufficiently far in the future may be evicted. Before closing the
 cell, celld writes a time-bucketed `wake/` hint, verifies that the corresponding
 SQLite transaction is present in the replica, and rechecks cell activity. A
 failed hint write, replica check, or close race leaves the cell resident.
@@ -127,16 +127,16 @@ They are design records, not the current runtime description.
 
 ## Measured behavior
 
-The release lab separates resident scheduling from hibernated wake throughput:
+The release lab separates resident scheduling from inactive-cell wake throughput:
 
 | workload | result |
 | --- | --- |
 | 1,000 resident cells, three recurring generations | exactly 3,000/3,000 fires; p50/p95/p99/max lateness 0.260/0.472/0.494/0.500 s |
-| 1,000 hibernating cells, three recurring generations | exactly 3,000/3,000 fires; p50/p95/p99/max lateness 9.79/16.03/18.72/24.40 s |
-| earlier serial hibernated wake | only 486/1,000 visible by the boundary; p99 174.2 s |
+| 1,000 inactive cells, three recurring generations | exactly 3,000/3,000 fires; p50/p95/p99/max lateness 9.79/16.03/18.72/24.40 s |
+| earlier serial inactive wake | only 486/1,000 visible by the boundary; p99 174.2 s |
 | bounded-concurrency wake fix | single generation exactly 1,000/1,000; p99 19.2 s |
 
-The clean hibernated run armed all cells before the due window, observed fleet
+The clean inactive run armed all cells before the due window, observed fleet
 residency fall to 109, and then watched repeated hibernate/wake turnover across
 ten nodes. The semantic oracle found no early, missing, duplicate, pending,
 room, message, or ledger error. Its remaining roughly 19-second p99 is a
