@@ -35,6 +35,14 @@ export default {
           Response.json({ source: "worker", version: VERSION, profile: "slow", seed, ms })
         );
       }
+      // A response body of a requested size, streamed by the runtime: the
+      // shape that measures the proxy and egress path rather than dispatch.
+      if (url.pathname === "/worker/payload") {
+        const bytes = integer(url.searchParams, "bytes", 16_777_216);
+        return new Response("x".repeat(bytes), {
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
       if (url.pathname === "/worker/cpu") {
         const iterations = integer(url.searchParams, "iterations", 10_000_000);
         return Response.json({
