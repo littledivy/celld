@@ -1,10 +1,18 @@
 # A full node sheds a resident to accept a placement it should decline
 
-**Status: DIAGNOSED, NOT FIXED (2026-08-04).** Handoff notes. The failing
-assertion, the commit, and the exact decision are all identified and verified;
-the fix is not written because it lands in the ownership/eviction core and one
-piece of the model does not yet add up (see "The gap"). Blocks nothing that is
-already published — v0.1.0 is staged and unpublished behind this.
+**Status: FIXED (2026-08-05), by the residency/RSS split — with a mechanism
+correction.** The test is green. The shed-after-admit this doc traces was NOT
+`activate_or_wait`'s demand-shed branch (the fix sketched below was aimed one
+branch too low): it was the resident-pressure latch. Filling to
+`CELLD_MAX_RESIDENT_CELLS` crossed `resident_high`, latched pressure
+shedding, and the walk-down toward the low watermark evicted the just-admitted
+cell with `rebalance` — publishing it unowned. The split (residency = hard cap
+at admission, pressure = RSS/CPU only) removes that trigger, and the A/B is
+clean: main's engine fails `3 !== 4`, the split engine passes, deterministic
+both ways. Landing the split against the conformance suites then surfaced two
+adjacent defects in demand shedding — shed-per-trigger nomination and the
+rescue permit leak — both fixed with DST cases; see the 2026-08-05 log entry.
+The methodology notes below remain the durable part of this document.
 
 ## The failure
 
