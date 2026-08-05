@@ -14294,3 +14294,49 @@ rather than cell count. Two tests that encoded the residency-latch pathology
 the split removes were deleted: an RSS-latched, all-pinned node is genuinely
 out of memory, so refusing admission is correct, not a wedge. DST 171 green,
 engine `cargo test --locked` green. Fleet validation pending.
+
+## 2026-08-05 — demand shedding: one victim per waiter, and a rescue returns its permit
+
+Landing the residency/RSS split against the conformance suites surfaced two
+logic defects and a platform gap. Each got its failing test before its fix.
+
+**Shed-per-trigger.** `shed_one` is reachable from every placement arrival,
+activity finish, and websocket close, and its guard only asked whether waiters
+existed — never whether the evictions already in flight covered them. One
+waiter on a full node of idle residents shed a victim per trigger: the sticky
+sweep's probe timeline showed seven hibernations for four admissions, the node
+settling at five residents on an eight-cell cap. The guard now counts permits
+against waiters (`waiters <= permits` stands down) — the cut is spent on
+commit, never on nomination, the same rule `shed_toward_floor` already
+documented. DST: `a_parked_waiter_sheds_one_victim_not_one_per_trigger`.
+
+**The rescue leak — a single-node wedge.** A request that wins the race with a
+voluntary eviction rescues the victim (`EnsuringDurability` flips back to
+`Resident`, the stale durability completion no-ops) — but neither rescue site
+returned the hibernation permit taken at nomination. Each rescue permanently
+consumed one of `max_hibernations`; four rescues in the reframed sticky sweep
+consumed all four, after which `shed_one` stood down forever and the four
+capacity waiters starved behind a node full of idle residents. The
+investigation that found it: proofs completed (`replicated=true` traces),
+their completions matched no cell in the retired phase and no-op'd, and the
+sample showed four entry isolates parked on DO replies that could never come.
+Both rescue sites release the permit now. DST:
+`a_rescued_eviction_returns_its_permit`.
+
+**macOS pressure was inert.** `resident_memory_bytes()` returned 0 on
+anything but Linux, so with the split (pressure = RSS/CPU only) a mac node
+could never latch. It samples `proc_pidinfo`/`PROC_PIDTASKINFO` now, and the
+new `rssLatchedNodeRefusesAdmissionToSpare` conformance test latches on a real
+sample — a sampler that returns 0 fails it loudly instead of turning
+shedding off silently.
+
+**The conformance reframe.** The residency-era tests asserted the removed
+walk-down. `pressureSheddingMovesCellsToSpare` became
+`fullNodeDeclinesPlacementsToSpare`: a full node keeps exactly its cap,
+declines new placements to the spare, and never publishes a blank owner — the
+shed-to-accept signature pinned from the ingress side.
+`pressureSheddingCanRemainOwnerSticky` now drives demand-shed churn at the
+cap (12 cells on 8 slots) and pins one-proof-at-a-time nomination as the
+black-box twin of the DST guard. The hysteresis low-watermark test was
+deleted with its mechanism, as `8cba3f9` already did for its DST twins. All
+four capacity/pressure suites are green on the split engine; DST 170.

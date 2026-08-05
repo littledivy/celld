@@ -4304,11 +4304,11 @@ TUNING:
   CELLD_TTL_MS                    Node lease lifetime (default: 10000)
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
-  CELLD_MAX_RESIDENT_CELLS        Enable resident-cell pressure shedding
-  CELLD_RESIDENT_LOW_WATER        Resident recovery target
+  CELLD_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
+  CELLD_RESIDENT_LOW_WATER        Deprecated and ignored
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
-  CELLD_MAX_RSS_MB                Linux RSS pressure threshold
-  CELLD_MAX_CPU_PERCENT           Linux CPU pressure threshold
+  CELLD_MAX_RSS_MB                RSS pressure-shedding threshold
+  CELLD_MAX_CPU_PERCENT           CPU pressure-shedding threshold
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
@@ -5191,7 +5191,23 @@ fn resident_memory_bytes() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn resident_memory_bytes() -> u64 {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            std::process::id() as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if got == size { info.pti_resident_size } else { 0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn resident_memory_bytes() -> u64 {
     0
 }
