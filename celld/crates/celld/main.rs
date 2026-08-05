@@ -2349,12 +2349,6 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 } else {
                     response.status().as_u16()
                 };
-                // The owner says whether it streamed. Only a streamed body may
-                // be handed on unread.
-                let streamed = response
-                    .headers()
-                    .get("x-celld-body-stream")
-                    .is_some_and(|value| value == "1");
                 let headers = response
                     .headers()
                     .iter()
@@ -2371,24 +2365,20 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     .collect();
                 let (body, stream) = if websocket.is_some() {
                     (Vec::new(), None)
-                } else if streamed {
+                } else {
+                    // Every proxied body streams through, marked or not. The
+                    // owner already ran the request, so a failure mid-body is
+                    // ambiguous and must surface without a redispatch -- and
+                    // streaming makes that structural: the 200 head has gone
+                    // out before the failure is known, a chunk error aborts
+                    // the client's read instead of ending it cleanly, and
+                    // nothing upstream of a sent head can re-send. Buffering
+                    // here was the old shape; it turned a truncated body into
+                    // a whole-response failure after the owner had committed.
                     (
                         Vec::new(),
                         Some(celld::js::reqwest_response_stream(response)),
                     )
-                } else {
-                    // A body that fails mid-read is a truncated response, not
-                    // an empty one. Reading it here is what tells those apart:
-                    // handing the caller a 200 with no content leaves it no way
-                    // to know the difference from a cell that returned nothing,
-                    // which is silent corruption on the ordinary proxy path.
-                    // The owner already ran the request, so the failure is
-                    // ambiguous -- it must surface, and classify_remote_attempt
-                    // must never redispatch it.
-                    let bytes = response.bytes().await.map_err(|error| {
-                        owner_unreachable(&scope, &addr, anyhow::Error::new(error))
-                    })?;
-                    (bytes.to_vec(), None)
                 };
                 Ok(HttpResponse {
                     status,

@@ -14554,3 +14554,51 @@ four subsystems as existing that migration 0018 had dropped four days earlier.
 
 Link integrity is now checked, not assumed: 0 broken markdown links and 0
 dangling wikilinks across the tree, down from 68 and 91.
+
+## 2026-08-05 — every proxied body streams through; the last deep-test red is green
+
+`celld never redispatches a truncated peer response` — the sole red left in
+the private matrix — is fixed by deleting the buffering branch it pinned
+against. The ingress used to buffer any peer body not marked
+`x-celld-body-stream`, so a truncated read became a whole-response failure
+(500) after the owner had already committed. Every proxied body now streams
+through, marked or not: the 200 head goes out before a failure can be known,
+a chunk error aborts the client's read instead of ending it cleanly, and
+nothing upstream of a sent head can redispatch — the no-double-apply
+guarantee becomes structural rather than a classification rule. The
+`truncated-body` suite's "buffered" mode became "unmarked" and pins exactly
+one connection reaching the owner.
+
+The reason this was previously impossible dissolved on its own: forcing
+streaming used to break `exerciseBatchAtomicityInsideTransaction` with an
+empty body, but a one-variable switch (`CELLD_PEER_STREAM_ALWAYS`) showed
+today's tree passes the whole workerd suite streaming-always — the
+`encode_http_response` streamId plumbing closed the in-isolate consumer gap
+sometime after the observation was recorded. Full private matrix: exit 0,
+celld.ts 53/53, conformance and every runtime-modes suite green.
+
+## 2026-08-05 — the RSS walk down gets a stopping condition
+
+The live fleet found the next wedge class within hours of RSS shedding
+defaulting on: under a 500 MB ceiling — below the process's achievable
+memory floor — residency spiraled 1,000 → 298 → 95 → 48 while failures hit
+85%. Evicting cells does not necessarily return RSS to the OS, so the
+latch's relief threshold was unreachable, and `shed_toward_floor` cut a
+proportion of whatever remained on every sample, forever, with admission
+closed throughout: the ee447fd pathology, RSS-flavored.
+
+The guard: `load_sampled` remembers the RSS at which it set the current shed
+floor (`shed_cut_rss`). A latched sample whose cut has fully landed
+(occupancy at the floor, no evictions in flight) and whose RSS sits within
+5% of that mark makes another cut futile — the latch holds, because the node
+genuinely is over its ceiling and admission must stay closed, but the walk
+down stops spending the working set. A sample that moves either way re-arms
+it. DST: `a_cut_that_does_not_move_rss_stops_the_walk_down` (red before the
+guard); the fleet-wedge regression test now models memory that responds to
+eviction, which is what keeps its drain armed — the constant-RSS shortcut it
+used before is precisely the futility signature. On the default ceiling (80%
+of memory — not 100%, because the kernel OOM-kills at 100% of a cgroup limit
+and shedding must act first) the guard is unreachable on healthy nodes; it
+exists for the small-container case where the floor is real. Fleet
+revalidation of the 500 MB scenario queues behind the running experiment
+chain.

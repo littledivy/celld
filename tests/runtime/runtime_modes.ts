@@ -1197,7 +1197,7 @@ async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
 /// The fake owner here declares more body than it sends and then closes, which
 /// is exactly what a peer dying mid-response looks like on the wire.
 async function truncatedPeerBodyIsNotReportedAsSuccess(
-  mode: "buffered" | "streamed" | "streamed-complete" = "buffered",
+  mode: "unmarked" | "streamed" | "streamed-complete" = "unmarked",
 ): Promise<void> {
   const source = `
     export class TestObject {
@@ -1257,7 +1257,7 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(
             new TextEncoder().encode(
               "HTTP/1.1 200 OK\r\n" +
                 `x-cells-peer-version: ${PEER_PROTOCOL_VERSION_TEXT}\r\n` +
-                (mode === "buffered" ? "" : "x-celld-body-stream: 1\r\n") +
+                (mode === "unmarked" ? "" : "x-celld-body-stream: 1\r\n") +
                 "content-type: text/plain\r\n" +
                 `content-length: ${complete ? payload.length : 4096}\r\n\r\n` +
                 payload,
@@ -1383,16 +1383,15 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(
       `a truncated peer body must not be reported as success (got ${JSON.stringify(payload)})`,
     );
   }
-  if (mode === "buffered") {
-    // Recorded, and recorded as NOT a connect failure: the owner ran the
-    // request, so `classify_attempt` must call this ambiguous and never
-    // redispatch it. A truncated read that looked like a connect failure
-    // would be re-sent and could double-apply.
-    assert.ok(
-      /peer owner unreachable[^\n]*connect=false[^\n]*decode=true/.test(logText),
-      "a truncated body must be recorded as an ambiguous, non-connect failure",
-    );
-  }
+  // The owner ran the request, so a truncated body must never be re-sent:
+  // a redispatch could double-apply. Streaming makes this structural -- the
+  // head has gone out before the failure is known -- and the connection
+  // count proves it: exactly one request reached the owner.
+  assert.equal(
+    truncatedRequests,
+    1,
+    `a truncated peer body must never be redispatched (${logText.slice(-400)})`,
+  );
 }
 
 /// Outbound WebSocket clients from a Durable Object: `new WebSocket(url)`.
@@ -8556,7 +8555,7 @@ if (selectedSuite === "pressure-sticky") {
   await outboundWebSocketsSurviveConcurrentLoad();
 } else if (selectedSuite === "truncated-body") {
   await truncatedPeerBodyIsNotReportedAsSuccess("streamed-complete");
-  await truncatedPeerBodyIsNotReportedAsSuccess("buffered");
+  await truncatedPeerBodyIsNotReportedAsSuccess("unmarked");
   await truncatedPeerBodyIsNotReportedAsSuccess("streamed");
 } else if (selectedSuite === "replication-gate") {
   await replicationGateHoldsConsumeDelete("reject");
