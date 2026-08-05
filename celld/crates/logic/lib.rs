@@ -1397,13 +1397,13 @@ impl State {
     }
 
     fn has_capacity(&self) -> bool {
-        self.occupied() < self.config.max_resident
-            && pressure::may_admit(
-                self.occupied(),
-                0,
-                self.config.pressure.resident_high,
-                self.shedding,
-            )
+        // Residency is a hard cap, known exactly and counted -- never sampled.
+        // A node at its cell cap is at capacity, not overloaded: it refuses
+        // more and holds what it has, rather than shedding a live cell it must
+        // then place again elsewhere. The only sampled fact that refuses
+        // admission is genuine resource pressure (RSS/CPU), which a cell count
+        // cannot see.
+        self.occupied() < self.config.max_resident && !self.shedding
     }
 
     pub fn is_active(&self, id: &str) -> bool {
@@ -2061,6 +2061,7 @@ impl State {
             });
         }
     }
+
 
     /// An activation effect outlived its deadline.
     ///
@@ -3549,17 +3550,10 @@ impl State {
             self.evict_idle(now_mono_ms, effects);
             return;
         }
-        // How far this sample asks the node to come down. A residency trigger
-        // aims at the low watermark; a resource trigger takes a proportion of
-        // what was just measured, because the effect of an eviction on RSS or
-        // CPU is not visible until the next sample.
-        let Some(reason) = self.shed_reason else {
-            return;
-        };
-        self.shed_floor = self
-            .config
-            .pressure
-            .release_target(load.resident_cells, reason);
+        // How far this resource sample asks the node to come down: a proportion
+        // of what was just measured, because the effect of an eviction on RSS
+        // or CPU is not visible until the next sample.
+        self.shed_floor = self.config.pressure.release_target(load.resident_cells);
         self.shed_toward_floor(effects);
     }
 
@@ -3738,7 +3732,7 @@ impl State {
                 || (!already_pinned
                     && !pressure::may_pin_outbound(
                         self.outbound_pinned(),
-                        self.config.pressure.resident_high,
+                        Some(self.config.max_resident),
                     )))
         {
             effects.push(Effect::CloseWebSocket {

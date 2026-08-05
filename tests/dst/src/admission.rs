@@ -31,7 +31,6 @@
 // Tooth: `Bug::WaiterAssertsPressure` restores the pre-fix behaviour — every
 // waiter sets the node-wide latch — and INV-ADMIT-WITH-HEADROOM fails.
 
-use celld_logic::pressure::may_admit;
 use std::collections::VecDeque;
 
 /// Ticks between load samples. Production samples every five seconds; the
@@ -124,8 +123,11 @@ fn run(seed: u64, bug: Bug) -> Result<(bool, bool), String> {
         if let Some(waiter) = queue.front() {
             let arrived = waiter.arrived;
             let headroom = node.owned + node.pending < node.high;
-            let admitted =
-                may_admit(node.owned, node.pending, Some(node.high), node.sampled_pressure);
+            // Admission after the split: residency is counted against the hard
+            // cap and refused only under genuine resource pressure. (Was
+            // `pressure::may_admit`, now inlined -- the invariants are the same,
+            // residency is just no longer sampled.)
+            let admitted = !node.sampled_pressure && headroom;
             if admitted {
                 queue.pop_front();
                 node.owned += 1;

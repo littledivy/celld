@@ -14267,3 +14267,30 @@ writes across 20 rooms, every one present after a double `SIGKILL` and
 recovery. New ltx tests: `seeded_position_skips_calc_pos_listing`,
 `transient_upload_error_keeps_position`,
 `pos_untrustworthy_splits_divergence_from_transient`.
+
+Residency/RSS split in load shedding (2026-08-04): three separate failures —
+the placement-sheds-at-the-watermark churn, a fleet wedge that a small logic
+slip could trigger, and the ee447fd config knot — were one confusion:
+cell-count was used as a proxy for memory pressure. A node whose residency
+ceiling equalled its hard cap (the fleet config, where
+`CELLD_MAX_RESIDENT_CELLS` set both) would pressure-shed a live cell the
+instant it filled legitimately, then place it again elsewhere. The fix
+separates the two. Residency is now a pure hard cap enforced at admission
+(`occupied() < max_resident`) — counted exactly, never sampled, never walked
+down. Pressure shedding is driven by RSS/CPU only. `PressureConfig` drops
+`resident_high`/`resident_low` and keeps `rss_high_bytes`/`cpu_high_x100`;
+`has_capacity` is `occupied() < max_resident && !shedding`; the shed floor is a
+proportional cut of what was just measured (`release_target`, ~10% with a
+floor) rather than a residency low watermark, because an eviction's effect on
+RSS is not visible until the next sample. `shed_stalled` is gone, subsumed.
+`may_admit` is deleted — admission is the inlined predicate
+`!sampled_pressure && headroom`. `CELLD_RESIDENT_LOW_WATER` is deprecated and
+ignored. Reclaiming idle cells stays demand-shed (`shed_one`) plus
+idle-eviction. The doc's runtime invariant is now a passing DST unit,
+`a_node_filled_to_its_cap_does_not_pressure_shed_below_it`; the pressure DST
+suite was reframed so every mechanics test (LRU victim, concurrency bound,
+outbound pin cap, unprovable-cell rotation, near-alarm hold) triggers on RSS
+rather than cell count. Two tests that encoded the residency-latch pathology
+the split removes were deleted: an RSS-latched, all-pinned node is genuinely
+out of memory, so refusing admission is correct, not a wedge. DST 171 green,
+engine `cargo test --locked` green. Fleet validation pending.

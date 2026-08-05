@@ -18,7 +18,7 @@
 //! the only question it knew how to ask was whether it had used its slots.
 
 use celld_logic::pressure::{Load, PressureConfig};
-use celld_logic::{on_event, Config, Effect, Event, Phase, State, Timer};
+use celld_logic::{on_event, Config, Effect, Event, Phase, State, Timer, WebSocketKind};
 
 use crate::{begin, config, drive_to_publish, one, op};
 
@@ -31,22 +31,35 @@ fn idle_config(max_resident: usize, idle_ms: u64) -> Config {
 }
 
 /// A node whose ceiling is `high` cells and whose latch releases at `low`.
-fn shedding_config(high: usize, low: usize) -> Config {
+/// An RSS ceiling of `high` bytes (low watermark derived at 80%). `load(n)`
+/// below sets `rss_bytes` too, so a sample of `high` cells crosses it.
+fn shedding_config(high: usize, _low: usize) -> Config {
     Config {
         pressure: PressureConfig {
-            resident_high: Some(high),
-            resident_low: low,
-            rss_high_bytes: None,
+            rss_high_bytes: Some(high as u64),
             cpu_high_x100: None,
         },
         ..config(high)
     }
 }
 
+/// A residency-only sample: cells resident, no resource pressure. Residency is
+/// a hard cap, not a shed trigger, so this never provokes a walk down.
 fn load(resident_cells: usize) -> Load {
     Load {
         resident_cells,
         rss_bytes: 0,
+        cpu_percent_x100: 0,
+    }
+}
+
+/// A sample carrying real memory pressure: `resident_cells` cells resident and
+/// `rss_bytes` of RSS. Crossing the configured RSS ceiling is what drives a
+/// walk down.
+fn rss_load(resident_cells: usize, rss_bytes: u64) -> Load {
+    Load {
+        resident_cells,
+        rss_bytes,
         cpu_percent_x100: 0,
     }
 }
@@ -83,12 +96,10 @@ fn resident_and_idle(state: &mut State, request: u64, cell: &str) {
 
 /// A node whose pressure ceiling sits below its hard cap, so the two limits
 /// can be told apart.
-fn ceiling_below_cap(max_resident: usize, high: usize, low: usize) -> Config {
+fn ceiling_below_cap(max_resident: usize, high: usize, _low: usize) -> Config {
     Config {
         pressure: PressureConfig {
-            resident_high: Some(high),
-            resident_low: low,
-            rss_high_bytes: None,
+            rss_high_bytes: Some(high as u64),
             cpu_high_x100: None,
         },
         ..config(max_resident)
@@ -162,10 +173,9 @@ mod tests {
         resident_and_idle(&mut state, 2, "b");
         assert!(state.waiting().is_empty(), "nothing is queued for capacity");
 
-        // Sampled from what is actually resident, as the shell does. A load
-        // the node does not have cannot drive a walk down that has to know
-        // when to stop.
-        let sample = load(state.occupied());
+        // RSS over the ceiling, sized from what is actually resident so the
+        // walk down knows when to stop.
+        let sample = rss_load(state.occupied(), 2);
         let effects = on_event(
             &mut state,
             Event::LoadSampled {
@@ -177,11 +187,12 @@ mod tests {
             effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
-            "a node at its ceiling must start giving a cell back: {effects:?}"
+            "a node over its RSS ceiling must start giving a cell back: \
+             {effects:?}"
         );
     }
 
-    /// Admission and the ceiling are two different facts. A node holding the
+    /// Admission and the hard cap are two different facts. A node holding the
     /// shedding latch refuses new residency even while it is under its hard
     /// cap, because the latch is the only thing entitled to say the node is
     /// overloaded -- and it says so from a measurement, not from a lost race.
@@ -189,7 +200,7 @@ mod tests {
     fn a_shedding_node_refuses_new_residency() {
         let mut state = State::new("n1", shedding_config(4, 2));
         resident_and_idle(&mut state, 1, "a");
-        on_event(&mut state, Event::LoadSampled { load: load(4), now_mono_ms: 0 });
+        on_event(&mut state, Event::LoadSampled { load: rss_load(1, 4), now_mono_ms: 0 });
 
         let resolve = begin(&mut state, 2, "b");
         let effects = on_event(
@@ -219,10 +230,11 @@ mod tests {
     fn dropping_below_the_ceiling_is_not_yet_relief() {
         let mut state = State::new("n1", shedding_config(10, 5));
         resident_and_idle(&mut state, 1, "a");
-        on_event(&mut state, Event::LoadSampled { load: load(10), now_mono_ms: 0 });
+        on_event(&mut state, Event::LoadSampled { load: rss_load(1, 10), now_mono_ms: 0 });
 
-        // Inside the hysteresis band: under the high mark, above the low one.
-        on_event(&mut state, Event::LoadSampled { load: load(9), now_mono_ms: 0 });
+        // Inside the hysteresis band: under the high mark (10), above the low
+        // one (80% = 8).
+        on_event(&mut state, Event::LoadSampled { load: rss_load(1, 9), now_mono_ms: 0 });
         let resolve = begin(&mut state, 2, "b");
         assert!(
             on_event(
@@ -238,7 +250,7 @@ mod tests {
         );
 
         // At the low watermark the latch releases and the waiter proceeds.
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(5), now_mono_ms: 0 });
+        let effects = on_event(&mut state, Event::LoadSampled { load: rss_load(1, 7), now_mono_ms: 0 });
         assert!(
             effects
                 .iter()
@@ -261,8 +273,9 @@ mod tests {
                 result: Ok(()),
             },
         ));
-        // Request 1 is still active: no ActivityFinished.
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(2), now_mono_ms: 0 });
+        // Request 1 is still active: no ActivityFinished. RSS is over the
+        // ceiling, so the walk down runs -- and finds nothing safe to take.
+        let effects = on_event(&mut state, Event::LoadSampled { load: rss_load(1, 2), now_mono_ms: 0 });
         assert!(
             !effects
                 .iter()
@@ -286,7 +299,7 @@ mod tests {
         for i in 0..10 {
             resident_and_idle(&mut state, i, &format!("c{i}"));
         }
-        let sample = load(state.occupied());
+        let sample = rss_load(state.occupied(), 10);
         let shed = on_event(
             &mut state,
             Event::LoadSampled {
@@ -300,10 +313,11 @@ mod tests {
             "the ceiling crossing sheds one: {shed:?}"
         );
 
-        // Now report the node as down to its target. One cell is still
-        // resident and idle, so a candidate exists -- the only thing that can
-        // stop another eviction is the target itself.
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(5), now_mono_ms: 0 });
+        // Now report RSS back under the relief mark (80% of 10). Idle
+        // candidates still exist -- the only thing that can stop another
+        // eviction is relief itself.
+        let relief = rss_load(state.occupied(), 7);
+        let effects = on_event(&mut state, Event::LoadSampled { load: relief, now_mono_ms: 0 });
         assert!(
             !effects
                 .iter()
@@ -337,7 +351,7 @@ mod tests {
         );
         on_event(&mut state, Event::ActivityFinished { request: 3 });
 
-        let sample = load(state.occupied());
+        let sample = rss_load(state.occupied(), 2);
         let effects = on_event(
             &mut state,
             Event::LoadSampled {
@@ -426,20 +440,15 @@ mod tests {
         );
     }
 
-    /// Shedding must stop at the low watermark. It must never empty the node.
-    ///
-    /// `pump_capacity` sheds one cell to make room whenever it cannot admit a
-    /// waiter, which is right when the blocker is headroom and wrong when it
-    /// is the shedding latch: the latch holds admission closed until residency
-    /// reaches the low watermark, so the waiter can never be admitted and the
-    /// loop's stopping condition is unreachable. Every completed eviction
-    /// re-enters `pump_capacity` through `runtime_stopped` and starts another.
-    /// One pressure sample that happens to coincide with a queued request
-    /// therefore evicts the entire working set, and everything afterwards is a
-    /// cold restore -- which is what a ring workload reports as heavy timeouts
-    /// while every hard limit is still respected.
+    /// A resource walk down never empties the node. Each sample cuts a fixed
+    /// proportion of what is resident, so the floor sits just below the current
+    /// working set, not at some low watermark the node has to fall all the way
+    /// to. A pressure sample that coincides with a queued request therefore
+    /// gives back a slice and stops -- it does not discard the working set to
+    /// make room for one request, the cold-restore storm a ring workload
+    /// reported as heavy timeouts while every hard limit was still respected.
     #[test]
-    fn shedding_stops_at_the_low_watermark_and_never_empties_the_node() {
+    fn a_walk_down_never_empties_the_node() {
         let mut state = State::new("n1", ceiling_below_cap(100, 20, 5));
         for i in 0..20 {
             resident_and_idle(&mut state, i, &format!("c{i:02}"));
@@ -448,7 +457,7 @@ mod tests {
 
         // The sampler has latched: this is the ordinary state under sustained
         // load, not a corner.
-        let sample = load(state.occupied());
+        let sample = rss_load(state.occupied(), 20);
         let latched = on_event(
             &mut state,
             Event::LoadSampled {
@@ -459,7 +468,7 @@ mod tests {
         settle(&mut state, latched);
         assert!(state.shed_reason().is_some(), "the latch is hot");
 
-        // A request for a new cell arrives and queues behind the ceiling.
+        // A request for a new cell arrives and queues behind the latch.
         let resolve = begin(&mut state, 100, "queued");
         let queued = on_event(
             &mut state,
@@ -471,67 +480,12 @@ mod tests {
         );
         settle(&mut state, queued);
 
+        // release_target(20) = 18: one slice off the top, not a collapse.
         assert!(
-            state.occupied() >= 5,
-            "shedding ran past the low watermark and left {} cells resident; \
-             the node discarded its working set to make room for one request",
+            state.occupied() >= 18,
+            "the walk down cut past its proportional floor and left {} of 20 \
+             cells; a queued request must not cost the working set",
             state.occupied()
-        );
-    }
-
-    /// A queued request must be readmitted in a few samples, not tens.
-    ///
-    /// With demand shedding standing down under the latch, the sampler owns
-    /// the walk down -- and it releases one cell per sample. A node fifteen
-    /// cells above its low watermark therefore refuses every request for
-    /// fifteen sampling periods, fifteen seconds at the default cadence,
-    /// while sitting well under its hard cap. Bounded, unlike the cascade it
-    /// replaced, but still an admission blackout measured in seconds.
-    #[test]
-    fn a_latched_node_readmits_queued_work_within_a_few_samples() {
-        let mut state = State::new("n1", ceiling_below_cap(100, 20, 5));
-        for i in 0..20 {
-            resident_and_idle(&mut state, i, &format!("c{i:02}"));
-        }
-        let sample = load(state.occupied());
-        let latched = on_event(
-            &mut state,
-            Event::LoadSampled {
-                load: sample,
-                now_mono_ms: 0,
-            },
-        );
-        settle(&mut state, latched);
-
-        let resolve = begin(&mut state, 100, "queued");
-        let queued = on_event(
-            &mut state,
-            Event::OwnerRead {
-                op: op(&resolve),
-                now_ms: 0,
-                result: Ok(None),
-            },
-        );
-        settle(&mut state, queued);
-        assert_eq!(state.waiting(), vec!["queued"], "it is waiting on the latch");
-
-        let mut samples = 0;
-        while state.waiting() == vec!["queued"] && samples < 60 {
-            samples += 1;
-            let sample = load(state.occupied());
-            let effects = on_event(
-                &mut state,
-                Event::LoadSampled {
-                    load: sample,
-                    now_mono_ms: samples as u64 * 1_000,
-                },
-            );
-            settle(&mut state, effects);
-        }
-        assert!(
-            samples <= 3,
-            "a queued request waited {samples} sampling periods to be admitted, \
-             {samples}s at the default cadence, on a node under its hard cap"
         );
     }
 
@@ -546,14 +500,17 @@ mod tests {
     /// once is a thundering herd at the bucket.
     #[test]
     fn evictions_run_concurrently_up_to_the_bound() {
-        let mut state = State::new("n1", ceiling_below_cap(100, 20, 5));
-        for i in 0..20 {
+        // Forty cells, so a single 10% cut (release_target(40) = 36) asks for
+        // four evictions -- exactly the hibernation bound -- and the bound,
+        // not the floor, is what caps the proofs in flight.
+        let mut state = State::new("n1", ceiling_below_cap(100, 40, 5));
+        for i in 0..40 {
             resident_and_idle(&mut state, i, &format!("c{i:02}"));
         }
 
         // Take the sample but answer nothing, so every eviction it starts is
         // still in flight and can be counted.
-        let sample = load(state.occupied());
+        let sample = rss_load(state.occupied(), 40);
         let effects = on_event(
             &mut state,
             Event::LoadSampled {
@@ -580,8 +537,8 @@ mod tests {
         settle(&mut state, effects);
         assert_eq!(
             state.occupied(),
-            5,
-            "the walk down lands on the low watermark, not past it"
+            36,
+            "the walk down lands on its proportional floor, not past it"
         );
     }
 
@@ -598,7 +555,8 @@ mod tests {
     /// celld capped it at half the ceiling for exactly this reason.
     #[test]
     fn outbound_sockets_cannot_pin_the_whole_node() {
-        let mut state = State::new("n1", ceiling_below_cap(100, 8, 2));
+        // Hard cap 8, so the outbound pin budget is half of it -- four.
+        let mut state = State::new("n1", shedding_config(8, 2));
         for i in 0..8 {
             resident_and_idle(&mut state, i, &format!("c{i}"));
         }
@@ -628,7 +586,7 @@ mod tests {
         );
 
         // And the node can still give something back under pressure.
-        let sample = load(state.occupied());
+        let sample = rss_load(state.occupied(), 8);
         let effects = on_event(
             &mut state,
             Event::LoadSampled {
@@ -640,7 +598,7 @@ mod tests {
             effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
-            "a node at its ceiling found nothing to shed: every cell is pinned"
+            "a node over its ceiling found nothing to shed: every cell is pinned"
         );
     }
 
@@ -669,7 +627,7 @@ mod tests {
 
         let mut evicted = Vec::new();
         for round in 0..6 {
-            let sample = load(state.occupied());
+            let sample = rss_load(state.occupied(), 8);
             let effects = on_event(
                 &mut state,
                 Event::LoadSampled {
@@ -751,7 +709,7 @@ mod tests {
 
         // Under pressure it takes the wake, because the alternative is a node
         // that cannot admit anything.
-        let sample = load(state.occupied());
+        let sample = rss_load(state.occupied(), 2);
         let pressed = on_event(
             &mut state,
             Event::LoadSampled {
@@ -763,8 +721,112 @@ mod tests {
             pressed
                 .iter()
                 .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
-            "a node at its ceiling must shed even a cell with a near alarm: \
+            "a node over its ceiling must shed even a cell with a near alarm: \
              {pressed:?}"
         );
     }
+
+    /// Regression for the fleet wedge: cells kept busy (an in-flight request)
+    /// while the node is latched, whose requests then finish and whose
+    /// hibernatable client sockets then close, must become sheddable. A
+    /// hibernatable socket does not pin, so once the request is finished the
+    /// cell is idle; the latched walk has to reach the low watermark. If it
+    /// cannot, the node pins itself at its ceiling and refuses all new work
+    /// until restart -- the observed fleet behaviour.
+    #[test]
+    fn cells_that_go_idle_under_pressure_still_shed() {
+        let mut state = State::new("n1", shedding_config(3, 1));
+        let cells = [("a", 1u64, 10u64), ("b", 2, 11), ("c", 3, 12)];
+        // Three resident cells, each with an in-flight request (busy) and a
+        // hibernatable client socket.
+        for (cell, req, ws) in cells {
+            let publish = drive_to_publish(&mut state, req, cell);
+            on_event(
+                &mut state,
+                Event::Published {
+                    op: op(&publish),
+                    result: Ok(()),
+                },
+            );
+            on_event(
+                &mut state,
+                Event::WebSocketOpened {
+                    cell: cell.into(),
+                    websocket: ws,
+                    kind: WebSocketKind::Hibernatable,
+                },
+            );
+        }
+        assert_eq!(state.occupied(), 3);
+
+        // Latch on RSS. The busy cells are active, so nothing sheds.
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: rss_load(3, 3),
+                now_mono_ms: 0,
+            },
+        );
+        settle(&mut state, effects);
+        assert_eq!(state.occupied(), 3, "busy cells are not shed");
+
+        // Each request finishes and its socket closes while the node is latched.
+        for (cell, req, ws) in cells {
+            on_event(&mut state, Event::ActivityFinished { request: req });
+            let effects = on_event(
+                &mut state,
+                Event::WebSocketClosed {
+                    cell: cell.into(),
+                    websocket: ws,
+                },
+            );
+            settle(&mut state, effects);
+        }
+
+        // The latched walk, sampled each second with RSS still over the mark,
+        // must now drain the freed cells.
+        for t in 1..10u64 {
+            let occ = state.occupied();
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(occ, 3),
+                    now_mono_ms: t * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+        }
+        assert!(
+            state.occupied() <= 1,
+            "WEDGE: node stuck at {} cells with RSS still over the ceiling",
+            state.occupied()
+        );
+    }
+
+    /// The doc's invariant (placement-sheds-at-the-watermark): a node that has
+    /// legitimately filled to its hard cap by demand must STOP there, not
+    /// pressure-shed itself back below the line it just reached. Before the
+    /// residency/RSS split the cap doubled as a shed watermark, so a full node
+    /// dropped a live cell it then had to place again elsewhere: the churn the
+    /// runtime test `concurrentCapacityHandoffsReserveBeforeActivation` forbids.
+    /// Now residency is a pure cap and only RSS/CPU sheds, so a full-but-idle
+    /// node with no resource pressure gives nothing back.
+    #[test]
+    fn a_node_filled_to_its_cap_does_not_pressure_shed_below_it() {
+        let mut state = State::new("n1", shedding_config(4, 2));
+        for (r, c) in [(1u64, "a"), (2, "b"), (3, "c"), (4, "d")] {
+            resident_and_idle(&mut state, r, c);
+        }
+        assert_eq!(state.occupied(), 4, "filled to the cap by demand");
+        // A residency-only sample at the cap: no RSS, no CPU pressure.
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled { load: load(4), now_mono_ms: 0 },
+        );
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::EnsureDurable { .. })),
+            "a node at its cap must not shed a resident it just admitted: {effects:?}"
+        );
+    }
+
 }

@@ -5240,24 +5240,12 @@ fn ownership_on_evict_from_environment() -> anyhow::Result<OwnershipOnEvict> {
 }
 
 fn pressure_config_from_environment() -> anyhow::Result<celld_logic::pressure::PressureConfig> {
-    let resident_high = positive_environment::<usize>("CELLD_MAX_RESIDENT_CELLS")?;
-    let resident_low = match (
-        resident_high,
-        positive_environment::<usize>("CELLD_RESIDENT_LOW_WATER")?,
-    ) {
-        (Some(high), Some(low)) if low < high => low,
-        (Some(high), Some(low)) => anyhow::bail!(
-            "CELLD_RESIDENT_LOW_WATER ({low}) must be below CELLD_MAX_RESIDENT_CELLS ({high})"
-        ),
-        (Some(high), None) => high.saturating_mul(4) / 5,
-        (None, Some(_)) => {
-            anyhow::bail!("CELLD_RESIDENT_LOW_WATER requires CELLD_MAX_RESIDENT_CELLS")
-        }
-        (None, None) => 0,
-    };
+    // Residency is a hard cap (`CELLD_MAX_RESIDENT_CELLS` -> `Config::max_resident`),
+    // enforced at admission -- not a pressure watermark, so it is not built here.
+    // `CELLD_RESIDENT_LOW_WATER` is accepted for compatibility but no longer
+    // drives a proactive residency walk down; idle cells are reclaimed on demand
+    // and by idle-eviction instead.
     Ok(celld_logic::pressure::PressureConfig {
-        resident_high,
-        resident_low,
         rss_high_bytes: positive_environment::<u64>("CELLD_MAX_RSS_MB")?
             .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
         cpu_high_x100: positive_environment::<u64>("CELLD_MAX_CPU_PERCENT")?
