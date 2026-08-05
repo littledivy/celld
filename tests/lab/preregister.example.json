@@ -2,10 +2,6 @@
   "schema": 1,
   "status": "template",
   "candidate_commit": null,
-  "litestream": {
-    "version": "v0.5.15",
-    "commit": "5a2624418478f358cf85ed7d4606eb55029194ec"
-  },
   "fleet": {
     "provider": "exe",
     "loaded_nodes": 4,

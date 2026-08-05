@@ -230,6 +230,17 @@ async function route(request: Request, env: Env): Promise<Response> {
       : await revokeInstallation(request, env, user, installationId);
   }
 
+  // A person who mistypes a docs URL gets a page with a way back; API clients
+  // keep the JSON error they parse.
+  if (request.method === "GET" && request.headers.get("Accept")?.includes("text/html")) {
+    const page = await env.ASSETS.fetch(new URL("/404.html", request.url));
+    if (page.ok) {
+      return new Response(page.body, {
+        status: 404,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+  }
   return json({ error: "not_found" }, { status: 404 });
 }
 

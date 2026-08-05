@@ -2579,11 +2579,36 @@ async fn request_payload(
         })
         .collect();
     Ok((
-        format!("http://celld.local{}", parts.uri),
+        request_url(&parts),
         parts.method.to_string(),
         body.to_bytes().to_vec(),
         headers,
     ))
+}
+
+/// `request.url` must name the URL the client asked for, because applications
+/// route on its hostname and build absolute redirects from it. Cloudflare
+/// reports the real scheme and host, so celld reads the same sources: the
+/// absolute-form URI, then the pair an ingress proxy forwards, then Host.
+/// `celld.local` remains the fallback for a request that carries none of them.
+fn request_url(parts: &hyper::http::request::Parts) -> String {
+    if parts.uri.authority().is_some() {
+        return parts.uri.to_string();
+    }
+    let first = |name| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let host = first("x-forwarded-host")
+        .or_else(|| first("host"))
+        .unwrap_or("celld.local");
+    let scheme = first("x-forwarded-proto").unwrap_or("http");
+    format!("{scheme}://{host}{}", parts.uri)
 }
 
 async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) -> HttpReply {
@@ -4255,19 +4280,16 @@ fn action_from_process() -> anyhow::Result<Action> {
 
 fn print_help() {
     println!(
-        r#"celld — deterministic celld successor
+        r#"celld — self-hosted, distributed Durable Objects
 
 USAGE:
   celld --bucket s3://NAME [OPTIONS]
-  celld --control-plane [OPTIONS]
   celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]
   celld diagnose --bucket s3://NAME [OPTIONS] [--peer NODE_ID]...
-  celld connect [OPTIONS]
 
 Production install: celld --bucket s3://NAME [OPTIONS]
 
 OPTIONS:
-  --control-plane        Use an enrolled installation
   --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain
   --endpoint URL         Optional S3-compatible endpoint
   --region REGION        Storage region (default: AWS_REGION or us-east-1)
@@ -4409,7 +4431,12 @@ async fn async_main() -> anyhow::Result<()> {
                 unsafe_public_advertise: settings.unsafe_public_advertise,
             })
             .await?;
-            println!("ok listen {}", bound.listen);
+            // The bind proves the address is free; diagnose never serves on it,
+            // and an operator should not read this line as a running listener.
+            println!(
+                "ok listen {} (bind check; diagnose does not serve)",
+                bound.listen
+            );
             println!(
                 "ok advertise {} ({}; direct reachability is not inferred)",
                 bound.advertise,

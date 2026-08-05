@@ -154,17 +154,24 @@ a {
   box-shadow: none;
   width: 100%;
 }
-.install-or {
-  text-align: center;
-  color: var(--ink-faint);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: .06em;
-  text-transform: uppercase;
-  margin: 10px 0;
+/* each box says what it gets you, so the three paths are choosable without
+   reading the commands */
+.install-lbl {
+  color: var(--ink-soft);
+  font-size: 13px;
+  margin: 20px 0 7px;
 }
-.install-or + .install {
+.install-lbl:first-child {
   margin-top: 0;
+}
+.install-lbl + .install {
+  margin-top: 0;
+}
+/* A sentence, not a command: it wraps, and it carries no shell prompt to
+   imply otherwise. */
+.install.prompt code {
+  white-space: normal;
+  color: var(--ink-soft);
 }
 
 .hero-grid {
@@ -601,6 +608,20 @@ section {
   object-fit: cover;
   object-position: top center;
 }
+/* the source strip: a screenshot without its provenance is not evidence */
+.exhibit-cite {
+  display: block;
+  padding: 7px 10px;
+  background: #2a2310;
+  color: #d9cfb4;
+  font-size: 11px;
+  letter-spacing: .04em;
+  text-align: center;
+}
+.exhibit:hover .exhibit-cite,
+.exhibit:focus-visible .exhibit-cite {
+  color: #fff;
+}
 /* ---- datasheet cost plot (log–log line chart) ------------------- */
 /* The plot is a WHITE datasheet in both themes (like a printed component sheet);
    it pops against the dark page and stays crisp on the light one. Colours below
@@ -906,6 +927,12 @@ section {
   font-size: clamp(13px,2.2vw,20px);
   color: #20261f;
 }
+/* attribution, in a smaller hand than the note it follows */
+.chalk-credit {
+  margin: -48px 0 72px;
+  font-size: clamp(11px,1.5vw,14px);
+  color: #46503f;
+}
 /* the CTA is UI chrome, not marker ink: back to the body face */
 .chalk-cta {
   margin: 72px 0;
@@ -917,6 +944,36 @@ section {
 /* the whiteboard block floats — no divider rule beneath it */
 .constructed {
   border-bottom: 0;
+}
+/* ---- footer ------------------------------------------------------ */
+.foot {
+  border-top: 1px solid var(--line);
+  padding: 22px 0 34px;
+  font-size: 13px;
+  color: var(--ink-faint);
+}
+.foot-inner {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.foot nav {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.foot a {
+  color: var(--ink-soft);
+  text-decoration: none;
+  border-bottom: 1px solid var(--line);
+}
+.foot a:hover {
+  color: var(--acc);
+  border-bottom-color: currentColor;
+}
+.foot-org {
+  margin-left: auto;
 }
 /* mobile: the board runs to the screen edges, like the reliability folder */
 @media (max-width:640px) {
@@ -938,6 +995,11 @@ section {
   .chalk-note,
   .chalk-cta {
     margin: 44px 0;
+  }
+  /* the note's margin shrinks here, so the credit's pull-up must shrink with
+     it or the two lines touch */
+  .chalk-credit {
+    margin: -30px 0 44px;
   }
   .chalk-eq {
     font-size: clamp(14px,4.4vw,30px);
@@ -1140,6 +1202,13 @@ section {
 }
 .dfoot li:first-child {
   margin-top: 0;
+}
+.dfoot a {
+  color: #1e7a4a;
+}
+/* the spec table's conditions ride inside the same white card */
+.kc-foot {
+  border-top: 1px solid #e6e5de;
 }
 
 /* three-pillar hero strip */
@@ -1423,6 +1492,10 @@ section {
 }
 .docs-content th {
   background: var(--sunk);
+}
+/* the 404 has no sidebar to sit beside */
+.docs-layout.one-column {
+  grid-template-columns: 1fr;
 }
 .docs-footer {
   padding: 28px 0 48px;

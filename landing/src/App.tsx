@@ -76,6 +76,10 @@ function Copy() {
 function QuickStart() {
   return (
     <div className="quickstart">
+      {/* the size comes from SPEC so it cannot drift from the spec sheet */}
+      <div className="install-lbl">
+        Install the {SPEC.binaryMB} MB static executable
+      </div>
       <div className="install">
         <code>
           <span className="p">$</span> curl -fsSL{" "}
@@ -83,13 +87,28 @@ function QuickStart() {
         </code>
         <Copy />
       </div>
-      <div className="install-or">- or -</div>
+      <div className="install-lbl">Or run the docker container</div>
       <div className="install">
         <code>
           <span className="p">$</span> docker run{" "}
           <a href="https://github.com/denoland/celld/pkgs/container/celld">
             ghcr.io/denoland/celld
           </a>
+        </code>
+        <Copy />
+      </div>
+      {
+        /* The north star (wiki/north-star.md) as a thing you can paste: the
+          product is meant to be reachable from one sentence, so show the
+          sentence rather than describe the property. Two VMs is the run
+          wiki/north-star-round-7-friction-log.md actually records. */
+      }
+      <div className="install-lbl">Or just tell your agent</div>
+      <div className="install prompt">
+        <code>
+          <span className="p">❯</span>{" "}
+          create a distributed chat app with vite, use celld.dev and{" "}
+          <a href="https://exe.dev">exe.dev</a>, 2 VMs
         </code>
         <Copy />
       </div>
@@ -103,11 +122,16 @@ function QuickStart() {
 // phones get a readable drawing instead of a scaled-down or sideways-scrolling
 // one.
 const SCH_ALT =
-  "Schematic. A boundary labelled 'your infrastructure' contains a stack of " +
+  "Schematic. A boundary labelled 'your infrastructure' contains three " +
   "celld nodes, each dense with hundreds of live cells, and your S3 bucket, " +
   "which records who owns each cell and holds cell state as SQLite plus tens " +
-  "of thousands of hibernated cells. Requests and responses enter and leave " +
-  "only through this boundary.";
+  "of thousands of hibernated cells. Every node exchanges state with the one " +
+  "bucket, and requests and responses reach every node. Traffic enters and " +
+  "leaves only through this boundary.";
+
+// The three node cards' top edges. 104 tall each, 60 apart, centred on the
+// bucket so the middle node's bucket wire runs dead straight.
+const NODE_YS = [183, 347, 511];
 
 // Cell-grid pitch. Grid origins stay multiples of 8 so the shared <pattern>
 // tiles align with each grid's edge.
@@ -158,13 +182,18 @@ function SchDefs({ v }: { v: string }) {
       >
         <path className="ah-f" d="M0,0 L6.5,3 L0,6 Z" />
       </marker>
+      {
+        /* auto-start-reverse here too: the traffic spurs carry a head at each
+          end, and a forward-pointing barb at the tail reads as two inbound
+          arrows rather than a request in and a response out */
+      }
       <marker
         id={`ahg-${v}`}
         markerWidth="9"
         markerHeight="9"
         refX="6.5"
         refY="3"
-        orient="auto"
+        orient="auto-start-reverse"
       >
         <path className="ah-g" d="M0,0 L6.5,3 L0,6 Z" />
       </marker>
@@ -196,37 +225,31 @@ function SchDefs({ v }: { v: string }) {
 }
 
 // One node: celld on its own VM, dense with live cells. A fleet is however
-// many you run — `stack` cards recede behind the box to say so.
-function SchNodes({ v, x, y, w, cols, rows, stack = 0 }: {
+// many you run — the deep bucket leaves room to draw three of them rather
+// than recede a stack behind one, so every node visibly shares the bucket.
+// `sub` is carried by the last card only; three copies of one caption is
+// noise, and the drawing already says the cards are alike.
+function SchNodes({ v, x, y, w, cols, rows, sub }: {
   v: string;
   x: number;
   y: number;
   w: number;
   cols: number;
   rows: number;
-  stack?: number;
+  sub?: boolean;
 }) {
   const gx = x + 20, gy = y + 40; // gx, gy multiples of 8
   const h = rows * CELL + 64;
   return (
     <g>
-      {Array.from({ length: stack }, (_, i) => stack - i).map((d) => (
-        <rect
-          key={d}
-          className="sch-box"
-          x={x - d * 10}
-          y={y + d * 10}
-          width={w}
-          height={h}
-          rx="6"
-        />
-      ))}
       <rect className="sch-box" x={x} y={y} width={w} height={h} rx="6" />
       <text className="sch-lbl" x={gx} y={y + 24}>celld on its own VM</text>
       <Grid v={v} x={gx} y={gy} cols={cols} rows={rows} />
-      <text className="sch-sub" x={gx} y={gy + rows * CELL + 14}>
-        each cell is one sqlite database
-      </text>
+      {sub && (
+        <text className="sch-sub" x={gx} y={gy + rows * CELL + 14}>
+          each cell is one sqlite database
+        </text>
+      )}
     </g>
   );
 }
@@ -275,7 +298,7 @@ function SchLandscape() {
   return (
     <svg
       className="sch-l"
-      viewBox="0 0 880 518"
+      viewBox="0 0 880 760"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -285,53 +308,74 @@ function SchLandscape() {
         x="14"
         y="46"
         width="852"
-        height="456"
+        height="696"
         rx="10"
       />
       <text className="sch-lbl" x="30" y="72">YOUR INFRASTRUCTURE</text>
-      <line
-        className="sch-wire hot"
-        x1="594"
-        y1="6"
-        x2="594"
-        y2="158"
-        markerEnd="url(#ahg-l)"
-      />
-      <line
-        className="sch-wire hot"
-        x1="706"
-        y1="160"
-        x2="706"
-        y2="8"
-        markerEnd="url(#ahg-l)"
-      />
-      <text className="sch-wlbl" x="606" y="26">requests</text>
-      <text className="sch-wlbl" x="718" y="26">responses</text>
-      <SchBucket v="l" x={70} y={112} w={312} cols={34} rows={30} />
       {
-        /* the stack recedes down-left, leaving the top edge clear for traffic
-          and request/response lines */
+        /* Same 34 columns as a node, twelve times the rows: the bucket runs
+          off down the page while a whole node is five rows tall. The
+          disproportion is the drawing's only job. */
       }
-      <SchNodes
-        v="l"
-        x={498}
-        y={160}
-        w={312}
-        cols={34}
-        rows={5}
-        stack={2}
-      />
+      <SchBucket v="l" x={70} y={112} w={312} cols={34} rows={60} />
+      {
+        /* Three nodes, not one card with a stack behind it. Every node holds
+          its own live cells and reaches the same bucket, so the fan-out is
+          drawn rather than implied. Traffic arrives on all three. */
+      }
+      {NODE_YS.map((y, i) => (
+        <SchNodes
+          key={y}
+          v="l"
+          x={498}
+          y={y}
+          w={264}
+          cols={28}
+          rows={5}
+          sub={i === NODE_YS.length - 1}
+        />
+      ))}
+      {NODE_YS.map((y) => (
+        <line
+          key={`b${y}`}
+          className="sch-wire"
+          x1="382"
+          y1={y + 52}
+          x2="476"
+          y2={y + 52}
+          markerStart="url(#ah-l)"
+          markerEnd="url(#ah-l)"
+        />
+      ))}
+      <text className="sch-wlbl" x="429" y={NODE_YS[1] + 42} textAnchor="middle">
+        LTX
+      </text>
+      {
+        /* One traffic rail down the outside, with a two-way spur into each
+          node: requests reach any node and its response leaves the same way.
+          Two separate rails would have to cross each other to do this. */
+      }
       <line
-        className="sch-wire"
-        x1="382"
-        y1="212"
-        x2="476"
-        y2="212"
-        markerStart="url(#ah-l)"
-        markerEnd="url(#ah-l)"
+        className="sch-wire hot"
+        x1="812"
+        y1="6"
+        x2="812"
+        y2={NODE_YS[2] + 52}
       />
-      <text className="sch-wlbl" x="429" y="202" textAnchor="middle">
-        SQLite → LTX
+      {NODE_YS.map((y) => (
+        <line
+          key={`t${y}`}
+          className="sch-wire hot"
+          x1="812"
+          y1={y + 52}
+          x2="766"
+          y2={y + 52}
+          markerStart="url(#ahg-l)"
+          markerEnd="url(#ahg-l)"
+        />
+      ))}
+      <text className="sch-wlbl" x="800" y="26" textAnchor="end">
+        requests / responses
       </text>
     </svg>
   );
@@ -341,7 +385,7 @@ function SchPortrait() {
   return (
     <svg
       className="sch-p"
-      viewBox="0 0 420 510"
+      viewBox="0 0 420 680"
       role="img"
       aria-label={SCH_ALT}
     >
@@ -351,7 +395,7 @@ function SchPortrait() {
         x="10"
         y="62"
         width="400"
-        height="436"
+        height="596"
         rx="10"
       />
       <text className="sch-lbl" x="24" y="86">
@@ -385,7 +429,9 @@ function SchPortrait() {
       <text className="sch-wlbl" x="340" y="16" textAnchor="middle">
         responses
       </text>
-      {/* A short stack reads as a fleet without introducing another flow. */}
+      {/* One node at phone width: three cards and a traffic rail need
+        horizontal room this drawing does not have, and the bucket's depth
+        already carries the point. */}
       <SchNodes
         v="p"
         x={30}
@@ -393,6 +439,7 @@ function SchPortrait() {
         w={360}
         cols={40}
         rows={3}
+        sub
       />
       <line
         className="sch-wire"
@@ -404,9 +451,9 @@ function SchPortrait() {
         markerEnd="url(#ah-p)"
       />
       <text className="sch-wlbl" x="222" y="236">
-        SQLite → LTX
+        LTX
       </text>
-      <SchBucket v="p" x={30} y={256} w={360} cols={40} rows={16} />
+      <SchBucket v="p" x={30} y={256} w={360} cols={40} rows={32} />
     </svg>
   );
 }
@@ -611,6 +658,16 @@ for (let n = 0.1; n <= 1e5; n *= 1.02) {
     break;
   }
 }
+// A ratio only reads as a saving where celld is actually cheaper. Left of the
+// crossover Durable Objects' free tier wins, and the dot says so rather than
+// rounding 0.85 to "1× cheaper" over a higher celld price. One decimal below
+// 10×, because 8.5× and 8× are different claims.
+const ratioText = (doC: number, cellsC: number) => {
+  if (cellsC > doC) return "Durable Objects is cheaper here";
+  const r = doC / cellsC;
+  return `${r < 10 ? r.toFixed(1) : Math.round(r)}× cheaper`;
+};
+
 // the same terms boxCost() sums, itemized — rows add up to the plotted total
 const cellsInvFor = (n: number) => {
   const nodes = nodeCount(n);
@@ -734,7 +791,6 @@ function CostChart() {
           />
           {DOTS.map((n) => {
             const doC = DOc(n), cellsC = CEm(n);
-            const ratio = Math.round(doC / cellsC) + "×";
             const t = `${commas(n)} resident cells — DO ${
               money(doC)
             }/mo · celld ${money(cellsC)}/mo`;
@@ -757,7 +813,7 @@ function CostChart() {
                 data-fleet={commas(n)}
                 data-do={money(doC)}
                 data-cells={moneyFine(cellsC)}
-                data-ratio={ratio}
+                data-save={ratioText(doC, cellsC)}
                 data-inv={doInv}
               >
                 <title>{t}</title>
@@ -774,7 +830,7 @@ function CostChart() {
               data-fleet={commas(n)}
               data-do={money(DOc(n))}
               data-cells={moneyFine(CEm(n))}
-              data-ratio={Math.round(DOc(n) / CEm(n)) + "×"}
+              data-save={ratioText(DOc(n), CEm(n))}
               data-inv={cellsInvFor(n)}
             >
               <title>
@@ -806,7 +862,7 @@ function CostChart() {
             cy={cly(DOc(0.1))}
             r={4}
             className="dot-do"
-            data-fleet="0.1"
+            data-head="Under one resident cell"
             data-do={moneyFine(DOc(0.1))}
             data-cells={moneyFine(CEm(0.1))}
             data-save="paid plan assumed — the free plan covers this at $0"
@@ -815,8 +871,8 @@ function CostChart() {
             };128 MB × wall-clock − included|$0.00`}
           >
             <title>
-              0.1 resident cells — paid plan assumed; the free plan covers this
-              at $0
+              Under one resident cell — paid plan assumed; the free plan covers
+              this at $0
             </title>
           </circle>
           <text
@@ -892,17 +948,22 @@ const points = [
   "Orders of magnitude cheaper at scale",
 ];
 
+// Both screenshots are of live public pages, and each is a link to the page it
+// shows. Say so on the exhibit: unattributed evidence in a folder marked
+// "evidence" reads as something we made, which is the opposite of the point.
 const exhibits = [
   {
     cls: "a",
     img: "/evidence/orangecloud.webp",
     href: "https://orangecloud.report/products/durable-objects/",
+    cite: "orangecloud.report · 12 July 2026",
     alt: "The Orange Cloud Report — Durable Objects review, scored 2 out of 10",
   },
   {
     cls: "b",
     img: "/evidence/cf-status.webp",
     href: "https://new.cloudflarestatus.com/incidents/kdnfshk5vs51",
+    cite: "cloudflarestatus.com · 16 July 2026",
     alt:
       "Cloudflare status page — Durable Objects Increased Errors, Major Impact",
   },
@@ -939,9 +1000,9 @@ const receipts = [
     p: (
       <>
         When a cell misbehaves the evidence is on your disk — the ownership
-        record, the SQLite and LTX files, logs, and per-cell traces to your own
-        collector. You answer “what happened to my cell” with sqlite3 and grep,
-        not a status page that declines to say.
+        record, the SQLite and LTX files, and the logs. You answer “what
+        happened to my cell” with sqlite3 and grep, not a status page that
+        declines to say.
       </>
     ),
   },
@@ -982,12 +1043,46 @@ function Chalkboard() {
           <div className="chalk-note">
             a stateful distributed system that rests entirely on S3
           </div>
+          {/* LTX is the term the code uses and the format celld writes, but
+              almost nobody knows it by that name. Name the work it comes
+              from, on the one panel that lists what celld is made of. */}
+          <div className="chalk-credit">
+            LTX is Litestream's replica format, from{" "}
+            <a
+              className="chalk-link"
+              href="https://github.com/benbjohnson/litestream"
+              target="_blank"
+              rel="noopener"
+            >
+              Ben Johnson
+            </a>
+          </div>
           <div className="chalk-cta">
             <a className="btn primary" href={DOCS}>Read the docs →</a>
           </div>
         </div>
       </div>
     </div>
+  );
+}
+
+// The page ended on the chalkboard with nowhere to find the licence, the
+// source, or a release. Link them rather than leave a visitor to guess.
+function Footer() {
+  return (
+    <footer className="foot">
+      <div className="wrap foot-inner">
+        <span className="mono">celld</span>
+        <nav>
+          <a href={GITHUB}>Source</a>
+          <a href={`${GITHUB}/releases`}>Releases</a>
+          <a href={DOCS}>Docs</a>
+          <a href={`${DOCS}/security`}>Security</a>
+          <a href={`${GITHUB}/blob/main/LICENSE`}>Apache-2.0</a>
+        </nav>
+        <span className="foot-org">Deno Land Inc.</span>
+      </div>
+    </footer>
   );
 }
 
@@ -1064,6 +1159,25 @@ const KEYCHAR: {
   },
 ];
 
+// docs/testing.md: "A number without its conditions has no value." The table
+// obeys its own rule here rather than in a page nobody reaches from the hero.
+function SpecConditions() {
+  return (
+    <ol className="dfoot kc-foot">
+      <li>
+        Speed and density: one node, trivial cells, an Apple M-series laptop
+        over loopback. Fleet vCPUs are slower — activation p50 is 35.9 ms on a
+        2 vCPU node.
+      </li>
+      <li>
+        Durability: a 4 vCPU / 8 GB fleet in one region, against a region-local
+        bucket. Failover is SIGKILL of a loaded node with every room verified
+        after recovery. <a href={`${DOCS}/testing`}>How this is measured →</a>
+      </li>
+    </ol>
+  );
+}
+
 function SpecSheet() {
   return (
     <div className="keychar">
@@ -1082,6 +1196,7 @@ function SpecSheet() {
           ))}
         </div>
       ))}
+      <SpecConditions />
     </div>
   );
 }
@@ -1163,6 +1278,9 @@ export default function App() {
                     width={900}
                     height={715}
                   />
+                  <span className="exhibit-cite mono">
+                    {e.cite} <span aria-hidden="true">↗</span>
+                  </span>
                 </a>
               ))}
             </div>
@@ -1183,11 +1301,7 @@ export default function App() {
             <div className="note">
               Self-hosting is not automatically more reliable. It makes the
               failure domain explicit and inspectable: your nodes, your bucket
-              provider, and your operational choices. The single-writer and
-              failover claims are checked, not inferred from a status page: the
-              Workers and Durable Objects surface against a conformance corpus,
-              and the ownership protocol against a deterministic simulation
-              under injected faults.
+              provider, and your operational choices.
             </div>
             <div className="note">
               <b>And to be clear about the tone:</b>{" "}
@@ -1209,6 +1323,8 @@ export default function App() {
           <Chalkboard />
         </div>
       </section>
+
+      <Footer />
     </>
   );
 }

@@ -4,7 +4,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import App from "./src/App.tsx";
-import { type DocumentationSource, renderDocumentation } from "./docs.ts";
+import { type DocumentationSource, renderDocumentation, renderNotFound } from "./docs.ts";
 
 const file = "dist/client/index.html";
 const tpl = await Deno.readTextFile(file);
@@ -28,4 +28,7 @@ for (const page of renderDocumentation(documentationSources, stylesheetTags)) {
   await Deno.writeTextFile(output, page.html);
   console.log(`prerendered docs → ${output}`);
 }
+
+await Deno.writeTextFile("dist/client/404.html", renderNotFound(stylesheetTags));
+console.log("prerendered 404 → dist/client/404.html");
 Deno.exit(0);

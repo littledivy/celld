@@ -10897,7 +10897,7 @@ conformance and only then a shared virtual-time executor topology.
 
 The detailed matrix, including which recent fixes current DST would catch and
 which still depend on process teeth, is
-[`dst-production-audit-2026-08-02.md`](dst-production-audit-2026-08-02.md).
+[`dst-production-audit-2026-08-02.md`](history/dst-production-audit-2026-08-02.md).
 
 ## 2026-08-02 — celld2 starts with the state machine, not the adapters
 
@@ -10922,7 +10922,7 @@ completed effects. Eight tests cover the activation ordering, capacity queue,
 publication commit, cleanup, fencing, stale completions, late-runtime
 compensation, seeded progress and a reply-before-publication tooth. Both
 workspaces are strict-Clippy clean. The architecture and adapter import order
-are in [`designs/celld2.md`](designs/celld2.md); ownership effects plus a
+are in [`designs/celld2.md`](designs/celld.md); ownership effects plus a
 runnable scripted-cell process are the go/no-go milestone before copying the
 large adapters.
 
@@ -14391,3 +14391,100 @@ A/B configs must drop the variable rather than zero it on old binaries.
 The RSS-latch leg (500 MB ceiling, same ladder) is running as this lands;
 its ledger follows. Results bundles:
 `.state-shed/results/shed-baseline-off-s1`, `shed-control-s1`.
+## 2026-08-04 — a stranger read the landing page and found the rename
+
+`cold-review-1.md` is a context-free agent's pass over celld.dev: public
+surfaces only, then `install.sh` into a temp root, MinIO, `celld deploy`, and a
+`kill -9` with the local state directory deleted. The counter came back from the
+bucket. RPO=0 held cold, without our help, in under five minutes — and that run
+is nowhere on the homepage, which sells `docker run` instead. The image with no
+args prints help and exits 0, so one of the two hero CTAs does nothing.
+
+The find that matters most is not a bug, it is a mismatch. The docs are honest
+to the point of listing `connect()` as an inert stub that does not throw, and
+`/docs/security` opens by saying celld is an alpha. The homepage says alpha zero
+times and reads like a 1.0 datasheet for a repo that is two days old. Every
+honest thing we wrote is undercut by the page in front of it.
+
+`/docs/testing` says a number without its conditions has no value. Five of the
+eleven homepage numbers have no conditions anywhere on the site, and the ones
+that appear twice disagree: p99 0.3 ms on the front page against ~7 ms for a
+warm cell in the docs, failover ~20 s against ~11 s. Our own methodology page
+convicts our own front page.
+
+The rename also never finished. `celld --help` line one reads "deterministic
+celld successor", the cost tooltip says `Cells $486/mo`, and `uninstall.sh`
+claims it retained releases it deleted. `--help` still advertises
+`LITESTREAM_BIN` and `GOMEMLIMIT`, and the README still says the daemon exits
+without Litestream — the agent proved otherwise by running it.
+
+Two engine findings worth pulling out: `request.url` ignores the `Host` header
+and always returns `http://celld.local/`, which silently breaks hostname
+routing and absolute redirects and is not on the compat page; and startup logs
+an AWS access key id at INFO from a `ProfileFile` provider, which also disproves
+the limitations page claim that celld does not read `~/.aws`.
+
+One own-goal worth fixing cheaply: the agent's first read of the Orange Cloud
+Report exhibit was that we forged it. The screenshots are real and are linked,
+but nothing on screen says so, and they sit in a directory named `/evidence/`.
+Our strongest citation reads as a fabrication.
+
+## 2026-08-04 — working the cold review, and what a release fixes for free
+
+`cold-review-1.md` carries the checklist and the disposition of every item.
+The load-bearing discovery came while verifying the findings rather than from
+the findings: most of the wrong strings a visitor hits live in the shipped
+v0.0.2, not in this tree. The aws-sdk removal already deleted the access-key
+log line and the `~/.aws` profile read — `object_store` 0.11.2 has no profile
+support at all, so the limitations page is now true as written — and the
+in-process replicator already rewrote the README. Cutting a release is worth
+more than any edit made today, and the announcement cannot precede it.
+
+Two real engine bugs did survive into HEAD. `request.url` ignored the `Host`
+header and always answered `http://celld.local/`, which silently breaks
+hostname routing and absolute redirects; `request_url()` now prefers the
+absolute-form URI, then the forwarded pair, then Host, and keeps `celld.local`
+only for a request that carries none. `celld diagnose` printed `rss_bytes=1`
+on macOS — the not-Linux sentinel rendered as a measurement — and now prints
+`unknown`, the way it already handled a missing load age. Both are small, and
+both were in the tool whose selling point is legibility.
+
+The chart tooltip said "1× cheaper" at the point where celld costs $48.70
+against Durable Objects' $42. Rounding a ratio of 0.85 produced a claim that
+the chart's own shaded region contradicted four pixels away. It now names
+Durable Objects as cheaper where it is, and carries one decimal below 10×, so
+8.5× stops being reported as 8×.
+
+The exhibits now carry visible source strips with dates verified against the
+live pages. A screenshot in a directory called `/evidence/` with no attribution
+is not evidence, whatever it is a screenshot of.
+
+404s were raw `{"error":"not_found"}`. The worker now serves a prerendered
+`404.html` in the docs shell when the request accepts HTML, and keeps the JSON
+for API clients. The assets binding does the fetch; `not_found_handling` would
+have taken `/api`, `/auth` and `/control` away from the worker entirely.
+
+Declined deliberately, ry: no alpha badge and no softening of "runs unchanged"
+on the homepage — the docs open on the alpha boundary, which is where an
+evaluator reads it, and the compat link is the evidence vehicle. The Managed
+Control Plane came out of `--help` but not out of the binary. The `docker run`
+box keeps showing the help screen, which is the intended outcome.
+
+One test was already red before any of this: "celld never redispatches a
+truncated peer response" expected a 200 whose body fails later. It was stale,
+not broken. `242672e` deliberately stopped handing an unstreamed proxied body
+on unread — only `x-celld-body-stream: 1` may be passed through, because a read
+that fails mid-body is a truncation and the caller cannot tell that from a cell
+that returned nothing — and it did not update the test written for the old
+pass-everything-through behaviour. celld now answers 500 with
+`DurableObjectRoutingError: The Durable Object owner is currently unreachable`,
+which is the intended surface. The test asserts that, and still asserts the
+thing it exists for: `peerCalls == 1`, because the owner already ran the
+request and a truncated read must never be re-sent to a second node.
+
+While confirming that, two other tests turned out to be flaky under full-suite
+load and green in isolation: "celld enrolls and serves with managed storage
+credentials" and "celld publishes before routing and cleanup releases
+residency". Not caused by anything here — two full-suite runs on a stock HEAD
+build reproduced the second one. Worth chasing separately; a suite that fails
+a different test each run trains everyone to ignore it.

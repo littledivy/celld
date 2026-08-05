@@ -209,6 +209,14 @@ pub async fn diagnose(
                 .saturating_sub(node.load.sampled_ms)
                 .to_string()
         };
+        // A 1-byte RSS is the sentinel a platform without /proc leaves behind,
+        // not a measurement. Report it the way the load age already reports a
+        // missing sample, so no operator reads it as a real number.
+        let rss_bytes = if node.load.rss_bytes <= 1 {
+            "unknown".to_string()
+        } else {
+            node.load.rss_bytes.to_string()
+        };
         println!(
             "ok peer {} at {} (signed direct probe) protocol={} resident_cells={} \
              websockets={} rss_bytes={} cpu_percent={:.2} fds={}/{} pressured={} \
@@ -218,7 +226,7 @@ pub async fn diagnose(
             node.peer_protocol,
             node.load.resident_cells,
             node.load.host_websockets,
-            node.load.rss_bytes,
+            rss_bytes,
             node.load.cpu_percent_x100 as f64 / 100.0,
             node.load.open_fds,
             node.load.fd_limit,

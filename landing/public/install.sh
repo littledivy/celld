@@ -68,7 +68,8 @@ if [ ! -x "$release_dir/celld" ]; then
   gzip -dc "$staging/celld.gz" > "$staging/celld"
   chmod 755 "$staging/celld"
   rm "$staging/celld.gz"
-  # The release directory appears only after verification, atomically.
+  # The release directory appears only after the download decompresses,
+  # atomically.
   mv "$staging" "$release_dir"
   staging=""
 fi

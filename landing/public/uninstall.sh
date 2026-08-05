@@ -5,7 +5,7 @@ install_root="${CELLD_INSTALL_ROOT:-${HOME:-}/.local}"
 
 if [ -z "$install_root" ] || [ "$install_root" = "/.local" ] ||
   [ "$install_root" = "/" ] || [ "$install_root" = "." ]; then
-  echo "celld: set CELLD_INSTALL_ROOT to the exact Cells installation root" >&2
+  echo "celld: set CELLD_INSTALL_ROOT to the exact celld installation root" >&2
   exit 1
 fi
 
@@ -43,4 +43,4 @@ elif [ -d "$release_root" ]; then
   rm -r "$release_root"
 fi
 
-echo "Removed the Cells runtime and retained releases from $install_root"
+echo "Removed celld and its retained releases from $install_root"

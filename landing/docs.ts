@@ -78,20 +78,60 @@ function pageTemplate(
   body: string,
   stylesheetTags: string,
 ): string {
-  const canonicalPath = page.slug ? `/docs/${page.slug}` : "/docs";
   const navigation = pages.map((candidate) => {
     const href = candidate.slug ? `/docs/${candidate.slug}` : "/docs";
     const current = candidate.filename === page.filename ? ' aria-current="page"' : "";
     return `<a href="${href}"${current}>${escapeHtml(candidate.title)}</a>`;
   }).join("");
+  return shell({
+    title: escapeHtml(page.title),
+    canonicalPath: page.slug ? `/docs/${page.slug}` : "/docs",
+    stylesheetTags,
+    main: `<main class="wrap docs-layout">
+    <aside class="docs-nav" aria-label="Documentation">${navigation}</aside>
+    <article class="docs-content">${body}
+    </article>
+  </main>`,
+  });
+}
+
+// A missing page used to answer with a JSON error object, which tells a
+// reader nothing and offers no way back.
+export function renderNotFound(stylesheetTags: string): string {
+  return shell({
+    title: "Not found",
+    canonicalPath: null,
+    stylesheetTags,
+    main: `<main class="wrap docs-layout one-column">
+    <article class="docs-content">
+      <h1>Page not found</h1>
+      <p>That address does not exist on celld.dev.</p>
+      <p><a href="/">Start at the home page</a>, read the
+      <a href="/docs">documentation</a>, or browse the
+      <a href="https://github.com/denoland/celld">source</a>.</p>
+    </article>
+  </main>`,
+  });
+}
+
+function shell(
+  { title, canonicalPath, main, stylesheetTags }: {
+    title: string;
+    canonicalPath: string | null;
+    main: string;
+    stylesheetTags: string;
+  },
+): string {
+  const canonical = canonicalPath
+    ? `\n  <link rel="canonical" href="https://celld.dev${canonicalPath}" />`
+    : "";
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(page.title)} · celld</title>
-  <meta name="description" content="Documentation for the self-hosted celld runtime." />
-  <link rel="canonical" href="https://celld.dev${canonicalPath}" />
+  <title>${title} · celld</title>
+  <meta name="description" content="Documentation for the self-hosted celld runtime." />${canonical}
   <link rel="icon" href="/cells-mark.svg" />
   ${stylesheetTags}
 </head>
@@ -105,11 +145,7 @@ function pageTemplate(
       </nav>
     </div>
   </header>
-  <main class="wrap docs-layout">
-    <aside class="docs-nav" aria-label="Documentation">${navigation}</aside>
-    <article class="docs-content">${body}
-    </article>
-  </main>
+  ${main}
   <footer class="docs-footer">
     <div class="wrap">celld is Apache-2.0 licensed. Documentation is generated from
       <code>celld/docs/</code>.</div>

@@ -59,7 +59,10 @@
   "assets": {
     // the @cloudflare/vite-plugin build writes the browser tree to
     // dist/client; the dist root holds the worker bundle, not the site
-    "directory": "./landing/dist/client"
+    "directory": "./landing/dist/client",
+    // the binding, not not_found_handling: asset routing must keep falling
+    // through to the worker, which owns /api, /auth and /control
+    "binding": "ASSETS"
   },
   "routes": [
     {

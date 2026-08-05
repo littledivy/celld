@@ -3,7 +3,8 @@
 for (const btn of document.querySelectorAll(".copy")) {
   btn.addEventListener("click", () => {
     const code = btn.previousElementSibling;
-    const text = code.innerText.replace(/^\s*\$\s?/gm, "").trim();
+    // both sigils: "$" on the shell commands, "❯" on the agent prompt
+    const text = code.innerText.replace(/^\s*[$❯]\s?/gm, "").trim();
     navigator.clipboard?.writeText(text);
     btn.dataset.done = "1";
     setTimeout(() => {
@@ -28,11 +29,11 @@ if (chart) {
   // the finger that tapped it
   const sheet = matchMedia("(max-width: 640px)");
   chart.addEventListener("click", (e) => {
-    let dot = e.target.closest?.("[data-fleet]");
+    let dot = e.target.closest?.("[data-do]");
     if (!dot) {
       // fat touch targets: a miss within 24px snaps to the nearest dot
       let best = 24 * 24;
-      for (const c of chart.querySelectorAll("[data-fleet]")) {
+      for (const c of chart.querySelectorAll("[data-do]")) {
         const r = c.getBoundingClientRect();
         const dx = e.clientX - (r.left + r.width / 2);
         const dy = e.clientY - (r.top + r.height / 2);
@@ -49,15 +50,16 @@ if (chart) {
       const [label, value] = row.split("|");
       return `<div class="i"><span>${label}</span><b>${value}</b></div>`;
     }).join("");
-    tip.innerHTML = `<div class="h">${d.fleet} resident cells</div>` +
+    tip.innerHTML =
+      `<div class="h">${d.head || `${d.fleet} resident cells`}</div>` +
       `<div class="r">Durable Objects <b>${d.do}/mo</b></div>` +
-      `<div class="r">Cells <b>${d.cells}/mo</b></div>` +
+      `<div class="r">celld <b>${d.cells}/mo</b></div>` +
       (inv
         ? `<div class="inv">${
-          isCells ? "cells" : "durable objects"
+          isCells ? "celld" : "durable objects"
         } breakdown${inv}</div>`
         : "") +
-      `<div class="save">${d.save || `${d.ratio} cheaper`}</div>`;
+      `<div class="save">${d.save}</div>`;
     if (sheet.matches) {
       tip.classList.add("sheet");
       tip.style.left = tip.style.top = tip.style.transform = "";
