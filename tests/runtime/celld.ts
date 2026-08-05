@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertMatch } from "jsr:@std/assert@1.0.19";
+import { assert, assertEquals, assertMatch, assertRejects } from "jsr:@std/assert@1.0.19";
 
 const binary = Deno.args[0];
 if (!binary) {
@@ -3439,13 +3439,15 @@ Deno.test("celld never redispatches a truncated peer response", async () => {
     CELLD_TEST_DATA_DIR: ingressData,
   });
   try {
-    // The owner did not set `x-celld-body-stream`, so the proxy reads the
-    // body here and a short read is a truncated response. That surfaces as
-    // an unreachable owner rather than a 200 with a body that fails later:
-    // a caller cannot tell an empty read from a cell that returned nothing.
+    // Every proxied body streams through, so the 200 head is out before the
+    // truncation is known and the failure surfaces as a body read that
+    // rejects — never as a clean, complete body. A buffered 500 was tried
+    // and rejected: it materializes every proxied response on the ingress
+    // to improve only this corner, and aborting mid-body is how any
+    // streaming proxy reports an upstream truncation.
     const failed = await fetch(`${ingress.origin}/counter?name=truncated`);
-    assertEquals(failed.status, 500);
-    assertMatch(await failed.text(), /owner is currently unreachable/);
+    assertEquals(failed.status, 200);
+    await assertRejects(() => failed.text());
     // The point of the test: the owner already ran the request, so a
     // truncated read is ambiguous and must never be sent to a second node.
     await new Promise((resolve) => setTimeout(resolve, 100));

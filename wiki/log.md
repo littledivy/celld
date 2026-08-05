@@ -14646,3 +14646,23 @@ fleet-wide) or a bounded wait deadline. Either changes client-visible
 semantics under saturation, so it is a product decision to make
 deliberately, not a patch to land at night. Bundles:
 `.state-shed/results/shed-rss-on-s2-guarded`, `shed-rss-on-s1`.
+
+## 2026-08-05 — two sessions disagreed about truncation; the streaming contract stands
+
+The nightly-shaped full-matrix rerun on HEAD caught a semantic collision the
+rebase had let through: `d1c07f0` (the cold-review pass) changed the
+truncated-peer test to expect a buffered 500 — codifying the then-current
+engine behaviour as intended — while `a88cab1` changed the engine to stream
+every proxied body through, making truncation a 200 whose body read rejects.
+Both were deliberate; each landed green on its own side of the rebase, and
+only the full matrix on the merged tree exposed that they contradict.
+
+Resolved for stream-through, restoring the test's original contract: a
+buffered 500 is only achievable by materializing every proxied response on
+the ingress (memory and latency on the whole proxy path, to improve one
+corner), aborting mid-body is how any streaming proxy reports upstream
+truncation, and the sent head is what makes never-redispatch structural.
+The rest of `d1c07f0` (request_url, fleet.rs) stands. The lesson for the
+multi-session workflow: a spec-level expectation change and an engine-level
+behaviour change can both be green until they meet — the full matrix on the
+merged tree is the only gate that sees the contradiction.
