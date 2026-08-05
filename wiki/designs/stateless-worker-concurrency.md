@@ -382,51 +382,63 @@ c=50/200/600 within 5% of 8,262 / 12,861 / 17,541 rps. A regression there
 stops the design regardless of how well the collapse curve flattens, because
 the fix for a rare pathology must not tax the common case.
 
-### Considered: per-thread accept (SO_REUSEPORT)
+### Per-thread accept (SO_REUSEPORT)
 
-The cheapest possible accept-to-dispatch path is no dispatch at all: give
-each JS thread its own listening socket with `SO_REUSEPORT`, let the kernel
-distribute connections, and run the request on the thread that accepted it.
-nginx and envoy have done this for years. celld binds a single listener
-today (`startup.rs:152`, `set_reuseaddr` only, one `TcpListener` on the
-shared tokio runtime), and hands work to the pool over one mpsc; per-thread
-accept would delete that hop and keep a connection's data on one core.
+The cheapest accept-to-dispatch path is no dispatch: give each JS thread its
+own listening socket with `SO_REUSEPORT`, let the kernel distribute
+connections, and run the request on the thread that accepted it. nginx and
+envoy have done this for years. celld binds one listener today
+(`startup.rs:152`, `set_reuseaddr` only) and hands work to the pool over an
+mpsc; per-thread accept deletes that hop and keeps a connection's data on
+one core.
 
-It is genuinely attractive for the hello-world number and it is not
-obviously right here, for three reasons worth writing down before anyone
-tries it.
+This is the design to aim for, and multiplexing is what makes it safe.
+The objection to per-thread accept is normally that it trades work-stealing
+for a kernel hash: a connection is committed to a thread before the
+application sees it, so a busy thread cannot hand off and an idle one cannot
+help. That objection is about threads being *blocked*. After multiplexing,
+in-flight is not blocked — an awaiting request costs its thread memory, not
+CPU, so a thread holding fifty suspended requests still answers a new one
+promptly. The imbalance that remains is genuinely CPU-bound handlers, and no
+dispatch strategy fixes those; they need the CPU budget, which is a
+different limit.
 
-**It trades work-stealing for hashing.** The multiplexing design leans on
-the shared queue for balance: a thread at its in-flight cap stops calling
-`recv`, and work flows to threads with capacity for free. `SO_REUSEPORT`
-commits a connection to a thread in the kernel, before celld knows anything
-about it, so a saturated thread cannot hand off and an idle one cannot help.
-With homogeneous fast requests that is fine; with the mixed fast/slow
-traffic this whole design is about, it reintroduces head-of-line blocking at
-the socket layer having just removed it at the isolate layer.
+Single tenancy is the other half. One deployed Worker means every isolate is
+fungible, so a connection can be served wherever it lands, with no affinity
+to respect and no tenant whose noisy neighbour it might become.
 
-**Benchmarks use keep-alive, and the balance is per connection.** The kernel
-hashes the 4-tuple once, at accept. A load generator with 100 long-lived
-connections against 32 threads distributes connections, not requests, and
-any skew persists for the life of those connections. That is the known
-`SO_REUSEPORT` failure mode, and it lands hardest on exactly the benchmark
-shape we would adopt it for.
+What it requires — and this is the same admission machinery the rest of this
+document already argues for, not an extra mechanism:
 
-**Only part of the traffic can use it.** A DO call must reach the thread
-that owns the cell, and a peer-proxied request must reach the owner node. So
-the accepting thread is the executing thread only for stateless requests;
-everything else still hands off, and celld would carry two ingress paths
-instead of one.
+- **Per-worker state in `celld-logic`.** Each worker's in-flight count and
+  its memory share are core state; the predicate a worker asks is "may I
+  take another connection", and it must be answerable from numbers the
+  worker already holds.
+- **A worker that is over its limit stops calling `accept`.** Not a handoff
+  and not a queue — it simply stops taking work while it recovers.
+- **Refusal when every worker is over.** With nowhere to steal to, saturation
+  must surface as a fast 503 rather than a connection held to the client's
+  deadline, which is the gap the saturated-fleet run found. This is where
+  the typed `Overloaded` error earns its place.
 
-The honest reading: it is the right technique for a pure stateless
-front-end, and celld is not that. If the mpsc handoff ever shows up as a
-measurable cost — V4 is where that would appear — the first thing to try is
-a per-thread accept with a **fallback handoff** when the accepting thread is
-at its cap, which keeps the fast path and restores work-stealing under load.
-Adopting it needs its own measurement, not a preference: bind two listeners,
-run the same generator, and compare. Until then the shared queue stays,
-because it is one uncontended `recv` and it is what makes the in-flight cap
-work.
+Two things to watch, neither disqualifying:
+
+- **Keep-alive balances connections, not requests.** The kernel hashes the
+  4-tuple once, at accept, so a generator with few long-lived connections
+  against many threads can skew. It is a real effect at low connection
+  counts and washes out as connections exceed threads; V4 and V12 should be
+  run at both c=50 and c=600 for exactly this reason.
+- **Backlog behaviour while a worker is not accepting.** Connections hashed
+  to a paused worker sit in its accept queue rather than migrating. The
+  admission decision has to fire early enough that this is brief, and the
+  refusal path has to be reachable without accepting — otherwise a paused
+  worker turns a fast 503 into a silent wait, which is the failure being
+  fixed.
+
+Only the stateless path benefits: a DO call still routes to the thread
+owning the cell, and a peer-proxied request still routes to the owner node.
+That is true today as well, so per-thread accept does not add a second
+ingress path, it shortens one of the two that already exist.
 
 ## How we prove it works
 
