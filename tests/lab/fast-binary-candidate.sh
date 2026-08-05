@@ -39,7 +39,10 @@ cd "$REPO"
 commit=$(git rev-parse "$COMMITISH^{commit}")
 git cat-file -e "$commit:celld/crates/celld/Cargo.toml"
 artifact_dir="$STATE/celld-binary-artifacts/$commit"
-image="celld-binary-release-lab:$commit"
+# The fast loop builds the `lab` cargo profile (thin LTO,
+# incremental); the tag carries the profile so a release-profile image
+# for the same commit is never mistaken for it.
+image="celld-binary-release-lab:$commit-lab"
 mkdir -p "$artifact_dir"
 artifact_dir=$(cd "$artifact_dir" && pwd)
 binary="$artifact_dir/celld"
@@ -77,6 +80,7 @@ else
     git archive "$commit:celld" | tar -xf - -C "$context"
     docker buildx build \
       --platform linux/amd64 \
+      --build-arg CELLD_PROFILE=lab \
       --load \
       --file "$context/Dockerfile" \
       --build-arg "CELLD_COMMIT=$commit" \

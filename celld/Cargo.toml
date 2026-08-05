@@ -13,6 +13,15 @@ opt-level = "s"
 panic = "abort"
 strip = true
 
+# The lab fast loop: release optimization minus the fat-LTO relink that
+# dominates rebuild time, plus incremental compilation. Shipped artifacts
+# stay on `release`.
+[profile.lab]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+
 # Every direct dependency lives here so the crates can never drift onto two
 # versions of the same crate; members add their own features.
 [workspace.dependencies]
