@@ -14725,3 +14725,40 @@ none, because its per-cell threads live in the main process. The retraction
 was wrong and is itself retracted. An error message is a claim about a
 failure; the journal is the evidence of what happened. Bundle:
 `.state-shed/results/shed-kill-peak-s1`.
+
+## 2026-08-05 — the driver was the ceiling all along; first real stateless numbers
+
+Two findings, one of which invalidates a night of throughput reporting.
+
+**Every rps figure the working-set lab has produced is a driver limit.** The
+driver paces itself (`intervalMs = 1000 / requestRate`, default 200), so
+"182 rps" was 91% of its own target, not a fleet capacity — and I reported
+it as throughput. Pushing the target to 400 made it *worse*, 71-80 rps,
+which looked like congestion collapse until the evidence said otherwise:
+serving nodes sat at 2-4% CPU while the driver's own scheduled events fired
+**44 seconds late** (198 s in an earlier run). One Deno process on one box,
+saturating a single JS thread on WebSocket handling and per-message
+checksums, has been the wall in every measurement. The correctness and
+pathology results stand — they depend on what the fleet did, not how fast
+the driver went — but the lab has never measured this fleet's capacity.
+
+**With a real load path, one 4-vCPU node serves ~18-19k stateless rps.**
+Four dedicated generator VMs (`ry-celld-gen-20260805`, oha, own reaper and
+lease) on the tailnet: c=50 -> 8,262 rps at p50 4.9 ms; c=200 -> 12,861 at
+14.0 ms; c=600 -> 17,541 at 31.7 ms, p99 76.6 ms, 100% success throughout.
+Three generators against one node aggregate 19,355 rps and drive load
+average to 9.19, so the node is the wall, not the generator. At the
+ceiling the node runs ~81% CPU with celld at 1.8 of 4 cores and **29% in
+the kernel** — the overlay and network stack cost about a third of the
+machine at this rate.
+
+Four generators against four nodes aggregate 55,447 rps, and 53,234 on a
+repeat with the generators permuted (±2%) — but the per-pair split swings
+2x run to run (7.5k to 18.7k) with CPU steal at 0% and the paths direct
+(3 ms, no DERP relay). Stable aggregate with unstable distribution points
+at a shared limit somewhere in the path rather than per-node variation.
+That is the next thing to isolate, and it means **horizontal scaling is not
+yet proven**: 4 x 18k would be 72k, the fleet delivered 54k, and the gap is
+unexplained. Methodology note: `ps -o pcpu` reports a lifetime average and
+made the node look idle under load; `vmstat`/`pidstat` sampling is what
+showed the real 81%.
