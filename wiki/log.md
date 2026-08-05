@@ -14762,3 +14762,33 @@ yet proven**: 4 x 18k would be 72k, the fleet delivered 54k, and the gap is
 unexplained. Methodology note: `ps -o pcpu` reports a lifetime average and
 made the node look idle under load; `vmstat`/`pidstat` sampling is what
 showed the real 81%.
+
+## 2026-08-05 — the fleet is not homogeneous: 1.76x CPU spread across identical instances
+
+The unexplained horizontal-scaling gap has a mundane and important cause.
+Profiling all ten nodes from one held-constant generator gives a 2.24x
+throughput spread — n8 at 17,875 rps, n3 at 7,990 — on instances of the
+same type, in the same region, provisioned in the same minute. It is not
+celld: a restart moved n3 from 7,590 to 6,936 rps, so the deficit is not
+process state; steal accounting reads 0%; `/proc/cpuinfo` reports the same
+masked "Intel Core Processor (Skylake, IBRS)" at the same 3,792 MHz on the
+fastest and slowest nodes alike.
+
+The hardware is simply different. An `openssl speed sha256` benchmark
+across the fleet spans **1.76x** (n1 169,212k/s to n3 96,101k/s) and
+correlates with measured throughput at **r = 0.935**. Vultr masks the host
+CPU behind a generic model string, so identical instance types deliver
+substantially different machines and nothing in the guest reports it. Two
+consequences for the lab: any measurement that samples a subset of nodes
+inherits up to 2x error depending on which ones it drew, and the fleet's
+aggregate ceiling is the sum of per-node capacities (146,556 rps measured
+one node at a time), not ten times a representative node. Benchmark the
+hardware before trusting a fleet number.
+
+The overlay is the other tax, measured cleanly by opening one node's
+firewall to one generator and interleaving paths: 11,675-11,833 rps over
+Tailscale against 14,503-14,758 direct, p50 54.6 ms against 39.8 ms — the
+WireGuard path costs about **22% of throughput** at c=600. The rule was
+scoped to a single source IP and removed immediately; the fleet remains
+tailnet-only. At the ceiling a node runs ~81% CPU with 29% of it in the
+kernel, which is where that tax lands.
