@@ -9,7 +9,7 @@ fn main() {
             Config {
                 ownership_on_evict: celld_logic::OwnershipOnEvict::Sticky,
                 max_resident: n,
-                max_hibernations: 4,
+                max_evictions: 4,
         max_outbound_websockets: 32,
                 alarm_resident_ms: 0,
                 max_activations: n,

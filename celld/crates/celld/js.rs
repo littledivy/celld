@@ -6561,7 +6561,7 @@ fn op_text_decoder_free(
 /// Per-process compiled-bytecode cache for the fixed bootstrap scripts.
 /// Every cell wake pays a fresh isolate, and without this each one re-parses
 /// and re-compiles the same ~23k lines of prelude + harness — the single
-/// largest slice of hibernated-wake latency. The first isolate compiles
+/// largest slice of cold-wake latency. The first isolate compiles
 /// eagerly and publishes the cache; every later isolate consumes it and only
 /// executes.
 type BootstrapCache = std::collections::HashMap<&'static str, std::sync::Arc<Vec<u8>>>;

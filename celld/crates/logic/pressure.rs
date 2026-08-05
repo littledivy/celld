@@ -109,7 +109,7 @@ pub const MAX_OUTBOUND_PIN_PERCENT: usize = 50;
 ///
 /// An outbound socket is not hibernatable, so eviction refuses its cell for as
 /// long as it is open. That is correct — a live host transport cannot survive
-/// hibernation — but it means every pinned cell is removed from the eviction
+/// eviction — but it means every pinned cell is removed from the eviction
 /// pool. Pin the whole ceiling and a resource walk down has nothing to
 /// nominate. The budget is node-wide, counted in pinned *cells* rather than
 /// sockets, because one socket is enough to pin. `ceiling` is the hard resident

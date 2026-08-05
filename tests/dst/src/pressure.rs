@@ -576,7 +576,7 @@ mod tests {
     #[test]
     fn evictions_run_concurrently_up_to_the_bound() {
         // Forty cells, so a single 10% cut (release_target(40) = 36) asks for
-        // four evictions -- exactly the hibernation bound -- and the bound,
+        // four evictions -- exactly the eviction bound -- and the bound,
         // not the floor, is what caps the proofs in flight.
         let mut state = State::new("n1", ceiling_below_cap(100, 40, 5));
         for i in 0..40 {
@@ -599,7 +599,7 @@ mod tests {
             .count();
         assert_eq!(
             in_flight, 4,
-            "one sample should fill the hibernation bound, got {in_flight} \
+            "one sample should fill the eviction bound, got {in_flight} \
              proofs in flight"
         );
         assert!(
@@ -690,7 +690,7 @@ mod tests {
         // Four unprovable cells sort ahead of everything else, which is what
         // the fleet produces: a cell the watcher never registered is also a
         // cell nobody touches, so it settles at the head of the eviction order
-        // and stays there. Four is the hibernation bound, so they can fill
+        // and stays there. Four is the eviction bound, so they can fill
         // every permit between them.
         let mut state = State::new("n1", ceiling_below_cap(100, 8, 1));
         for i in 0..4 {

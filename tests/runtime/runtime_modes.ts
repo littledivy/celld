@@ -7322,7 +7322,7 @@ async function localCacheStaysBoundedAndPrunedCellsStillWake(): Promise<void> {
       for await (const item of Deno.readDir(dir)) {
         const path = `${dir}/${item.name}`;
         if (item.isDirectory) await walk(path);
-        else if (item.name.endsWith(".hibernated")) count++;
+        else if (item.name.endsWith(".evicted")) count++;
       }
     };
     try {

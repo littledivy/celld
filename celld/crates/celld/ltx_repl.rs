@@ -153,7 +153,7 @@ impl LtxRepl {
     }
 
     /// Does the bucket hold any LTX for this cell at this epoch? The fail-closed
-    /// hibernation gate: never delete the last local copy of state the bucket
+    /// eviction gate: never delete the last local copy of state the bucket
     /// cannot restore.
     pub async fn epoch_replicated(&self, cell: &str, epoch: u64) -> bool {
         let client = self.client_for(cell, epoch);
@@ -176,27 +176,36 @@ impl LtxRepl {
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
 
-        // Reuse a preserved local hibernation snapshot when it is safe to: the
+        // Reuse a preserved local eviction snapshot when it is safe to: the
         // same epoch always, the previous epoch only when we did not take the
         // cell from another node.
-        let same_epoch = dst.with_extension("hibernated");
+        // `.evicted` is the current name; `.hibernated` is what releases
+        // before 2026-08-05 wrote. Accept both, so an upgrade reuses the
+        // snapshots already on disk instead of restoring every cell from the
+        // bucket. Writes always use the new name, so the old one dies out.
+        let legacy = |path: &PathBuf| path.with_extension("hibernated");
+        let same_epoch = dst.with_extension("evicted");
         let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over)
-            .then(|| self.db_path(cell, epoch - 1).with_extension("hibernated"));
+            .then(|| self.db_path(cell, epoch - 1).with_extension("evicted"));
         let is_file = |path: &PathBuf| path.is_file();
-        let local_hibernated = (!fresh)
+        let first_present = |path: PathBuf| {
+            if path.is_file() {
+                Some(path)
+            } else {
+                Some(legacy(&path)).filter(is_file)
+            }
+        };
+        let local_snapshot = (!fresh)
             .then(|| {
-                if is_file(&same_epoch) {
-                    Some(same_epoch.clone())
-                } else {
-                    previous.filter(is_file)
-                }
+                first_present(same_epoch.clone())
+                    .or_else(|| previous.and_then(first_present))
             })
             .flatten();
 
         let mut restored = false;
-        if let Some(hibernated) = local_hibernated {
-            std::fs::rename(&hibernated, &dst)?;
-            info!(cell, epoch, "reused local hibernation snapshot");
+        if let Some(snapshot) = local_snapshot {
+            std::fs::rename(&snapshot, &dst)?;
+            info!(cell, epoch, "reused local eviction snapshot");
             restored = true;
         } else if !fresh {
             // Restore the newest durable epoch into this epoch's path.
@@ -287,7 +296,7 @@ impl LtxRepl {
         }
     }
 
-    /// A direct, synchronous durability pass for the rare hibernation/eviction
+    /// A direct, synchronous durability pass for the rare eviction
     /// gates (not the hot write path). Also advances the cell's durable position
     /// so any output-gate waiters ride it.
     pub async fn sync_wait(&self, cell: &str, epoch: u64, _timeout: Duration) -> SyncWait {
@@ -307,7 +316,7 @@ impl LtxRepl {
         }
     }
 
-    pub async fn hibernate(&self, cell: &str, epoch: u64, preserve_local: bool) {
+    pub async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) {
         // A final durability pass so no acknowledged write is stranded, then
         // drop the managed Db (releasing the WAL) before touching the file.
         let _ = self.sync_wait(cell, epoch, Duration::from_secs(10)).await;
@@ -317,7 +326,7 @@ impl LtxRepl {
             .remove(&(cell.to_string(), epoch));
         let db = self.db_path(cell, epoch);
         if preserve_local {
-            let preserved = db.with_extension("hibernated");
+            let preserved = db.with_extension("evicted");
             if let Err(error) = std::fs::rename(&db, &preserved) {
                 warn!(cell, epoch, %error, "preserve local snapshot failed");
             }

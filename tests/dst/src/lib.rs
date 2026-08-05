@@ -93,7 +93,7 @@ fn config(max_resident: usize) -> Config {
     Config {
         max_resident,
         max_activations: max_resident.max(1),
-        max_hibernations: 4,
+        max_evictions: 4,
         max_outbound_websockets: 32,
         alarm_resident_ms: 0,
         require_node_lease: false,
@@ -127,7 +127,7 @@ fn node_config(max_resident: usize) -> Config {
     Config {
         max_resident,
         max_activations: max_resident.max(1),
-        max_hibernations: 4,
+        max_evictions: 4,
         max_outbound_websockets: 32,
         alarm_resident_ms: 0,
         require_node_lease: true,
@@ -470,7 +470,7 @@ fn a_live_incompatible_peer_is_not_mistaken_for_a_dead_owner() {
             result: Err(RequestError::PeerIncompatible),
         }
     );
-    assert_eq!(state.phase("a"), Some(&Phase::Dormant));
+    assert_eq!(state.phase("a"), Some(&Phase::Inactive));
 }
 
 #[test]
@@ -527,7 +527,7 @@ fn remote_route_invalidation_is_scoped_to_the_observed_owner_generation() {
         },
     )
     .is_empty());
-    assert_eq!(state.phase("a"), Some(&Phase::Dormant));
+    assert_eq!(state.phase("a"), Some(&Phase::Inactive));
     assert!(matches!(
         begin(&mut state, 2, "a"),
         Effect::ReadOwner { .. }
@@ -781,7 +781,7 @@ fn capacity_waiters_are_admitted_in_arrival_order_not_id_order() {
 /// covers the waiter, and the cut is spent on commit, never on
 /// nomination. Before the guard counted in-flight evictions, one waiter
 /// on a full node of idle residents shed a victim per trigger -- seven
-/// hibernations for four admissions in the sticky conformance test.
+/// evictions for four admissions in the sticky conformance test.
 #[test]
 fn a_parked_waiter_sheds_one_victim_not_one_per_trigger() {
     let mut state = State::new("n1", Config {
@@ -828,9 +828,9 @@ fn a_parked_waiter_sheds_one_victim_not_one_per_trigger() {
 
 /// A rescue releases its eviction permit. A request that wins the race
 /// with a voluntary eviction flips the victim back to Resident and makes
-/// the durability completion harmless -- but the hibernation permit taken
+/// the durability completion harmless -- but the eviction permit taken
 /// at nomination must come back too. Leaked, each rescue permanently
-/// consumes one of `max_hibernations`, and after enough rescues `shed_one`
+/// consumes one of `max_evictions`, and after enough rescues `shed_one`
 /// stands down forever: waiters starve on a node full of idle residents.
 /// The live form was the sticky conformance sweep -- four rescues, four
 /// leaked permits, a wedged node.
@@ -1336,7 +1336,7 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
         Event::RuntimeStopped { op: op(&stop) },
     )
     .is_empty());
-    assert_eq!(state.phase("a"), Some(&Phase::OwnedDormant { epoch: 1 }));
+    assert_eq!(state.phase("a"), Some(&Phase::Dormant { epoch: 1 }));
 
     let wake = on_event(
         &mut state,
@@ -1616,7 +1616,7 @@ fn publish_failure_is_not_residency_and_cleanup_holds_the_slot() {
         }]
     );
     assert_eq!(state.occupied(), 0);
-    assert_eq!(state.phase("a"), Some(&Phase::OwnedDormant { epoch: 1 }));
+    assert_eq!(state.phase("a"), Some(&Phase::Dormant { epoch: 1 }));
 }
 
 #[test]

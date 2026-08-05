@@ -535,7 +535,7 @@ export async function fullNodeDeclinesPlacementsToSpare(): Promise<void> {
         ...(capped
           ? {
             CELLD_MAX_RESIDENT_CELLS: "8",
-            CELLD_HIBERNATIONS: "4",
+            CELLD_EVICTIONS: "4",
           }
           : {}),
       },
@@ -1102,7 +1102,7 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "8",
-      CELLD_HIBERNATIONS: "4",
+      CELLD_EVICTIONS: "4",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -1326,6 +1326,9 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "8",
+      // Deliberately the pre-2026-08-05 name: this is the only coverage of
+      // the CELLD_HIBERNATIONS fallback, which exists so an upgrade does not
+      // silently drop an operator's setting.
       CELLD_HIBERNATIONS: "4",
       CELLD_PRESSURE_OWNERSHIP: "sticky",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -1352,15 +1355,15 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     return count;
   };
 
-  const hibernationCacheScopes = async (): Promise<Set<string>> => {
+  const evictionCacheScopes = async (): Promise<Set<string>> => {
     const scopes = new Set<string>();
     const visit = async (directory: string): Promise<void> => {
       for await (const entry of Deno.readDir(directory)) {
         const path = `${directory}/${entry.name}`;
         if (entry.isDirectory) await visit(path);
-        else if (entry.name === "db.hibernated") {
+        else if (entry.name === "db.evicted") {
           const scope = path.split("/").find((part) => part.startsWith("TestObject:"));
-          assert.ok(scope, `hibernation snapshot has no cell scope: ${path}`);
+          assert.ok(scope, `eviction snapshot has no cell scope: ${path}`);
           scopes.add(scope);
         }
       }
@@ -1408,7 +1411,7 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     const hibernationDeadline = Date.now() + 30_000;
     while (
       Date.now() < hibernationDeadline &&
-      ((await databaseCount()) !== 8 || (await hibernationCacheScopes()).size < 4)
+      ((await databaseCount()) !== 8 || (await evictionCacheScopes()).size < 4)
     ) {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
@@ -1417,7 +1420,7 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       8,
       "a node filled past its cap must settle exactly at the cap",
     );
-    const cachedScopes = await hibernationCacheScopes();
+    const cachedScopes = await evictionCacheScopes();
     assert.equal(
       cachedScopes.size,
       4,
@@ -1467,7 +1470,7 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     // The wake consumed its snapshot and displaced another resident onto
     // disk, so the cache holds four scopes with one swapped out — and the
     // woken cell's scope is no longer among them.
-    const scopesAfterWake = await hibernationCacheScopes();
+    const scopesAfterWake = await evictionCacheScopes();
     assert.equal(
       scopesAfterWake.has(cachedRoom.scope),
       false,

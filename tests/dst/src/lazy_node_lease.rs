@@ -134,7 +134,7 @@ fn hibernate(state: &mut State, request: u64, cell: &str) {
     assert!(on_event(state, Event::RuntimeStopped { op: op(&stop) }).is_empty());
     assert!(matches!(
         state.phase(cell),
-        Some(Phase::OwnedDormant { epoch: 1 })
+        Some(Phase::Dormant { epoch: 1 })
     ));
 }
 
@@ -198,7 +198,7 @@ fn idle_lazy_startup_is_io_free_and_failed_acquire_precedes_cell_ownership() {
 }
 
 #[test]
-fn lazy_lease_renews_while_resident_then_releases_after_hibernation() {
+fn lazy_lease_renews_while_resident_then_releases_after_eviction() {
     let mut state = state();
     let acquired = acquire_for_request(&mut state, 1, "cell");
     drive_from_owner_read_to_resident(&mut state, acquired, "cell");

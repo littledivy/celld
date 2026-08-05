@@ -132,7 +132,7 @@ function QuickStart() {
 // coordinator; the drawing says only that.
 const SCH_ALT_COMMON =
   "which records who owns each cell and holds cell state as SQLite plus tens " +
-  "of thousands of hibernated cells. Traffic enters and leaves only through " +
+  "of thousands of inactive cells. Traffic enters and leaves only through " +
   "this boundary.";
 const SCH_ALT_L =
   "Schematic. A boundary labelled 'your infrastructure' contains three celld " +
@@ -155,7 +155,7 @@ const NODE_YS = [183, 347, 511];
 // tiles align with each grid's edge.
 const CELL = 8;
 
-// One pitch for both grids — a hibernated cell is the same cell, just hollow.
+// One pitch for both grids — an inactive cell is the same cell, just hollow.
 // The bucket holds more of them because it is wider and taller, not because
 // they are drawn smaller.
 function Grid({ v, x, y, cols, rows, idle }: {
@@ -292,7 +292,7 @@ function SchBucket({ v, x, y, w, cols, rows }: {
         y={gy + rows * CELL + 16}
         textAnchor="middle"
       >
-        10,000s of hibernated cells
+        10,000s of inactive cells
       </text>
     </g>
   );
@@ -475,8 +475,8 @@ function BlockDiagram() {
 
 // ---- data ---------------------------------------------------------------
 // Datasheet cost plot: monthly $ vs RESIDENT fleet size, both log, one cell to
-// 100k. Idle cells hibernate for ~nothing — including alarm-bearing ones,
-// which hibernate behind durable wake entries and cost the fleet one O(due)
+// 100k. Inactive cells cost ~nothing — including alarm-bearing ones, which
+// go inactive behind durable wake entries and cost the fleet one O(due)
 // LIST per waker tick plus a lease GET per node (wiki/alarms.md) — so the
 // only axis that matters is how many are resident at once. DO bills each
 // resident cell 128 MB × wall-clock (~$4.15/mo) with a small free tier; Cells
@@ -567,7 +567,10 @@ const SPEC = {
   // the aws-sdk removal and single-crypto-backend consolidation; the
   // gzipped download install.sh fetches is 21.4 MB.
   binaryMB: 58, //      single static celld binary
-  restoreS: 1.0,
+  // MEASURED (celld/docs/testing.md): a 62 MB cell restores from the bucket
+  // in 1.35 s. This is the inactive -> active path, the one that touches
+  // object storage; a hibernated wake does no bucket work at all.
+  restoreS: 1.35,
   casMs: 6,
   // MEASURED (wiki/log.md 2026-08-04 ewr fleet): SIGKILL one of three nodes
   // under load, survivors re-acquired its cells from the bucket, full recovery
@@ -594,7 +597,7 @@ const leasePerNodeUSD = SEC_MO / SPEC.leaseSecs / 1000 * SPEC.s3PutPer1k;
 // waker-lease GET per node per tick. Fleet-constant + per-node pennies.
 const wakerFleetUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3PutPer1k;
 const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
-// n = resident cells — the only ones you pay for (idle cells hibernate ~free).
+// n = resident cells — the only ones you pay for (inactive cells are ~free).
 // DO, on the paid plan: the $5/mo subscription plus marginal duration beyond
 // the ~1.2 resident cells it includes. (The free plan covers ~1 resident
 // cell at $0 — stated in the caption; a log axis cannot draw zero.)
@@ -1134,7 +1137,13 @@ const KEYCHAR: {
         `~${Math.round(SPEC.rps / 1000)}k`,
         "req/s",
       ],
+      // Two different states, and the page must not let one stand for the
+      // other. A hibernated cell is still on its node and its wake does zero
+      // bucket work; an inactive cell exists only in the bucket and pays a
+      // restore. Publishing only the 4 ms invites reading it as the cold
+      // start, which is off by a factor of ~300.
       ["Wake a hibernated cell", `~${SPEC.wakeMs}`, "ms"],
+      ["Activate an inactive cell", `~${SPEC.restoreS.toFixed(1)}`, "s"],
     ],
   },
   {
@@ -1146,7 +1155,7 @@ const KEYCHAR: {
         cellsPerBoxLabel,
         "cells",
       ],
-      ["Idle (hibernated) cell cost", "~0", "bucket ops"],
+      ["Inactive cell cost", "~0", "bucket ops"],
       ["$ / resident cell-month", `~$${perCellMoUSD.toFixed(2)}`, ""],
       // [
       //   `Concurrent WebSockets / ${SPEC.boxRamGB} GB node`,
@@ -1172,6 +1181,12 @@ function SpecConditions() {
         Speed and density: one node, trivial cells, an Apple M-series laptop
         over loopback. Fleet vCPUs are slower — activation p50 is 35.9 ms on a
         2 vCPU node.
+      </li>
+      <li>
+        Cell states: a hibernated cell left memory but keeps its WebSocket
+        clients and stays on its node, so its wake does no bucket work. An
+        inactive cell exists only in the bucket, and the figure is a 62 MB cell
+        restoring.
       </li>
       <li>
         Durability: a 4 vCPU / 8 GB fleet in one region, against a region-local

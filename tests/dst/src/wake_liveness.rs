@@ -1,4 +1,4 @@
-// Wake-entry liveness under crash and hibernation, driving the REAL
+// Wake-entry liveness under crash and eviction, driving the REAL
 // `celld_logic::wake::WakeCore` — the deterministic proof that deleting the
 // dead-node activation sweep was safe.
 //
@@ -455,7 +455,7 @@ mod tests {
     use super::*;
 
     // The theorem the sweep deletion rests on: across seeded crash,
-    // hibernation, and takeover schedules, no alarm in replicated truth is
+    // eviction, and takeover schedules, no alarm in replicated truth is
     // ever stranded — entries alone make every armed alarm discoverable,
     // with no reconciliation sweep in the model.
     #[test]

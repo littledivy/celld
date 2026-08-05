@@ -98,7 +98,7 @@ need_config() {
   : "${LAB_TTL_MS:=10000}"
   : "${LAB_WORKERS:=16}"
   : "${LAB_ACTIVATIONS:=}"
-  : "${LAB_HIBERNATIONS:=4}"
+  : "${LAB_EVICTIONS:=4}"
   : "${LAB_PRESSURE_OWNERSHIP:=release}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
   : "${LAB_VULTR_LEASE_HOURS:=6}"
@@ -128,8 +128,8 @@ need_config() {
     echo "LAB_ACTIVATIONS must be a positive integer" >&2
     exit 2
   fi
-  if [[ ! "$LAB_HIBERNATIONS" =~ ^[1-9][0-9]*$ ]]; then
-    echo "LAB_HIBERNATIONS must be a positive integer" >&2
+  if [[ ! "$LAB_EVICTIONS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "LAB_EVICTIONS must be a positive integer" >&2
     exit 2
   fi
   if [[ ! "$LAB_DIAGNOSE_TIMEOUT_S" =~ ^[1-9][0-9]*$ ]]; then
@@ -2180,7 +2180,7 @@ configure() {
         "CELLD_WORKERS=$LAB_WORKERS" \
         "CELLS_WORKERS=$LAB_WORKERS" \
         "CELLD_ACTIVATIONS=$LAB_ACTIVATIONS" \
-        "CELLD_HIBERNATIONS=$LAB_HIBERNATIONS" \
+        "CELLD_EVICTIONS=$LAB_EVICTIONS" \
         "CELLD_PRESSURE_OWNERSHIP=$LAB_PRESSURE_OWNERSHIP" \
         "RUST_LOG=info,timing=debug"
       if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
@@ -2704,7 +2704,7 @@ REMOTE
     --arg runtime_image_revision "$runtime_image_revision" \
     --argjson workers "$LAB_WORKERS" \
     --argjson activations "$LAB_ACTIVATIONS" \
-    --argjson hibernations "$LAB_HIBERNATIONS" \
+    --argjson hibernations "$LAB_EVICTIONS" \
     --arg pressure_ownership "$LAB_PRESSURE_OWNERSHIP" \
     --argjson ttl_ms "$LAB_TTL_MS" \
     --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \

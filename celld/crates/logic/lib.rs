@@ -84,7 +84,7 @@ pub struct Config {
     /// admission for a minute and a half while it walks down. Bounded
     /// concurrency is what makes the walk down finish in a time anyone can
     /// reason about.
-    pub max_hibernations: usize,
+    pub max_evictions: usize,
     /// Concurrent outbound WebSockets one cell may hold.
     ///
     /// Distinct from the node-wide pin budget, which counts *cells* held
@@ -98,7 +98,7 @@ pub struct Config {
     /// loaded node shed load rather than merely stop hosting it: keeping the
     /// record means every later request for that cell still routes here, to a
     /// node that already decided it has no room. Keeping it is right when the
-    /// local hibernation snapshot is the point, because a same-node wake is a
+    /// local eviction snapshot is the point, because a same-node wake is a
     /// rename instead of a restore.
     pub ownership_on_evict: OwnershipOnEvict,
     /// Production executors require a live self-node lease before serving.
@@ -119,7 +119,7 @@ pub struct Config {
     /// only a test that wants to observe an indefinite wait should ask for.
     pub operation_deadline_ms: Option<u64>,
     /// How close an armed alarm may be before the cell stops being worth
-    /// hibernating. Inside this window the wake would cost more than the
+    /// evicting. Inside this window the wake would cost more than the
     /// residency it saves, so the cell is held.
     pub alarm_resident_ms: u64,
     /// How long a cell may sit unused before the node gives it back, with no
@@ -292,7 +292,7 @@ pub struct RestoredAlarm {
     pub at_ms: i64,
     /// Whether a durable wake entry already covers it. Read from the same
     /// flusher the observer consults, not assumed: claiming coverage this
-    /// node cannot prove is how an alarm gets hibernated away.
+    /// node cannot prove is how an alarm gets lost across an eviction.
     pub covered: bool,
 }
 
@@ -704,7 +704,7 @@ pub enum StopCause {
     Cleanup,
     /// `rebalance` means this eviction hands the cell to the fleet: its
     /// ownership record is released and the local replica is not worth
-    /// keeping. An idle hibernation is the opposite on both counts -- it
+    /// keeping. An idle eviction is the opposite on both counts -- it
     /// keeps the record so the next activation here renames the file into
     /// place instead of paying a full remote restore.
     Evict {
@@ -734,7 +734,7 @@ pub struct RestoreSpec {
     /// precede it.
     pub fresh: bool,
     /// Ownership was seized from a different node (or a released record), so
-    /// a previous local hibernation cache is not authoritative.
+    /// a previous local eviction cache is not authoritative.
     pub took_over: bool,
 }
 
@@ -760,9 +760,23 @@ pub struct Claim {
 /// not about to start answering.
 pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 
+/// Phases map onto the Durable Objects lifecycle states where Cloudflare has
+/// a name for them:
+///
+/// - `Resident` is active or idle in memory (states 1-3).
+/// - `Dormant` is out of memory but still owned by this node, so the cell has
+///   not been moved off its host. A dormant cell with surviving hibernatable
+///   sockets is *hibernated* (state 4); see [`Core::is_hibernated`].
+/// - `Inactive` is out of memory and owned by nobody: removed from the host,
+///   needing a cold start (state 5, and the initial state of every cell).
+///
+/// Note that celld and Cloudflare use "evict" differently. Cloudflare evicts a
+/// cell *off its host*, which produces `Inactive`. celld evicts a cell *out of
+/// memory*, which produces `Dormant`, and shedding is what then publishes it
+/// unowned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
-    Dormant,
+    Inactive,
     /// Cold demand queued behind `max_activations`, before any I/O begins.
     WaitingActivation,
     ReadingOwner {
@@ -808,7 +822,8 @@ pub enum Phase {
         epoch: Epoch,
         cause: StopCause,
     },
-    OwnedDormant {
+    /// Out of memory, still owned here. Hibernated when sockets survived.
+    Dormant {
         epoch: Epoch,
     },
     Resident {
@@ -848,7 +863,7 @@ struct Cell {
     evict_rebalance: bool,
     alarm: Option<AlarmState>,
     alarm_wake: bool,
-    /// When this cell's hibernation was last refused, if it has been.
+    /// When this cell's eviction was last refused, if it has been.
     ///
     /// A cell that cannot prove its replica durable goes back to residency,
     /// and being cold is exactly why nobody registered it -- so it settles at
@@ -857,7 +872,7 @@ struct Cell {
     /// it will ever succeed with. Recording the refusal lets the order prefer
     /// cells that have not just failed, while still coming back to them when
     /// they are all that is left.
-    hibernation_refused_mono_ms: Option<u64>,
+    eviction_refused_mono_ms: Option<u64>,
     /// When this cell last did something, on the remembered monotonic clock.
     ///
     /// Eviction order is the whole reason this exists. Without it the shed
@@ -890,7 +905,7 @@ struct HeldNodeLease {
     last_ok_mono_ms: u64,
     last_attempt_mono_ms: u64,
     timer_generation: u64,
-    inactive_since_mono_ms: Option<u64>,
+    idle_since_mono_ms: Option<u64>,
     shadow_release_reported: bool,
 }
 
@@ -909,8 +924,10 @@ struct PendingNodeLease {
 enum NodeAuthority {
     Unstarted,
     /// Lazy lifecycle with no live lease. The spec is retained so the next
-    /// local dependency can acquire before touching cell ownership.
-    Inactive(NodeLeaseSpec),
+    /// local dependency can acquire before touching cell ownership. Named
+    /// `Lapsed`, not `Inactive`: `inactive` is a cell state (state 5, gone
+    /// from this host) and must mean only that.
+    Lapsed(NodeLeaseSpec),
     Reading {
         op: OpId,
         pending: PendingNodeLease,
@@ -927,7 +944,7 @@ enum NodeAuthority {
 impl Default for Cell {
     fn default() -> Self {
         Self {
-            phase: Phase::Dormant,
+            phase: Phase::Inactive,
             requests: BTreeSet::new(),
             websockets: BTreeMap::new(),
             waiting_for: None,
@@ -936,7 +953,7 @@ impl Default for Cell {
             evict_rebalance: false,
             alarm: None,
             alarm_wake: false,
-            hibernation_refused_mono_ms: None,
+            eviction_refused_mono_ms: None,
             last_used_mono_ms: 0,
         }
     }
@@ -979,7 +996,7 @@ pub struct State {
     /// the runtime stop. Explicit for the same reason as the activation
     /// permits: the bound belongs in the replayable state machine rather than
     /// being implied by how many executor tasks happen to exist.
-    hibernation_permits: BTreeSet<CellId>,
+    eviction_permits: BTreeSet<CellId>,
     /// Cells waiting for a residency slot, in arrival order. FIFO is the
     /// whole admission policy: waking every waiter on a release and letting
     /// them race is unfair by construction — under sustained eviction a
@@ -1052,8 +1069,8 @@ pub struct State {
 impl State {
     pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
         assert!(
-            config.max_hibernations > 0,
-            "max_hibernations must be positive"
+            config.max_evictions > 0,
+            "max_evictions must be positive"
         );
         assert!(
             config.max_activations > 0,
@@ -1074,7 +1091,7 @@ impl State {
             activity: ActivitySnapshot::default(),
             activation_waiters: VecDeque::new(),
             activation_permits: BTreeSet::new(),
-            hibernation_permits: BTreeSet::new(),
+            eviction_permits: BTreeSet::new(),
             capacity_waiters: VecDeque::new(),
             capacity_requests: BTreeSet::new(),
             capacity_reservations: BTreeMap::new(),
@@ -1127,7 +1144,7 @@ impl State {
         self.node_authoritative()
             || matches!(
                 &self.node_authority,
-                NodeAuthority::Inactive(NodeLeaseSpec {
+                NodeAuthority::Lapsed(NodeLeaseSpec {
                     mode: NodeLeaseMode::Lazy,
                     ..
                 }) | NodeAuthority::Reading {
@@ -1174,7 +1191,7 @@ impl State {
     }
 
     /// Host-side sockets open across every cell. Each one pins its cell
-    /// against hibernation, so a node holding many is a poor landing place
+    /// against eviction, so a node holding many is a poor landing place
     /// even when its residency looks unremarkable.
     pub fn host_websockets(&self) -> usize {
         self.cells.values().map(|cell| cell.websockets.len()).sum()
@@ -1254,11 +1271,11 @@ impl State {
                 self.config.max_resident
             ));
         }
-        if self.hibernation_permits.len() > self.config.max_hibernations {
+        if self.eviction_permits.len() > self.config.max_evictions {
             return Err(format!(
-                "hibernating {} exceeds ceiling {}",
-                self.hibernation_permits.len(),
-                self.config.max_hibernations
+                "evicting {} exceeds ceiling {}",
+                self.eviction_permits.len(),
+                self.config.max_evictions
             ));
         }
         if self.activation_permits.len() > self.config.max_activations {
@@ -1420,13 +1437,44 @@ impl State {
             })
     }
 
+    /// Hibernated (Durable Objects state 4): out of memory, still on this
+    /// host, with WebSocket clients parked at the network layer. Nothing in
+    /// memory survives -- the next event runs the constructor again, exactly
+    /// as a cold start does -- so the surviving sockets are the whole of the
+    /// difference from `Inactive`.
+    pub fn is_hibernated(&self, id: &str) -> bool {
+        self.cells.get(id).is_some_and(|cell| {
+            matches!(cell.phase, Phase::Dormant { .. })
+                && cell
+                    .websockets
+                    .values()
+                    .any(|kind| matches!(kind, WebSocketKind::Hibernatable))
+        })
+    }
+
+    /// Hibernatable (Durable Objects state 2): resident, doing no work, and
+    /// holding nothing that must survive in memory. State 3 is the negation --
+    /// resident and idle, but pinned by a `Regular` or `Outbound` socket that
+    /// cannot outlive the isolate.
+    ///
+    /// This is the cell's own criteria, not a decision to evict. celld also
+    /// refuses eviction for an imminent or uncovered alarm and for state the
+    /// bucket cannot restore; those are policy and are checked separately.
+    pub fn is_hibernatable(&self, id: &str) -> bool {
+        self.cells
+            .get(id)
+            .is_some_and(|cell| matches!(cell.phase, Phase::Resident { .. }))
+            && !self.is_active(id)
+    }
+
     pub fn websocket_count(&self, id: &str) -> usize {
         self.cells.get(id).map_or(0, |cell| cell.websockets.len())
     }
 
     /// Distinct local cell lifecycles which require this process's node
     /// authority. Hibernated cells do not pin a lazy lease by themselves, but
-    /// a host-held WebSocket does even after its isolate has hibernated.
+    /// a hibernated cell does, because its host-held WebSocket outlives the
+    /// isolate.
     fn node_lease_dependency_count(&self) -> usize {
         let mut cells = BTreeSet::new();
         cells.extend(self.node_lease_waiters.values().cloned());
@@ -1455,9 +1503,9 @@ impl State {
             return;
         };
         if active == 0 {
-            held.inactive_since_mono_ms.get_or_insert(now_mono_ms);
+            held.idle_since_mono_ms.get_or_insert(now_mono_ms);
         } else {
-            held.inactive_since_mono_ms = None;
+            held.idle_since_mono_ms = None;
             held.shadow_release_reported = false;
         }
     }
@@ -1477,7 +1525,7 @@ impl State {
             self.lazy_lease_shadow.dropped = self.lazy_lease_shadow.dropped.saturating_add(1);
         }
         let idle_ms = held
-            .inactive_since_mono_ms
+            .idle_since_mono_ms
             .map_or(0, |inactive| now_mono_ms.saturating_sub(inactive));
         self.lazy_lease_shadow
             .decisions
@@ -1580,7 +1628,7 @@ impl State {
                     // Same rescue as `request_authorized`: the permit taken
                     // at nomination comes back with the cell.
                     cell.phase = Phase::Resident { epoch: route.epoch };
-                    self.hibernation_permits.remove(&route.cell);
+                    self.eviction_permits.remove(&route.cell);
                 }
                 cell.last_used_mono_ms = self.now_mono_ms;
             }
@@ -1668,8 +1716,8 @@ impl State {
             };
             if cell.requests.is_empty() && !cell.alarm_wake {
                 cell.phase = match start {
-                    ColdStart::ReadOwner => Phase::Dormant,
-                    ColdStart::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
+                    ColdStart::ReadOwner => Phase::Inactive,
+                    ColdStart::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
                 };
             } else {
                 self.activation_permits.insert(id.clone());
@@ -1726,8 +1774,8 @@ impl State {
     ) {
         if cell.requests.is_empty() && !cell.alarm_wake {
             cell.phase = match activation {
-                Activation::Claim(_) => Phase::Dormant,
-                Activation::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
+                Activation::Claim(_) => Phase::Inactive,
+                Activation::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
             };
         } else if self.has_capacity() {
             self.begin_activation(id, cell, activation, effects);
@@ -1757,8 +1805,8 @@ impl State {
             };
             if cell.requests.is_empty() && !cell.alarm_wake {
                 cell.phase = match activation {
-                    Activation::Claim(_) => Phase::Dormant,
-                    Activation::Restore(spec) => Phase::OwnedDormant { epoch: spec.epoch },
+                    Activation::Claim(_) => Phase::Inactive,
+                    Activation::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
                 };
             } else {
                 self.begin_activation(&id, &mut cell, activation, effects);
@@ -1771,12 +1819,12 @@ impl State {
     fn start_node_lease(&mut self, now_ms: u64, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
         if !matches!(
             self.node_authority,
-            NodeAuthority::Unstarted | NodeAuthority::Failed | NodeAuthority::Inactive(_)
+            NodeAuthority::Unstarted | NodeAuthority::Failed | NodeAuthority::Lapsed(_)
         ) {
             return;
         }
         if spec.mode == NodeLeaseMode::Lazy {
-            self.node_authority = NodeAuthority::Inactive(spec);
+            self.node_authority = NodeAuthority::Lapsed(spec);
             return;
         }
         self.begin_node_lease_acquisition(now_ms, spec, effects);
@@ -1809,7 +1857,7 @@ impl State {
 
     fn fail_initial_node_lease(&mut self, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
         self.node_authority = if spec.mode == NodeLeaseMode::Lazy {
-            NodeAuthority::Inactive(spec)
+            NodeAuthority::Lapsed(spec)
         } else {
             NodeAuthority::Failed
         };
@@ -1844,9 +1892,9 @@ impl State {
             timer: Timer::NodeLeaseFence { generation },
             at_mono_ms: now_mono_ms.saturating_add(spec.ttl_ms).saturating_add(1),
         });
-        let inactive_since_mono_ms = prior
+        let idle_since_mono_ms = prior
             .as_ref()
-            .and_then(|held| held.inactive_since_mono_ms)
+            .and_then(|held| held.idle_since_mono_ms)
             .or_else(|| (self.node_lease_dependency_count() == 0).then_some(now_mono_ms));
         let shadow_release_reported = prior
             .as_ref()
@@ -1857,7 +1905,7 @@ impl State {
             last_ok_mono_ms: now_mono_ms,
             last_attempt_mono_ms: now_mono_ms,
             timer_generation: generation,
-            inactive_since_mono_ms,
+            idle_since_mono_ms,
             shadow_release_reported,
         });
         self.drain_node_lease_waiters(effects);
@@ -1881,7 +1929,7 @@ impl State {
 
     fn release_or_fence_node_lease(&mut self, held: HeldNodeLease, effects: &mut Vec<Effect>) {
         if held.spec.mode == NodeLeaseMode::Lazy && self.node_lease_dependency_count() == 0 {
-            self.node_authority = NodeAuthority::Inactive(held.spec);
+            self.node_authority = NodeAuthority::Lapsed(held.spec);
             effects.push(Effect::ObserveNodeLeaseReleased);
         } else {
             self.fence_node(effects);
@@ -2199,10 +2247,10 @@ impl State {
                     unreachable!("held checked above")
                 };
                 let idle_ms = prior
-                    .inactive_since_mono_ms
+                    .idle_since_mono_ms
                     .map_or(0, |inactive| now_mono_ms.saturating_sub(inactive));
                 let idle_long_enough =
-                    prior.inactive_since_mono_ms.is_some() && idle_ms >= prior.spec.linger_ms;
+                    prior.idle_since_mono_ms.is_some() && idle_ms >= prior.spec.linger_ms;
                 if prior.spec.mode == NodeLeaseMode::Shadow
                     && idle_long_enough
                     && !prior.shadow_release_reported
@@ -2211,7 +2259,7 @@ impl State {
                     prior.shadow_release_reported = true;
                 }
                 if prior.spec.mode == NodeLeaseMode::Lazy && idle_long_enough {
-                    self.node_authority = NodeAuthority::Inactive(prior.spec);
+                    self.node_authority = NodeAuthority::Lapsed(prior.spec);
                     effects.push(Effect::ObserveNodeLeaseReleased);
                     return;
                 }
@@ -2328,7 +2376,7 @@ impl State {
         if !self.node_authoritative() {
             if let Some(spec) = self.lazy_node_lease_spec() {
                 self.node_wake_waiters.insert(id.to_string());
-                if matches!(self.node_authority, NodeAuthority::Inactive(_)) {
+                if matches!(self.node_authority, NodeAuthority::Lapsed(_)) {
                     self.begin_node_lease_acquisition(now_ms, spec, effects);
                 }
                 effects.push(Effect::ScheduleTimer {
@@ -2373,7 +2421,7 @@ impl State {
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
-            Phase::OwnedDormant { epoch } => {
+            Phase::Dormant { epoch } => {
                 cell.alarm_wake = true;
                 self.admit_or_queue_activation(
                     id,
@@ -2395,7 +2443,7 @@ impl State {
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
-            Phase::Dormant => {
+            Phase::Inactive => {
                 cell.alarm_wake = true;
                 self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
                 effects.push(Effect::ScheduleTimer {
@@ -2503,7 +2551,7 @@ impl State {
 
     fn lazy_node_lease_spec(&self) -> Option<NodeLeaseSpec> {
         match &self.node_authority {
-            NodeAuthority::Inactive(spec) if spec.mode == NodeLeaseMode::Lazy => Some(spec.clone()),
+            NodeAuthority::Lapsed(spec) if spec.mode == NodeLeaseMode::Lazy => Some(spec.clone()),
             NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. }
                 if pending.prior.is_none() && pending.spec.mode == NodeLeaseMode::Lazy =>
             {
@@ -2542,7 +2590,7 @@ impl State {
         }
         if let Some(spec) = self.lazy_node_lease_spec() {
             self.node_lease_waiters.insert(request, id);
-            if matches!(self.node_authority, NodeAuthority::Inactive(_)) {
+            if matches!(self.node_authority, NodeAuthority::Lapsed(_)) {
                 self.begin_node_lease_acquisition(now_ms, spec, effects);
             }
         } else {
@@ -2575,11 +2623,11 @@ impl State {
                 // race with voluntary eviction. Retiring the operation makes
                 // its eventual durability completion harmless. The permit
                 // taken at nomination comes back with the rescue: leaked, it
-                // counts against `max_hibernations` forever and eventually
+                // counts against `max_evictions` forever and eventually
                 // stands every future eviction down.
                 let epoch = *epoch;
                 cell.phase = Phase::Resident { epoch };
-                self.hibernation_permits.remove(&id);
+                self.eviction_permits.remove(&id);
                 self.complete_request(&id, request, Ok(Route::Local), effects);
             }
             Phase::Remote {
@@ -2605,7 +2653,7 @@ impl State {
                 cell.requests.insert(request);
                 self.request_cells.insert(request, id.clone());
                 match phase {
-                    Phase::Dormant => {
+                    Phase::Inactive => {
                         self.admit_or_queue_activation(
                             &id,
                             &mut cell,
@@ -2613,7 +2661,7 @@ impl State {
                             effects,
                         );
                     }
-                    Phase::OwnedDormant { epoch } => {
+                    Phase::Dormant { epoch } => {
                         let epoch = *epoch;
                         self.admit_or_queue_activation(
                             &id,
@@ -2643,7 +2691,7 @@ impl State {
         }
         if let Some(spec) = self.lazy_node_lease_spec() {
             self.node_wake_waiters.insert(id);
-            if matches!(self.node_authority, NodeAuthority::Inactive(_)) {
+            if matches!(self.node_authority, NodeAuthority::Lapsed(_)) {
                 self.begin_node_lease_acquisition(now_ms, spec, effects);
             }
         }
@@ -2653,10 +2701,10 @@ impl State {
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         cell.alarm_wake = true;
         match cell.phase {
-            Phase::Dormant | Phase::Remote { .. } => {
+            Phase::Inactive | Phase::Remote { .. } => {
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
-            Phase::OwnedDormant { epoch } => self.admit_or_queue_activation(
+            Phase::Dormant { epoch } => self.admit_or_queue_activation(
                 &id,
                 &mut cell,
                 ColdStart::Restore(RestoreSpec {
@@ -2686,8 +2734,8 @@ impl State {
         if cell.requests.is_empty() && !cell.alarm_wake && cell.phase == Phase::WaitingActivation {
             let start = cell.waiting_activation.take();
             cell.phase = match start {
-                Some(ColdStart::Restore(spec)) => Phase::OwnedDormant { epoch: spec.epoch },
-                _ => Phase::Dormant,
+                Some(ColdStart::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
+                _ => Phase::Inactive,
             };
             self.activation_waiters.retain(|queued| queued != &id);
         } else if cell.requests.is_empty()
@@ -2696,8 +2744,8 @@ impl State {
         {
             let activation = cell.waiting_for.take();
             cell.phase = match activation {
-                Some(Activation::Restore(spec)) => Phase::OwnedDormant { epoch: spec.epoch },
-                _ => Phase::Dormant,
+                Some(Activation::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
+                _ => Phase::Inactive,
             };
             self.capacity_waiters.retain(|queued| queued != &id);
         }
@@ -2880,7 +2928,7 @@ impl State {
                 );
             }
             Err(_) => {
-                cell.phase = Phase::Dormant;
+                cell.phase = Phase::Inactive;
                 self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
             }
         }
@@ -3036,7 +3084,7 @@ impl State {
                     && record.node.as_deref() == Some(lease.node.as_str())
                     && lease.peer_protocol != self.config.peer_protocol =>
             {
-                cell.phase = Phase::Dormant;
+                cell.phase = Phase::Inactive;
                 self.finish_requests(id, cell, Err(RequestError::PeerIncompatible), effects);
             }
             Ok(Some(lease))
@@ -3082,7 +3130,7 @@ impl State {
                 );
             }
             Err(_) => {
-                cell.phase = Phase::Dormant;
+                cell.phase = Phase::Inactive;
                 self.finish_requests(id, cell, Err(RequestError::ResolveFailed), effects);
             }
         }
@@ -3147,11 +3195,11 @@ impl State {
                 // Out of reconciles. The claim may or may not have applied, so
                 // this cell is left dormant for a later request to resolve
                 // from the record rather than guessed at here.
-                cell.phase = Phase::Dormant;
+                cell.phase = Phase::Inactive;
                 self.finish_requests(&id, &mut cell, Err(RequestError::AcquireFailed), effects);
             }
             Err(Failure::Definite) => {
-                cell.phase = Phase::Dormant;
+                cell.phase = Phase::Inactive;
                 self.finish_requests(&id, &mut cell, Err(RequestError::AcquireFailed), effects);
             }
         }
@@ -3213,7 +3261,7 @@ impl State {
                 });
             }
             Err(_) => {
-                cell.phase = Phase::OwnedDormant { epoch };
+                cell.phase = Phase::Dormant { epoch };
                 self.finish_requests(&id, &mut cell, Err(RequestError::RestoreFailed), effects);
             }
         }
@@ -3248,7 +3296,7 @@ impl State {
                 });
             }
             Err(_) => {
-                cell.phase = Phase::OwnedDormant { epoch };
+                cell.phase = Phase::Dormant { epoch };
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
             }
         }
@@ -3309,9 +3357,9 @@ impl State {
         // forgotten. Anything else means it was wanted again while the write
         // was in flight, and that claim outranks a release decided earlier.
         if matches!(result, Ok(CasOutcome::Applied))
-            && matches!(cell.phase, Phase::OwnedDormant { .. })
+            && matches!(cell.phase, Phase::Dormant { .. })
         {
-            cell.phase = Phase::Dormant;
+            cell.phase = Phase::Inactive;
         }
     }
 
@@ -3327,12 +3375,12 @@ impl State {
         };
         match cause {
             StopCause::Cleanup => {
-                cell.phase = Phase::OwnedDormant { epoch };
+                cell.phase = Phase::Dormant { epoch };
                 self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
             }
             StopCause::Evict { rebalance } if cell.requests.is_empty() => {
-                cell.phase = Phase::OwnedDormant { epoch };
-                self.hibernation_permits.remove(&id);
+                cell.phase = Phase::Dormant { epoch };
+                self.eviction_permits.remove(&id);
                 // The record still names this node, which is the whole cost of
                 // stopping here: every later request for the cell routes to a
                 // node that has already decided it has no room. Publishing it
@@ -3350,7 +3398,7 @@ impl State {
             StopCause::Evict { .. } => {
                 // A request arrived mid-eviction, so the cell turns straight
                 // back around. The eviction is over either way.
-                self.hibernation_permits.remove(&id);
+                self.eviction_permits.remove(&id);
                 self.admit_or_queue_activation(
                     &id,
                     &mut cell,
@@ -3404,13 +3452,13 @@ impl State {
             }
             Err(_) => {
                 cell.phase = Phase::Resident { epoch };
-                cell.hibernation_refused_mono_ms = Some(now);
-                self.hibernation_permits.remove(&id);
+                cell.eviction_refused_mono_ms = Some(now);
+                self.eviction_permits.remove(&id);
             }
         }
     }
 
-    /// Evict on demand. Local, like an idle hibernation: the caller asked
+    /// Evict on demand. Local, like an idle eviction: the caller asked
     /// this node to drop the cell, not to give it away.
     fn evict(&mut self, id: &str, effects: &mut Vec<Effect>) {
         self.begin_eviction(id, false, effects);
@@ -3422,7 +3470,7 @@ impl State {
     }
 
     fn begin_eviction(&mut self, id: &str, rebalance: bool, effects: &mut Vec<Effect>) -> bool {
-        // An alarm about to fire is not worth a hibernation: the wake costs
+        // An alarm about to fire is not worth an eviction: the wake costs
         // more than the residency it would save, so the cell is held even
         // though its entry is perfectly durable. Coverage says the alarm can
         // survive the eviction; this says it is not worth surviving it.
@@ -3447,7 +3495,7 @@ impl State {
                 .as_ref()
                 .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
         });
-        if self.is_active(id) || !alarm_is_safe {
+        if !self.is_hibernatable(id) || !alarm_is_safe {
             return false;
         }
         let Some(Phase::Resident { epoch }) = self.cells.get(id).map(|cell| &cell.phase) else {
@@ -3460,7 +3508,7 @@ impl State {
         };
         cell.evict_rebalance = rebalance;
         cell.phase = Phase::EnsuringDurability { op, epoch };
-        self.hibernation_permits.insert(id.to_string());
+        self.eviction_permits.insert(id.to_string());
         effects.push(Effect::EnsureDurable {
             op,
             cell: id.to_string(),
@@ -3483,8 +3531,8 @@ impl State {
         // those triggers into another victim. Spend the cut on commit, never
         // on nomination.
         if self.shedding
-            || self.capacity_waiters.len() <= self.hibernation_permits.len()
-            || self.hibernation_permits.len() >= self.config.max_hibernations
+            || self.capacity_waiters.len() <= self.eviction_permits.len()
+            || self.eviction_permits.len() >= self.config.max_evictions
         {
             return;
         }
@@ -3501,11 +3549,10 @@ impl State {
         self.cells
             .iter()
             .filter(|(id, cell)| {
-                matches!(cell.phase, Phase::Resident { .. })
+                self.is_hibernatable(id)
                     && cell.alarm.as_ref().is_none_or(|alarm| {
                         matches!(alarm, AlarmState::Armed { covered: true, .. })
                     })
-                    && !self.is_active(id)
             })
             // Cells that have never been refused first, then by how long ago
             // the refusal was, then least recently used, with the id as a
@@ -3514,7 +3561,7 @@ impl State {
             // just stops being the answer every time.
             .min_by_key(|(id, cell)| {
                 (
-                    cell.hibernation_refused_mono_ms,
+                    cell.eviction_refused_mono_ms,
                     cell.last_used_mono_ms,
                     (*id).clone(),
                 )
@@ -3542,7 +3589,7 @@ impl State {
             .get(&candidate)
             .is_some_and(|cell| now_mono_ms.saturating_sub(cell.last_used_mono_ms) >= idle_ms);
         if cold {
-            // Idle hibernation is a local residency decision, not a handoff.
+            // Idle eviction is a local residency decision, not a handoff.
             self.begin_eviction(&candidate, false, effects);
         }
     }
@@ -3582,7 +3629,7 @@ impl State {
         // sample that moves either way re-arms the walk down.
         if let Some(cut_rss) = self.shed_cut_rss {
             let cut_landed =
-                self.occupied() <= self.shed_floor && self.hibernation_permits.is_empty();
+                self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
             let flat = load.rss_bytes.abs_diff(cut_rss) <= cut_rss / 20;
             if cut_landed && flat {
                 return;
@@ -3619,10 +3666,10 @@ impl State {
         // and the node settles below its floor by up to the whole bound --
         // the mistake celld's eviction budget documents: spend the cut on
         // commit, never on nomination.
-        while self.hibernation_permits.len() < self.config.max_hibernations
+        while self.eviction_permits.len() < self.config.max_evictions
             && self
                 .occupied()
-                .saturating_sub(self.hibernation_permits.len())
+                .saturating_sub(self.eviction_permits.len())
                 > self.shed_floor
         {
             let Some(victim) = self.shed_candidate() else {
@@ -3819,7 +3866,7 @@ impl State {
                 ..
             } if current == node && *current_epoch == epoch
         ) {
-            cell.phase = Phase::Dormant;
+            cell.phase = Phase::Inactive;
         }
     }
 

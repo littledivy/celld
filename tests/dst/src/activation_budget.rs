@@ -164,7 +164,7 @@ fn coalescing_and_cancellation_do_not_leak_activation_admission() {
     .is_empty());
     assert!(on_event(&mut state, Event::Cancel { request: 3 }).is_empty());
     assert!(state.activation_waiting().is_empty());
-    assert_eq!(state.phase("queued"), Some(&Phase::Dormant));
+    assert_eq!(state.phase("queued"), Some(&Phase::Inactive));
 
     let completions = on_event(
         &mut state,

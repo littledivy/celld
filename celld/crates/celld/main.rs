@@ -798,7 +798,7 @@ struct Actor {
 struct AdmissionLimits {
     resident: usize,
     activations: usize,
-    hibernations: usize,
+    evictions: usize,
 }
 
 struct ActorIdentity {
@@ -871,7 +871,7 @@ impl Actor {
                 Config {
                     max_resident: limits.resident,
                     max_activations: limits.activations,
-                    max_hibernations: limits.hibernations,
+                    max_evictions: limits.evictions,
                     alarm_resident_ms: celld::wake::resident_ms().max(0) as u64,
                     require_node_lease: true,
                     peer_protocol: celld::peer_auth::PROTOCOL_VERSION,
@@ -1682,7 +1682,7 @@ impl Actor {
                 self.stops += 1;
                 let evicting = matches!(cause, StopCause::Evict { .. });
                 // Handing the cell away makes the local snapshot dead weight;
-                // keeping it is the whole point of an idle hibernation.
+                // keeping it is the whole point of an idle eviction.
                 let preserve_local = !matches!(cause, StopCause::Evict { rebalance: true });
                 if evicting {
                     if let Some(live) = &self.live_load {
@@ -4306,7 +4306,7 @@ ENVIRONMENT:
   CELLD_ESBUILD                   Override esbuild executable path
   CELLD_WORKERS                   Stateless Worker pool size
   CELLD_ACTIVATIONS               Concurrent cold activations
-  CELLD_HIBERNATIONS              Concurrent evictions (default: 4)
+  CELLD_EVICTIONS                 Concurrent evictions (default: 4)
   CELLD_MAX_COHOSTED              Service-binding isolate limit (default: 8)
   CELLD_VARS_FILE, CELLD_VAR_*    Worker variable overrides
   CELLD_ASSET_CACHE_DIR           Downloaded static-asset cache directory
@@ -4354,7 +4354,7 @@ const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: usize = 128;
 /// because each one carries a durability proof, and a node that lets its whole
 /// working set prove durability at once turns a walk down into a thundering
 /// herd against the bucket.
-const DEFAULT_MAX_CONCURRENT_HIBERNATIONS: usize = 4;
+const DEFAULT_MAX_CONCURRENT_EVICTIONS: usize = 4;
 /// Preserved SQLite snapshots make a same-node wake a rename instead of a
 /// remote restore, but must not grow with the lifetime population of a node.
 const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -4551,8 +4551,13 @@ async fn async_main() -> anyhow::Result<()> {
         });
     let max_activations = positive_environment::<usize>("CELLD_ACTIVATIONS")?
         .unwrap_or_else(|| workers.min(DEFAULT_MAX_CONCURRENT_ACTIVATIONS));
-    let max_hibernations = positive_environment::<usize>("CELLD_HIBERNATIONS")?
-        .unwrap_or(DEFAULT_MAX_CONCURRENT_HIBERNATIONS);
+    // CELLD_HIBERNATIONS is the old name. It bounded every eviction, not
+    // only the ones that land in the hibernated state, so the variable was
+    // named for the rarer outcome. Read it as a fallback so a running
+    // deployment keeps its setting.
+    let max_evictions = positive_environment::<usize>("CELLD_EVICTIONS")?
+        .or(positive_environment::<usize>("CELLD_HIBERNATIONS")?)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_EVICTIONS);
     let data_dir = std::env::var_os("CELLD_TEST_DATA_DIR")
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
@@ -4810,7 +4815,7 @@ async fn async_main() -> anyhow::Result<()> {
         AdmissionLimits {
             resident: max_resident,
             activations: max_activations,
-            hibernations: max_hibernations,
+            evictions: max_evictions,
         },
         fail_publish_once,
         fence_tx,
@@ -5067,7 +5072,7 @@ async fn async_main() -> anyhow::Result<()> {
                             evicted,
                             bytes,
                             max_bytes,
-                            "pruned least-recently-used hibernation caches"
+                            "pruned least-recently-used eviction snapshots"
                         );
                     }
                     Ok(_) => {}

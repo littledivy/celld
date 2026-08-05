@@ -156,7 +156,7 @@ impl Replication {
         self.ltx.process_status()
     }
 
-    /// Enforce the byte ceiling on preserved hibernation snapshots.
+    /// Enforce the byte ceiling on preserved eviction snapshots.
     ///
     /// The directory walk is synchronous, so callers must run this on a
     /// blocking executor rather than the runtime's serving thread.
@@ -199,7 +199,7 @@ impl Replication {
         if !replicated {
             return Err(anyhow!(
                 "no replica objects for {cell} epoch {epoch}; refusing to \
-                 hibernate state the bucket cannot restore"
+                 evict state the bucket cannot restore"
             ));
         }
         Ok(())
@@ -213,8 +213,8 @@ impl Replication {
         self.ltx.await_durable(cell, epoch, position).await
     }
 
-    async fn hibernate(&self, cell: &str, epoch: u64, preserve_local: bool) {
-        self.ltx.hibernate(cell, epoch, preserve_local).await
+    async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) {
+        self.ltx.evict(cell, epoch, preserve_local).await
     }
 }
 
@@ -479,7 +479,7 @@ impl RuntimeManager {
         let (at_ms, ..) = crate::storage::persisted_alarm(&path.to_string_lossy(), cell)?;
         // The entry this alarm already has in the bucket was written by
         // whoever armed it, which is not this process once the cell has
-        // hibernated. Claim it now, while the alarm is in hand.
+        // inactive. Claim it now, while the alarm is in hand.
         crate::js::adopt_wake_entry(cell, at_ms);
         (at_ms >= 0).then(|| celld_logic::RestoredAlarm {
             at_ms,
@@ -649,7 +649,7 @@ impl RuntimeManager {
         Ok(())
     }
 
-    pub async fn stop_cell(&self, cell: &str, epoch: u64, hibernate: bool, preserve_local: bool) {
+    pub async fn stop_cell(&self, cell: &str, epoch: u64, evict: bool, preserve_local: bool) {
         let mut stopped = Vec::new();
         {
             let mut cells = self.cells.lock().expect("cell registry poisoned");
@@ -677,9 +677,9 @@ impl RuntimeManager {
             let _ = handle.tx.send(CellJob::Shutdown);
             let _ = handle.stopped.await;
         }
-        if stopped_runtime && hibernate {
+        if stopped_runtime && evict {
             if let Some(replication) = &self.replication {
-                replication.hibernate(cell, epoch, preserve_local).await;
+                replication.evict(cell, epoch, preserve_local).await;
             }
         }
     }

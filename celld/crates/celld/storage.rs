@@ -6,7 +6,7 @@
 //! We expose synchronous Rust ops to V8 and wrap them in `async` in the JS
 //! harness — same contract, no thread-hopping. Each cell is its OWN db file
 //! (its own replicated, epoch-fenced bucket prefix), so the JS thread holds a
-//! `scope -> Connection` map: `open` on activate, `close` on hibernate. The
+//! `scope -> Connection` map: `open` on activate, `close` on evict. The
 //! `scope` column survives from the single-db era and still keys rows, but a
 //! db now holds exactly one cell.
 use rusqlite::{Connection, OptionalExtension};
@@ -388,7 +388,7 @@ fn finish_open(scope: &str, c: Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Drop `scope`'s connection (hibernate) so the replicator can release the
+/// Drop `scope`'s connection (evict) so the replicator can release the
 /// file.
 pub fn close(scope: &str) {
     close_sync_list_cursors(scope);

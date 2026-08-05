@@ -14925,3 +14925,88 @@ core must own — admission, pressure participation, resume fairness,
 deadlines — and the shape it must take: pure predicates the shell calls
 inline, like `may_pin_outbound`, rather than core-loop messages that would
 reintroduce the round-trip `4329d55` deleted for 6-8% of the hot path.
+## 2026-08-05 — hibernated is not inactive, and evict means the opposite thing
+
+ry set the Durable Objects state model straight: five states, and we had been
+using one word for two of them. `designs/cell-state-nomenclature.md` carries
+the audit and the plan; this entry records the engine half, which is done.
+
+The correction that mattered most is not the rename. It is that **hibernation
+preserves nothing in memory** — the next event re-runs `constructor()` exactly
+as a cold start does, so from inside the object a hibernated wake and a cold
+start are indistinguishable. The only difference is external: the WebSocket
+clients stay connected, parked at the network layer, and the runtime has not
+moved the object off its host. Every page that treated hibernation as cheap
+in-memory parking was wrong about the mechanism, not just the word.
+
+Cloudflare's lifecycle page was the arbiter, and reading it caught a mistake
+mid-flight. I had renamed `Phase::OwnedDormant` — out of memory, still owned
+here — to `Phase::Evicted`. But Cloudflare *evicts a cell off its host*, and
+eviction is what produces Inactive; hibernation is the earlier, separate
+removal from memory. celld uses the word the other way round: `Event::Evict`
+and `CELLD_IDLE_EVICT_S` take a cell out of memory and leave it owned, and
+*shedding* is what publishes it unowned. So a celld eviction is nearer a
+Cloudflare hibernation, and a celld shed is nearer a Cloudflare eviction.
+Naming the still-owned phase `Evicted` would have asserted Cloudflare's
+meaning and been precisely backwards. ry's instinct — keep Dormant, take
+Inactive — was right, and that is what landed.
+
+A second trap, recorded so nobody walks into it: `~/src/workerd` uses
+"inactive" for a third thing again. `RequestTracker::Hooks::inactive()` fires
+when the active request count hits zero — that is idle, states 2 and 3. Its
+implementation is also where state 4 actually comes from, in one comment: "The
+hibernation manager needs to survive actor eviction and be passed to the actor
+constructor next time we create it." The isolate goes, the socket manager
+stays. Read workerd for mechanism, not for vocabulary; the public lifecycle
+page is the contract we match.
+
+Landed: `Phase::Dormant` → `Inactive` (state 5, owned by nobody);
+`OwnedDormant` → `Dormant` (out of memory, still on this host); a new
+`Core::is_hibernated()` — Dormant plus a surviving hibernatable socket — which
+is the first time the code can state state 4 rather than imply it.
+`NodeAuthority::Inactive` → `Lapsed` and `inactive_since_mono_ms` →
+`idle_since_mono_ms`, because "inactive" was already taken at the node level
+and cannot mean two things. `max_hibernations`/`hibernation_permits`/
+`hibernation_refused_mono_ms` → `eviction_*`, since they bound every eviction
+and were named for the rarer outcome. `RuntimeManager::hibernate` and
+`LtxReplicator::hibernate` → `evict`.
+
+Two operator-visible names changed with back-compat rather than a hard cut.
+`CELLD_HIBERNATIONS` → `CELLD_EVICTIONS`, old name still read, and one test
+deliberately keeps setting the old one so the fallback has coverage. The
+preserved snapshot `.hibernated` → `.evicted`, old name still read on restore
+*and still swept by the pruner* — that second half matters, because a pruner
+that only matched the new extension would have left every pre-upgrade snapshot
+on disk forever while not counting it against the ceiling.
+
+`Core::is_hibernatable()` followed, at ry's suggestion, and it fills the last
+gap: it names state 2, and its negation against `is_active` finally names
+state 3, the only Durable Objects state celld could not express. It means the
+cell's own criteria -- resident, no in-flight request, no `Regular`/`Outbound`
+socket -- and deliberately not "will we evict it now", because eviction is
+additionally gated on alarm safety and on durability the bucket can prove.
+Conflating those would have made a scheduling decision wear a state name,
+which is how `max_hibernations` went wrong in the first place.
+
+It replaced the implicit `!is_active` at the two eviction gates, `shed_one`
+and `shed_candidate`. Not at the two worker-route sites, which also admit
+`EnsuringDurability` cells and are not eviction decisions. Verified by
+mutation rather than by assertion: forcing the predicate to `true` fails 13
+of the 171 DST cases, including `a_gated_write_blocks_eviction_until_released`
+and the capacity-admission ordering set.
+
+Declined: renaming `Phase::Dormant` to `Phase::Hibernated`. The phase covers
+state 4 *and* the socketless case, and most dormant cells hold no sockets at
+all, so it would name the common case after the rare one -- the same error as
+`max_hibernations`. Worse, it would go stale: `websocket_closed` removes from
+the socket map regardless of phase, so a hibernated cell whose last client
+disconnects would sit in a phase named `Hibernated` while no longer being
+hibernated. The derived predicate cannot have that bug, because it reads the
+map at call time.
+
+Untouched on purpose: `WebSocketKind::Hibernatable`, `ws_hibernatable()` and
+the whole WebSocket surface. That is Cloudflare's API name and it is the one
+place the project already had it right.
+
+Green: cargo build, clippy -D warnings, 171 DST cases, 53 runtime cases, the
+capacity and maintenance process matrices, deno task check.

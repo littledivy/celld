@@ -1,10 +1,10 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-//! Alarm wake for hibernated cells (on by default).
+//! Alarm wake for inactive cells (on by default).
 //!
 //! Committed alarm state is mirrored into the bucket as
 //! `wake/<YYYY-MM-DDTHH:MM>/<cell>` so a wake hint survives fence, crash,
-//! and deploy; the sweep hibernates alarm-bearing cells behind a durable
+//! and deploy; the sweep evicts alarm-bearing cells behind a durable
 //! entry, a per-node heap plus boot scan re-activates them, and a per-fleet
 //! advisory waker revives orphans whose owner died.
 //!
@@ -24,7 +24,7 @@ use tracing::warn;
 
 /// Stay-resident threshold: alarms due sooner than this keep their cell
 /// resident when residency is cheaper than a wake cycle. Alarms further out
-/// hibernate behind an entry.
+/// are evicted behind an entry.
 pub fn resident_ms() -> i64 {
     static MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -233,7 +233,7 @@ impl WakeFlusher {
         self.core.lock().unwrap().covered(cell, next_alarm_ms)
     }
 
-    /// Entries whose cells this node hibernated and whose due time has
+    /// Entries whose cells this node evicted and whose due time has
     /// arrived — the tier-2 wake heap, derived from flusher state.
     pub fn due_cells(&self, now_ms: i64) -> Vec<String> {
         self.core.lock().unwrap().due_cells(now_ms)
