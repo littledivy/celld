@@ -26,6 +26,15 @@ export default {
       if (url.pathname === "/worker/noop") {
         return Response.json({ source: "worker", version: VERSION, profile: "noop", seed });
       }
+      // A request that occupies its lane for a wall-clock interval without
+      // burning CPU: the shape that exposes head-of-line blocking, since
+      // `CELLD_WORKERS` bounds concurrent ingress entries.
+      if (url.pathname === "/worker/slow") {
+        const ms = integer(url.searchParams, "ms", 60_000);
+        return scheduler.wait(ms).then(() =>
+          Response.json({ source: "worker", version: VERSION, profile: "slow", seed, ms })
+        );
+      }
       if (url.pathname === "/worker/cpu") {
         const iterations = integer(url.searchParams, "iterations", 10_000_000);
         return Response.json({
