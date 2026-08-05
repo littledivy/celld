@@ -16,7 +16,6 @@ set -euo pipefail
 # shellcheck source=release-common.sh
 . "$(dirname "$0")/release-common.sh"
 
-WORDS=120
 # The notes are a summary, not an audit. Bound the agent so a release
 # cannot stall on one: it has the change list and the stat, which is
 # enough, and an over-long read produces a worse summary, not a better one.
@@ -81,10 +80,13 @@ stat plus a look at the few files that matter most is enough. Do not try
 to account for every file.
 
 Requirements:
-- $WORDS words maximum. This is a
-  hard limit, so pick the changes that matter most to someone running this
-  software and drop the rest.
-- Hard-wrap at 80 columns.
+- A bulleted list: every line of the body belongs to a "- " bullet, one
+  user-visible change per bullet, the most important first.
+- At most 12 bullets, at most 40 words in a bullet. These are hard limits,
+  so pick the changes that matter most to someone running this software
+  and drop the rest.
+- Hard-wrap at 80 columns; a bullet's continuation lines are indented two
+  spaces.
 - Body only: no subject line, no trailers.
 - Describe what the software now does differently: behavior changes, fixes,
   new configuration
@@ -111,13 +113,21 @@ else
   notes=$raw
 fi
 
-# Commentary is what makes a body run long, so the word limit doubles as
-# the check that only the notes survived.
-words=$(printf '%s' "$notes" | wc -w | tr -d ' ')
-if [ "$words" -gt "$WORDS" ]; then
-  echo "release-notes: $words words exceeds the $WORDS limit" >&2
-  exit 1
-fi
+# Commentary arrives as prose, so the shape is the check that only the
+# notes survived: every line must belong to a bullet, and a per-bullet
+# word bound replaces a global count — a large release gets more bullets,
+# never longer ones.
+printf '%s\n' "$notes" | awk '
+  length($0) > 80         { print "release-notes: line over 80 columns: " $0 > "/dev/stderr"; bad = 1 }
+  /^$/                    { next }
+  /^- /                   { bullets++; words = NF - 1 }
+  /^  [^ ]/ && bullets    { words += NF }
+  !/^- / && !(/^  [^ ]/ && bullets) { print "release-notes: not a bullet line: " $0 > "/dev/stderr"; bad = 1 }
+  words > 40              { print "release-notes: bullet over 40 words" > "/dev/stderr"; bad = 1 }
+  END                     { if (bullets == 0 || bullets > 12) bad = 1
+                            exit bad }' ||
+  { echo "release-notes: body must be 1-12 bullets, 40 words each, 80 columns" >&2
+    exit 1; }
 printf '%s\n' "$notes"
 
 # Co-authors are whoever actually touched the engine since the last
