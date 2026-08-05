@@ -85,6 +85,7 @@ export function managedBucket(
   requests: RecordedRequest[];
   readText(key: string): string | undefined;
   writeText(key: string, value: string): void;
+  faults: { failReplicaWrites: boolean };
   keys(): string[];
   accessKeys(): string[];
   maxConcurrentCellOwnershipRequests(): number;

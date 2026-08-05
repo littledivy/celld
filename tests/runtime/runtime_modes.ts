@@ -16,10 +16,10 @@ import {
 import {
   capacitySamplingOutrunsSlowMaintenanceSweep,
   concurrentCapacityHandoffsReserveBeforeActivation,
+  fullNodeDeclinesPlacementsToSpare,
   idleEvictionRechecksAfterSlowReplicaVerification,
-  pressureHysteresisDoesNotOvershootLowWatermark,
   pressureSheddingCanRemainOwnerSticky,
-  pressureSheddingMovesCellsToSpare,
+  rssLatchedNodeRefusesAdmissionToSpare,
   transientCapacityWaitsForPressureShedding,
 } from "./modes_capacity.ts";
 
@@ -8493,17 +8493,17 @@ async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals(): P
 
 if (selectedSuite === "pressure-sticky") {
   await pressureSheddingCanRemainOwnerSticky();
-  await pressureHysteresisDoesNotOvershootLowWatermark();
+  await rssLatchedNodeRefusesAdmissionToSpare();
 } else if (selectedSuite === "pressure-floor") {
-  await pressureHysteresisDoesNotOvershootLowWatermark();
+  await rssLatchedNodeRefusesAdmissionToSpare();
 } else if (selectedSuite === "capacity") {
   await concurrentCapacityHandoffsReserveBeforeActivation();
   await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
-  await pressureSheddingMovesCellsToSpare();
+  await fullNodeDeclinesPlacementsToSpare();
   await pressureSheddingCanRemainOwnerSticky();
-  await pressureHysteresisDoesNotOvershootLowWatermark();
+  await rssLatchedNodeRefusesAdmissionToSpare();
 } else if (selectedSuite === "capacity-admission") {
   await concurrentCapacityHandoffsReserveBeforeActivation();
   await transientCapacityWaitsForPressureShedding();
@@ -8627,8 +8627,9 @@ if (selectedSuite === "all") {
   await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
-  await pressureSheddingMovesCellsToSpare();
+  await fullNodeDeclinesPlacementsToSpare();
   await pressureSheddingCanRemainOwnerSticky();
+  await rssLatchedNodeRefusesAdmissionToSpare();
   await sqliteExplorerReadsHibernatedReplica();
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();

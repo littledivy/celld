@@ -457,7 +457,14 @@ export async function idleEvictionRechecksAfterSlowReplicaVerification(): Promis
   }
 }
 
-export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
+// A full node declines a placement it does not own. Before the
+// residency/RSS split, filling a node to its resident ceiling latched
+// pressure shedding, so the node traded a live resident for every new
+// placement — publishing the victim unowned and finishing below its own
+// watermark (the concurrentCapacityHandoffs red). Residency is a hard cap
+// now: the node keeps exactly what it admitted, and an unowned placement
+// at a full node must route to a peer with room, never evict a resident.
+export async function fullNodeDeclinesPlacementsToSpare(): Promise<void> {
   const source = `
     export class TestObject {
       constructor(state) { this.state = state; }
@@ -484,9 +491,10 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         class_name: "TestObject",
       }],
     },
-    replicaListDelayMs: 250,
   });
-  const loadedRuntime = await Deno.makeTempDir({ prefix: "cells-pressure-loaded-" });
+  const loadedRuntime = await Deno.makeTempDir({
+    prefix: "cells-pressure-loaded-",
+  });
   const spareRuntime = await Deno.makeTempDir({ prefix: "cells-pressure-spare-" });
   const portLoaded = availableLoopbackPort();
   let portSpare = availableLoopbackPort();
@@ -507,7 +515,7 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
     port: number,
     runtime: string,
     node: string,
-    pressure = false,
+    capped = false,
   ) =>
     new Deno.Command(binary, {
       args: [
@@ -524,10 +532,9 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         ...commonEnvironment,
         TMPDIR: runtime,
         CELLD_NODE: node,
-        ...(pressure
+        ...(capped
           ? {
             CELLD_MAX_RESIDENT_CELLS: "8",
-            CELLD_RESIDENT_LOW_WATER: "4",
             CELLD_HIBERNATIONS: "4",
           }
           : {}),
@@ -536,23 +543,29 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
       stderr: "inherit",
     }).spawn();
 
+  const ownership = () =>
+    bucket.keys()
+      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+      .map((key) =>
+        JSON.parse(bucket.readText(key) ?? "{}") as {
+          node: string;
+          epoch: number;
+        }
+      );
+  const ownedBy = (node: string) => ownership().filter((record) => record.node === node).length;
+
   try {
-    const loaded = startNode(
-      portLoaded,
-      loadedRuntime,
-      "pressure-loaded",
-      true,
-    );
+    const loaded = startNode(portLoaded, loadedRuntime, "pressure-loaded", true);
     const spare = startNode(portSpare, spareRuntime, "pressure-spare");
     children.push(loaded, spare);
 
-    const writeRoom = async (index: number): Promise<void> => {
+    const writeRoom = async (port: number, index: number): Promise<void> => {
       const value = `durable-value-${index}`;
       const deadline = Date.now() + 20_000;
       for (;;) {
         try {
           const response = await fetch(
-            `http://127.0.0.1:${portLoaded}/?name=room-${index}`,
+            `http://127.0.0.1:${port}/?name=room-${index}`,
             {
               method: "POST",
               body: value,
@@ -568,36 +581,56 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
         }
       }
     };
-    for (let index = 0; index < 8; index++) {
-      await writeRoom(index);
-    }
 
-    const releasedDeadline = Date.now() + 30_000;
-    let released = 0;
-    while (Date.now() < releasedDeadline) {
-      released = bucket.keys()
-        .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
-        .map((key) => JSON.parse(bucket.readText(key) ?? "{}"))
-        .filter((record) => record.node === "").length;
-      if (released >= 4) break;
-      await new Promise((resolve) => setTimeout(resolve, 250));
+    // The loaded node has room for its first eight placements and must keep
+    // all of them: filling to the cap is a legitimate state, not a pressure
+    // signal.
+    for (let index = 0; index < 8; index++) {
+      await writeRoom(portLoaded, index);
+    }
+    const filledDeadline = Date.now() + 20_000;
+    while (ownedBy("pressure-loaded") < 8 && Date.now() < filledDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(ownedBy("pressure-loaded"), 8);
+    assert.equal(ownedBy("pressure-spare"), 0);
+
+    // Four more placements through the full node's own ingress. Each must
+    // land on the spare, and the full node must not shed a resident to take
+    // any of them: a blank owner record is the shed-to-accept signature.
+    for (let index = 8; index < 12; index++) {
+      await writeRoom(portLoaded, index);
+      assert.equal(
+        ownedBy(""),
+        0,
+        `a full node must decline a placement, not shed a resident for it ` +
+          `(after room-${index}: ${JSON.stringify(ownership())})`,
+      );
+      assert.equal(
+        ownedBy("pressure-loaded"),
+        8,
+        `the full node must stop exactly at its resident cap ` +
+          `(after room-${index}: ${JSON.stringify(ownership())})`,
+      );
+    }
+    const spareDeadline = Date.now() + 20_000;
+    while (ownedBy("pressure-spare") < 4 && Date.now() < spareDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
     assert.equal(
-      released,
+      ownedBy("pressure-spare"),
       4,
-      `the loaded node must release its LRU cells down to the low watermark ` +
-        `(replica concurrency ${bucket.maxConcurrentReplicaLists()}, ` +
-        `replica keys ${bucket.keys().filter((key) => key.includes("/ltx/")).length}, ` +
-        `keys ${bucket.keys().join(",")})`,
+      "the declined placements must land on the spare",
     );
-
     assert.equal(
-      bucket.maxConcurrentReplicaLists(),
-      4,
-      "replica safety checks must use the configured hibernation concurrency",
+      ownership().every((record) => record.epoch === 1),
+      true,
+      "declined placements are fresh cells, not recycled evictions",
     );
 
-    for (let index = 0; index < 8; index++) {
+    // Every room reads back through the spare's ingress: eight forwarded to
+    // the loaded owner, four served locally.
+    for (let index = 0; index < 12; index++) {
       const response = await fetch(
         `http://127.0.0.1:${portSpare}/?name=room-${index}`,
       );
@@ -605,34 +638,9 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
       assert.equal(
         await response.text(),
         `durable-value-${index}`,
-        "the spare must restore every released cell without losing state",
+        "every room must stay readable across the fleet",
       );
     }
-    const ownership = bucket.keys()
-      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
-      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
-    assert.equal(
-      ownership.filter((record) => record.node === "pressure-loaded").length,
-      4,
-    );
-    assert.equal(
-      ownership.filter((record) => record.node === "pressure-spare").length,
-      4,
-      "the spare must acquire a meaningful share without ownership edits",
-    );
-    assert.equal(
-      ownership
-        .filter((record) => record.node === "pressure-loaded")
-        .every((record) => record.epoch === 1),
-      true,
-    );
-    assert.equal(
-      ownership
-        .filter((record) => record.node === "pressure-spare")
-        .every((record) => record.epoch === 2),
-      true,
-      "released cells must advance rather than reset their fencing epoch",
-    );
 
     const diagnosticDeadline = Date.now() + 15_000;
     let diagnosticOutput = "";
@@ -658,8 +666,8 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
       if (
         diagnosed.success &&
         /ok fleet 2 node lease\(s\) enumerated/.test(diagnosticOutput) &&
-        /shed_cells=4/.test(diagnosticOutput) &&
-        diagnosticOutput.match(/resident_cells=4/g)?.length === 2
+        /resident_cells=8/.test(diagnosticOutput) &&
+        /resident_cells=4/.test(diagnosticOutput)
       ) {
         break;
       }
@@ -670,7 +678,6 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
     }
     assert.match(diagnosticOutput, /ok peer pressure-loaded /);
     assert.match(diagnosticOutput, /ok peer pressure-spare /);
-    assert.match(diagnosticOutput, /resident_cells=4/);
 
     const publicAdvertise = await new Deno.Command(binary, {
       args: [
@@ -846,6 +853,176 @@ export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
     );
   } finally {
     await stop(children, [bucket.server], [loadedRuntime, spareRuntime]);
+  }
+}
+
+// An RSS-latched node refuses admission while it recovers, and the fleet
+// routes around it. The latch is driven by a real sample: CELLD_MAX_RSS_MB
+// far below the process footprint latches the node at its first sample, so
+// this test also proves the platform RSS sampler reports a nonzero figure —
+// a sampler that returns 0 never latches and turns pressure shedding off
+// silently.
+export async function rssLatchedNodeRefusesAdmissionToSpare(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        if (request.method === "POST") {
+          await this.state.storage.put("value", await request.text());
+        }
+        return new Response(await this.state.storage.get("value") ?? "missing");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const name = new URL(request.url).searchParams.get("name") ?? "default";
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const latchedRuntime = await Deno.makeTempDir({ prefix: "cells-rss-latched-" });
+  const spareRuntime = await Deno.makeTempDir({ prefix: "cells-rss-spare-" });
+  const portLatched = availableLoopbackPort();
+  let portSpare = availableLoopbackPort();
+  while (portSpare === portLatched) portSpare = availableLoopbackPort();
+  const children: Deno.ChildProcess[] = [];
+  const commonEnvironment = {
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "3000",
+    CELLD_IDLE_EVICT_S: "3600",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_ACCESS_KEY_ID: "standalone-access",
+    AWS_SECRET_ACCESS_KEY: "standalone-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  const startNode = (
+    port: number,
+    runtime: string,
+    node: string,
+    rssCapMb?: number,
+  ) =>
+    new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${port}`,
+        "--advertise",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        TMPDIR: runtime,
+        CELLD_NODE: node,
+        ...(rssCapMb === undefined ? {} : { CELLD_MAX_RSS_MB: String(rssCapMb) }),
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+
+  const ownership = () =>
+    bucket.keys()
+      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+      .map((key) =>
+        JSON.parse(bucket.readText(key) ?? "{}") as {
+          node: string;
+          epoch: number;
+        }
+      );
+  const ownedBy = (node: string) => ownership().filter((record) => record.node === node).length;
+
+  try {
+    // A 16 MB ceiling is far below any real celld footprint, so the first
+    // load sample latches the node.
+    const latched = startNode(portLatched, latchedRuntime, "rss-latched", 16);
+    const spare = startNode(portSpare, spareRuntime, "rss-spare");
+    children.push(latched, spare);
+
+    const latchDeadline = Date.now() + 20_000;
+    for (;;) {
+      try {
+        const state = await (await fetch(
+          `http://127.0.0.1:${portLatched}/state`,
+          { signal: AbortSignal.timeout(2_000) },
+        )).json() as { shedding: unknown };
+        if (state.shedding !== null) break;
+      } catch {
+        // The node is still starting.
+      }
+      assert.ok(
+        Date.now() < latchDeadline,
+        "the RSS sample must latch the node (a zero sampler never does)",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+
+    // Writes through the latched node's own ingress must succeed by landing
+    // every cell on the spare: a latched node keeps serving as ingress and
+    // declines admission, rather than wedging its clients.
+    for (let index = 0; index < 4; index++) {
+      const value = `latched-value-${index}`;
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        try {
+          const response = await fetch(
+            `http://127.0.0.1:${portLatched}/?name=room-${index}`,
+            {
+              method: "POST",
+              body: value,
+              signal: AbortSignal.timeout(2_000),
+            },
+          );
+          assert.equal(response.status, 200);
+          assert.equal(await response.text(), value);
+          break;
+        } catch (error) {
+          if (Date.now() >= deadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+    }
+
+    const settleDeadline = Date.now() + 20_000;
+    while (ownedBy("rss-spare") < 4 && Date.now() < settleDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(
+      ownedBy("rss-spare"),
+      4,
+      `every placement must land on the spare ` +
+        `(ownership: ${JSON.stringify(ownership())})`,
+    );
+    assert.equal(
+      ownedBy("rss-latched"),
+      0,
+      "a latched node must not admit a new cell",
+    );
+    assert.equal(ownedBy(""), 0, "no cell may be published unowned");
+
+    // The rooms stay readable through the latched ingress.
+    for (let index = 0; index < 4; index++) {
+      const response = await fetch(
+        `http://127.0.0.1:${portLatched}/?name=room-${index}`,
+      );
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), `latched-value-${index}`);
+    }
+  } finally {
+    await stop(children, [bucket.server], [latchedRuntime, spareRuntime]);
   }
 }
 
@@ -1150,7 +1327,6 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "8",
-      CELLD_RESIDENT_LOW_WATER: "4",
       CELLD_HIBERNATIONS: "4",
       CELLD_PRESSURE_OWNERSHIP: "sticky",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
@@ -1225,25 +1401,38 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       }
     }
 
+    // Twelve cells on an eight-cell cap: each admission past the cap demand-
+    // sheds the LRU resident, and sticky ownership hibernates it to the
+    // node-local disk cache instead of releasing it. Residency settles at
+    // the cap — the cap is a hard ceiling, never a pressure trigger that
+    // walks the node below it.
     const hibernationDeadline = Date.now() + 30_000;
-    while (Date.now() < hibernationDeadline && await databaseCount() > 4) {
+    while (
+      Date.now() < hibernationDeadline &&
+      ((await databaseCount()) !== 8 || (await hibernationCacheScopes()).size < 4)
+    ) {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     assert.equal(
       await databaseCount(),
-      4,
-      "sticky pressure must evict residency down to the low watermark",
+      8,
+      "a node filled past its cap must settle exactly at the cap",
     );
     const cachedScopes = await hibernationCacheScopes();
     assert.equal(
       cachedScopes.size,
-      8,
-      "sticky pressure must retain evicted state in the node-local disk cache",
+      4,
+      "sticky demand shedding must retain displaced state in the disk cache",
     );
+    // Sequential admissions nominate one victim each, so their replica
+    // safety proofs never overlap. More than one concurrent proof here means
+    // a single waiter shed more than one victim — the shed-per-trigger
+    // defect the DST pins as
+    // a_parked_waiter_sheds_one_victim_not_one_per_trigger.
     assert.equal(
       bucket.maxConcurrentReplicaLists(),
-      4,
-      "sticky pressure must retain the replica-safety gate",
+      1,
+      "one waiter must cost one eviction, so proofs never overlap",
     );
 
     const ownershipBeforeRestore = bucket.keys()
@@ -1276,9 +1465,13 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     );
     assert.equal(response.status, 200);
     assert.equal(await response.text(), `sticky-value-${cachedRoom.index}`);
+    // The wake consumed its snapshot and displaced another resident onto
+    // disk, so the cache holds four scopes with one swapped out — and the
+    // woken cell's scope is no longer among them.
+    const scopesAfterWake = await hibernationCacheScopes();
     assert.equal(
-      (await hibernationCacheScopes()).size,
-      7,
+      scopesAfterWake.has(cachedRoom.scope),
+      false,
       "a sticky disk-cache wake must consume its local snapshot",
     );
     assert.equal(
@@ -1287,9 +1480,9 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       "same-node sticky cache wake must not touch the replica store",
     );
 
-    // Five residents plus the remaining sticky cache misses exceed the
-    // four-cell high/low gap. The second activation batch must wait for
-    // pressure shedding instead of leaking transient capacity as HTTP 500.
+    // Twelve concurrent activations on an eight-cell cap: the overflow must
+    // wait for demand shedding instead of leaking transient capacity as
+    // HTTP 500.
     await Promise.all(
       Array.from({ length: 12 }, async (_, index) => {
         const response = await fetch(
@@ -1310,124 +1503,6 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       ),
       true,
       "sticky restores must keep the same fenced owner epoch",
-    );
-  } finally {
-    await stop([child], [bucket.server], [runtime]);
-  }
-}
-
-export async function pressureHysteresisDoesNotOvershootLowWatermark(): Promise<void> {
-  const source = `
-    export class TestObject {
-      constructor(state) { this.state = state; }
-      async fetch(request) {
-        const url = new URL(request.url);
-        if (url.searchParams.has("pin")) {
-          await this.state.storage.setAlarm(Date.now() + 600_000);
-        }
-        await this.state.storage.put("value", await request.text());
-        return new Response("seeded");
-      }
-    }
-    export default {
-      fetch(request, env) {
-        const url = new URL(request.url);
-        return env.OBJECT.getByName(url.searchParams.get("name")).fetch(request);
-      }
-    };`;
-  const bucket = managedBucket(source, {
-    doClasses: ["TestObject"],
-    sqliteClasses: ["TestObject"],
-    rawMetadata: {
-      bindings: [{
-        type: "durable_object_namespace",
-        name: "OBJECT",
-        class_name: "TestObject",
-      }],
-    },
-    replicaListDelayMs: 250,
-  });
-  const runtime = await Deno.makeTempDir({ prefix: "cells-pressure-floor-" });
-  const port = availableLoopbackPort();
-  const child = new Deno.Command(binary, {
-    args: [
-      "--bucket",
-      "s3://managed-test",
-      "--endpoint",
-      origin(bucket.server),
-      "--listen",
-      `127.0.0.1:${port}`,
-      "--advertise",
-      `127.0.0.1:${port}`,
-    ],
-    env: {
-      TMPDIR: runtime,
-      CELLD_NODE: "pressure-floor",
-      CELLD_WORKERS: "30",
-      CELLD_ACTIVATIONS: "8",
-      CELLD_TTL_MS: "3000",
-      CELLD_IDLE_EVICT_S: "3600",
-      CELLD_MAX_RESIDENT_CELLS: "30",
-      CELLD_RESIDENT_LOW_WATER: "27",
-      CELLD_HIBERNATIONS: "4",
-      CELLD_PRESSURE_OWNERSHIP: "sticky",
-      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
-      AWS_ACCESS_KEY_ID: "standalone-access",
-      AWS_SECRET_ACCESS_KEY: "standalone-secret",
-      AWS_REGION: "auto",
-      AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: "error",
-    },
-    stdout: "null",
-    stderr: "inherit",
-  }).spawn();
-
-  const databaseCount = async (): Promise<number> => {
-    let count = 0;
-    const visit = async (directory: string): Promise<void> => {
-      for await (const entry of Deno.readDir(directory)) {
-        const path = `${directory}/${entry.name}`;
-        if (entry.isDirectory) await visit(path);
-        else if (entry.name === "db.sqlite") count++;
-      }
-    };
-    await visit(runtime);
-    return count;
-  };
-
-  try {
-    await waitForBody(port, "seeded", "?name=pinned&pin=1");
-    // Give the pinned cell a strictly older idle timestamp so it is selected
-    // among the first three pressure candidates, then rejected by the alarm
-    // residency gate. The first pass can therefore shed only two cells and
-    // leaves the controller latched inside the 30/27 hysteresis band.
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
-    const seeded = await Promise.all(
-      Array.from(
-        { length: 29 },
-        (_, index) =>
-          fetch(`http://127.0.0.1:${port}/?name=cell-${index}`, {
-            method: "POST",
-            body: "seeded",
-            signal: AbortSignal.timeout(20_000),
-          }),
-      ),
-    );
-    assert.equal(seeded.every((response) => response.status === 200), true);
-
-    const deadline = Date.now() + 30_000;
-    let residents = await databaseCount();
-    while (Date.now() < deadline && residents > 27) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      residents = await databaseCount();
-    }
-    // A latched resident-cell trigger must continue targeting the configured
-    // low watermark. Treating the latch as generic pressure instead applies a
-    // fresh 10% cut at 28 residents and incorrectly settles at 26.
-    assert.equal(
-      residents,
-      27,
-      `resident pressure overshot its low watermark: ${residents}`,
     );
   } finally {
     await stop([child], [bucket.server], [runtime]);
