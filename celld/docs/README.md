@@ -176,8 +176,9 @@ For the full list, run `celld -h`. This table shows the primary settings:
 | `CELLD_ACTIVATIONS` | The limit for concurrent cold-cell activations (default: the Worker count or 128, the smaller value) |
 | `CELLD_WORKER_LOADER` | Bind a Worker Loader (Code Mode) at this `env` name. A Worker can then start isolates at runtime. Off unless set (experimental) |
 | `CELLD_MAX_LOADED_WORKERS` | The limit for concurrent loaded workers (default: 256) |
-| `CELLD_MAX_RESIDENT_CELLS`, `CELLD_RESIDENT_LOW_WATER` | The pressure thresholds for resident cells |
-| `CELLD_MAX_RSS_MB`, `CELLD_MAX_CPU_PERCENT` | The process-pressure thresholds on Linux |
+| `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
+| `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding (default: 80% of the available memory; 0 disables it) |
+| `CELLD_MAX_CPU_PERCENT` | The CPU threshold for pressure shedding (off unless set) |
 | `CELLD_VAR_*`, `CELLD_VARS_FILE` | Worker variable overrides |
 | `RUST_LOG` | The runtime log filter |
 

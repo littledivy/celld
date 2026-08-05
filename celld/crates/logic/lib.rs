@@ -3576,7 +3576,9 @@ impl State {
         // walk down stops spending the working set. Without this stopping
         // condition an unsatisfiable ceiling (one below the process's memory
         // floor) evicts a proportion of whatever remains on every sample and
-        // walks the node to zero: the ee447fd pathology, RSS-flavored. A
+        // walks the node to zero -- a latched walk down with no stopping
+        // condition, the same shape as demand shedding for a waiter that can
+        // never be admitted. A
         // sample that moves either way re-arms the walk down.
         if let Some(cut_rss) = self.shed_cut_rss {
             let cut_landed =
