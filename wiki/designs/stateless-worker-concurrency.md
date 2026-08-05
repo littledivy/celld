@@ -172,16 +172,16 @@ at 32 slow requests. After the change they separate:
 
 Two consequences worth planning for.
 
-**Dispatch becomes a decision.** A stateless request may run on *any*
-isolate, so with N isolates the pool must choose. Today the shared
-`Mutex<Receiver<WorkerJob>>` makes that implicit and fair: whichever thread
-is free takes the next job, which is exactly right when a lane means a whole
-request. Once a thread can hold many in-flight requests, "free" stops being
-binary, and a naive queue will pile new work onto a thread already holding
-fifty awaiting requests. Least-loaded dispatch, or per-isolate in-flight
-caps that make the queue skip a saturated isolate, becomes real policy —
-and by the argument above it belongs in `celld-logic` as a predicate rather
-than in the shell.
+**Dispatch stays the queue we already have.** A stateless request may run on
+any isolate, so with N isolates something must choose — but the choice must
+not cost anything, because this is the hello-world path (see below).
+Least-loaded dispatch is the wrong answer: it puts a scan or a lock where
+today there is a single `recv`. The cheap answer keeps the existing shared
+`Mutex<Receiver<WorkerJob>>` and makes *the worker decide when to ask*: a
+thread at its in-flight cap simply does not call `recv` again until it drops
+below. The queue then routes to threads with capacity for free, with no
+scanning, no load table, and no policy engine on the hot path. What
+`celld-logic` owns is the predicate for "am I at my cap", not a dispatcher.
 
 **Memory divides unevenly.** N isolates is cheap: the cost is per-isolate
 baseline heap, and 32 of those on a 256 GiB box is nothing. What actually
@@ -341,6 +341,46 @@ ingress is the smallest honest version of that, and it is the same shape as
 
 Not lifted: workerd's supervisor split. celld is one binary; the decisions
 stay in the core.
+
+## The hello-world path must not get longer
+
+Stateless hello-world throughput is a vanity metric and also a real one:
+it is the first number anyone measures. The current path is already short —
+ingress, `fetch_worker`, one mpsc send, a worker `recv`, run to completion,
+reply — and the last round of work on it (`4329d55`, `05a31c0`) deleted a
+core round-trip and per-request logging to reach ~94k rps on a laptop and
+~18k on a 4-core fleet node. This design must not spend that back on
+queues, locks, or bookkeeping.
+
+Three rules follow, and they constrain the whole design:
+
+**Pay only when you await.** A handler with no awaits — hello-world exactly
+— must complete in its first turn, with the multiplexing machinery
+untouched. Enter the scope, run, resolve, reply: the same sequence as today.
+Parking state, registering in an isolate-wide op region, and re-entry all
+engage *only* when a handler actually suspends. If the no-await path grows a
+single allocation, that is a design failure, and V4 is the experiment that
+catches it.
+
+**Admission is an atomic, not a message.** The in-flight bound and the
+pressure check are a relaxed atomic load and a compare on the accept path.
+They must not be an mpsc round-trip to the core loop — that is the hop
+`4329d55` deleted — and they must not take a lock. This is why the policy is
+a pure predicate in `celld-logic` that the shell calls inline with numbers
+it already has, exactly as `pressure::may_pin_outbound` is called today.
+
+**Contention machinery costs nothing when uncontended.** This is workerd's
+own pattern: `AsyncWaiter`'s constructor checks the isolate's waiter list
+and, if it is empty, the lock is `READY_NOW` — the queue exists but a lone
+request never touches it (`io/worker.c++:2800-2832`). celld should hold the
+same property: with one request in flight, the isolate-wide op region, the
+in-flight table, and the resume queue must all be empty-fast-path, never a
+per-request allocation or a scan that grows with capacity.
+
+The measurable form of all three is V4: same node, same generator, `noop` at
+c=50/200/600 within 5% of 8,262 / 12,861 / 17,541 rps. A regression there
+stops the design regardless of how well the collapse curve flattens, because
+the fix for a rare pathology must not tax the common case.
 
 ## How we prove it works
 
