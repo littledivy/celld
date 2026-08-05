@@ -2037,6 +2037,59 @@ Deno.test("celld serves full ICU from V8's builtin data", async () => {
   }
 });
 
+Deno.test({
+  name: "celld serves a fast request while another awaits in the same isolate",
+  // Ignored until the isolate-multiplexing work lands
+  // (wiki/designs/stateless-worker-concurrency.md). The property is real and
+  // the test is correct; it is held out of the gate because this suite exits
+  // on first failure, and a standing red hides the next one — the exact way
+  // three failures stayed invisible behind one on 2026-08-04. Flip to
+  // ignore: false with the change.
+  ignore: true,
+  fn: async () => {
+    // The stateless pool is CELLD_WORKERS isolates, one request each. A handler
+    // that merely awaits (no CPU) must not occupy its isolate for the wait, or
+    // one slow client takes the whole pool -- measured on the fleet as a 99%
+    // throughput collapse at exactly CELLD_WORKERS concurrent slow requests.
+    // With a single worker the property is stark: the fast request has to
+    // answer while the slow one is still sleeping.
+    const scriptPath = decodeURIComponent(
+      new URL("../fixtures/celld/awaiting.js", import.meta.url).pathname,
+    );
+    const { child, origin } = await start({
+      CELLD_TEST_SCRIPT_PATH: scriptPath,
+      CELLD_WORKERS: "1",
+    });
+    try {
+      const slowStarted = Date.now();
+      // Keep the slow request from rejecting unhandled if an assertion below
+      // fails and the finally block stops the node underneath it.
+      const slow = fetch(`${origin}/slow?ms=3000`).then(async (response) => {
+        await response.text();
+        return Date.now() - slowStarted;
+      }).catch(() => -1);
+      // Let the slow handler reach its await before asking for anything else.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+
+      const fastStarted = Date.now();
+      const fast = await fetch(`${origin}/fast`, {
+        signal: AbortSignal.timeout(2_000),
+      });
+      const fastElapsed = Date.now() - fastStarted;
+      assertEquals(fast.status, 200);
+      assertEquals(await fast.text(), "fast");
+      assert(
+        fastElapsed < 1_000,
+        `a fast request waited ${fastElapsed}ms behind an awaiting handler; ` +
+          "an await must release the isolate",
+      );
+      assert(await slow >= 3_000, "the slow handler must still have slept");
+    } finally {
+      await stop(child, origin);
+    }
+  },
+});
+
 Deno.test("celld exposes the opt-in Worker Loader through production startup", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/worker-loader.js", import.meta.url).pathname,
