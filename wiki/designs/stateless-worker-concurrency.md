@@ -137,6 +137,61 @@ workerd's:
   which is precisely why the capture stack has to become request-keyed
   rather than thread-scoped.
 
+## Parallelism and concurrency are different axes
+
+Multiplexing fixes concurrency and does nothing for parallelism. The pool
+must stay; what changes is what it is *for*.
+
+**JS execution inside one isolate is serialized.** That is true in workerd —
+the isolate lock is exclusive, *"multiple workers sharing the same script
+cannot execute concurrently. Worker::Lock takes care of this"*
+(`io/worker.h:337`) — and it is true for celld, where a thread owns its
+isolate outright. So one isolate can saturate at most one core, however many
+requests it multiplexes. Parallelism comes from **having several isolates**;
+in a multi-threaded embedder, N threads contend for M isolates, each
+request's `IoContext` pinned to the thread that created it while the isolate
+itself migrates.
+
+For a single celld process on a 32-core, 256 GiB machine that means roughly
+32 isolates of the deployed script for 32-way parallelism, *and* multiplexing
+inside each so an awaiting request does not consume one of those 32 slots.
+Neither alone is sufficient: threads without multiplexing is today's
+collapse at `CELLD_WORKERS`; multiplexing without threads would cap the box
+at one core.
+
+Today one knob means both things. `CELLD_WORKERS` already defaults to
+`available_parallelism()` (`main.rs:4543` — the public docs saying 16 are
+stale), so the parallelism default is right; the problem is that the same
+number is also the concurrency ceiling, which is why a 32-core box collapses
+at 32 slow requests. After the change they separate:
+
+| axis | knob | sized by |
+|------|------|----------|
+| parallelism — JS threads, one isolate each | `CELLD_WORKERS`, default `available_parallelism()` | cores |
+| concurrency — in-flight requests per isolate | new admission bound | memory, per V11 |
+
+Two consequences worth planning for.
+
+**Dispatch becomes a decision.** A stateless request may run on *any*
+isolate, so with N isolates the pool must choose. Today the shared
+`Mutex<Receiver<WorkerJob>>` makes that implicit and fair: whichever thread
+is free takes the next job, which is exactly right when a lane means a whole
+request. Once a thread can hold many in-flight requests, "free" stops being
+binary, and a naive queue will pile new work onto a thread already holding
+fifty awaiting requests. Least-loaded dispatch, or per-isolate in-flight
+caps that make the queue skip a saturated isolate, becomes real policy —
+and by the argument above it belongs in `celld-logic` as a predicate rather
+than in the shell.
+
+**Memory divides unevenly.** N isolates is cheap: the cost is per-isolate
+baseline heap, and 32 of those on a 256 GiB box is nothing. What actually
+consumes the machine is in-flight requests and their buffers — which is the
+axis that just became unbounded. Sizing the admission bound (V11) is
+therefore the load-bearing measurement for large machines specifically: on a
+4-core box the accidental bound of 4 was doing real work, and on a 32-core
+box with multiplexing there is nothing between a burst and the OOM killer
+except the policy this design adds.
+
 ## What celld-logic must own
 
 Today the core models **nothing** about stateless workers: `worker_request`
