@@ -14682,3 +14682,16 @@ scrubbed before the final candidate. Three candidates were staged (word
 gate, an 80-column rewrap, the audit fixes); the workflow's concurrency
 cancellation retired the superseded builds and the promoted assets came
 from the final tree's successful run.
+
+## 2026-08-05 — plan: stateless Workers at scale
+
+`wiki/designs/stateless-workers-at-scale.md`: six experiments for the
+worker path on fleet hardware, where nothing has ever been measured — a
+per-node and horizontal baseline (the honest number for the landing
+table), the head-of-line collapse curve that `CELLD_WORKERS` bounding
+ingress entries makes possible, streaming payloads with slow readers,
+deploy cutover under load, the stateless/stateful interference mix, and
+outbound fetch fan-out against a stalling upstream. The idle
+`ry-celld-lab` boxes become the oha load-generator army; a single driver
+node already proved unable to saturate the fleet in the WebSocket runs.
+Runs interleave with the shedding pathology ladder already in flight.
