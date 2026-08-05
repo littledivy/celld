@@ -775,6 +775,135 @@ fn capacity_waiters_are_admitted_in_arrival_order_not_id_order() {
     state.validate().unwrap();
 }
 
+/// One waiter, one victim. `shed_one` is reachable from every activity
+/// finish and websocket close, so a queued waiter must not turn each of
+/// those triggers into another eviction: an eviction already in flight
+/// covers the waiter, and the cut is spent on commit, never on
+/// nomination. Before the guard counted in-flight evictions, one waiter
+/// on a full node of idle residents shed a victim per trigger -- seven
+/// hibernations for four admissions in the sticky conformance test.
+#[test]
+fn a_parked_waiter_sheds_one_victim_not_one_per_trigger() {
+    let mut state = State::new("n1", Config {
+        max_activations: 8,
+        ..config(2)
+    });
+    for (request, cell) in [(1_u64, "a"), (2, "b")] {
+        let publish = drive_to_publish(&mut state, request, cell);
+        on_event(
+            &mut state,
+            Event::Published {
+                op: op(&publish),
+                result: Ok(()),
+            },
+        );
+        on_event(&mut state, Event::ActivityFinished { request });
+    }
+    // Parking on a full node of idle residents nominates exactly one victim.
+    let resolve = begin(&mut state, 3, "c");
+    let effects = on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolve),
+            now_ms: 0,
+            result: Ok(None),
+        },
+    );
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|e| matches!(e, Effect::EnsureDurable { .. }))
+            .count(),
+        1,
+        "the waiter demands one eviction: {effects:?}"
+    );
+    // A redundant trigger while that eviction is in flight nominates nothing.
+    let effects = on_event(&mut state, Event::ActivityFinished { request: 1 });
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::EnsureDurable { .. })),
+        "an in-flight eviction already covers the waiter: {effects:?}"
+    );
+    state.validate().unwrap();
+}
+
+/// A rescue releases its eviction permit. A request that wins the race
+/// with a voluntary eviction flips the victim back to Resident and makes
+/// the durability completion harmless -- but the hibernation permit taken
+/// at nomination must come back too. Leaked, each rescue permanently
+/// consumes one of `max_hibernations`, and after enough rescues `shed_one`
+/// stands down forever: waiters starve on a node full of idle residents.
+/// The live form was the sticky conformance sweep -- four rescues, four
+/// leaked permits, a wedged node.
+#[test]
+fn a_rescued_eviction_returns_its_permit() {
+    let mut state = State::new("n1", Config {
+        max_activations: 8,
+        ..config(2)
+    });
+    for (request, cell) in [(1_u64, "a"), (2, "b")] {
+        let publish = drive_to_publish(&mut state, request, cell);
+        on_event(
+            &mut state,
+            Event::Published {
+                op: op(&publish),
+                result: Ok(()),
+            },
+        );
+        on_event(&mut state, Event::ActivityFinished { request });
+    }
+    // Parking on a full node of idle residents nominates one victim.
+    let resolve = begin(&mut state, 3, "c");
+    let effects = on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolve),
+            now_ms: 0,
+            result: Ok(None),
+        },
+    );
+    let durable = effects
+        .iter()
+        .find(|e| matches!(e, Effect::EnsureDurable { .. }))
+        .expect("the waiter demands one eviction")
+        .clone();
+    let Effect::EnsureDurable { cell: victim, .. } = &durable else {
+        unreachable!()
+    };
+    let victim = victim.clone();
+    // A request for the victim wins the race and rescues it.
+    let effects = on_event(
+        &mut state,
+        Event::Request {
+            request: 4,
+            cell: victim.clone(),
+        },
+    );
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::Complete { request: 4, result: Ok(Route::Local) }
+        )),
+        "the rescued victim serves the request locally: {effects:?}"
+    );
+    // The stale durability completion is harmless either way; the permit
+    // must be back so the parked waiter can still be served.
+    on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: op(&durable),
+            result: Ok(()),
+        },
+    );
+    let effects = on_event(&mut state, Event::ActivityFinished { request: 4 });
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::EnsureDurable { .. })),
+        "the freed trigger must nominate the other idle resident for the \
+         still-parked waiter -- a leaked permit stands shedding down \
+         forever: {effects:?}"
+    );
+    state.validate().unwrap();
+}
+
 /// The seeded form: under continuous random arrivals and releases, every
 /// admission is exactly the oldest waiter — the bound that means a waiter
 /// with `k` ahead of it is admitted within `k` releases, so no schedule

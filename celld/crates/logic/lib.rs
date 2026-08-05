@@ -1572,7 +1572,10 @@ impl State {
             self.active_requests.insert(request, route.cell.clone());
             if let Some(cell) = self.cells.get_mut(&route.cell) {
                 if matches!(cell.phase, Phase::EnsuringDurability { .. }) {
+                    // Same rescue as `request_authorized`: the permit taken
+                    // at nomination comes back with the cell.
                     cell.phase = Phase::Resident { epoch: route.epoch };
+                    self.hibernation_permits.remove(&route.cell);
                 }
                 cell.last_used_mono_ms = self.now_mono_ms;
             }
@@ -2565,9 +2568,13 @@ impl State {
             Phase::EnsuringDurability { epoch, .. } => {
                 // The runtime is still published, so a new request wins the
                 // race with voluntary eviction. Retiring the operation makes
-                // its eventual durability completion harmless.
+                // its eventual durability completion harmless. The permit
+                // taken at nomination comes back with the rescue: leaked, it
+                // counts against `max_hibernations` forever and eventually
+                // stands every future eviction down.
                 let epoch = *epoch;
                 cell.phase = Phase::Resident { epoch };
+                self.hibernation_permits.remove(&id);
                 self.complete_request(&id, request, Ok(Route::Local), effects);
             }
             Phase::Remote {
@@ -3464,8 +3471,14 @@ impl State {
         // that cannot be admitted has no stopping condition, and every
         // completed eviction re-enters here through `pump_capacity` and starts
         // another. That empties the node.
+        //
+        // Count the evictions already in flight against the waiters: this is
+        // reachable from every activity finish and websocket close, and a
+        // waiter whose eviction is already under way must not turn each of
+        // those triggers into another victim. Spend the cut on commit, never
+        // on nomination.
         if self.shedding
-            || self.capacity_waiters.is_empty()
+            || self.capacity_waiters.len() <= self.hibernation_permits.len()
             || self.hibernation_permits.len() >= self.config.max_hibernations
         {
             return;
