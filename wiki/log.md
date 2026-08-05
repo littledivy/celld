@@ -14352,3 +14352,42 @@ as unlimited), the machine's memory otherwise (`/proc/meminfo`, or
 the ceiling; `0` disables shedding, which is the lab's baseline configuration
 (`LAB_MAX_RSS_MB=0`, now wired through fleet.sh). CPU shedding stays opt-in.
 Capacity and pressure suites green under the default.
+
+## 2026-08-05 — the shed A/B on a live fleet: the old model collapses, the split holds
+
+Eleven fresh Vultr nodes (10 loaded + 1 spare, vc2-4c-8gb, ewr), one bucket,
+one driver, the engine as the only variable. To iterate quickly the boundaries
+scale down instead of the load up: cap 100 residents/node (fleet ceiling
+1,000), 2,000 durable cells, 60-second phases — the same code paths as the
+1,250-cap overnight shape at a twelfth of the wall time, a full ladder in
+about eight minutes.
+
+**Baseline, engine under test (`69dab2b`, shedding off via
+`CELLD_MAX_RSS_MB=0`).** Residency pins at exactly the fleet ceiling — 1,000
+of 1,000, every phase, final sample 1,000 unique with zero duplicates. Twelve
+failures in 23,801 requests (0.05%). Hot p50 100–116 ms. The one honest cost:
+a cold cell at a full fleet pays the demand-shed round trip — cold p50 ~6 s,
+p99 ~15 s, and the all-cold thrash phase drops throughput 110 → 48 rps. That
+is the missing backpressure story, degrading gracefully instead of wedging.
+
+**Control (`25a9b6f`, the pre-split engine, same config).** The residency
+latch caps steady state at the low watermark — 815 residents on a 1,000-slot
+fleet, never more — so the working set permanently overcommits it and the run
+collapses into the fleet-wide wedge shape: 8.3% failures in the first phase,
+then **82% and 84%**, throughput 60 → 6.9 → 6.8 rps, and the final sample
+finds **1,695 of 2,000 cells unreachable**. The only "successes" in the
+collapsed phases are already-hot cells answering locally. This is the
+experimental reproduction of the pathology the split removed, on the same
+fleet that had just run the same ladder clean.
+
+Two side findings. The verifier's transient `duplicate_resident_scopes` occur
+on **both** engines in proportion to churn (34/1,853 turnovers under test,
+4/747 on the control, always settling by the final sample under test) — a
+sequential-snapshot artifact, not a split regression; the control also kept
+one *persistent* duplicate, which the new engine never did. And the control
+crash-loops on `CELLD_MAX_RSS_MB=0` — the 0-disables semantic is new — so
+A/B configs must drop the variable rather than zero it on old binaries.
+
+The RSS-latch leg (500 MB ceiling, same ladder) is running as this lands;
+its ledger follows. Results bundles:
+`.state-shed/results/shed-baseline-off-s1`, `shed-control-s1`.
