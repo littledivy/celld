@@ -14618,3 +14618,31 @@ requests. The driver's strict zero-failure proof gates still mark the run
 red, honestly — over-ceiling cold traffic pays seconds and sometimes the
 30-second deadline; that remaining tail is the backpressure story, now the
 only open shedding item. Bundle: `.state-shed/results/shed-fullscale-s1`.
+
+## 2026-08-05 — the futility guard on the fleet: residency freezes; the gap moves to backpressure
+
+The 500 MB unsatisfiable-ceiling scenario, rerun on the guarded engine
+(`shed-rss-on-s2-guarded` vs the unguarded `shed-rss-on-s1`). The guard
+verdict is clean: residency froze at 256 across all three phases — zero
+turnover, zero duplicate scopes, live samples flat for half-hour stretches —
+where the unguarded engine spiraled 298 → 95 → 48. Seeding stopped at the
+fleet's genuine memory capacity (1,701 of 2,000 accepted, 299 refused
+rather than traded). The build lane's 23-second warm rebuilds (the
+git-archive mtime fix, `f28b50e`) made the iteration cycle that found this
+practical.
+
+What the run surfaced next: with every node latched, all phase traffic
+failed — 0 of 513 per phase — including requests that should have reached
+resident cells. Live probing shows any request that needs a placement
+(including cells whose ownership was released during earlier eviction
+churn) parks in `capacity_waiters` until the client's own timeout: no
+response, no refusal, connection open the whole time. Waiting is the right
+behaviour when progress is possible — demand shedding frees slots and
+`transientCapacityWaitsForPressureShedding` pins exactly that — but on a
+fleet whose every latch is held with no relief coming, the wait is
+unbounded and invisible. The missing piece is a backpressure decision:
+fail fast (503-shaped refusal when no admissible candidate exists
+fleet-wide) or a bounded wait deadline. Either changes client-visible
+semantics under saturation, so it is a product decision to make
+deliberately, not a patch to land at night. Bundles:
+`.state-shed/results/shed-rss-on-s2-guarded`, `shed-rss-on-s1`.
