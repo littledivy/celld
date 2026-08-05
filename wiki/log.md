@@ -14792,3 +14792,37 @@ WireGuard path costs about **22% of throughput** at c=600. The rule was
 scoped to a single source IP and removed immediately; the fleet remains
 tailnet-only. At the ceiling a node runs ~81% CPU with 29% of it in the
 kernel, which is where that tax lands.
+
+## 2026-08-05 — W2: a slow client collapses the stateless path at exactly CELLD_WORKERS
+
+The head-of-line curve, measured on n8 with real slow requests (a new
+`/worker/slow?ms=` route that waits wall-clock instead of burning CPU; the
+`cpu` profile caps at 10M iterations, about 5 ms, far too short to hold a
+lane). Fast `noop` traffic at c=100 from one generator, concurrent slow
+requests from another:
+
+| CELLD_WORKERS | baseline | 2 slow | 8 slow | 32 slow |
+|---------------|----------|--------|--------|---------|
+| 4             | 9,662    | 11,080 | **110**| **30**  |
+| 16            | 9,994    | 8,975  | 10,673 | **126** |
+| 64            | 11,168   | 10,268 | 10,978 | 10,002  |
+
+The collapse is ~99% (10,000 rps to 30-126) and it begins precisely when
+concurrent slow requests reach the pool size; below that there is no
+degradation at all. p99 goes 27 ms to 1-4 s. Success rate stays 1.000
+throughout — clients never see an error, only unbounded latency, which is
+the worse failure to operate. The threshold tracking the configured pool
+exactly (4 collapses at 8, 16 at 32, 64 at neither) is also the proof the
+knob moved, which is better evidence than reading the environment back.
+
+This is the cost of the change that made entries stop landing on cells:
+`CELLD_WORKERS` now bounds concurrent ingress entries, so a lane is held
+for the whole handler including any outbound fetch. With the default of 16,
+sixteen concurrent slow requests — a stalled upstream, a slowloris client,
+or one badly-behaved tenant — take a node's entire stateless path to
+roughly zero. There is no admission control, no per-tenant lane budget, and
+no queue bound; the pool is the only limit and it is global. The engine
+answer is one of: lane isolation (reserve capacity for fast paths), an
+admission bound that refuses rather than queues, or making entries
+non-blocking so a waiting handler does not hold a lane. That is a design
+decision, so it lands as one — recorded here, not patched at 5am.
