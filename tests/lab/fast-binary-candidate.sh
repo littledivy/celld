@@ -78,6 +78,19 @@ else
     context=$(mktemp -d)
     trap 'rm -rf "$context"' EXIT
     git archive "$commit:celld" | tar -xf - -C "$context"
+    # `git archive <tree-ish>` stamps every file with the archive time, so
+    # each build hands cargo an all-new set of source mtimes and every
+    # workspace crate refingerprints as dirty. Restamp each file with the
+    # time of the last commit that touched it: unchanged files then keep a
+    # stable mtime across builds and only truly-changed crates rebuild.
+    git log --format=$'\x01%ct' --name-only "$commit" -- celld |
+      CTX="$context" perl -ne '
+        chomp;
+        if (/^\x01(\d+)$/) { $t = $1 }
+        elsif (length && !$seen{$_}++) {
+          my $p = $_; $p =~ s|^celld/||;
+          utime $t, $t, "$ENV{CTX}/$p" if -f "$ENV{CTX}/$p";
+        }'
     docker buildx build \
       --platform linux/amd64 \
       --build-arg CELLD_PROFILE=lab \
