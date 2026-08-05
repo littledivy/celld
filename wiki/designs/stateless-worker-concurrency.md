@@ -194,6 +194,99 @@ it keeps the decision from becoming a second implementation in the shell,
 which is the failure `finding-parallel-implementations.md` exists to
 prevent.
 
+## Interfaces worth lifting from workerd
+
+workerd has no load shedding in celld's sense, and the reason is structural:
+it is one node serving isolates, with placement and eviction decided by a
+supervisor above it. The comment on `limitDrain()` says so — actors "are
+evicted when the supervisor decides to evict them, not on a timeout basis."
+celld is runtime, placement tier, and supervisor in one binary, so the layer
+Cloudflare keeps closed has nowhere to live except `celld-logic`. There is
+no shedding design to copy. What is worth copying is the **shape of the
+limit surface**, because it is the vocabulary a supervisor needs.
+
+### `LimitEnforcer` — a per-request limit surface (`io/limit-enforcer.h:131`)
+
+An abstract interface, implemented in open-source workerd only as
+`NullIsolateLimitEnforcer` (`server/server.c++:3143`, `getCreateParams()`
+returns `{}` and `customizeIsolate()` is empty). The methods are the
+interesting part, and each maps to something celld either scatters or lacks:
+
+| workerd | celld today |
+|---------|-------------|
+| `enterJs(lock, context)` / `exitJs()` — CPU accounted only while the lock is held | `handler_budget`, a thread-local wall-clock `Instant`; counts time spent awaiting |
+| `newSubrequest(isInHouse)` — throws when a request has made too many outbound calls | nothing; an outbound fetch is unbounded per request |
+| `newKvRequest(op)` — per-operation-class limits | not applicable yet |
+| `getBufferingLimit()` — byte cap on operations that materialize a body in memory | nothing, and W3 measured why it matters: megabyte responses at concurrency |
+| `limitDrain()` / `limitScheduled()` / `getAlarmLimit()` — separate deadlines for post-response work, scheduled events, alarms | one budget for everything |
+| `getLimitsExceeded()` / `onLimitsExceeded()` — a queryable status and a promise that rejects when a limit trips | the handler is killed with `handler exceeded {n}s budget` |
+| `hasExcessivelyExceededHeapLimit()` (`IsolateLimitEnforcer:112`) | `CELLD_V8_HEAP_LIMIT_MB` at isolate creation; no runtime query |
+
+The lesson in the split is **CPU accounted per JS turn rather than per
+wall-clock request**. celld cannot express that today because the budget is
+a wall-clock `Instant` measured across awaits — so an awaiting handler burns
+its budget doing nothing. Once the isolate is released at each await, the
+budget must become turn-accumulated or every slow-I/O handler dies
+spuriously. That is a correctness consequence of the multiplexing change,
+not a nicety.
+
+celld's equivalents exist but are scattered across `main.rs` env reads
+(`CELLD_V8_HEAP_LIMIT_MB`, `CELLD_FETCH_TIMEOUT_S`, `CELLD_MAX_COHOSTED`,
+`CELLD_MAX_OUTBOUND_WEBSOCKETS`) with only the websocket bound reaching
+`celld-logic` (`Config::max_outbound_websockets`, used by
+`pressure::may_pin_outbound`). That one is the model to follow: a limit
+expressed as a pure predicate in the core, called inline by the shell.
+
+### `evictStale` — eviction as a pre-lock step (`io/worker.c++:3900`)
+
+Before taking the isolate lock for an actor, workerd calls
+`actorCache->evictStale(now)`, and if that returns backpressure it awaits it
+*before* entering JS. Two ideas worth taking:
+
+- **Eviction runs at a natural boundary** — the moment before execution —
+  rather than from a sampler on its own schedule. celld's `evict_idle` runs
+  off `LoadSampled`, so idle reclamation is tied to the pressure tick rather
+  than to activity.
+- **Backpressure is awaited, not refused.** The caller waits for the cache
+  to come down before it runs. celld has no equivalent: `pump_capacity`
+  queues, `shed_one` evicts, but nothing makes an admitting path *wait* on a
+  reclamation it triggered.
+
+Note what is evicted: **clean cache entries, not actors**. `softLimit` (16
+MiB in the OSS default) evicts cached values; `hardLimit` (128 MiB) is where
+"operations should start failing and actors should be killed"
+(`io/actor-cache.h:1036-1041`). The distinction celld lacks — shed the
+*cache* before shedding the *tenant* — is worth having, and celld's
+hibernation snapshot cache is the natural place for it.
+
+### `OVERLOADED` — one exception type, mapped to 503 (`io/worker-entrypoint.c++:729-739`)
+
+kj has an exception *type* for overload, and the entrypoint maps it to HTTP
+503 while everything else becomes 500. In the whole IO layer it is thrown
+once (`io/worker.c++:3741`, a 30 s DO storage timeout that resets the
+object), so it is plumbing waiting for a policy rather than a rich shedding
+mechanism — but the plumbing is exactly what celld's saturated-fleet run
+found missing. Today a celld node with no admissible capacity leaves the
+request in `capacity_waiters` until the client's own deadline: no response,
+no refusal, connection held. A typed overload error mapped to 503 at the
+ingress is the smallest honest version of that, and it is the same shape as
+`RequestError::NodeFenced`, which already exists and already surfaces.
+
+### What to lift, concretely
+
+1. **A limit surface in `celld-logic`**, gathering the scattered env knobs
+   into one place with pure predicates the shell calls inline: in-flight
+   admission, buffering cap, subrequest bound, per-class deadlines.
+2. **Turn-accumulated CPU budget** instead of wall-clock, forced by
+   multiplexing.
+3. **A typed `RequestError::Overloaded`** surfaced as 503, so saturation is
+   visible rather than silent.
+4. **Cache-before-tenant eviction**, and eviction at an activity boundary
+   rather than only on the sampler tick.
+
+Not lifted: workerd's supervisor split. celld is one binary; the decisions
+stay in the core.
+
 ## Staging
 
 1. A DST or unit-level pin for the invariant: an awaiting handler must not
