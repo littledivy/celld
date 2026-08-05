@@ -567,10 +567,6 @@ const SPEC = {
   // the aws-sdk removal and single-crypto-backend consolidation; the
   // gzipped download install.sh fetches is 21.4 MB.
   binaryMB: 58, //      single static celld binary
-  // MEASURED (celld/docs/testing.md): a 62 MB cell restores from the bucket
-  // in 1.35 s. This is the inactive -> active path, the one that touches
-  // object storage; a hibernated wake does no bucket work at all.
-  restoreS: 1.35,
   casMs: 6,
   // MEASURED (wiki/log.md 2026-08-04 ewr fleet): SIGKILL one of three nodes
   // under load, survivors re-acquired its cells from the bucket, full recovery
@@ -1137,13 +1133,13 @@ const KEYCHAR: {
         `~${Math.round(SPEC.rps / 1000)}k`,
         "req/s",
       ],
-      // Two different states, and the page must not let one stand for the
-      // other. A hibernated cell is still on its node and its wake does zero
-      // bucket work; an inactive cell exists only in the bucket and pays a
-      // restore. Publishing only the 4 ms invites reading it as the cold
-      // start, which is off by a factor of ~300.
+      // Hibernated, not inactive: this wake keeps the cell on its node and
+      // does zero bucket work. The inactive-cell activation is deliberately
+      // not published beside it -- the only measurements we have span
+      // 0.11-2.43 s, track LTX chain depth rather than cell size
+      // (history/p0/P0D-PROTOCOL.md), and predate celld-ltx. A single number
+      // there would be a number without its conditions.
       ["Wake a hibernated cell", `~${SPEC.wakeMs}`, "ms"],
-      ["Activate an inactive cell", `~${SPEC.restoreS.toFixed(1)}`, "s"],
     ],
   },
   {
@@ -1181,12 +1177,6 @@ function SpecConditions() {
         Speed and density: one node, trivial cells, an Apple M-series laptop
         over loopback. Fleet vCPUs are slower — activation p50 is 35.9 ms on a
         2 vCPU node.
-      </li>
-      <li>
-        Cell states: a hibernated cell left memory but keeps its WebSocket
-        clients and stays on its node, so its wake does no bucket work. An
-        inactive cell exists only in the bucket, and the figure is a 62 MB cell
-        restoring.
       </li>
       <li>
         Durability: a 4 vCPU / 8 GB fleet in one region, against a region-local
