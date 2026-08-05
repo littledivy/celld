@@ -1102,7 +1102,6 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "8",
-      CELLD_RESIDENT_LOW_WATER: "4",
       CELLD_HIBERNATIONS: "4",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
       AWS_ACCESS_KEY_ID: "standalone-access",

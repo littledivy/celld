@@ -1736,7 +1736,6 @@ async function outboundWebSocketClients(): Promise<void> {
       // A ceiling of 4 leaves room for 2 pinned cells at 50%, so the
       // node-wide outbound budget is reachable inside a test.
       CELLD_MAX_RESIDENT_CELLS: "4",
-      CELLD_RESIDENT_LOW_WATER: "3",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
