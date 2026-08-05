@@ -47,7 +47,7 @@ by category:
 | --- | --- |
 | Fetch, Request, Response, Headers | **Yes.** Gaps: `Response.redirect()`, `Response.error()`, and the `cache` request option are missing. |
 | Bindings (`env`) | **Yes** for Durable Objects, service bindings, `vars`, assets. Other binding types are out of scope (see Services). |
-| Context (`ctx`) | **Yes**: `waitUntil`, `props`, `exports`. `passThroughOnException()` is accepted but has no effect. There is no CDN behind it. |
+| Context (`ctx`) | **Yes**: `waitUntil`, `props`, `exports`. `passThroughOnException()` is accepted but has no effect. There is no CDN behind it. `ctx.facets` is absent (see Facets). |
 | Handlers | `fetch`, `alarm`, `webSocketMessage`/`Close`/`Error`, RPC methods. **No** `scheduled` (cron), `queue`, `tail`, or `email` handlers. |
 | RPC | **Yes**, for most of the surface. See [RPC](#rpc). |
 | Streams | **Yes.** This includes byte streams, BYOB readers, `tee`/`pipeTo`/`pipeThrough`, `IdentityTransformStream`, `FixedLengthStream`, and `CompressionStream`/`DecompressionStream`. Gap: `ReadableStream.from()`. |
@@ -59,6 +59,7 @@ by category:
 | Performance and timers | `setTimeout`/`clearTimeout`, `setImmediate`, `scheduler.wait()`. `setInterval` throws. `performance.now()` has millisecond resolution. The other parts of `performance` are stubs. |
 | Console | `log`/`info`/`warn`/`error` are real. `debug`/`trace`/`group`/`table` do nothing. `assert`/`time`/`count` are absent. |
 | Node.js compatibility | **Partial.** See [node: imports](#node-imports). |
+| Facets (`ctx.facets`) | **No.** A Durable Object cannot create a facet, and `ctx.facets` is not defined. celld also has no first-class `DurableObjectClass` value, so `ctx.exports` gives no stub for a Durable Object class that the configuration does not declare. |
 | Cache (`caches`) | **No.** |
 | HTMLRewriter | **No.** |
 | TCP sockets (`cloudflare:sockets`) | **No.** Known silent gap: `connect()` currently gives an inert stub. It does not throw. |
@@ -73,7 +74,9 @@ entrypoints on service bindings, and method calls on Durable Object stubs
 (this needs `extends DurableObject`, or the `js_rpc` compat flag).
 Arguments and returns use structured clone. Functions, streams, and
 `RpcTarget`s become stubs. Promise pipelining, `ctx.exports` loopback
-stubs, and stubs in DO storage are available.
+stubs, and stubs in DO storage are available. `ctx.exports` covers the
+entrypoints that the configuration declares, so it gives no stub for an
+undeclared Durable Object class.
 
 The current limits: a cross-isolate service binding with a named
 entrypoint can do single method calls, but not `fetch()`, awaitable

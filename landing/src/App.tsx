@@ -169,23 +169,9 @@ function SchDefs({ v }: { v: string }) {
   return (
     <defs>
       {
-        /* auto-start-reverse so a two-way wire gets a head at each end
-          rather than a head and a forward-pointing barb */
-      }
-      <marker
-        id={`ah-${v}`}
-        markerWidth="9"
-        markerHeight="9"
-        refX="6.5"
-        refY="3"
-        orient="auto-start-reverse"
-      >
-        <path className="ah-f" d="M0,0 L6.5,3 L0,6 Z" />
-      </marker>
-      {
-        /* auto-start-reverse here too: the traffic spurs carry a head at each
-          end, and a forward-pointing barb at the tail reads as two inbound
-          arrows rather than a request in and a response out */
+        /* The only arrowhead left: the portrait drawing's one-way ingress and
+          egress wires. Two-way connections are plain lines — a head at each
+          end states a direction the drawing does not mean. */
       }
       <marker
         id={`ahg-${v}`}
@@ -335,25 +321,28 @@ function SchLandscape() {
           sub={i === NODE_YS.length - 1}
         />
       ))}
+      {
+        /* Plain lines, edge to edge: these carry traffic both ways, so a head
+          at each end states a direction the drawing does not mean. x2 is the
+          node's left edge, not short of it. */
+      }
       {NODE_YS.map((y) => (
         <line
           key={`b${y}`}
           className="sch-wire"
           x1="382"
           y1={y + 52}
-          x2="476"
+          x2="498"
           y2={y + 52}
-          markerStart="url(#ah-l)"
-          markerEnd="url(#ah-l)"
         />
       ))}
       <text className="sch-wlbl" x="429" y={NODE_YS[1] + 42} textAnchor="middle">
         LTX
       </text>
       {
-        /* One traffic rail down the outside, with a two-way spur into each
-          node: requests reach any node and its response leaves the same way.
-          Two separate rails would have to cross each other to do this. */
+        /* One traffic rail down the outside with a spur into each node:
+          requests reach any node and its response leaves the same way. Two
+          separate rails would have to cross each other to do this. */
       }
       <line
         className="sch-wire hot"
@@ -368,10 +357,8 @@ function SchLandscape() {
           className="sch-wire hot"
           x1="812"
           y1={y + 52}
-          x2="766"
+          x2="762"
           y2={y + 52}
-          markerStart="url(#ahg-l)"
-          markerEnd="url(#ahg-l)"
         />
       ))}
       <text className="sch-wlbl" x="800" y="26" textAnchor="end">
@@ -441,14 +428,13 @@ function SchPortrait() {
         rows={3}
         sub
       />
+      {/* node bottom edge to bucket top edge, no heads — same as landscape */}
       <line
         className="sch-wire"
         x1="210"
-        y1="214"
+        y1="208"
         x2="210"
-        y2="250"
-        markerStart="url(#ah-p)"
-        markerEnd="url(#ah-p)"
+        y2="256"
       />
       <text className="sch-wlbl" x="222" y="236">
         LTX

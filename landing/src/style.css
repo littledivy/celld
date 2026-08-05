@@ -786,9 +786,6 @@ section {
   font-size: 10.5px;
   letter-spacing: .04em;
 }
-.ah-f {
-  fill: var(--ink-faint);
-}
 .ah-g {
   fill: var(--acc);
 }
