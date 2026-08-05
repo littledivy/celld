@@ -14898,3 +14898,30 @@ the duration of a turn, exactly as workerd does it. Cells keep their
 one-request-at-a-time contract; this is the stateless pool only, and
 adopting the same loop for cells — where the one-thread-per-resident-cell
 debt lives — is a later design gated on this one.
+
+## 2026-08-05 — stateless workers belong to the pressure decision too
+
+Extending the multiplexing design after a good question: load shedding and
+memory pressure apply to stateless workers, which is a second reason the
+core has to own their admission. Two facts, verified rather than assumed.
+
+`fetch_worker` dispatches straight to the pool with no pressure or shedding
+check anywhere on the stateless path, while `Load.rss_bytes` is process-wide
+(`/proc/self/statm`) and therefore already counts every worker isolate and
+every in-flight response body. But `occupied()` counts only cells and
+`shed_candidate` only nominates cells. **A node whose memory pressure comes
+from stateless traffic responds by evicting durable cells** — which does not
+touch the actual consumer and destroys working set, producing cold restores
+and more load. The W3 payload numbers make it concrete: megabyte responses
+at concurrency put real memory in the isolates.
+
+Multiplexing sharpens it, because `CELLD_WORKERS` is today an accidental
+memory bound — one request per isolate. Removing it without an explicit
+replacement turns the W2 throughput collapse into an OOM. workerd bounds
+per-isolate concurrency by memory and CPU accounting through an
+`IsolateLimitEnforcer` whose real policy lives in the closed embedder, so
+there is nothing to copy; we write ours. The design doc now names what the
+core must own — admission, pressure participation, resume fairness,
+deadlines — and the shape it must take: pure predicates the shell calls
+inline, like `may_pin_outbound`, rather than core-loop messages that would
+reintroduce the round-trip `4329d55` deleted for 6-8% of the hot path.

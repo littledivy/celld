@@ -137,6 +137,63 @@ workerd's:
   which is precisely why the capture stack has to become request-keyed
   rather than thread-scoped.
 
+## What celld-logic must own
+
+Today the core models **nothing** about stateless workers: `worker_request`
+is the orphaned landing-cell machinery from `4329d55`, dead-coded and slated
+for removal, and `fetch_worker` dispatches straight to the pool. That was a
+deliberate hot-path win (the core round-trip cost 6-8%), and it is also why
+there is no admission decision anywhere on the stateless path.
+
+Multiplexing forces the question, because two properties break:
+
+**The accidental memory bound disappears.** `CELLD_WORKERS` currently bounds
+in-flight stateless work at one request per isolate. Multiplexing removes
+that bound by design, so in-flight requests — and the response buffers they
+hold — become unbounded. Without an explicit limit this converts the W2
+throughput collapse into an OOM. workerd is candid that per-isolate
+concurrency is bounded only by memory and CPU accounting, enforced by an
+`IsolateLimitEnforcer` that is an abstract interface upstream: the real
+policy lives in Cloudflare's closed embedder. We have to write ours.
+
+**Pressure already measures what it cannot control.** `Load.rss_bytes` is
+process-wide (`/proc/self/statm`), so it includes every worker isolate and
+every in-flight response body. But `occupied()` counts only cells and
+`shed_candidate` only nominates cells. A node whose memory pressure comes
+from stateless traffic therefore sheds *durable cells* — which does not
+reduce the actual consumer and destroys working set, producing cold restores
+and more load. W3 makes this concrete: megabyte responses at concurrency put
+real memory in worker isolates, and the core's only lever is the wrong one.
+
+So the core must own, for stateless requests:
+
+1. **Admission** — an in-flight bound, and refusal rather than an unbounded
+   queue when it is reached. This is the backpressure gap W2 exposed, and
+   the same decision the saturated-fleet run left open.
+2. **Pressure participation** — a shedding node must throttle or refuse new
+   stateless work, not only stop admitting cells. Symmetrically, stateless
+   load must be visible to the pressure decision rather than only to the
+   sample.
+3. **Resume fairness** — which parked request re-enters next. workerd uses a
+   strict FIFO (`asyncWaiters`); starvation-freedom is exactly the property
+   `capacity_admission_never_reorders_arrivals` already proves for cells.
+4. **Deadlines and cancellation** — `handler_budget` is a thread-local
+   `Instant` today; as core state it becomes a timer the DST can drive.
+
+What stays in the executor: V8 scope entry and exit, promise resolution, op
+completion, microtask checkpoints. Those are how the isolate is driven and
+carry no safety content.
+
+The hot path constrains the shape. Routing every stateless request through
+the core loop would reintroduce the round-trip `4329d55` deleted. The way
+out is the pattern `pressure.rs` already uses: express the policy as **pure
+predicates in `celld-logic` that the shell calls inline** — as
+`may_pin_outbound` is called — rather than as messages through the core
+loop. That earns DST coverage and twin-gate protection at no mpsc cost, and
+it keeps the decision from becoming a second implementation in the shell,
+which is the failure `finding-parallel-implementations.md` exists to
+prevent.
+
 ## Staging
 
 1. A DST or unit-level pin for the invariant: an awaiting handler must not
