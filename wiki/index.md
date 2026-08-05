@@ -2,34 +2,42 @@
 
 ## Current state
 
-celld is a public but unannounced, standalone-first alpha. The open engine
-embeds V8 directly, accepts supported Wrangler projects through `celld deploy`,
-and serves stateless Workers and Durable Objects on ordinary Linux machines.
-Each object owns one SQLite database; celld replicates it in-process to an
-S3-compatible bucket, and a synchronous output gate holds a write's response
-until it is durable (RPO=0). Conditional bucket writes provide cell ownership and
-fencing without consensus, a seed list, or a serving control plane.
+celld is a public but unannounced, standalone-first alpha, licensed
+Apache-2.0. v0.0.1 and v0.0.2 are tagged; the workspace is at 0.1.0 and the
+launch is gated on the next release. The open engine embeds V8, accepts
+supported Wrangler projects through `celld deploy`, and serves stateless
+Workers and Durable Objects on ordinary Linux machines. Each object owns one
+SQLite database; celld replicates it in-process as LTX to an S3-compatible
+bucket, and a synchronous output gate holds a write's response until it is
+durable (RPO=0). Conditional bucket writes provide cell ownership and fencing
+without consensus, a seed list, or a serving control plane. There is no
+external replicator: the Litestream subprocess was retired, and Litestream
+survives only as the differential-test oracle `celld-ltx` is verified against.
 
 The multi-node path is real, not aspirational. The release lab has held 10,000
 resident cells and 20,000 WebSocket clients across ten Vultr nodes, exercised
 node loss, pressure shedding, recurring alarms, static assets, and nested actor
-calls, and preserved exact workload ledgers. The lab has also found important
-limits:
+calls, and preserved exact workload ledgers. The lab has also found limits:
 
 - 20,000 addressable cells over a roughly 10,000-resident cap can form a
   nested-call residency wait graph under whole-fleet takeover pressure.
-- Large historical buckets are processed incrementally and without replaying
-  every obsolete generation, but incompatible historical Durable Object
-  classes still need an explicit migration or quarantine policy.
+- A node at its resident ceiling could shed a resident to accept a placement it
+  should decline. Fixed 2026-08-05 by splitting residency from RSS pressure
+  ([`designs/placement-sheds-at-the-watermark.md`](designs/placement-sheds-at-the-watermark.md)).
+- A consumed alarm's wake entry can outlive its alarm, because the deletion
+  proof is a probe that refuses for never-registered databases
+  ([`designs/wake-entry-consume.md`](designs/wake-entry-consume.md)).
+- Superseded epoch prefixes accumulate in the bucket with no GC
+  ([`engine/replication.md`](engine/replication.md)).
 - `celld diagnose` does too much sequential work when a bucket contains
   hundreds of expired node sessions.
 - R2 tail latency and replication upload cost are meaningful parts of the
-  operating envelope; the lab treats them as measured dependencies, not
-  implementation trivia.
+  operating envelope; the lab treats them as measured dependencies.
 
 Those are alpha frontiers, not reasons to obscure what already works. See
-[`release-lab.md`](release-lab.md) for the evidence and
-[`first-release-roadmap.md`](first-release-roadmap.md) for the release line.
+[`release/release-lab.md`](release/release-lab.md) for the evidence and
+[`launch/cold-review-1.md`](launch/cold-review-1.md) for the open list a cold
+outside reader produced.
 
 ## Architecture in one page
 
@@ -38,93 +46,118 @@ Those are alpha frontiers, not reasons to obscure what already works. See
 | deployment | immutable bundle objects plus `deploy/current.json` in the bucket |
 | membership | expiring node-session records in the bucket |
 | ownership | conditional-write cell lease with a fencing epoch |
-| durability | one SQLite database per cell, replicated as LTX in-process; RPO=0 output gate holds writes until durable |
+| durability | one SQLite database per cell, replicated in-process as LTX; an output gate holds a write's response until durable |
 | routing | cached owner record, then at most one authoritative reread |
 | peer security | private network plus versioned, HMAC-authenticated peer HTTP |
-| idle cells | hibernation; durable wake hints for armed alarms |
+| idle cells | hibernation; durable wake entries written at arm time |
 | expired node session | elected waker reconciles indexed cell ownership and alarm truth |
 | capacity | admission forwarding plus LRU pressure shedding |
 | Managed Control Plane | commercial automation and visibility; never serving authority |
 
 Peer HTTP does not terminate TLS. Operators must use a private network or an
-encrypted overlay such as WireGuard or Tailscale. The bucket is also the fleet
-administrator boundary: credentials can read state, deployments, ownership,
-and the peer secret.
+encrypted overlay. The bucket is also the fleet administrator boundary: its
+credentials can read state, deployments, ownership, and the peer secret.
 
-## Canonical reading paths
+## Where things live
 
-### Build and change celld
+Each directory holds one page per subject. Start at the directory, not a
+search.
 
-- [`DESIGN.md`](DESIGN.md) — architecture and rationale.
-- [`design-principles.md`](design-principles.md) — review rules and invariants.
-- [`dev-environment.md`](dev-environment.md) — build/test loop and repository
-  boundaries.
-- [`designs/dst.md`](designs/dst.md) — deterministic-test coverage and
-  wishlist.
-- [`designs/rpo-zero.md`](designs/rpo-zero.md) — the RPO=0 durability contract
-  (shipped): the output gate and the in-process `celld-ltx` replicator.
-- [`designs/wake-entry-consume.md`](designs/wake-entry-consume.md) — deleting a
-  wake entry once its alarm is consumed, and why the durability proof has to
-  come from the output gate rather than a second probe.
-- [`finding-parallel-implementations.md`](finding-parallel-implementations.md) —
-  how to detect a decision the shell reimplements instead of running.
-- [`http-performance.md`](http-performance.md) — request-path measurement
-  method.
-- [`log.md`](log.md) — latest changes and exact evidence.
+### [`engine/`](engine/) — how the shipped runtime works
 
-### Understand the engine
+[`ownership.md`](engine/ownership.md) is the compare-and-swap authority.
+[`alarms.md`](engine/alarms.md) and
+[`alarm-index-convergence.md`](engine/alarm-index-convergence.md) cover alarm
+scheduling, hibernation, and dead-node reconciliation.
+[`replication.md`](engine/replication.md) holds the epoch invariant and the
+density numbers. [`adding-nodes.md`](engine/adding-nodes.md) and
+[`global-topology.md`](engine/global-topology.md) cover discovery, capacity,
+and reach. [`deployments.md`](engine/deployments.md) is the standalone deploy
+protocol. [`dispatch.md`](engine/dispatch.md),
+[`async-ops.md`](engine/async-ops.md) and
+[`workers-compat.md`](engine/workers-compat.md) are the request path and the
+JavaScript surface. [`scope.md`](engine/scope.md) is the deliberate
+compatibility boundary. [`decision-core.md`](engine/decision-core.md) states
+the sans-IO core's contract, and
+[`v1-failure-modes.md`](engine/v1-failure-modes.md) is the recurrence audit
+against the previous generation.
 
-- [`runtime-choice.md`](runtime-choice.md) and
-  [`running-real-workers.md`](running-real-workers.md) — V8 integration and
-  compatibility evidence.
-- [`litestream.md`](litestream.md) — the optional Litestream backend and its
-  limits (the default replicator is in-process `celld-ltx`).
-- [`object-storage-cas.md`](object-storage-cas.md) — ownership authority.
-- [`alarms.md`](alarms.md) — alarm scheduling, hibernation, and dead-node
-  reconciliation.
-- [`websocket-hibernation.md`](websocket-hibernation.md) — socket lifetime and
-  ownership.
-- [`adding-nodes.md`](adding-nodes.md) — discovery, reachability, and capacity.
-- [`deployments.md`](deployments.md) — standalone deploy protocol and schema
-  boundary.
+### [`designs/`](designs/) — design records and live proposals
 
-### Prepare and operate a release
+Shipped and recorded: [`celld.md`](designs/celld.md) (the deterministic core),
+[`rpo-zero.md`](designs/rpo-zero.md) (the durability contract),
+[`retire-fake-litestream.md`](designs/retire-fake-litestream.md),
+[`static-assets.md`](designs/static-assets.md),
+[`worker-loader.md`](designs/worker-loader.md),
+[`binary-size.md`](designs/binary-size.md),
+[`s3-client-dedup.md`](designs/s3-client-dedup.md),
+[`arm-time-wake.md`](designs/arm-time-wake.md),
+[`deploy-without-cmcp.md`](designs/deploy-without-cmcp.md),
+[`placement-sheds-at-the-watermark.md`](designs/placement-sheds-at-the-watermark.md).
 
-- [`first-release-roadmap.md`](first-release-roadmap.md) — v0.0.1 contract and
-  open gates.
-- [`release-lab.md`](release-lab.md) — lab method, known-green envelope, and
-  red frontiers.
-- [`releases.md`](releases.md) — release workflow and immutable publication.
-- [`installation-and-updates.md`](installation-and-updates.md) — native and
-  container distribution.
-- [`spec-sheet.md`](spec-sheet.md) — predictions and measured operating values.
+Open: [`wake-entry-consume.md`](designs/wake-entry-consume.md),
+[`github-pr-previews.md`](designs/github-pr-previews.md).
 
-### Build the managed product
+Rejected, with the reasons worth not re-litigating:
+[`comparison.md`](designs/comparison.md),
+[`wake-index-cell.md`](designs/wake-index-cell.md),
+[`wake-index-per-node-p0f.md`](designs/wake-index-per-node-p0f.md),
+[`do-fast-path.md`](designs/do-fast-path.md).
+[`dst.md`](designs/dst.md) is the deterministic-simulation coverage record.
 
-- [`cmcp.md`](cmcp.md) — Managed Control Plane architecture and authority
-  boundary.
-- [`cmcp-roadmap.md`](cmcp-roadmap.md) — current milestones and blockers.
-- [`pricing.md`](pricing.md) — metering and product economics.
-- [`hosted-coordination.md`](hosted-coordination.md) — advisory presence.
-- [`cmcp-byo-storage.md`](cmcp-byo-storage.md) — managed experience with a
-  customer-owned bucket.
+### [`release/`](release/) — build, ship, and measure
 
-### Product and market
+[`dev-environment.md`](release/dev-environment.md) is the build and test loop
+and the repository boundaries. [`ci.md`](release/ci.md) is the CI tiers and the
+nightly watch. [`releases.md`](release/releases.md) is the release machinery
+and [`installation-and-updates.md`](release/installation-and-updates.md) is
+distribution. [`release-lab.md`](release/release-lab.md) is the lab method and
+the known-green envelope; [`spec-sheet.md`](release/spec-sheet.md) is the
+predicted-versus-measured ledger;
+[`measurement-plan.md`](release/measurement-plan.md) and
+[`http-performance.md`](release/http-performance.md) are the measurement method
+and the curated request-path numbers.
 
-- [`product-shape.md`](product-shape.md) — what is open, managed, and sellable.
-- [`do-cost-crossover.md`](do-cost-crossover.md) and
-  [`idle-economics.md`](idle-economics.md) — cost thesis.
-- [`competitors.md`](competitors.md) — adjacent actor and state platforms.
-- [`scope-beyond-do.md`](scope-beyond-do.md) — deliberate compatibility
-  boundary.
+### [`launch/`](launch/) — the announcement and what gates it
 
-## Evidence and history
+[`north-star.md`](launch/north-star.md) is the one-sentence product test, now
+literally the homepage hero.
+[`round-7-friction-log.md`](launch/round-7-friction-log.md) is the run behind
+that public promise. [`launch-tweet.md`](launch/launch-tweet.md) is the draft
+and its gate; [`cold-review-1.md`](launch/cold-review-1.md) is an outside
+reader's pass over celld.dev and the open items it left;
+[`amplification.md`](launch/amplification.md) is the post-launch list.
 
-The pages above describe the current system. Dated audits, `p0/`, old candidate
-designs, setup-friction reports, and [`PLAN.md`](PLAN.md) are historical
-evidence. They may use superseded terminology or describe mechanisms that were
-later replaced. Do not silently modernize them; link the current conclusion
-from the relevant canonical page and append corrections to `log.md`.
+### [`commercial/`](commercial/) — the Managed Control Plane
+
+Deferred, not abandoned. [`cmcp.md`](commercial/cmcp.md) is the architecture
+and the authority boundary, with an honest built / built-then-deleted /
+never-started status. [`economics.md`](commercial/economics.md) is the value
+metric and the abuse-bound trilemma.
+[`managed-storage.md`](commercial/managed-storage.md) is storage policy,
+export, and BYO. [`console.md`](commercial/console.md) is the product shape.
+
+### [`market/`](market/) — why anyone would use this
+
+[`competitors.md`](market/competitors.md) is the landscape.
+[`cost.md`](market/cost.md) is the cost thesis and the idle-cost lesson.
+[`do-reliability.md`](market/do-reliability.md) and
+[`reliability-vs-cf.md`](market/reliability-vs-cf.md) are the honest-claims
+decomposition. [`product-shape.md`](market/product-shape.md) is what is open,
+managed, and sellable. [`market-size.md`](market/market-size.md) is the
+beachhead. [`do-migration.md`](market/do-migration.md) is the unbuilt import
+path.
+
+### [`history/`](history/) — dated evidence
+
+[`p0/`](history/p0/) holds the falsification reports that set the invariants:
+fencing, protocol, simulation, deploy, and the remeasure chain. Alongside them
+are the dated audits ([`audit-2026-07-25.md`](history/audit-2026-07-25.md),
+[`test-vacuity-2026-07-25.md`](history/test-vacuity-2026-07-25.md),
+[`dst-production-audit-2026-08-02.md`](history/dst-production-audit-2026-08-02.md)),
+the setup-friction logs, and superseded records. These pages are preserved as
+of their date. Do not modernize them: correct the current page and append to
+[`log.md`](log.md).
 
 The house test rule is simple: **a test earns its place by failing when the
 mechanism is removed or broken**. Runtime bugs should receive the cheapest

@@ -38,7 +38,7 @@ window of unreplicated history, not a fixed number of writes. Under
 concurrent write fan-out across many cells, that window stretched to several
 seconds because one Litestream process time-shares replication across ~1,000
 databases with a one-second polling producer and per-database fsync/upload
-fan-out (see [[replication-density]] and log 2026-08-03). This is not a
+fan-out (see [[replication]] and log 2026-08-03). This is not a
 regression from the earlier engine; that engine's "RPO≈0" durability result was
 measured on a *single* database, where Litestream drains one WAL continuously.
 The density case was never exercised. The wording there was already careful:
@@ -93,7 +93,7 @@ structurally cannot:
 - make the durability gate an in-process `await` with no per-write IPC;
 - reclaim the separate process's per-database resident memory.
 
-This is [[replication-density]]'s long-standing "own the LTX write path"
+This is [[replication]]'s long-standing "own the LTX write path"
 recommendation. It is Track 2, and it is the real answer: RPO=0 that is also
 *fast* and *dense*. It supersedes both Litestream and the Track-1 patch when it
 lands, and it restores the `curl | sh` install path because there is no longer
@@ -206,10 +206,13 @@ Both tracks landed and are the default. Full progress is in [[log]]; the shape:
   of a real steady-state loss until closed), and **WebSocket** broadcasts (a
   per-cell FIFO barrier holds the frames a `webSocketMessage` produces until its
   write is durable). `CELLD_OUTPUT_GATE=0` opts out.
-- **In-process `celld-ltx` (Track 2), default replicator.** Selected by
-  `CELLD_REPLICATOR`; Litestream remains as a fallback backend. The
-  Litestream-patch path (#1420/#1421) in Track 1 below was **not** taken — ltx
-  made it unnecessary.
+- **In-process `celld-ltx` (Track 2), the only replicator.** The external
+  Litestream backend was removed from the engine the next day (`a408050`;
+  `CELLD_REPLICATOR` and `LITESTREAM_BIN` are no longer read — see
+  [retire-fake-litestream](retire-fake-litestream.md)). Litestream survives
+  only as the differential-test oracle in `celld/crates/ltx/tests`. The
+  Litestream-patch path (#1420/#1421) in Track 1 above was **not** taken —
+  ltx made it unnecessary.
 - **The durability proof is a checkable position, not a trusted boolean.**
   `DurableReached` carries the position the replica actually proved durable, and
   the core acks only when it covers the gated write. This caught two real bugs

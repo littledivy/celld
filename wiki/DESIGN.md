@@ -111,10 +111,11 @@ focused v0.0.1 test item.
 ## Durability and fencing
 
 The in-process replicator (`celld-ltx`) replicates each cell's SQLite WAL/LTX to
-the bucket; the external Litestream process is a fallback behind
-`CELLD_REPLICATOR=litestream`. Activation restores the highest valid fenced
-lineage. Local copies accelerate restart and wake but are never the only durable
-authority.
+the bucket. It is the only replicator: the external Litestream subprocess was
+removed on 2026-08-04 ([`designs/retire-fake-litestream.md`](designs/retire-fake-litestream.md)),
+and Litestream now survives only as the differential-test oracle `celld-ltx` is
+verified against. Activation restores the highest valid fenced lineage. Local
+copies accelerate restart and wake but are never the only durable authority.
 
 celld reproduces Cloudflare's output-gate durability guarantee: a synchronous
 gate holds a write's response until it is replicated, so an acknowledged write is
@@ -161,7 +162,7 @@ generation so alarm truth becomes scheduled again. Generation markers are
 deduplicated by cell and retired incrementally; incomplete work retains durable
 signals and backs off.
 
-See [`alarms.md`](alarms.md) for the contract, measurements, and remaining
+See [`alarms.md`](engine/alarms.md) for the contract, measurements, and remaining
 class-migration problem.
 
 ## WebSockets and streaming
@@ -226,8 +227,8 @@ cannot grant ownership or prevent a configured fleet from starting offline.
 
 The implementation already has several private vertical slices. Billing,
 multi-user roles/environments, complete fleet operations, update policy, and
-support are the main product gaps. See [`cmcp.md`](cmcp.md) and
-[`cmcp-roadmap.md`](cmcp-roadmap.md).
+support are the main product gaps. See [`cmcp.md`](commercial/cmcp.md) and
+[`cmcp-roadmap.md`](commercial/cmcp.md).
 
 ## Measured envelope and honest limits
 
@@ -246,7 +247,7 @@ historical classes, R2/restore tails under fan-out, and diagnostics that scale
 poorly with hundreds of expired process sessions.
 
 Those results, exact conditions, and next workload axes are maintained in
-[`release-lab.md`](release-lab.md) and [`spec-sheet.md`](spec-sheet.md).
+[`release-lab.md`](release/release-lab.md) and [`spec-sheet.md`](release/spec-sheet.md).
 
 ## Deliberate non-goals
 

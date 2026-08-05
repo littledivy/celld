@@ -1,6 +1,8 @@
 # Variant B, modelled: what the simulator said
 
-Result of the work [wake-index-per-node](wake-index-per-node.md) handed off:
+Result of the work the wake-index-per-node design handed off (that page is
+retired; this record and [wake-index-cell](wake-index-cell.md) are what
+remain of the pair):
 model the per-node replicated index in p0f alongside the current design and
 count mechanisms. The claim under test was **~11 → ~5**, with the stated
 stopping rule *"if the prototype lands above eight, this problem has an
@@ -141,7 +143,7 @@ delete.
   four baseline teeth. This is failure class 7 (model written from the
   design document rather than the code) caught in the act, and it is an
   argument for the model-vs-code diff process that
-  [test-vacuity-2026-07-25](../test-vacuity-2026-07-25.md) asks for.
+  [test-vacuity-2026-07-25](../history/test-vacuity-2026-07-25.md) asks for.
 - **Replication was unordered.** A stall could let a consume commit before
   the arm it followed, re-arming a completed alarm forever (seed 1046);
   and per-write jitter could land index snapshots out of order. litestream
@@ -196,7 +198,8 @@ mechanisms do not reduce.
 treated as close enough to correct until other areas of the system are
 further along. The floor is around ten mechanisms either way, so the
 stopping rule set in the handoff has been met and there is no rewrite
-pending — see [alarm-index-convergence](../alarm-index-convergence.md).
+pending — see
+[alarm-index-convergence](../engine/alarm-index-convergence.md).
 
 On the shelf, if this is ever reopened, in order:
 
@@ -204,7 +207,7 @@ On the shelf, if this is ever reopened, in order:
    the entire quality result (orphans 259 → 43, uncovered 17.4 s →
    3.4 s). It needs a local durable record, not this redesign, and it is
    the cheapest available improvement to the subsystem.
-2. **The two open worries in [alarms](../alarms.md)** — deploy-scale cost
+2. **The two open worries in [alarms](../engine/alarms.md)** — deploy-scale cost
    of the death sweep, and backoff for `owed_activations`. Both were
    previously deferred as arguments for the rewrite; both would have
    survived it (the prototype needs the same scan), so they are now
@@ -215,7 +218,9 @@ On the shelf, if this is ever reopened, in order:
 ## Litestream capabilities, verified 2026-07-26
 
 Checked hands-on against the pinned v0.5.15 binary, resolving the
-"assumed, not yet confirmed" line in [litestream](../litestream.md):
+"assumed, not yet confirmed" line in the litestream page (since retired —
+the external backend left the engine; see
+[retire-fake-litestream](retire-fake-litestream.md)):
 
 - **Runtime add/remove works, by two independent mechanisms.** Directory
   watch auto-discovers a new database (~268 ms debounce, matching

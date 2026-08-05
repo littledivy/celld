@@ -4,25 +4,38 @@
 > coordination core ships as `celld-logic` (`celld/crates/logic/`); `tests/dst` drives
 > it for real under the full fault model; `tests/p0/p0f` is deleted and its
 > coverage — every invariant, fault, tooth, and the lazy-lease-shadow oracle —
-> lives in `tests/dst` ([[p0f-coverage]]). The durability-path punt (in-process
-> WAL capture) still stands. The two sections here are the current state; the
-> design record that got us here follows.
+> lives in `tests/dst` ([[p0f-coverage]]). The two sections here are the
+> current state; the design record that got us here follows.
+
+> **Post-promotion note (377ba9b, 2026-08-03).** The core was promoted to
+> the in-tree engine and its leaf modules were folded together: `lease.rs`,
+> `cell.rs`, `lifecycle.rs`, and `evict.rs` no longer exist — their
+> transitions live in the unified machine `celld_logic::on_event`
+> (`celld/crates/logic/lib.rs`), with `wake`, `pressure`, `alarm`, and
+> `schedule` remaining as modules. `celld/src` is now the flat
+> `celld/crates/celld/*.rs`; the aws-sdk S3 client became `object_store`
+> behind `bucket.rs` ([[s3-client-dedup]]); and the Litestream subprocess
+> was replaced by the in-process `celld-ltx` replicator ([[rpo-zero]]), so
+> the durability-path punt below ("Litestream stays a subprocess") is
+> superseded — capture is in-process now, though storage-DST over the real
+> capture code remains open. `tests/dst/src/lazy_shadow.rs` was renamed to
+> `lazy_node_lease.rs`. Old names below in the slice tracker and design
+> record are the historical record; read them through this mapping.
 
 ## Coverage & confidence (what DST does and does not buy)
 
 The detailed production-code audit is
-[`dst-production-audit-2026-08-02.md`](../dst-production-audit-2026-08-02.md).
+[`dst-production-audit-2026-08-02.md`](../history/dst-production-audit-2026-08-02.md).
 It separates tests of a shipping transition from tests that place one shipping
 leaf inside a modeled executor, and from independent executable specifications.
 That distinction is more useful than the raw test count when deciding what a
 green DST run proves.
 
 **High confidence, deliberately narrow.** `tests/dst` drives the coordination
-*brain* — the ownership decision (`cell::acquire`, `lease::decide`), the cell
-lifecycle (`lifecycle::on_event`: phases, run-first alarm, hibernation, wake
-tiers; production currently delegates acquisition and activation, not every
-lifecycle event), the lazy-lease-shadow oracle, and the wake/pressure
-transitions — under
+*brain* — the ownership decision, the cell lifecycle, and the node-lease
+authority, all transitions of `celld_logic::on_event` (phases, run-first
+alarm, hibernation, wake tiers), plus the lazy-lease-shadow oracle
+(`lazy_node_lease.rs`) and the wake/pressure transitions — under
 a multi-node fault model (skew incl. backward steps, partition, replication lag,
 brownout, crash-restart, wake-entry drop) with anti-vacuity teeth that prove the
 checks bite. In *lines of celld* that is a few thousand out of a much larger
@@ -33,10 +46,11 @@ bugs found only by watching CI flake).
 The bounds on that confidence, honestly:
 
 - **The executor glue is not in the sim.** Sans-IO tests the *decision*; the
-  adapter that *performs* the Effects — the tokio tasks in `ownership.rs` /
-  `wake.rs`, the real `aws_sdk_s3` calls, the actual `process::exit(3)` on a
-  Fence, the Litestream wiring — is not driven by dst. dst proves the brain is
-  correct, not that the hands do what the brain says. **This is the largest gap.**
+  adapter that *performs* the Effects — the tokio tasks in
+  `ownership_store.rs` / `wake.rs`, the real `object_store` S3 calls, the
+  actual `process::exit(3)` on a Fence, the `ltx_repl.rs` wiring — is not
+  driven by dst. dst proves the brain is correct, not that the hands do what
+  the brain says. **This is the largest gap.**
 - **The store model's fidelity.** The sim's `ObjectStore` is a hand-written
   model of S3 CAS semantics. A consistency edge or error mode real S3/R2 has and
   the model lacks is invisible. Confidence is capped by how well we understand S3.
@@ -55,8 +69,8 @@ about widening the seam so more shipping code runs under the same lens.
 
 ## Expansion roadmap (ranked by leverage)
 
-1. **Close the sans-IO seam.** Push more of `celld/src` to be a thin executor
-   over `celld-logic`, and add a conformance check that the adapter faithfully
+1. **Close the sans-IO seam.** Push more of `celld/crates/celld` to be a thin
+   executor over `celld-logic`, and add a conformance check that the adapter faithfully
    performs each `Effect` (Fence ⇒ exit, CasWrite ⇒ the right S3 call, …).
    Highest leverage: it makes dst's confidence *transfer* to production by
    shrinking the untested trust boundary. Step 3 of the design record (the
@@ -220,14 +234,10 @@ not a reason to delay the fix.
 
 ### Closing the seam — slice tracker (roadmap #1)
 
-The seam state today: the *leaf* decisions run in production over the core
-(`lease::decide`, `cell::acquire`/`relinquish`, `wake::WakeCore`,
-`pressure::PressureConfig`, `evict::alarm_pin`). The *orchestration* —
-`ensure_cell`, the maintenance sweep, alarm firing — is still imperative in
-`celld/src`, and `lifecycle::on_event` (the unified state machine) runs only in
-the sim. Each slice below lifts one pure decision into `celld-logic` and makes
-production its executor; the pattern is `acquire_cell` (decision in core, I/O +
-interleaving in the caller). Easiest → highest-leverage:
+Slice tracker, kept as the record of how the seam closed (module names are
+pre-377ba9b; the leaf modules named below now live inside
+`celld_logic::on_event`). Each slice lifted one pure decision into
+`celld-logic` and made production its executor. Easiest → highest-leverage:
 
 **A. The sweep** (one decision each, low risk — the interleaving guards stay in
 the executor):
@@ -629,7 +639,7 @@ the sans-IO core into its own library crate, `celld/core/` (`celld-logic`).**
   no tokio, no V8. Tests merely *also* depend on it.
 - `tests/dst/` (the sim) and a repointed p0f driver depend on `celld-logic` by
   path — ordinary crate deps, no `include!`. The moat stays private (the driver
-  lives in `tests/`, never exported); the core is public (it is real MIT code and
+  lives in `tests/`, never exported); the core is public (it is real Apache-2.0 code and
   ships under `celld/` verbatim, `core/` included).
 - It satisfies the invariants of this repo: `celld-logic` references no private
   path; `tests/` may reference `celld-logic`. No workspace is required (path deps

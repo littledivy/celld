@@ -2,9 +2,9 @@
 
 **Summary.** Conclusions accumulated from the July 2026 revisit conversations,
 held as principles to test candidate designs against. These are OURS
-(inference), grounded in [[cells-v1-lessons]], [[litestream-05]],
-[[fly-sprites]], [[rivet]], [[durable-objects-reliability]],
-[[agent-tooling-signals]].
+(inference), grounded in [[cells-v1-lessons]], [[retire-fake-litestream]],
+[[competitors]], [[competitors]], [[do-reliability]],
+[[competitors]].
 
 ## The principles
 
@@ -12,10 +12,10 @@ held as principles to test candidate designs against. These are OURS
    storage. Leases are CAS'd objects; nodes never talk to each other about
    ownership. No membership, no gossip, no consistent hashing, no failure
    detector. Storage-level fencing: stale writers' CAS fails at the bucket
-   ([[object-storage-cas]]). A hibernating per-fleet DO may carry deployment
+   ([[ownership]]). A hibernating per-fleet DO may carry deployment
    commands and advisory presence, but cannot authorize takeover or cause
    self-fencing; a DO outage must remain an inconvenience (hosted exception
-   evaluated and rejected 2026-07-24, [[hosted-coordination]]).
+   evaluated and rejected 2026-07-24, [[economics]]).
 2. **Nodes are cattle — within one durability domain.** Any node can serve any
    cell by winning the lease; a dead node is just an expired lease. Routing
    hints are an optimization added later, never a correctness dependency.
@@ -38,7 +38,7 @@ held as principles to test candidate designs against. These are OURS
    LTX write path in-process (`celld-ltx`) — validated byte-for-byte against
    Litestream as the reference rather than merely rewritten. That is the
    exception the principle allows: re-implement when owning the writer makes the
-   hard part tractable (see [[designs/rpo-zero]]); otherwise reach for the bucket
+   hard part tractable (see [[rpo-zero]]); otherwise reach for the bucket
    before a new protocol.
 
    **But do not read a large subsystem as a badly factored one.** Alarm
@@ -46,7 +46,7 @@ held as principles to test candidate designs against. These are OURS
    the opposite failure. It was tested by building the strongest rival —
    a per-node replicated index, leaning on litestream exactly as this
    principle recommends — and the rival landed at *ten*
-   ([[designs/wake-index-per-node-p0f]]). Discovery is a **coordination**
+   ([[wake-index-per-node-p0f]]). Discovery is a **coordination**
    problem wearing a storage problem's clothes: who is responsible for
    waking this cell, and how does that responsibility move when a node
    dies. No storage primitive answers that. ⇒ before concluding a
@@ -57,13 +57,13 @@ held as principles to test candidate designs against. These are OURS
    product, no Host-header tenancy, no Workers clone. A script deployment may
    include immutable files from Wrangler's `assets.directory`; those files
    share the script's version, fleet bucket, and URL and have no independent
-   hosting lifecycle ([[designs/static-assets]], 2026-07-27). Client SDK from
+   hosting lifecycle ([[static-assets]], 2026-07-27). Client SDK from
    any existing app remains the general ingress story. Alarms stay in the
    runtime; workflows are a userland library on alarms.
 6. **Tiny runtime surface in-cell; rich SDK out-of-cell.** In-cell API: V8 +
    SQLite + fetch + timers/alarms (+ WS). No npm-compat promises in-cell. Agent
    "computers" (fs/bash/tools) are userland JS over SQLite
-   ([[agent-tooling-signals]]).
+   ([[competitors]]).
 7. **Idle must cost ~zero — but idle is not where the money is.** The idle
    invariant: zero bucket operations per cell (MEASURED, p0/RESULTS.md,
    re-confirmed p0/REMEASURE-2026-07-24), plus O(1) per fleet per wake tick
@@ -73,13 +73,13 @@ held as principles to test candidate designs against. These are OURS
    Hibernation frees the isolate/thread, but Litestream and local database
    state remain real per-cell costs. Density requires isolates, not
    process-per-cell, and is still the moat vs VM/container-per-agent
-   ([[fly-sprites]], E2B). The release lab has measured 10,000 resident cells
+   ([[competitors]], E2B). The release lab has measured 10,000 resident cells
    across ten 8-GB nodes; the per-node ceiling still depends on application
    heap, replication peaks, and required failure reserve.
    It is NOT the moat vs DO, whose idle is also ~free (10k idle cells ≈
    $1/mo). Our cost advantage is **residency** — DO bills 128 MB × wall-clock
    including time merely blocked on an LLM response, ~9× at conservative
-   assumptions ([[do-cost-crossover]]). Idle-cheapness is table stakes;
+   assumptions ([[cost]]). Idle-cheapness is table stakes;
    resident-cheapness is the wedge.
 8. **Single tenant: isolates for density, not security** (ry, 2026-07-22:
    "this is clearly a single tenant thing"). The operator and the tenant are
@@ -99,7 +99,7 @@ held as principles to test candidate designs against. These are OURS
    structural answer to DO's lock-in. If any deployment mode ever needs state
    another mode lacks, the promise is broken. Hosted advisory presence may use
    a different backend, but it cannot become a lease authority or change the
-   durable cell format ([[hosted-coordination]]). There is no "our hosted vs
+   durable cell format ([[economics]]). There is no "our hosted vs
    self-hosted" split — we do not sell compute (#11, 2026-07-16).
 10. **Legible failure over promised perfection.** Inspectable LTX in your
    bucket + reproducible evidence from the private deterministic simulation
@@ -110,7 +110,7 @@ held as principles to test candidate designs against. These are OURS
     scope (removed from the permanent-no list 2026-07-22): shipping code to
     cells is unavoidably ours, because a cell is code + state and nobody else
     can roll it. Co-deployed immutable assets are part of that bundle, not a
-    new storage product ([[designs/static-assets]], 2026-07-27). The surface
+    new storage product ([[static-assets]], 2026-07-27). The surface
     stays thin: Wrangler compatibility via `CF_API_BASE_URL`, bundles written
     to the customer's bucket, canary-by-population ([[deployments]]). We do
     not build a build system, an image pipeline, or CI. Running a Worker
@@ -136,7 +136,7 @@ held as principles to test candidate designs against. These are OURS
     cautionary precedent.
     History: a "hosted waker" once sat first on the defensibility list, with
     a "natural billing meter" claim attached; both are dead. The waker
-    shipped 2026-07-25 as a per-fleet ADVISORY role inside the MIT engine
+    shipped 2026-07-25 as a per-fleet ADVISORY role inside the Apache-2.0 engine
     ([[alarms]]) — a bucket LIST any node can run; not a hosted component,
     not always-on for us, not a meter.
 
@@ -151,7 +151,7 @@ held as principles to test candidate designs against. These are OURS
     invisible way v1 did ([[v1-failure-modes]] class 6, `poll_fn` hangs). The
     corollary for what a local scope _cannot_ own — a committed cross-node
     effect — is idempotency made explicit, never a silently-dropped retry
-    ([[async-op-hazards]], [[async-op-layer]]).
+    ([[async-ops]], [[async-ops]]).
 
 14. **Exceptional semantics pay exceptional costs.** Cancellation and
     streaming may require IDs, controllers, registries, bounded channels,
@@ -161,11 +161,11 @@ held as principles to test candidate designs against. These are OURS
     behavioral regression comes first; performance-sensitive changes also get
     an allocation, scheduling, or stress check appropriate to the risk. This
     is how compatibility work remains additive instead of quietly taxing every
-    request ([[async-op-layer]], [[workerd-tests]]).
+    request ([[async-ops]], [[tests/workerd/PORT-CHECKLIST]]).
 
 15. **Public engine, private falsification corpus.** The engine lives at
     `celld/` inside this monorepo and is the independently buildable
-    open-source (MIT) runtime; release snapshots are exported to the public
+    open-source (Apache-2.0) runtime; release snapshots are exported to the public
     `denoland/celld` repository (export design in
     `raw/cells-monorepo-design.md`). Workerd-derived conformance tests, the
     deterministic simulator, internal research, raw sources, and authored
@@ -183,7 +183,7 @@ held as principles to test candidate designs against. These are OURS
   The lazy-lease decision corpus is integrated into the p0f simulator;
   runtime measurement of
   lazy acquisition/release and short free-tier ownership linger remains open
-  ([[object-storage-cas]], [[hosted-coordination]]).
+  ([[ownership]], [[economics]]).
 - Runtime choice: RESOLVED 2026-07-24 — embed raw `rusty_v8` and own the event
   loop and compatibility surface. `deno_core` and workerd remain reference
   implementations, not runtime dependencies ([[runtime-choice]]).
@@ -198,11 +198,11 @@ held as principles to test candidate designs against. These are OURS
 - **`stash()` durability: RESOLVED for the write path.** The synchronous-
   durability output gate shipped and is default-on, so an acknowledged write
   already pays the bucket round-trip and is durable (RPO=0); a `stash()` would
-  ride the same gate. DST asserts no early ack ([[designs/rpo-zero]]).
+  ride the same gate. DST asserts no early ack ([[rpo-zero]]).
 - **Rebalancing: OPEN** — sticky ownership means a new node absorbs no
   existing load, so "add a node" is a false promise until load-publication +
   LRU shedding exist ([[adding-nodes]]).
 - Resident isolate density: MEASURED 2026-07-24 — ~3.32 MB marginal per
   resident cell, ~6k cells per 8 GB box, memory-bound
   (p0/REMEASURE-2026-07-24). ry's 30 MB/cell worst case did not materialize;
-  cost ratios now rest on the measured basis ([[do-cost-crossover]]).
+  cost ratios now rest on the measured basis ([[cost]]).

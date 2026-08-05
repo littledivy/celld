@@ -4,9 +4,13 @@
 > weakened-and-accepted with the weaker form asserted in dst), driving the real
 > `celld-logic` core. The final review found one live artifact p0f held that the
 > alarm/ownership sim did not cover — the **lazy-lease-shadow oracle** (a golden
-> decision table the in-progress rollout validates against). Rather than lose it,
-> it was migrated to `tests/dst/src/lazy_shadow.rs`, where it now validates the
-> real `celld_logic::lease::decide` instead of p0f's model copy. Then p0f went.
+> decision table the in-progress rollout validates against). Rather than lose
+> it, it was migrated into `tests/dst`, where it validates the real core
+> instead of p0f's model copy. Then p0f went. Post-377ba9b names: the file is
+> `tests/dst/src/lazy_node_lease.rs`, and the `lease`/`lifecycle` modules it
+> validated were folded into `celld_logic::on_event` — the node-lease
+> transitions of the one machine. Module names in the tables below are the
+> pre-promotion record.
 
 The goal of the DST reification was a single, auditable outcome: **delete
 `tests/p0/p0f/` and lose nothing, because `tests/dst/` covers everything it does
@@ -98,10 +102,10 @@ not touch it; deleting p0f wholesale would have lost it.
 
 | Piece | p0f | tests/dst | Real? |
 |---|---|---|---|
-| authority decision (hold/renew/fence/release/no-lease, lazy idle release) | `lazy::decide` (copy) | `lease::decide` | ✓ now drives real code |
-| shadow-release proposal (propose without acting) | `lazy.rs` | `lazy_shadow::decide` | ✓ |
-| golden corpus (10 named cases) | JSON | `lazy_shadow::corpus` (Rust literals) | ✓ validated vs `lease::decide` |
-| lifecycle bookkeeping invariants | `Machine` | `lazy_shadow::Machine` | ✓ |
+| authority decision (hold/renew/fence/release/no-lease, lazy idle release) | `lazy::decide` (copy) | node-lease transitions of `on_event` | ✓ now drives real code |
+| shadow-release proposal (propose without acting) | `lazy.rs` | `lazy_node_lease.rs` (shadow batch via `presence_snapshot`) | ✓ |
+| golden corpus (10 named cases) | JSON | `lazy_node_lease.rs` (Rust literals) | ✓ validated vs `on_event` |
+| lifecycle bookkeeping invariants | `Machine` | `lazy_node_lease.rs` lifecycle asserts | ✓ |
 
 ## Definition of done — MET
 

@@ -14488,3 +14488,69 @@ credentials" and "celld publishes before routing and cleanup releases
 residency". Not caused by anything here — two full-suite runs on a stock HEAD
 build reproduced the second one. Worth chasing separately; a suite that fails
 a different test each run trains everyone to ignore it.
+
+## 2026-08-05 — the wiki said MIT, and eleven other things that were not true
+
+A deep compaction of `wiki/`. 124 files became 97, prose (excluding the log)
+went from ~21,000 lines to ~16,000, and the root went from 90-odd loose pages
+to five: README, index, DESIGN, design-principles, log. Everything else now
+lives under `engine/`, `designs/`, `release/`, `launch/`, `commercial/`,
+`market/`, `history/`.
+
+The reorganisation was the cheap part. The value was in what six parallel
+readers found when every page was checked against the code instead of against
+memory. The wiki had been telling us the engine is **MIT** — it is Apache-2.0,
+in `celld/LICENSE` and in all three crate manifests — and it said so in
+README.md twice, design-principles.md #15, product-shape.md, pricing.md,
+deploy-without-cmcp.md, and dst.md. That is the license of the thing we are
+about to announce.
+
+The second theme was Litestream. The subprocess was retired on 2026-08-04 and
+the wiki had not noticed at scale: `index.md` still directed readers to a page
+documenting "the optional Litestream backend", DESIGN.md still described
+`CELLD_REPLICATOR=litestream` as a fallback, `rpo-zero.md` said the same,
+release-lab and spec-sheet still budgeted `GOMEMLIMIT` for a child process, and
+dev-environment told contributors to put a Litestream binary on PATH. Three
+pages (litestream.md, litestream-05.md, litestream-sync-gate.md) documented a
+contract with a program the engine no longer runs; they are deleted. What
+survived the deletion, deliberately: the epoch invariant and the cycle-2
+stale-restore loss that motivates it, and the G0.1 idle-polling miss — stock
+Litestream cost 242-540 LIST/db/hr, a ~35,000x error, $8,000/mo against $0.23 —
+which is now recorded as a property that must be *re-measured* against
+`celld-ltx` rather than inherited from a retired dependency.
+
+Third: the 377ba9b refactor moved the tree to `celld/crates/{celld,logic,ltx}`
+and a dozen pages still cited `celld/src/*`. Fourth, and worst of the small
+ones: `workers-compat.md` (was running-real-workers.md) told a future engineer
+that the rusty_v8 prebuilt ships reduced ICU and that `deno_core_icudata` must
+be embedded. That is exactly backwards — the prebuilt carries full ICU, celld
+was linking it twice, and `binary-size.md` records the 89 -> 64 MB win from
+deleting the override. Someone would have followed that page the next time a
+regex failed.
+
+Also corrected: shedding is shipped, not "not currently addressed"; publish-at-
+arm shipped 2026-08-01, not shelved; worker-loader, s3-client-dedup, and
+deploy-without-cmcp all still called themselves unbuilt research; the wake entry
+is *not* deleted after replication, it is gated on a `sync_refused` probe that
+refuses for never-registered databases, so entries outlive their alarms.
+
+`workerd-tests.md` (1,292 lines, the largest non-log file) was never wiki
+memory — it is the port checklist for the private corpus. It moved to
+`tests/workerd/PORT-CHECKLIST.md`, beside the harness that consumes it.
+
+`history/` is now an explicit archive with a charter: preserved as of its date,
+not to be modernised. Every p0 report survives — they are the falsification
+record that set the invariants, and the reassessment found each one still cited
+by a live page or the only record of a thing we learned by being wrong. Their
+`../../runtime-tests/p0/...` links, pointing at a directory that no longer
+exists, now point at `tests/p0/`.
+
+CMCP was compacted, not cut: ry's instruction is that it stays deferred but
+remains the commercial plan, so nine pages became four (`cmcp`, `economics`,
+`managed-storage`, `console`) carrying the authority boundary, the abuse-bound
+trilemma, the value metric, and an honest built / built-then-deleted /
+never-started inventory — the last of which the old roadmap got wrong, listing
+four subsystems as existing that migration 0018 had dropped four days earlier.
+
+Link integrity is now checked, not assumed: 0 broken markdown links and 0
+dangling wikilinks across the tree, down from 68 and 91.

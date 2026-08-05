@@ -1,17 +1,17 @@
 # Wake index as a system cell — and what v1 already taught us
 
-> **Status: NOT PENDING WORK.** Its sibling
-> [wake-index-per-node](wake-index-per-node.md) was the stronger of the
-> two, was built and modelled, and did not reduce the mechanism count
+> **Status: NOT PENDING WORK.** Its sibling, the per-node wake index
+> (design page retired), was the stronger of the two, was built and
+> modelled, and did not reduce the mechanism count
 > ([wake-index-per-node-p0f](wake-index-per-node-p0f.md)). Alarm
 > discovery is parked and the current design stays
-> ([alarm-index-convergence](../alarm-index-convergence.md)). This page
-> is kept for the v1 archaeology below, which is durable and worth
+> ([alarm-index-convergence](../engine/alarm-index-convergence.md)). This
+> page is kept for the v1 archaeology below, which is durable and worth
 > reading before anyone proposes a fleet-central index again.
 
-Status: shelved 2026-07-26, never prototyped. Sibling of
-[wake-index-per-node](wake-index-per-node.md), which avoids all five of
-the v1 modes scored below where this design avoids three.
+Status: shelved 2026-07-26, never prototyped. Sibling of the per-node
+variant, which avoids all five of the v1 modes scored below where this
+design avoids three.
 
 ry, 2026-07-26: *"in old-v1/ we did this - it was not a panacea."*
 
@@ -67,7 +67,7 @@ epoch fence, litestream activation and restore path as any other cell.
 There is no takeover service to write because takeover is what the
 bucket already does. **This is the difference that makes the idea worth
 revisiting**, and it exists only because [v1 failure classes 3 and
-4](../v1-failure-modes.md) — hash relocation and membership — were
+4](../engine/v1-failure-modes.md) — hash relocation and membership — were
 deleted first.
 
 Residual: pinning the index cell resident is a special case, and every
@@ -145,7 +145,8 @@ already does today, per node. So the sweep is not deleted by this
 design; it is demoted from "the recovery path" to "the rebuild path",
 and it must stay real and tested rather than theoretical.
 
-[alarms](../alarms.md) decision 1 stands unchanged: alarm **truth** never
+[alarms](../engine/alarms.md) decision 1 stands unchanged: alarm **truth**
+never
 leaves the cell's own database. This design moves only the index, and
 `setAlarm` still commits atomically inside the cell's transaction domain.
 
