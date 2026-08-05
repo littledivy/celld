@@ -14340,3 +14340,15 @@ cap (12 cells on 8 slots) and pins one-proof-at-a-time nomination as the
 black-box twin of the DST guard. The hysteresis low-watermark test was
 deleted with its mechanism, as `8cba3f9` already did for its DST twins. All
 four capacity/pressure suites are green on the split engine; DST 170.
+
+## 2026-08-05 — RSS shedding defaults on
+
+If the node has a memory ceiling it must shed at it, not OOM into it — so the
+ceiling no longer waits for configuration. Unset, `CELLD_MAX_RSS_MB` now
+defaults to 80% of what the process may use: the cgroup limit when one applies
+(v2 `memory.max`, v1 `limit_in_bytes`, with the v1 no-limit sentinel treated
+as unlimited), the machine's memory otherwise (`/proc/meminfo`, or
+`hw.memsize` on macOS — live since the sampler fix). An explicit value pins
+the ceiling; `0` disables shedding, which is the lab's baseline configuration
+(`LAB_MAX_RSS_MB=0`, now wired through fleet.sh). CPU shedding stays opt-in.
+Capacity and pressure suites green under the default.

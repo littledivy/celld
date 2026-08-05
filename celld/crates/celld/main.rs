@@ -4307,7 +4307,7 @@ TUNING:
   CELLD_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
   CELLD_RESIDENT_LOW_WATER        Deprecated and ignored
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
-  CELLD_MAX_RSS_MB                RSS pressure-shedding threshold
+  CELLD_MAX_RSS_MB                RSS shed threshold (default: 80% of memory; 0 disables)
   CELLD_MAX_CPU_PERCENT           CPU pressure-shedding threshold
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
@@ -5255,15 +5255,79 @@ fn ownership_on_evict_from_environment() -> anyhow::Result<OwnershipOnEvict> {
     }
 }
 
+/// Total memory this process may use: the cgroup limit when one applies
+/// (containers), the machine otherwise.
+#[cfg(target_os = "linux")]
+fn total_memory_bytes() -> Option<u64> {
+    for path in [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(limit) = raw.trim().parse::<u64>() {
+                // cgroup v1 reports "no limit" as a huge page-rounded
+                // number; anything at or above 1 PiB means unlimited.
+                if limit < (1 << 50) {
+                    return Some(limit);
+                }
+            }
+        }
+    }
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = meminfo
+        .lines()
+        .find(|line| line.starts_with("MemTotal:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u64>()
+        .ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+#[cfg(target_os = "macos")]
+fn total_memory_bytes() -> Option<u64> {
+    let mut size: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let ok = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut size).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ok == 0 && size > 0).then_some(size)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn total_memory_bytes() -> Option<u64> {
+    None
+}
+
 fn pressure_config_from_environment() -> anyhow::Result<celld_logic::pressure::PressureConfig> {
     // Residency is a hard cap (`CELLD_MAX_RESIDENT_CELLS` -> `Config::max_resident`),
     // enforced at admission -- not a pressure watermark, so it is not built here.
     // `CELLD_RESIDENT_LOW_WATER` is accepted for compatibility but no longer
     // drives a proactive residency walk down; idle cells are reclaimed on demand
     // and by idle-eviction instead.
+    //
+    // RSS shedding is on by default: a node that runs into its memory ceiling
+    // must give cells back, not OOM. The default ceiling is 80% of what the
+    // process may use; an explicit CELLD_MAX_RSS_MB overrides it, and 0
+    // disables shedding entirely.
+    let rss_high_bytes = match std::env::var("CELLD_MAX_RSS_MB") {
+        Err(_) => total_memory_bytes().map(|total| total / 5 * 4),
+        Ok(value) => match value.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
+            Err(error) => {
+                return Err(anyhow::anyhow!("CELLD_MAX_RSS_MB must be a number: {error}"));
+            }
+        },
+    };
     Ok(celld_logic::pressure::PressureConfig {
-        rss_high_bytes: positive_environment::<u64>("CELLD_MAX_RSS_MB")?
-            .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
+        rss_high_bytes,
         cpu_high_x100: positive_environment::<u64>("CELLD_MAX_CPU_PERCENT")?
             .map(|percent| percent.saturating_mul(100)),
     })

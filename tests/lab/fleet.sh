@@ -2193,6 +2193,11 @@ configure() {
           "CELLD_RESIDENT_LOW_WATER=$LAB_RESIDENT_LOW_WATER" \
           "CELLS_RESIDENT_LOW_WATER=$LAB_RESIDENT_LOW_WATER"
       fi
+      # RSS shedding defaults on in the engine (80% of memory); a run sets
+      # LAB_MAX_RSS_MB to pin the ceiling, or 0 for a shedding-off baseline.
+      if [[ -n "${LAB_MAX_RSS_MB:-}" ]]; then
+        printf '%s\n' "CELLD_MAX_RSS_MB=$LAB_MAX_RSS_MB"
+      fi
     } | ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo install -o celld -g celld -m 600 /dev/stdin /etc/cells-release-lab.env'
 
