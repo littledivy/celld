@@ -14695,3 +14695,33 @@ outbound fetch fan-out against a stalling upstream. The idle
 `ry-celld-lab` boxes become the oha load-generator army; a single driver
 node already proved unable to saturate the fleet in the WebSocket runs.
 Runs interleave with the shedding pathology ladder already in flight.
+
+## 2026-08-05 — kill under peak: two nodes SIGKILLed at the ceiling, no acked write lost
+
+The pathology ladder's first drill. The 20,000-cell corpus re-driven at the
+12,500-slot ceiling (skip-seed), then n3 and n7 SIGKILLed five minutes in —
+mid-phase, at peak residency, ~2,500 cells orphaned — and held down 90
+seconds under sustained traffic.
+
+The fleet absorbed it. The kill landed inside `stable_hotset`: 388 failures
+of 60,002 requests (0.65%) at 182 rps, the highest throughput of any run in
+the campaign. Residency then climbed 10,000 -> 12,495 -> 12,497 as the
+killed nodes rejoined and the fleet refilled to its ceiling, and the last
+phase failed 4 of 20,411 (0.02%) — better than its own pre-kill baseline.
+No latch, no wedge, no blank owners, no activation failures; duplicate
+scopes stayed at 3-5 transient. **The final 10,000-cell verification found
+one failure, a client timeout rather than a checksum mismatch: RPO=0 held
+through a double SIGKILL under peak load.** Zero self-fences across all ten
+nodes, so the tenk-era lease-renewal starvation did not reproduce at this
+load.
+
+One methodology note, the day's recurring theme in a new costume:
+`systemctl kill` printed "Failed to send signal SIGKILL to auxiliary
+processes: Invalid argument" and I retracted the result as a graceful stop
+on the strength of that message. The journal says otherwise — "Sent signal
+SIGKILL to main process 19763", "Main process exited, code=killed,
+status=9/KILL" — the error concerns auxiliary processes, of which celld has
+none, because its per-cell threads live in the main process. The retraction
+was wrong and is itself retracted. An error message is a claim about a
+failure; the journal is the evidence of what happened. Bundle:
+`.state-shed/results/shed-kill-peak-s1`.
