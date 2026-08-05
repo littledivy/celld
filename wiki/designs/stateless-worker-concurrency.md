@@ -287,6 +287,110 @@ ingress is the smallest honest version of that, and it is the same shape as
 Not lifted: workerd's supervisor split. celld is one binary; the decisions
 stay in the core.
 
+## How we prove it works
+
+Every experiment below names a falsifiable threshold, because "looks better"
+is how the driver-limit numbers survived a whole night. Two standing
+methodology rules apply to all of them: **compare on the same node** — the
+fleet spans 1.76x in raw CPU (n1 169,212k/s to n3 96,101k/s, r = 0.935 with
+throughput), so a before/after across different boxes measures the hardware
+— and **drive from the generator fleet**, never the working-set driver,
+which paces itself and cannot saturate anything.
+
+### The property
+
+**V1. W2 re-run, the headline.** Same shape as the measured table: n8,
+`CELLD_WORKERS` in {4, 16, 64}, fast `noop` at c=100, slow
+`/worker/slow?ms=500` at concurrency {2, 8, 32}. **Pass:** fast throughput
+at slow-concurrency 32 stays within 20% of its own baseline at every pool
+size, against the 99% loss measured today. This is the experiment the whole
+design exists to move.
+
+**V2. The unit pin.** `celld serves a fast request while another awaits in
+the same isolate` flips to `ignore: false` and passes. It is a four-second
+deterministic version of V1 and it must go green before any fleet run is
+worth doing.
+
+**V3. In-flight beyond the pool.** With `CELLD_WORKERS=1`, drive 200
+concurrent slow requests. **Pass:** all complete in roughly their own sleep
+duration (not serialized), proving concurrency is no longer thread-bounded.
+**Fail:** total time approaches 200 x sleep.
+
+### Regressions the change could cause
+
+**V4. Hot-path throughput.** Entering and leaving a V8 scope per turn is new
+per-request overhead on the path that does ~18k rps today. Same node, same
+generator, `noop` at c=50/200/600. **Pass:** within 5% of the recorded
+8,262 / 12,861 / 17,541 rps. **Fail:** anything worse warrants measuring the
+scope transition directly before proceeding — this path is the product's
+headline number.
+
+**V5. Isolate blast radius — the new failure mode.** Today a handler that
+terminates its isolate (OOM, budget kill, `while(1)`) harms only its own
+request, because it owns the isolate. Multiplexed, siblings share it. A
+handler that is killed must not fail requests that merely shared its
+isolate. **Pass:** with 10 concurrent healthy requests and one killed
+handler, the 10 all answer 200. **Fail:** any sibling failure — and if it
+fails, the design needs isolate-per-tenant or request-level termination
+before it can land. There is no existing test for this; it must be written.
+
+**V6. The budget change, both directions.** Turn-accumulated CPU is forced
+by multiplexing (a wall-clock budget kills awaiting handlers). Both
+directions need proof: a handler awaiting 30 s of I/O with a 10 s budget
+**must survive**, and a handler spinning `while(1)` **must still be killed**
+within the budget. The second is the one that silently rots — an infinite
+loop that becomes immortal is worse than the bug being fixed.
+
+**V7. Synchronous JS still blocks, boundedly.** workerd accepts that a
+spinning handler blocks its isolate. Measure the blast radius: fast
+throughput during one `while(1)` handler, and confirm it recovers when the
+budget kills it. This is a *characterization*, not a pass/fail — the point
+is to know the number and document it as a limitation.
+
+### Correctness that must not move
+
+**V8. Output gate and RPO=0.** The capture buffer becomes request-keyed;
+a mistake there puts one request's frames in another's response. Re-run the
+rapid-kill conformance test and the fleet kill-under-peak drill with mixed
+stateless and DO traffic. **Pass:** zero acked writes lost, zero frame
+misattribution, `celld.ts` green.
+
+**V9. Cells unchanged.** The DO contract serializes a cell's fetches. **Pass:**
+conformance and DST green, and an explicit check that two concurrent
+requests to one cell still serialize — because if the stateless loop is
+later reused for cells, this is the invariant that will be at risk.
+
+**V10. Cancellation isolation.** A client disconnect must abort exactly its
+own handler. **Pass:** with 10 in-flight requests in one isolate, aborting
+one leaves the other 9 completing normally, and the aborted one's ops stop.
+
+### Sizing the admission policy
+
+**V11. Memory per in-flight request.** Ramp in-flight count against a fixed
+pool and measure RSS per additional request, at several payload sizes.
+Produces the constant the pressure-aware admission bound needs, and answers
+whether the accidental `CELLD_WORKERS` memory bound can be replaced by an
+explicit one that is not simply guessed.
+
+**V12. Fairness.** With in-flight far above the pool, per-request latency
+distribution must have no starvation tail. **Pass:** p99.9 within a small
+multiple of p50 for identical requests. workerd gets this from a strict FIFO
+waiter list; if celld's resume order is not FIFO, this is where it shows.
+
+**V13. Interference (W5).** Stateless load and a churning cell working set
+on the same nodes, with RSS shedding active. **Pass:** worker latency does
+not degrade beyond the V4 envelope, durability proofs do not slow, and
+pressure sheds the resource actually consuming memory rather than evicting
+cells under stateless load.
+
+### Order
+
+V2 gates everything. Then V4, V5, V6 locally, because a throughput
+regression, a blast-radius failure, or an immortal infinite loop each stop
+the design rather than adjust it. Then V1 and V3 on the fleet as the
+headline. V8 through V10 before anything ships. V11 through V13 feed the
+admission policy, which lands with or before the multiplexing change.
+
 ## Staging
 
 1. A DST or unit-level pin for the invariant: an awaiting handler must not
