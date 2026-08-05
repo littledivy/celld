@@ -14815,9 +14815,20 @@ the worse failure to operate. The threshold tracking the configured pool
 exactly (4 collapses at 8, 16 at 32, 64 at neither) is also the proof the
 knob moved, which is better evidence than reading the environment back.
 
-This is the cost of the change that made entries stop landing on cells:
-`CELLD_WORKERS` now bounds concurrent ingress entries, so a lane is held
-for the whole handler including any outbound fetch. With the default of 16,
+The mechanism is in the pool itself (`runtime.rs:967`): `CELLD_WORKERS` is
+a count of OS threads, each owning one V8 isolate, each pulling one job at
+a time off a shared `Mutex<Receiver<WorkerJob>>` and running
+`fetch_and_reply_id` **synchronously** — the thread drives that isolate's
+event loop until the response resolves. An `await` does not release the
+lane, so a handler that is merely waiting still occupies a whole isolate.
+This is unlike Workers, where one isolate multiplexes many concurrent
+requests on one event loop; here concurrency is bounded by thread count.
+The slow route waits on `scheduler.wait`, so a timer is what was measured;
+the code says a stalled outbound fetch holds a lane identically, but W6
+has not confirmed that empirically. Corroboration from an unrelated
+process sample: most worker threads sit in `Mutex<Receiver<WorkerJob>>`
+`psynch_mutexwait` (idle, awaiting jobs) while the busy few are inside
+`run_loop_then`/`complete_fetch_event`. With the default of 16,
 sixteen concurrent slow requests — a stalled upstream, a slowloris client,
 or one badly-behaved tenant — take a node's entire stateless path to
 roughly zero. There is no admission control, no per-tenant lane budget, and
