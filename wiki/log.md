@@ -14867,3 +14867,34 @@ milliseconds, the cost is the isolate boundary, not the transport. Until
 that runs, what is established is the user-visible behaviour — sub-100 KiB
 responses are healthy, and multi-megabyte responses from a Worker are
 seconds-slow — not its cause.
+
+## 2026-08-05 — how workerd avoids the W2 collapse, and what celld would change
+
+`wiki/designs/stateless-worker-concurrency.md`, from a read of
+`~/src/workerd` at `191a27f`. The finding that reframes the problem:
+workerd's advantage is not more threads — the open-source server runs a
+single KJ event loop — it is that **the isolate lock is scoped to one
+synchronous JS turn and every async boundary is a release point**.
+`Worker::Lock` must live on the stack (`io/worker.c++:2327`), `awaitIo`
+hands the KJ promise to the event loop and returns to JS immediately
+(`io/io-context.h:1417`), the isolate goes to the next waiter in an
+intrusive FIFO (`io/worker.c++:2800`), and the completion re-queues for the
+lock from the back of the line. Per-request state lives in a long-lived,
+thread-pinned `IoContext` while the isolate migrates freely; nothing caps
+in-flight requests per isolate, because an awaiting request holds no lock,
+no thread, and no CPU budget.
+
+celld fuses the two: the worker thread stays *inside* the V8 scope across
+`asyncrt::block_on` (`js.rs:1188`), so the isolate is held for the request's
+wall-clock life. The change is to make each worker thread an isolate event
+loop entering the scope once per turn. The resolution path is already
+request-agnostic — `PROMISES` is an op-id map, so `resolve_res` does not
+care whose op completed — and what must move off the thread stack is
+narrow: the op region, per-request completion, the two region thread-locals
+(`WS_PULL_REGION` and the output-gate capture stack, both stacks meaning
+"the region currently on this thread"), and budget/cancellation. That is
+celld's version of `IoContext`, with a thread-local current-request set for
+the duration of a turn, exactly as workerd does it. Cells keep their
+one-request-at-a-time contract; this is the stateless pool only, and
+adopting the same loop for cells — where the one-thread-per-resident-cell
+debt lives — is a later design gated on this one.
