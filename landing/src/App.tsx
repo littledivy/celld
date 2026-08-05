@@ -121,13 +121,31 @@ function QuickStart() {
 // YOURS. Hand-laid twice, landscape and portrait, swapped by CSS at 640px so
 // phones get a readable drawing instead of a scaled-down or sideways-scrolling
 // one.
-const SCH_ALT =
-  "Schematic. A boundary labelled 'your infrastructure' contains three " +
-  "celld nodes, each dense with hundreds of live cells, and your S3 bucket, " +
+// The two drawings show different things, so they cannot share one
+// description: the landscape has three nodes, the portrait has one stacked
+// above the bucket.
+//
+// Neither draws the peer links between nodes. They are real — a request that
+// lands on a node that does not own the cell takes one hop to the owner — but
+// every node can reach every other, so an honest drawing is a full mesh, and a
+// mesh reads as the cluster protocol celld does not have. The bucket is the
+// coordinator; the drawing says only that.
+const SCH_ALT_COMMON =
   "which records who owns each cell and holds cell state as SQLite plus tens " +
-  "of thousands of hibernated cells. Every node exchanges state with the one " +
-  "bucket, and requests and responses reach every node. Traffic enters and " +
-  "leaves only through this boundary.";
+  "of thousands of hibernated cells. Traffic enters and leaves only through " +
+  "this boundary.";
+const SCH_ALT_L =
+  "Schematic. A boundary labelled 'your infrastructure' contains three celld " +
+  "nodes, each dense with hundreds of live cells, and your S3 bucket, " +
+  SCH_ALT_COMMON +
+  " Every node exchanges state with the one bucket, and requests and " +
+  "responses reach every node.";
+const SCH_ALT_P =
+  "Schematic. A boundary labelled 'your infrastructure' contains a celld " +
+  "node dense with live cells above your S3 bucket, " +
+  SCH_ALT_COMMON +
+  " The node exchanges state with the bucket, and requests and responses " +
+  "reach the node from outside the boundary.";
 
 // The three node cards' top edges. 104 tall each, 60 apart, centred on the
 // bucket so the middle node's bucket wire runs dead straight.
@@ -286,7 +304,7 @@ function SchLandscape() {
       className="sch-l"
       viewBox="0 0 880 760"
       role="img"
-      aria-label={SCH_ALT}
+      aria-label={SCH_ALT_L}
     >
       <SchDefs v="l" />
       <rect
@@ -374,7 +392,7 @@ function SchPortrait() {
       className="sch-p"
       viewBox="0 0 420 680"
       role="img"
-      aria-label={SCH_ALT}
+      aria-label={SCH_ALT_P}
     >
       <SchDefs v="p" />
       <rect

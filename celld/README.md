@@ -38,12 +38,12 @@ Put `~/.local/bin` on your `PATH` if the installer asks you to.
 Worker projects deployed with `celld deploy` need
 [esbuild](https://esbuild.github.io) on `PATH`; asset-only projects do not.
 
-The installer keeps verified releases under `~/.local/lib/celld/releases` and
-atomically switches one `current` pointer. To remove celld, use the guarded
-uninstaller:
+The installer keeps each release under `~/.local/lib/celld/releases` and points
+one symlink at the current one. To remove celld, delete the symlink and the
+releases:
 
 ```sh
-curl -fsSL https://celld.dev/uninstall.sh | sh
+rm `which celld` && rm -rf ~/.local/lib/celld
 ```
 
 ## Container
@@ -143,23 +143,6 @@ unowned without resetting their epoch, and refuses to reacquire new unowned
 cells until the low watermark is reached. A spare receives no assignment: it
 acquires released cells through the same bucket protocol when normal traffic
 reaches it. Cells with active work or live host WebSockets are not shed.
-
-## Build from source
-
-```sh
-cargo build --locked
-cargo test --locked
-cargo clippy --all-targets --locked -- -D warnings
-```
-
-The workspace builds the `celld` runtime. Its versioned object-storage
-protocol lives in `crates/celld/protocol.rs`. Small Wrangler projects under `examples/`
-exercise the supported Worker and Durable Object surface.
-
-The runtime and compatibility surface are still evolving. Public tests cover
-the standalone engine smoke path; conformance against the Workers and Durable
-Objects reference behavior, and a deterministic simulation of the distributed
-protocol under fault injection, run before each release.
 
 ## Contributions
 
