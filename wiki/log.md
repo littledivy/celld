@@ -14666,3 +14666,19 @@ The rest of `d1c07f0` (request_url, fleet.rs) stands. The lesson for the
 multi-session workflow: a spec-level expectation change and an engine-level
 behaviour change can both be green until they meet — the full matrix on the
 merged tree is the only gate that sees the contradiction.
+
+## 2026-08-05 — v0.1.0 published
+
+`v0.1.0` is out: public `denoland/celld` `553ae73`, cut from private
+`0885fe9`, both tagged by `promote` with the tree equality checked. The
+release that was staged behind the capacity red ships the whole shedding
+rebuild: the residency/RSS split, default-on RSS shedding with the futility
+guard, one-victim-per-waiter demand shedding, the rescue permit return,
+stream-through peer proxying, the ltx position seeding, and the macOS
+memory sampler. The notes were hand-written, then verified claim-by-claim
+against the public tree by a clean-room audit agent — which also caught a
+private commit hash in a public comment and a stale env table, both
+scrubbed before the final candidate. Three candidates were staged (word
+gate, an 80-column rewrap, the audit fixes); the workflow's concurrency
+cancellation retired the superseded builds and the promoted assets came
+from the final tree's successful run.
