@@ -14826,3 +14826,33 @@ answer is one of: lane isolation (reserve capacity for fast paths), an
 admission bound that refuses rather than queues, or making entries
 non-blocking so a waiting handler does not hold a lane. That is a design
 decision, so it lands as one — recorded here, not patched at 5am.
+
+## 2026-08-05 — W3: small payloads are fast, large ones are pathological
+
+Payload scaling on n8 through a new `/worker/payload?bytes=` route, c=50
+from one generator:
+
+| body | rps | throughput | p99 |
+|------|-----|------------|-----|
+| 1 KiB | 7,353 | 7.2 MiB/s | 21 ms |
+| 64 KiB | 817 | 51.1 MiB/s | 188 ms |
+| 1 MiB | 32 | 32.1 MiB/s | 2,664 ms |
+| 8 MiB | — | — | client timeout |
+
+Aggregate bandwidth peaks around 64 KiB and falls away above it. Single
+requests, unloaded, show the shape more clearly: 256 KiB takes **2.2 s**,
+512 KiB 4.0 s, 1 MiB 5.3 s, 4 MiB 8.9 s — roughly a fixed ~2 s cost plus a
+linear term, against 21 ms for 1 KiB. One 4 MiB request measured 42 s while
+the node was draining a prior 8 MiB attempt, so the tail is worse under
+load, and an 8 MiB request timed out at 60 s.
+
+Not yet diagnosed, deliberately. The fixture builds its body with
+`"x".repeat(bytes)` inside the isolate, so isolate allocation is inside the
+measurement; `encode_http_response` also crosses a text body to JS as a
+JSON string, which its own comment flags as the dominant cost for real
+responses. The isolating experiment is a static asset of the same size,
+which is served without an isolate: if a 256 KiB asset returns in
+milliseconds, the cost is the isolate boundary, not the transport. Until
+that runs, what is established is the user-visible behaviour — sub-100 KiB
+responses are healthy, and multi-megabyte responses from a Worker are
+seconds-slow — not its cause.
