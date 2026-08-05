@@ -6,6 +6,6 @@
 landing/dist/
 node_modules/
 target/
-tests/lab/.state/
+tests/lab/.state*/
 celld/core/Cargo.lock
 .release-assets/

@@ -1,0 +1,1435 @@
+// Capacity, admission, and pressure-shedding suites, extracted verbatim
+// from runtime_modes.ts. The harness lives in modes_shared.ts.
+import assert from "node:assert/strict";
+import {
+  assertWebSocketEcho,
+  availableLoopbackPort,
+  binary,
+  managedBucket,
+  origin,
+  PEER_PROTOCOL_VERSION,
+  stop,
+  waitForBody,
+} from "./modes_shared.ts";
+
+export async function concurrentCapacityHandoffsReserveBeforeActivation(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      fetch(request) {
+        const name = new URL(request.url).searchParams.get("name") ?? "missing";
+        if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+          const pair = new WebSocketPair();
+          // Seed sockets stay non-hibernatable so their residents are never
+          // shed candidates; the node stays latched at its high watermark.
+          if (name.endsWith("-seed-pin")) {
+            pair[0].accept();
+          } else {
+            this.state.acceptWebSocket(pair[0]);
+          }
+          return new Response(null, { status: 101, webSocket: pair[1] });
+        }
+        return new Response(name);
+      }
+      webSocketMessage(socket, message) { socket.send("echo:" + message); }
+      webSocketClose(socket, code, reason) { socket.close(code, reason); }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") return new Response("ready");
+        const name = url.searchParams.get("name") ?? "missing";
+        return env.OBJECT.getByName(name).fetch(new Request(
+          "http://object/?name=" + encodeURIComponent(name),
+          request,
+        ));
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    // Keep both target admissions in the ownership window together. The
+    // resident reservation, not lucky activation completion order, must decide
+    // which request consumes the target's final slot.
+    cellOwnershipDelayMs: 250,
+  });
+  const nodes = [
+    { name: "capacity-ingress", max: 4, activations: 8 },
+    { name: "capacity-target-a", max: 4, activations: 2 },
+    { name: "capacity-target-b", max: 4, activations: 2 },
+    { name: "capacity-target-c", max: 4, activations: 2 },
+  ];
+  const runtimes = await Promise.all(
+    nodes.map((node) => Deno.makeTempDir({ prefix: `${node.name}-` })),
+  );
+  const ports: number[] = [];
+  while (ports.length < nodes.length) {
+    const port = availableLoopbackPort();
+    if (!ports.includes(port)) ports.push(port);
+  }
+  const children: Deno.ChildProcess[] = [];
+  const start = (index: number) => {
+    const node = nodes[index];
+    const port = ports[index];
+    const child = new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${port}`,
+        "--advertise",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        TMPDIR: runtimes[index],
+        CELLD_NODE: node.name,
+        CELLD_WORKERS: "8",
+        CELLD_ACTIVATIONS: String(node.activations),
+        CELLD_TTL_MS: "10000",
+        CELLD_IDLE_EVICT_S: "3600",
+        CELLD_MAX_RESIDENT_CELLS: String(node.max),
+        CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(child);
+  };
+
+  const pins: WebSocket[] = [];
+  const pin = async (port: number, name: string) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/?name=${name}`);
+    await new Promise<void>((resolve, reject) => {
+      socket.onopen = () => resolve();
+      socket.onerror = () => reject(new Error(`${name} pin failed`));
+    });
+    pins.push(socket);
+  };
+  try {
+    // Fill target B before any peer is visible so its own balancing policy
+    // cannot redirect the fourth seed elsewhere. Seeds hold open regular
+    // websockets: a merely-seeded node sheds back below its high watermark
+    // and the reopened slot would absorb the burst loser locally.
+    start(2);
+    await waitForBody(ports[2], "ready", "/health");
+    for (let index = 0; index < 4; index++) {
+      await pin(ports[2], `target-b-${index}-seed-pin`);
+    }
+
+    // Fill the ingress the same way so every unowned burst placement is
+    // forced remote.
+    start(0);
+    await waitForBody(ports[0], "ready", "/health");
+    for (let index = 0; index < 4; index++) {
+      await pin(ports[0], `ingress-${index}-seed-pin`);
+    }
+
+    start(1);
+    await waitForBody(ports[1], "ready", "/health");
+    for (let index = 0; index < 3; index++) {
+      const name = `target-a-seed-${index}`;
+      assert.equal(
+        await (await fetch(`http://127.0.0.1:${ports[1]}/?name=${name}`)).text(),
+        name,
+      );
+    }
+
+    start(3);
+    await waitForBody(ports[3], "ready", "/health");
+    const leaseDeadline = Date.now() + 10_000;
+    while (
+      nodes.some((node) => bucket.readText(`nodes/${node.name}.json`) === undefined) &&
+      Date.now() < leaseDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    for (const node of nodes) assert.ok(bucket.readText(`nodes/${node.name}.json`));
+
+    // Model the release-lab race: target A has one real slot left, but its
+    // advisory record is stale and says zero residents. Full target B says
+    // one, while spare target C says two, so both simultaneous handoffs first
+    // choose A. Exactly one may reserve A's final slot; the other must reject
+    // stale A and B before reaching C instead of becoming a 500 or
+    // oversubscribing either full target.
+    for (
+      const [name, residents] of [
+        [nodes[1].name, 0],
+        [nodes[2].name, 1],
+        [nodes[3].name, 2],
+      ] as const
+    ) {
+      const key = `nodes/${name}.json`;
+      const record = JSON.parse(bucket.readText(key) ?? "null");
+      assert.ok(record);
+      record.load = {
+        ...(record.load ?? {}),
+        resident_cells: residents,
+        pressured: false,
+        sampled_ms: Date.now(),
+      };
+      bucket.writeText(key, JSON.stringify(record));
+    }
+
+    const burstNames = ["capacity-burst-a", "capacity-burst-b"];
+    const responses = await Promise.all(
+      burstNames.map((name) =>
+        fetch(`http://127.0.0.1:${ports[0]}/?name=${name}`, {
+          signal: AbortSignal.timeout(20_000),
+        })
+      ),
+    );
+    assert.deepEqual(
+      await Promise.all(responses.map(async (response) => ({
+        status: response.status,
+        body: await response.text(),
+      }))),
+      burstNames.map((body) => ({ status: 200, body })),
+    );
+    const burstOwnerNodes = bucket.keys()
+      .filter((key) => key.startsWith("cells/TestObject:") && key.endsWith("/own.json"))
+      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"))
+      .filter((record) => record.node !== nodes[0].name)
+      .map((record) => record.node);
+    assert.equal(
+      burstOwnerNodes.filter((node) => node === nodes[1].name).length,
+      4,
+      "target A must stop at its four-cell resident watermark",
+    );
+    assert.equal(
+      burstOwnerNodes.filter((node) => node === nodes[2].name).length,
+      4,
+      "target B's stale advisory must not let it exceed its four-cell watermark",
+    );
+    assert.equal(
+      burstOwnerNodes.filter((node) => node === nodes[3].name).length,
+      1,
+      "the raced handoff must traverse two stale targets and reach the spare target",
+    );
+    await assertWebSocketEcho(ports[0], "capacity-admission-websocket", true);
+  } finally {
+    for (const socket of pins) socket.close();
+    await stop(children, [bucket.server], runtimes);
+  }
+}
+
+export async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("sampled"); }
+    }
+    export default {
+      fetch(request, env) {
+        return env.OBJECT.getByName("slow-maintenance").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    listDelay: {
+      prefixIncludes: "/ltx/e",
+      milliseconds: 15_000,
+    },
+  });
+  const runtime = await Deno.makeTempDir({
+    prefix: "cells-slow-maintenance-runtime-",
+  });
+  const port = availableLoopbackPort();
+  const environment = {
+    TMPDIR: runtime,
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "3000",
+    CELLD_IDLE_EVICT_S: "1",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_ACCESS_KEY_ID: "standalone-access",
+    AWS_SECRET_ACCESS_KEY: "standalone-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: environment,
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  try {
+    await waitForBody(port, "sampled");
+    const response = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(await response.text(), "sampled");
+
+    const slowSweepStarted = () =>
+      bucket.requests.some((request) =>
+        request.method === "GET" &&
+        (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
+        (new URLSearchParams(request.search).get("prefix") ?? "").includes(
+          "/ltx/e",
+        )
+      );
+    const sweepDeadline = Date.now() + 15_000;
+    while (!slowSweepStarted() && Date.now() < sweepDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(
+      slowSweepStarted(),
+      "the fixture must block the maintenance sweep in a replica check",
+    );
+
+    // The maintenance LIST remains blocked for fifteen seconds. Diagnose
+    // after eleven: a sampler coupled to that sweep is necessarily >10 s
+    // stale, while the independent five-second controller remains fresh.
+    await new Promise((resolve) => setTimeout(resolve, 11_000));
+    const nodeKey = bucket.keys().find((key) => key.startsWith("nodes/") && key.endsWith(".json"));
+    assert.ok(nodeKey);
+    const node = nodeKey.slice("nodes/".length, -".json".length);
+    const diagnosed = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--peer",
+        node,
+      ],
+      env: environment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const diagnosticOutput = [
+      new TextDecoder().decode(diagnosed.stdout),
+      new TextDecoder().decode(diagnosed.stderr),
+    ].join("\n");
+    assert.equal(diagnosed.success, true, diagnosticOutput);
+    const loadAge = /\bload_age_ms=(\d+)/.exec(diagnosticOutput);
+    assert.ok(loadAge, diagnosticOutput);
+    assert.ok(
+      Number(loadAge[1]) < 8_000,
+      `capacity sample starved behind maintenance:\n${diagnosticOutput}`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
+export async function idleEvictionRechecksAfterSlowReplicaVerification(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch() {
+        await this.state.storage.put("last_touch", Date.now());
+        return new Response("alive");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        return env.OBJECT.getByName("stale-idle-snapshot").fetch(request);
+      }
+    };`;
+  const replicaDelayMs = 6_000;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    listDelay: {
+      prefixIncludes: "/ltx/e",
+      milliseconds: replicaDelayMs,
+    },
+  });
+  const runtime = await Deno.makeTempDir({
+    prefix: "cells-stale-idle-runtime-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_WORKERS: "1",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "4",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const ownershipEpoch = (): number => {
+    const key = bucket.keys().find((candidate) =>
+      candidate.startsWith("cells/") && candidate.endsWith("/own.json")
+    );
+    assert.ok(key, "fixture ownership record must exist");
+    const record = JSON.parse(bucket.readText(key) ?? "{}");
+    assert.equal(typeof record.epoch, "number");
+    return record.epoch;
+  };
+
+  try {
+    await waitForBody(port, "alive");
+    const initialEpoch = ownershipEpoch();
+    const slowSweepStarted = () =>
+      bucket.requests.some((request) =>
+        request.method === "GET" &&
+        (request.pathname === "/managed-test/" || request.pathname === "/managed-test") &&
+        (new URLSearchParams(request.search).get("prefix") ?? "").includes(
+          "/ltx/e",
+        )
+      );
+    const sweepDeadline = Date.now() + 15_000;
+    while (!slowSweepStarted() && Date.now() < sweepDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(
+      slowSweepStarted(),
+      "the fixture must block eviction in replica verification",
+    );
+
+    // Refresh the cell near the end of the remote LIST. The sweep selected
+    // it from an older idle snapshot, but this completed dispatch makes that
+    // decision stale before close exclusion is acquired.
+    await new Promise((resolve) => setTimeout(resolve, replicaDelayMs - 1_500));
+    const touched = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(await touched.text(), "alive");
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+
+    const afterSweep = await fetch(`http://127.0.0.1:${port}/`, {
+      signal: AbortSignal.timeout(20_000),
+    });
+    assert.equal(await afterSweep.text(), "alive");
+    assert.equal(
+      ownershipEpoch(),
+      initialEpoch,
+      "a slow sweep must not evict and reactivate a cell touched after selection",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
+export async function pressureSheddingMovesCellsToSpare(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        if (request.method === "POST") {
+          await this.state.storage.put("value", await request.text());
+        }
+        return new Response(await this.state.storage.get("value") ?? "missing");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const name = new URL(request.url).searchParams.get("name") ?? "default";
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    replicaListDelayMs: 250,
+  });
+  const loadedRuntime = await Deno.makeTempDir({ prefix: "cells-pressure-loaded-" });
+  const spareRuntime = await Deno.makeTempDir({ prefix: "cells-pressure-spare-" });
+  const portLoaded = availableLoopbackPort();
+  let portSpare = availableLoopbackPort();
+  while (portSpare === portLoaded) portSpare = availableLoopbackPort();
+  const children: Deno.ChildProcess[] = [];
+  const commonEnvironment = {
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "3000",
+    CELLD_IDLE_EVICT_S: "3600",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    AWS_ACCESS_KEY_ID: "standalone-access",
+    AWS_SECRET_ACCESS_KEY: "standalone-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "error",
+  };
+  const startNode = (
+    port: number,
+    runtime: string,
+    node: string,
+    pressure = false,
+  ) =>
+    new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${port}`,
+        "--advertise",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        ...commonEnvironment,
+        TMPDIR: runtime,
+        CELLD_NODE: node,
+        ...(pressure
+          ? {
+            CELLD_MAX_RESIDENT_CELLS: "8",
+            CELLD_RESIDENT_LOW_WATER: "4",
+            CELLD_HIBERNATIONS: "4",
+          }
+          : {}),
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+
+  try {
+    const loaded = startNode(
+      portLoaded,
+      loadedRuntime,
+      "pressure-loaded",
+      true,
+    );
+    const spare = startNode(portSpare, spareRuntime, "pressure-spare");
+    children.push(loaded, spare);
+
+    const writeRoom = async (index: number): Promise<void> => {
+      const value = `durable-value-${index}`;
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        try {
+          const response = await fetch(
+            `http://127.0.0.1:${portLoaded}/?name=room-${index}`,
+            {
+              method: "POST",
+              body: value,
+              signal: AbortSignal.timeout(2_000),
+            },
+          );
+          assert.equal(response.status, 200);
+          assert.equal(await response.text(), value);
+          return;
+        } catch (error) {
+          if (Date.now() >= deadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+    };
+    for (let index = 0; index < 8; index++) {
+      await writeRoom(index);
+    }
+
+    const releasedDeadline = Date.now() + 30_000;
+    let released = 0;
+    while (Date.now() < releasedDeadline) {
+      released = bucket.keys()
+        .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+        .map((key) => JSON.parse(bucket.readText(key) ?? "{}"))
+        .filter((record) => record.node === "").length;
+      if (released >= 4) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    assert.equal(
+      released,
+      4,
+      `the loaded node must release its LRU cells down to the low watermark ` +
+        `(replica concurrency ${bucket.maxConcurrentReplicaLists()}, ` +
+        `replica keys ${bucket.keys().filter((key) => key.includes("/ltx/")).length}, ` +
+        `keys ${bucket.keys().join(",")})`,
+    );
+
+    assert.equal(
+      bucket.maxConcurrentReplicaLists(),
+      4,
+      "replica safety checks must use the configured hibernation concurrency",
+    );
+
+    for (let index = 0; index < 8; index++) {
+      const response = await fetch(
+        `http://127.0.0.1:${portSpare}/?name=room-${index}`,
+      );
+      assert.equal(response.status, 200);
+      assert.equal(
+        await response.text(),
+        `durable-value-${index}`,
+        "the spare must restore every released cell without losing state",
+      );
+    }
+    const ownership = bucket.keys()
+      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
+    assert.equal(
+      ownership.filter((record) => record.node === "pressure-loaded").length,
+      4,
+    );
+    assert.equal(
+      ownership.filter((record) => record.node === "pressure-spare").length,
+      4,
+      "the spare must acquire a meaningful share without ownership edits",
+    );
+    assert.equal(
+      ownership
+        .filter((record) => record.node === "pressure-loaded")
+        .every((record) => record.epoch === 1),
+      true,
+    );
+    assert.equal(
+      ownership
+        .filter((record) => record.node === "pressure-spare")
+        .every((record) => record.epoch === 2),
+      true,
+      "released cells must advance rather than reset their fencing epoch",
+    );
+
+    const diagnosticDeadline = Date.now() + 15_000;
+    let diagnosticOutput = "";
+    for (;;) {
+      const diagnosed = await new Deno.Command(binary, {
+        args: [
+          "diagnose",
+          "--bucket",
+          "s3://managed-test",
+          "--endpoint",
+          origin(bucket.server),
+          "--listen",
+          "127.0.0.1:0",
+        ],
+        env: commonEnvironment,
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      diagnosticOutput = [
+        new TextDecoder().decode(diagnosed.stdout),
+        new TextDecoder().decode(diagnosed.stderr),
+      ].join("\n");
+      if (
+        diagnosed.success &&
+        /ok fleet 2 node lease\(s\) enumerated/.test(diagnosticOutput) &&
+        /shed_cells=4/.test(diagnosticOutput) &&
+        diagnosticOutput.match(/resident_cells=4/g)?.length === 2
+      ) {
+        break;
+      }
+      if (Date.now() >= diagnosticDeadline) {
+        assert.fail(`fleet load did not become diagnosable:\n${diagnosticOutput}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    assert.match(diagnosticOutput, /ok peer pressure-loaded /);
+    assert.match(diagnosticOutput, /ok peer pressure-spare /);
+    assert.match(diagnosticOutput, /resident_cells=4/);
+
+    const publicAdvertise = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--advertise",
+        "8.8.8.8:80",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const publicAdvertiseOutput = [
+      new TextDecoder().decode(publicAdvertise.stdout),
+      new TextDecoder().decode(publicAdvertise.stderr),
+    ].join("\n");
+    assert.equal(publicAdvertise.success, false);
+    assert.match(publicAdvertiseOutput, /public IP address/);
+
+    const explicitlyUnsafe = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--advertise",
+        "8.8.8.8:80",
+        "--unsafe-public-advertise",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(
+      explicitlyUnsafe.success,
+      true,
+      new TextDecoder().decode(explicitlyUnsafe.stderr),
+    );
+
+    const tailscaleOverlay = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--advertise",
+        "100.64.0.1:80",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(
+      tailscaleOverlay.success,
+      true,
+      new TextDecoder().decode(tailscaleOverlay.stderr),
+    );
+
+    bucket.writeText(
+      "nodes/expired-diagnostic.json",
+      JSON.stringify({
+        node: "expired-diagnostic",
+        expires_ms: 1,
+        addr: "127.0.0.1:9",
+        probe_public_key: "00".repeat(32),
+        peer_protocol: PEER_PROTOCOL_VERSION,
+      }),
+    );
+    bucket.writeText("nodes/malformed-diagnostic.json", "{not-json");
+    bucket.writeText(
+      "nodes/public-diagnostic.json",
+      JSON.stringify({
+        node: "public-diagnostic",
+        expires_ms: Date.now() + 60_000,
+        addr: "8.8.8.8:80",
+        probe_public_key: "00".repeat(32),
+        peer_protocol: PEER_PROTOCOL_VERSION,
+      }),
+    );
+    bucket.writeText(
+      "nodes/unreachable-diagnostic.json",
+      JSON.stringify({
+        node: "unreachable-diagnostic",
+        expires_ms: Date.now() + 60_000,
+        addr: "127.0.0.1:9",
+        probe_public_key: "00".repeat(32),
+        peer_protocol: PEER_PROTOCOL_VERSION,
+      }),
+    );
+    bucket.writeText(
+      "nodes/incompatible-diagnostic.json",
+      JSON.stringify({
+        node: "incompatible-diagnostic",
+        expires_ms: Date.now() + 60_000,
+        addr: "127.0.0.1:9",
+        probe_public_key: "00".repeat(32),
+        peer_protocol: 1,
+      }),
+    );
+    const unhealthyFleet = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const unhealthyOutput = [
+      new TextDecoder().decode(unhealthyFleet.stdout),
+      new TextDecoder().decode(unhealthyFleet.stderr),
+    ].join("\n");
+    assert.equal(unhealthyFleet.success, false);
+    assert.match(unhealthyOutput, /skip peer expired-diagnostic: lease is expired/);
+    assert.match(unhealthyOutput, /fail peer malformed-diagnostic:/);
+    assert.match(
+      unhealthyOutput,
+      /fail peer public-diagnostic: unsafe public advertise address/,
+    );
+    assert.match(
+      unhealthyOutput,
+      /fail peer unreachable-diagnostic at 127\.0\.0\.1:9: .*connect directly/,
+    );
+    assert.match(
+      unhealthyOutput,
+      /fail peer incompatible-diagnostic at 127\.0\.0\.1:9: .*incompatible peer protocol 1/,
+    );
+    assert.match(unhealthyOutput, /ok peer pressure-loaded /);
+    assert.match(unhealthyOutput, /ok peer pressure-spare /);
+    assert.match(unhealthyOutput, /ok fleet skipped 1 expired node lease\(s\)/);
+    assert.match(unhealthyOutput, /fleet diagnostics failed for 4 peer\(s\)/);
+
+    const explicitExpired = await new Deno.Command(binary, {
+      args: [
+        "diagnose",
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        "127.0.0.1:0",
+        "--peer",
+        "expired-diagnostic",
+      ],
+      env: commonEnvironment,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const explicitExpiredOutput = [
+      new TextDecoder().decode(explicitExpired.stdout),
+      new TextDecoder().decode(explicitExpired.stderr),
+    ].join("\n");
+    assert.equal(explicitExpired.success, false);
+    assert.match(
+      explicitExpiredOutput,
+      /fail peer expired-diagnostic: .*lease is expired/,
+    );
+  } finally {
+    await stop(children, [bucket.server], [loadedRuntime, spareRuntime]);
+  }
+}
+
+export async function transientCapacityWaitsForPressureShedding(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        const name = url.searchParams.get("name") ?? "missing";
+        if (url.searchParams.has("pin")) {
+          await this.state.storage.setAlarm(Date.now() + 600_000);
+        }
+        if (url.searchParams.has("unpin")) {
+          await this.state.storage.deleteAlarm();
+        }
+        await this.state.storage.put("value", name);
+        // An in-flight request is the only thing that holds a cell resident
+        // unconditionally: shed_candidate skips any active cell, whatever the
+        // node's pressure state.
+        if (url.searchParams.has("hold")) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, Number(url.searchParams.get("hold")))
+          );
+        }
+        return new Response(name);
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") return new Response("ready");
+        const name = url.searchParams.get("name") ?? "missing";
+        if (url.pathname === "/scope") {
+          return new Response("TestObject:" + env.OBJECT.idFromName(name).toString());
+        }
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    replicaListDelayMs: 100,
+  });
+  const runtime = await Deno.makeTempDir({
+    prefix: "cells-transient-capacity-",
+  });
+  const ingressRuntime = await Deno.makeTempDir({
+    prefix: "cells-transient-capacity-ingress-",
+  });
+  const port = availableLoopbackPort();
+  let ingressPort = availableLoopbackPort();
+  while (ingressPort === port) ingressPort = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_NODE: "transient-capacity",
+      CELLD_WORKERS: "16",
+      CELLD_ACTIVATIONS: "8",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "3600",
+      CELLD_MAX_RESIDENT_CELLS: "8",
+      CELLD_RESIDENT_LOW_WATER: "4",
+      CELLD_HIBERNATIONS: "4",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  const children = [child];
+
+  try {
+    await waitForBody(port, "ready", "/health");
+    const residentNames = Array.from(
+      { length: 8 },
+      (_, index) => `resident-room-${index}`,
+    );
+    for (const name of residentNames) {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&pin=1`,
+      );
+      assert.equal(response.status, 200, await response.text());
+    }
+    const replicaDeadline = Date.now() + 15_000;
+    while (
+      bucket.keys().filter((key) => key.includes("/ltx/")).length < residentNames.length &&
+      Date.now() < replicaDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(
+      bucket.keys().filter((key) => key.includes("/ltx/")).length >= residentNames.length,
+      `the pinned residents must be restorable before the admission wait begins: ${
+        bucket.keys().join(",")
+      }`,
+    );
+
+    const names = Array.from(
+      { length: 4 },
+      (_, index) => `waiting-room-${index}`,
+    );
+    let completed = 0;
+    const pending = names.map(async (name) => {
+      try {
+        const response = await fetch(
+          `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}`,
+          { signal: AbortSignal.timeout(30_000) },
+        );
+        return { status: response.status, body: await response.text() };
+      } finally {
+        completed++;
+      }
+    });
+    // The pending requests have already observed the hard watermark. Make
+    // the resident cache evictable without asking the clients to retry.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(
+      completed,
+      0,
+      "foreground admissions must remain pending at transient capacity",
+    );
+    await Promise.all(residentNames.map(async (name) => {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&unpin=1`,
+      );
+      assert.equal(response.status, 200, await response.text());
+    }));
+    const results = await Promise.all(pending);
+    assert.deepEqual(
+      results,
+      names.map((body) => ({ status: 200, body })),
+      "evictable transient saturation must wait for shedding rather than become HTTP 500",
+    );
+
+    // Synthesize activation debt: a live local ownership record whose cell is
+    // not resident. A remote foreground caller must wait on that real owner.
+    // Treating the cell as a new admission would capacity-forward it to the
+    // ingress, return two stale routes, and surface "owner unreachable" even
+    // though both nodes are live.
+    const debtName = "remote-owned-waiting";
+    const debtScope = await (await fetch(
+      `http://127.0.0.1:${port}/scope?name=${debtName}`,
+    )).text();
+    bucket.writeText(
+      `cells/${debtScope}/own.json`,
+      JSON.stringify({ node: "transient-capacity", epoch: 1 }),
+    );
+    const ingress = new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${ingressPort}`,
+        "--advertise",
+        `127.0.0.1:${ingressPort}`,
+      ],
+      env: {
+        TMPDIR: ingressRuntime,
+        CELLD_NODE: "transient-capacity-ingress",
+        CELLD_WORKERS: "8",
+        CELLD_ACTIVATIONS: "4",
+        CELLD_TTL_MS: "3000",
+        CELLD_IDLE_EVICT_S: "3600",
+        CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(ingress);
+    await waitForBody(ingressPort, "ready", "/health");
+
+    // Fill the owner to its ceiling and keep it there. An alarm will not do
+    // it: reaching resident_high latches pressure, a latched node walks down
+    // to resident_low, and shed_candidate takes any resident cell whose alarm
+    // is already covered -- so filling the node is what frees the room the
+    // next request was supposed to have to wait for. A cell with a request in
+    // flight is never a candidate, whatever the pressure state, so these
+    // eight hold every slot until they answer.
+    const heldFor = 3_000;
+    const held = residentNames.map(async (name) => {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${encodeURIComponent(name)}&hold=${heldFor}`,
+        { signal: AbortSignal.timeout(30_000) },
+      );
+      assert.equal(response.status, 200, await response.text());
+    });
+    // Let all eight reach the owner and become resident before asking for a
+    // ninth; until they do, the node has room for honest reasons.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+
+    let remoteCompleted = false;
+    const remotePending = (async () => {
+      try {
+        const response = await fetch(
+          `http://127.0.0.1:${ingressPort}/?name=${debtName}`,
+          { signal: AbortSignal.timeout(30_000) },
+        );
+        return { status: response.status, body: await response.text() };
+      } finally {
+        remoteCompleted = true;
+      }
+    })();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(
+      remoteCompleted,
+      false,
+      "a remote request must remain pending while its real owner sheds capacity",
+    );
+    // The holds answer, the cells go idle, and only then can the owner shed
+    // one to make room. Nothing else releases the request.
+    await Promise.all(held);
+    assert.deepEqual(
+      await remotePending,
+      { status: 200, body: debtName },
+      "the live owner must activate its own debt after pressure shedding",
+    );
+  } finally {
+    await stop(children, [bucket.server], [runtime, ingressRuntime]);
+  }
+}
+
+export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        if (request.method === "POST") {
+          await this.state.storage.put("value", await request.text());
+        }
+        return new Response(await this.state.storage.get("value") ?? "missing");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        const name = url.searchParams.get("name") ?? "default";
+        if (url.pathname === "/scope") {
+          return new Response("TestObject:" + env.OBJECT.idFromName(name).toString());
+        }
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    replicaListDelayMs: 250,
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "cells-pressure-sticky-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_NODE: "pressure-sticky",
+      CELLD_WORKERS: "12",
+      CELLD_ACTIVATIONS: "4",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "3600",
+      CELLD_MAX_RESIDENT_CELLS: "8",
+      CELLD_RESIDENT_LOW_WATER: "4",
+      CELLD_HIBERNATIONS: "4",
+      CELLD_PRESSURE_OWNERSHIP: "sticky",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const databaseCount = async (): Promise<number> => {
+    let count = 0;
+    const visit = async (directory: string): Promise<void> => {
+      for await (const entry of Deno.readDir(directory)) {
+        const path = `${directory}/${entry.name}`;
+        if (entry.isDirectory) await visit(path);
+        else if (entry.name === "db.sqlite") count++;
+      }
+    };
+    await visit(runtime);
+    return count;
+  };
+
+  const hibernationCacheScopes = async (): Promise<Set<string>> => {
+    const scopes = new Set<string>();
+    const visit = async (directory: string): Promise<void> => {
+      for await (const entry of Deno.readDir(directory)) {
+        const path = `${directory}/${entry.name}`;
+        if (entry.isDirectory) await visit(path);
+        else if (entry.name === "db.hibernated") {
+          const scope = path.split("/").find((part) => part.startsWith("TestObject:"));
+          assert.ok(scope, `hibernation snapshot has no cell scope: ${path}`);
+          scopes.add(scope);
+        }
+      }
+    };
+    await visit(runtime);
+    return scopes;
+  };
+  const replicaReadCount = (scope: string): number =>
+    bucket.requests.filter((request) => {
+      if (request.method !== "GET") return false;
+      const prefix = new URLSearchParams(request.search ?? "").get("prefix") ?? "";
+      const pathname = decodeURIComponent(request.pathname);
+      const replicaPrefix = `cells/${scope}/ltx/`;
+      return pathname.includes(`/${replicaPrefix}`) || prefix.includes(replicaPrefix);
+    }).length;
+
+  try {
+    for (let index = 0; index < 12; index++) {
+      const value = `sticky-value-${index}`;
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        try {
+          const response = await fetch(
+            `http://127.0.0.1:${port}/?name=room-${index}`,
+            { method: "POST", body: value, signal: AbortSignal.timeout(2_000) },
+          );
+          const body = await response.text();
+          if (response.status !== 200) {
+            throw new Error(`seed room-${index} returned ${response.status}: ${body}`);
+          }
+          assert.equal(body, value);
+          break;
+        } catch (error) {
+          if (Date.now() >= deadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+    }
+
+    const hibernationDeadline = Date.now() + 30_000;
+    while (Date.now() < hibernationDeadline && await databaseCount() > 4) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    assert.equal(
+      await databaseCount(),
+      4,
+      "sticky pressure must evict residency down to the low watermark",
+    );
+    const cachedScopes = await hibernationCacheScopes();
+    assert.equal(
+      cachedScopes.size,
+      8,
+      "sticky pressure must retain evicted state in the node-local disk cache",
+    );
+    assert.equal(
+      bucket.maxConcurrentReplicaLists(),
+      4,
+      "sticky pressure must retain the replica-safety gate",
+    );
+
+    const ownershipBeforeRestore = bucket.keys()
+      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
+    assert.equal(ownershipBeforeRestore.length, 12);
+    assert.equal(
+      ownershipBeforeRestore.every((record) =>
+        record.node === "pressure-sticky" && record.epoch === 1
+      ),
+      true,
+      "residency eviction must not become distributed ownership churn",
+    );
+
+    // Resolve names without dispatching to an actor, then wake an exact cache
+    // miss. Background replica verification for other resident cells can run
+    // concurrently, so the assertion is scoped to this hibernated cell.
+    let cachedRoom: { index: number; scope: string } | undefined;
+    for (let index = 0; index < 12 && !cachedRoom; index++) {
+      const scope = await (await fetch(
+        `http://127.0.0.1:${port}/scope?name=room-${index}`,
+      )).text();
+      if (cachedScopes.has(scope)) cachedRoom = { index, scope };
+    }
+    assert.ok(cachedRoom, "fixture must identify a sticky disk-cache miss");
+    const replicaRequestsBefore = replicaReadCount(cachedRoom.scope);
+    const response = await fetch(
+      `http://127.0.0.1:${port}/?name=room-${cachedRoom.index}`,
+      { signal: AbortSignal.timeout(5_000) },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), `sticky-value-${cachedRoom.index}`);
+    assert.equal(
+      (await hibernationCacheScopes()).size,
+      7,
+      "a sticky disk-cache wake must consume its local snapshot",
+    );
+    assert.equal(
+      replicaReadCount(cachedRoom.scope),
+      replicaRequestsBefore,
+      "same-node sticky cache wake must not touch the replica store",
+    );
+
+    // Five residents plus the remaining sticky cache misses exceed the
+    // four-cell high/low gap. The second activation batch must wait for
+    // pressure shedding instead of leaking transient capacity as HTTP 500.
+    await Promise.all(
+      Array.from({ length: 12 }, async (_, index) => {
+        const response = await fetch(
+          `http://127.0.0.1:${port}/?name=room-${index}`,
+          { signal: AbortSignal.timeout(30_000) },
+        );
+        const body = await response.text();
+        assert.equal(response.status, 200, body);
+        assert.equal(body, `sticky-value-${index}`);
+      }),
+    );
+    const ownershipAfterRestore = bucket.keys()
+      .filter((key) => key.startsWith("cells/") && key.endsWith("/own.json"))
+      .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
+    assert.equal(
+      ownershipAfterRestore.every((record) =>
+        record.node === "pressure-sticky" && record.epoch === 1
+      ),
+      true,
+      "sticky restores must keep the same fenced owner epoch",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
+export async function pressureHysteresisDoesNotOvershootLowWatermark(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.searchParams.has("pin")) {
+          await this.state.storage.setAlarm(Date.now() + 600_000);
+        }
+        await this.state.storage.put("value", await request.text());
+        return new Response("seeded");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        return env.OBJECT.getByName(url.searchParams.get("name")).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    replicaListDelayMs: 250,
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "cells-pressure-floor-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_NODE: "pressure-floor",
+      CELLD_WORKERS: "30",
+      CELLD_ACTIVATIONS: "8",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "3600",
+      CELLD_MAX_RESIDENT_CELLS: "30",
+      CELLD_RESIDENT_LOW_WATER: "27",
+      CELLD_HIBERNATIONS: "4",
+      CELLD_PRESSURE_OWNERSHIP: "sticky",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+
+  const databaseCount = async (): Promise<number> => {
+    let count = 0;
+    const visit = async (directory: string): Promise<void> => {
+      for await (const entry of Deno.readDir(directory)) {
+        const path = `${directory}/${entry.name}`;
+        if (entry.isDirectory) await visit(path);
+        else if (entry.name === "db.sqlite") count++;
+      }
+    };
+    await visit(runtime);
+    return count;
+  };
+
+  try {
+    await waitForBody(port, "seeded", "?name=pinned&pin=1");
+    // Give the pinned cell a strictly older idle timestamp so it is selected
+    // among the first three pressure candidates, then rejected by the alarm
+    // residency gate. The first pass can therefore shed only two cells and
+    // leaves the controller latched inside the 30/27 hysteresis band.
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const seeded = await Promise.all(
+      Array.from(
+        { length: 29 },
+        (_, index) =>
+          fetch(`http://127.0.0.1:${port}/?name=cell-${index}`, {
+            method: "POST",
+            body: "seeded",
+            signal: AbortSignal.timeout(20_000),
+          }),
+      ),
+    );
+    assert.equal(seeded.every((response) => response.status === 200), true);
+
+    const deadline = Date.now() + 30_000;
+    let residents = await databaseCount();
+    while (Date.now() < deadline && residents > 27) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      residents = await databaseCount();
+    }
+    // A latched resident-cell trigger must continue targeting the configured
+    // low watermark. Treating the latch as generic pressure instead applies a
+    // fresh 10% cut at 28 residents and incorrectly settles at 26.
+    assert.equal(
+      residents,
+      27,
+      `resident pressure overshot its low watermark: ${residents}`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
