@@ -2842,9 +2842,7 @@ impl InFlight {
     }
 }
 
-impl Worker {
-
-}
+impl Worker {}
 
 /// The isolate, entered for one turn. Everything a request does to a shared
 /// isolate goes through one of these, and none of them may be held across an
@@ -5982,6 +5980,73 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
         // JWT verification is the reason these exist: RS256 and ES256 are what
         // token issuers sign with (denoland/celld#124). Both take an SPKI
         // public key, matching `importKey("spki", ...)`.
+        // node:crypto's one-shot sign()/verify(). Web Crypto's ops above take
+        // raw r||s for ECDSA; Node defaults to DER, so these are separate
+        // entry points rather than flags on those.
+        "ed25519-verify" => {
+            use ed25519_dalek::pkcs8::DecodePublicKey;
+            use ed25519_dalek::Verifier;
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let signature = crypto_bytes(args, "signature")?;
+            let key = ed25519_dalek::VerifyingKey::from_public_key_der(&key)
+                .map_err(|_| anyhow!("invalid Ed25519 SPKI key"))?;
+            let ok = ed25519_dalek::Signature::from_slice(&signature)
+                .map(|signature| key.verify(&data, &signature).is_ok())
+                .unwrap_or(false);
+            Ok(serde_json::json!({ "ok": ok }))
+        }
+        "rsa-pkcs1-sign" => {
+            use rsa::pkcs8::DecodePrivateKey;
+            use rsa::signature::{SignatureEncoding, Signer};
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let hash = args
+                .get("hash")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("SHA-256");
+            let key = rsa::RsaPrivateKey::from_pkcs8_der(&key)
+                .map_err(|_| anyhow!("invalid RSA private key"))?;
+            macro_rules! sign {
+                ($hash:ty) => {
+                    rsa::pkcs1v15::SigningKey::<$hash>::new(key)
+                        .sign(&data)
+                        .to_vec()
+                };
+            }
+            let bytes = match hash {
+                "SHA-256" => sign!(sha2::Sha256),
+                "SHA-384" => sign!(sha2::Sha384),
+                "SHA-512" => sign!(sha2::Sha512),
+                other => return Err(anyhow!("unsupported RSA sign hash {other}")),
+            };
+            Ok(serde_json::json!({ "bytes": bytes }))
+        }
+        // Node's ECDSA signatures are DER by default (`dsaEncoding`), where
+        // Web Crypto's are raw r||s.
+        "p256-sign-der" => {
+            use p256::ecdsa::signature::Signer;
+            use p256::pkcs8::DecodePrivateKey;
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let key = p256::ecdsa::SigningKey::from_pkcs8_der(&key)
+                .map_err(|_| anyhow!("invalid P-256 PKCS#8 key"))?;
+            let signature: p256::ecdsa::Signature = key.sign(&data);
+            Ok(serde_json::json!({ "bytes": signature.to_der().as_bytes().to_vec() }))
+        }
+        "p256-verify-der" => {
+            use p256::ecdsa::signature::Verifier;
+            use p256::pkcs8::DecodePublicKey;
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let signature = crypto_bytes(args, "signature")?;
+            let key = p256::ecdsa::VerifyingKey::from_public_key_der(&key)
+                .map_err(|_| anyhow!("invalid P-256 SPKI key"))?;
+            let ok = p256::ecdsa::DerSignature::try_from(signature.as_slice())
+                .map(|signature| key.verify(&data, &signature).is_ok())
+                .unwrap_or(false);
+            Ok(serde_json::json!({ "ok": ok }))
+        }
         "p256-verify" => {
             use p256::ecdsa::signature::Verifier;
             use p256::pkcs8::DecodePublicKey;

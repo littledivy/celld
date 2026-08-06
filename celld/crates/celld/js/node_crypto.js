@@ -919,6 +919,95 @@
     };
   }
 
+  // ---- one-shot sign / verify ----------------------------------------
+  // Node's `sign(algorithm, data, key)`. For Ed25519 the algorithm must be
+  // null -- the curve fixes its own hash. For RSA and ECDSA it names the
+  // digest. ECDSA signatures are DER here, as Node's `dsaEncoding` default
+  // says, not the raw r||s Web Crypto uses.
+  const SIGN_HASHES = {
+    sha256: "SHA-256", "sha-256": "SHA-256",
+    sha384: "SHA-384", "sha-384": "SHA-384",
+    sha512: "SHA-512", "sha-512": "SHA-512",
+  };
+  function signingKey(key, want, name) {
+    const object = isKeyObject(key)
+      ? key
+      : (key instanceof CryptoKey ? KeyObject.from(key) : createPrivateKey(key));
+    if (object.type !== want) {
+      throw ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE(object.type, want);
+    }
+    const material = asymmetricMaterial(object[kHandle]);
+    if (material.keyType === undefined)
+      throw ERR_INVALID_ARG_TYPE(name, "asymmetric KeyObject", key);
+    return material;
+  }
+  function signHash(algorithm, keyType) {
+    // Ed25519 fixes its own hash, so the algorithm must be null for it and
+    // must be a digest name for everything else. Accepting a digest for
+    // Ed25519 would silently ignore it.
+    if (keyType === "ed25519") {
+      if (algorithm != null)
+        throw ERR_INVALID_ARG_VALUE("algorithm", algorithm);
+      return null;
+    }
+    if (algorithm == null)
+      throw ERR_INVALID_ARG_VALUE("algorithm", algorithm);
+    validateString(algorithm, "algorithm");
+    const hash = SIGN_HASHES[algorithm.toLowerCase()];
+    if (hash === undefined)
+      throw ERR_METHOD_NOT_IMPLEMENTED(`sign with ${algorithm}`);
+    return hash;
+  }
+  function sign(algorithm, data, key) {
+    const material = signingKey(key, "private", "key");
+    const hash = signHash(algorithm, material.keyType);
+    const input = Array.from(asU8(data));
+    const der = Array.from(asU8(material.bytes));
+    switch (material.keyType) {
+      case "ed25519":
+        return Buffer.from(
+          keyOp("ed25519-sign", { key: der, data: input }).bytes);
+      case "rsa":
+        return Buffer.from(
+          keyOp("rsa-pkcs1-sign", { key: der, data: input, hash }).bytes);
+      case "ec":
+        if (material.details.namedCurve !== "prime256v1")
+          throw ERR_METHOD_NOT_IMPLEMENTED(
+            `sign with ${material.details.namedCurve}`);
+        return Buffer.from(
+          keyOp("p256-sign-der", { key: der, data: input }).bytes);
+      default:
+        throw ERR_METHOD_NOT_IMPLEMENTED(`sign with ${material.keyType}`);
+    }
+  }
+  function verify(algorithm, data, key, signature) {
+    // Node accepts a private key here and verifies with its public half.
+    let material = signingKey(
+      isKeyObject(key) && key.type === "private" ? createPublicKey(key) : key,
+      "public",
+      "key",
+    );
+    const hash = signHash(algorithm, material.keyType);
+    const input = Array.from(asU8(data));
+    const der = Array.from(asU8(material.bytes));
+    const sig = Array.from(asU8(signature));
+    switch (material.keyType) {
+      case "ed25519":
+        return keyOp("ed25519-verify", { key: der, data: input, signature: sig }).ok;
+      case "rsa":
+        return keyOp(
+          "rsa-pkcs1-verify", { key: der, data: input, signature: sig, hash }).ok;
+      case "ec":
+        if (material.details.namedCurve !== "prime256v1")
+          throw ERR_METHOD_NOT_IMPLEMENTED(
+            `verify with ${material.details.namedCurve}`);
+        return keyOp(
+          "p256-verify-der", { key: der, data: input, signature: sig }).ok;
+      default:
+        throw ERR_METHOD_NOT_IMPLEMENTED(`verify with ${material.keyType}`);
+    }
+  }
+
   // ---- pbkdf2 --------------------------------------------------------------
   function pbkdf2Check(password, salt, iterations, keylen, digest) {
     validateString(digest, "digest");
@@ -1447,8 +1536,7 @@
     // Sign/Verify, ciphers, DH, certs: not implemented — loud, not silent.
     createSign: notImplemented("createSign"),
     createVerify: notImplemented("createVerify"),
-    sign: notImplemented("sign"),
-    verify: notImplemented("verify"),
+    sign, verify,
     createCipheriv: notImplemented("createCipheriv"),
     createDecipheriv: notImplemented("createDecipheriv"),
     publicEncrypt: notImplemented("publicEncrypt"),

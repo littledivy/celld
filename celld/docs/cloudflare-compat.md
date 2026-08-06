@@ -118,17 +118,17 @@ use the Wrangler-style unenv polyfills):
   `node:stream` (+ `stream/web`, `stream/promises`, `stream/consumers`),
   `node:timers/promises`, `node:util`.
 - **Partial**: `node:crypto` (hashes, HMAC, HKDF, PBKDF2, `webcrypto`, secret
-  key objects, and asymmetric key **import**: `createPublicKey` and
-  `createPrivateKey` read PEM, DER and JWK for RSA, EC P-256 and Ed25519,
-  and give a key with `asymmetricKeyType`, `asymmetricKeyDetails`,
-  `toCryptoKey()` and `export()` to DER or JWK. `createPublicKey` also
-  derives a public key from a private one. What still throws: key
-  **generation** (`generateKeyPair`/`generateKeyPairSync`), encrypted private
-  keys, `export()` back to PKCS#1 or SEC1, the curves celld does not carry
-  (P-384, P-521, secp256k1, X25519), and DSA and DH throughout. Signing and
-  verifying go through Web Crypto, not `node:crypto`), `node:zlib` (only the
-  sync `gzip`/`deflate` family), `node:fs` (reads fail with `ENOENT`,
-  `existsSync` is `false`).
+  key objects, asymmetric keys, and one-shot signatures. `createPublicKey` and
+  `createPrivateKey` read PEM, DER and JWK for RSA, EC (P-256, P-384, P-521),
+  Ed25519, X25519 and DSA, including password-protected PKCS#8, and give a key
+  with `asymmetricKeyType`, `asymmetricKeyDetails`, `toCryptoKey()` and
+  `export()` to DER, PEM or JWK. `generateKeyPairSync` covers RSA, EC P-256,
+  Ed25519 and X25519. `sign()` and `verify()` cover Ed25519, RSA PKCS#1 v1.5
+  and ECDSA P-256, with DER signatures as Node's `dsaEncoding` default
+  requires. What still throws: Diffie-Hellman throughout, the streaming
+  `createSign`/`createVerify`, ciphers, RSA-PSS, DSA signing, and key
+  generation for DSA and DH), `node:zlib` (only the sync `gzip`/`deflate`
+  family), `node:fs` (reads fail with `ENOENT`, `existsSync` is `false`).
 - **Not implemented**: the rest — `node:http(s)`, `node:net`,
   `node:tls`, `node:dns`, `node:os`, `node:process` (the `process`
   global exists, the module does not), `node:worker_threads`, `node:vm`,

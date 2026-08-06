@@ -1218,7 +1218,7 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// 25 of 33 groups pass, up from 6. The 8 that remain:
+/// 26 of 33 groups pass, up from 6. The 7 that remain:
 ///
 /// - **Diffie-Hellman, 4 entries** — `create_public_key`,
 ///   `create_private_key_test_generic`, both `generate_dh_*`. celld carries no
@@ -1232,8 +1232,6 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
 ///   trade.
 /// - **Web Crypto `importKey` for a pkcs8 asymmetric key, 1 entry** —
 ///   `asymmetric_key_equals_test`.
-/// - **`node:crypto` one-shot `sign()`, 1 entry** — `ed_public_key_jwk_import`
-///   imports fine and then signs.
 ///
 /// An earlier version of this comment claimed every group failed only because
 /// the upstream PEM fixtures were missing. That was wrong, and vendoring them
@@ -1245,7 +1243,6 @@ const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "private_key_tocryptokey",
     "create_public_key",
     "public_key_tocryptokey",
-    "ed_public_key_jwk_import",
     "generate_dh_key_pair_prime_size_cap",
     "generate_dh_key_pair_by_length",
 ];

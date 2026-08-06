@@ -15,6 +15,8 @@ import {
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
+  sign,
+  verify,
 } from "node:crypto";
 import { strictEqual, deepStrictEqual, throws } from "node:assert";
 const RSA = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDE5dOv04NiRVRL\nObJyVgIv7M3F50qyif+1uBPGjup4MYSemtjqilAgsgoU1ULPz1a3Rv+ving9FejK\n8jgD6Tziquo26S8NMJNbZ+CQb4t9Xhp5PWlANScS4cxphA9Kwdpl8ihH1ziXcB/X\nmF0nMDypLG8/DRC7eFFI81icUCAOaKliwBri3NJhpoFPZ7wQ3AmHIuE9dnrsb16U\nO7yIUOCO4Kn/AO+aRUwD/CYba+UV7UhdRxSOd8bFyIfJUr3GR6Zrv5a2B8x92UnJ\nVp6TdZ2s1NaQEo2S8PsymT3/HLgF9L9mllBSYyzMjU+vK/jQT4R7OijTm0GSxZ2w\nqVMfxskZAgMBAAECggEAA1Zu7eIThq9iyaRFgaTQNZnqydAtHki8kWOMWGw62Aep\n7sR+bg3UUKhWad9ggXqGbj5yoKZe3FVMvkyQ0eZOZl7FyLAyTME+z3KeQUXCyAW3\n4cfIQRyvZGpkrW5xpcM57tR3QMuUZYpQQlQYPuqVVUW53GqsvhbyCJA7I9ZDj+wq\nplOmgeIY9j00GPKFoei9SAzLrZTXYl4pMhASxS/r5Jppc7EdTFQXPKoY+YTbBOfH\n6VmXWy6Ruvn9hp7TBwTLRdCqSHYkedkb74p3F16MVeyYRtbZx5bcLBHkzFVYqfz/\nLgl3ssGxSpVq6103udkd8r4NsFpXTJ7AYukViVoWqQKBgQDgsy87dceyyTd/QkQk\nPvcLgjFIqjyeSVmsu5jrbAWpx6GqWB6Lc5mblaCT1knEZxfh3c4oLM1vnjvbeEFo\nHnKT6MGPmTUSp4bbTbneDDoDdVLLKZiKRyQu5neLVWUFgY/KFJULxxVaF3xY1XX5\nCsOIw0B6ras20lrlDBY7duTZlwKBgQDgUzb8kaLX+bYwdXlKAmnpYas3GeU6Tn6O\ncuo8/AzaVwppEAv2DwXooEAbszdGY2Jh8pf+dhFLxc0mstW/8R4bhJoZ2vYalpqO\nPXF2C8PgqGLM4wIl+SfJrB7x/8MYhkfUv+9Imt22WlKYJ6N9c73gPXzcNpfhuYcH\nP02uMgbozwKBgEnKTk6GhUgvUCxYhKwqiVKcNLcaQMHycKKLENLvLITu7CZWveEp\n213+qzchfiQjfvJLtvH2lJh9LEcMnN4mcZYlL7uKoqU3os/OHKXQ+hQ8qS3SwSdX\n6YgFY2i8aGqAe8nvLGsru9VUNR+vKgjZAhGdnUUsVzevqO3jJEHu74SNAoGBANQp\n4DfBBmN+qfHrKWv2HHW/ClBzDXq4Arp3tVM4kG9xI0d7BdUTIGOELR4FwqGwHbzF\n1Tu2L2WbDw0q1z9SrUcZgyYxEdLT3hnpwwYC2qAAonFlwwJnRFpZkGsRm1P2rLlr\nTsU8s7Vkd/mwg9CDR3JutUkR2VSERFF2beHzLtXBAoGBAI1ZLPNKR/5SOk7yBJ5h\nVgVVB/HIgOvec0s9gt2sZdNA5J0PPAr27rSG4jk6/Rraf22RA1vfK0cqJ5giwm2l\nu2u5UKQg8Gj79ZNail5f/uoKwgj8wxzpGmWaiuR8MNMo+hsYj3EJXj+adUEDQEju\n2HGY/sQeHVh3owyYr97tojqC\n-----END PRIVATE KEY-----\n";
@@ -300,5 +302,47 @@ export const nistCurvesAndJwkShape = {
     throws(() => createPublicKey({ key: {}, format: "jwk" }), {
       message: "JWK public key import is not implemented for this key type",
     });
+  },
+};
+
+export const oneShotSignVerify = {
+  test() {
+    const data = Buffer.from("celld one-shot sign");
+
+    // Ed25519 hashes internally, so its algorithm argument must be null.
+    const ed = createPrivateKey(ED);
+    const edSig = sign(null, data, ed);
+    strictEqual(verify(null, data, createPublicKey(ed), edSig), true);
+    // Node accepts a private key on the verify side and uses its public half.
+    strictEqual(verify(null, data, ed, edSig), true);
+    strictEqual(verify(null, Buffer.from("other"), createPublicKey(ed), edSig),
+      false);
+    // A digest name is wrong for Ed25519, and no digest is wrong for RSA.
+    throws(() => sign("sha256", data, ed));
+    throws(() => sign(null, data, createPrivateKey(RSA)));
+
+    // RSA PKCS#1 v1.5 across the hashes celld offers.
+    const rsa = createPrivateKey(RSA);
+    const rsaPub = createPublicKey(RSA_PUB);
+    for (const algorithm of ["sha256", "sha384", "sha512"]) {
+      const sig = sign(algorithm, data, rsa);
+      strictEqual(verify(algorithm, data, rsaPub, sig), true);
+      // A signature must not verify under a different digest.
+      strictEqual(verify("sha256", data, rsaPub, sig), algorithm === "sha256");
+    }
+
+    // ECDSA signatures are DER here, matching Node's dsaEncoding default
+    // rather than the raw r||s Web Crypto uses. A DER signature starts with
+    // SEQUENCE, which is what distinguishes the two encodings.
+    const ec = createPrivateKey(EC);
+    const ecSig = sign("sha256", data, ec);
+    strictEqual(ecSig[0], 0x30);
+    strictEqual(verify("sha256", data, createPublicKey(ec), ecSig), true);
+    strictEqual(
+      verify("sha256", Buffer.from("other"), createPublicKey(ec), ecSig),
+      false);
+
+    // A public key cannot sign.
+    throws(() => sign(null, data, createPublicKey(ed)));
   },
 };

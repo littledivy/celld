@@ -68,7 +68,6 @@ fn env_usize(name: &str) -> Option<usize> {
         .filter(|v| *v > 0)
 }
 
-
 #[derive(Clone)]
 struct StatelessRuntime {
     node: Arc<str>,
@@ -405,8 +404,7 @@ impl RuntimeManager {
                 .with_asset_binding(asset_binding)
                 .with_loader(loader_binding),
         );
-        let stateless =
-            StatelessRuntime::start(config.clone(), node.clone(), region.clone())?;
+        let stateless = StatelessRuntime::start(config.clone(), node.clone(), region.clone())?;
         let mut service_pools = HashMap::from([(primary_script, stateless.clone())]);
         let mut cell_configs = HashMap::new();
         for class in primary_classes {
@@ -422,8 +420,7 @@ impl RuntimeManager {
                     .with_services(target.services)
                     .with_asset_binding(target.asset_binding),
             );
-            let pool =
-                StatelessRuntime::start(config.clone(), node.clone(), region.clone())?;
+            let pool = StatelessRuntime::start(config.clone(), node.clone(), region.clone())?;
             if service_pools.insert(script.clone(), pool).is_some() {
                 return Err(anyhow!("duplicate co-hosted Worker script {script}"));
             }
@@ -1293,11 +1290,7 @@ impl FetchTiming {
 }
 
 impl StatelessRuntime {
-    fn start(
-        config: Arc<WorkerConfig>,
-        node: Arc<str>,
-        region: Arc<str>,
-    ) -> anyhow::Result<Self> {
+    fn start(config: Arc<WorkerConfig>, node: Arc<str>, region: Arc<str>) -> anyhow::Result<Self> {
         let build = {
             let config = config.clone();
             move || Worker::load_config(config.clone(), &[])
@@ -1395,7 +1388,9 @@ impl StatelessRuntime {
             };
             let stateless = stateless.clone();
             handle.spawn(async move {
-                let result = stateless.fetch(url, method, body, headers, request_id).await;
+                let result = stateless
+                    .fetch(url, method, body, headers, request_id)
+                    .await;
                 let _ = reply.send(result);
             });
         })
