@@ -94,6 +94,17 @@
           { bytes: _toBuf(keyData).slice() },
         );
       }
+      // SPKI public keys: what `verify` needs for RS256/ES256 JWTs
+      // (denoland/celld#124).
+      if (
+        format === "spki" &&
+        (name === "RSASSA-PKCS1-V1_5" || name === "ECDSA")
+      ) {
+        return _makeKey(
+          "public", algorithm, extractable, usages,
+          { bytes: _toBuf(keyData).slice() },
+        );
+      }
       if (format === "jwk" && name === "RSA-OAEP") {
         return _makeKey(
           keyData?.d ? "private" : "public",
@@ -205,15 +216,33 @@
 
     async verify(algorithm, key, signature, data) {
       const name = _algorithmName(algorithm || key?.algorithm);
-      if (name !== "HMAC") {
+      if (name === "HMAC") {
+        return _hmacVerify(
+          _hashName(key?.algorithm?.hash),
+          key.__celldMaterial.bytes,
+          _toBuf(signature),
+          _toBuf(data),
+        );
+      }
+      const operation = name === "ECDSA"
+        ? "p256-verify"
+        : name === "RSASSA-PKCS1-V1_5"
+        ? "rsa-pkcs1-verify"
+        : null;
+      if (!operation) {
         throw _notSupported("unsupported verify algorithm: " + name);
       }
-      return _hmacVerify(
-        _hashName(key?.algorithm?.hash),
-        key.__celldMaterial.bytes,
-        _toBuf(signature),
-        _toBuf(data),
-      );
+      const material = key?.__celldMaterial?.bytes;
+      if (!material) throw _notSupported("verify needs an spki public key");
+      return _extra(operation, {
+        key: Array.from(material),
+        data: Array.from(_toBuf(data)),
+        signature: Array.from(_toBuf(signature)),
+        // ECDSA carries its hash on the call, RSASSA on the key.
+        hash: _hashName(
+          name === "ECDSA" ? algorithm?.hash : key?.algorithm?.hash,
+        ),
+      }).ok;
     }
 
     async encrypt(algorithm, key, data) {

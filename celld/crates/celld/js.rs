@@ -5111,6 +5111,52 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let signature: p256::ecdsa::Signature = key.sign(&data);
             Ok(serde_json::json!({ "bytes": signature.to_bytes().to_vec() }))
         }
+        // JWT verification is the reason these exist: RS256 and ES256 are what
+        // token issuers sign with (denoland/celld#124). Both take an SPKI
+        // public key, matching `importKey("spki", ...)`.
+        "p256-verify" => {
+            use p256::ecdsa::signature::Verifier;
+            use p256::pkcs8::DecodePublicKey;
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let signature = crypto_bytes(args, "signature")?;
+            let key = p256::ecdsa::VerifyingKey::from_public_key_der(&key)
+                .map_err(|_| anyhow!("invalid P-256 SPKI key"))?;
+            // WebCrypto passes ECDSA signatures as raw r||s, not DER.
+            let ok = p256::ecdsa::Signature::from_slice(&signature)
+                .map(|signature| key.verify(&data, &signature).is_ok())
+                .unwrap_or(false);
+            Ok(serde_json::json!({ "ok": ok }))
+        }
+        "rsa-pkcs1-verify" => {
+            use rsa::pkcs8::DecodePublicKey;
+            use rsa::signature::Verifier;
+            let key = crypto_bytes(args, "key")?;
+            let data = crypto_bytes(args, "data")?;
+            let signature = crypto_bytes(args, "signature")?;
+            let hash = args
+                .get("hash")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("SHA-256")
+                .to_string();
+            let key = rsa::RsaPublicKey::from_public_key_der(&key)
+                .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
+            macro_rules! verify {
+                ($hash:ty) => {{
+                    let key = rsa::pkcs1v15::VerifyingKey::<$hash>::new(key);
+                    rsa::pkcs1v15::Signature::try_from(signature.as_slice())
+                        .map(|signature| key.verify(&data, &signature).is_ok())
+                        .unwrap_or(false)
+                }};
+            }
+            let ok = match hash.as_str() {
+                "SHA-256" => verify!(sha2::Sha256),
+                "SHA-384" => verify!(sha2::Sha384),
+                "SHA-512" => verify!(sha2::Sha512),
+                other => return Err(anyhow!("unsupported RSA verify hash {other}")),
+            };
+            Ok(serde_json::json!({ "ok": ok }))
+        }
         "rsa-generate" => {
             use rsa::traits::{PrivateKeyParts, PublicKeyParts};
             let mut rng = rand::rngs::OsRng;
