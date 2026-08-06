@@ -18,6 +18,10 @@
   // Algorithms whose keys are asymmetric, whatever celld can then *do* with
   // them: import validates the key, and an unsupported operation throws
   // later at sign/verify/encrypt rather than here.
+  // Cloudflare accepts its own pre-standard curve spellings beside the
+  // standard ones.
+  const _curveName = (curve) =>
+    curve === "NODE-ED25519" ? "Ed25519" : String(curve ?? "");
   const _ASYM_ALGS = new Set([
     "RSASSA-PKCS1-V1_5", "RSA-OAEP", "RSA-PSS", "ECDSA", "ECDH",
     "ED25519", "X25519",
@@ -124,6 +128,18 @@
       }
       // An RSA-OAEP JWK keeps its JWK form: `rsa-oaep-decrypt` reads the
       // components directly rather than re-deriving them from DER.
+      // A JWK's `alg` names the algorithm it was made for. Anything that is
+      // not a string is not an algorithm name, and importing it would leave
+      // a key claiming to be something it cannot be. (Web Crypto ignores a
+      // *mismatched* alg on EC keys -- cloudflare/workerd#1403 -- so only
+      // the type is checked, not the value.)
+      if (format === "jwk" && keyData?.alg !== undefined &&
+          typeof keyData.alg !== "string") {
+        throw new DOMException(
+          `Unrecognized or unimplemented algorithm "${String(keyData.alg)}"`,
+          "NotSupportedError",
+        );
+      }
       if (format === "jwk" && name === "RSA-OAEP") {
         return _makeKey(
           keyData?.d ? "private" : "public",
@@ -206,6 +222,65 @@
             usages.filter((usage) => usage === "decrypt"),
             { jwk: pair.privateKey },
           ),
+        };
+      }
+      // Asymmetric signing keys. `NODE-ED25519` is Cloudflare's pre-standard
+      // spelling of Ed25519 and stays as the reported algorithm name, because
+      // the caller matched on what it asked for.
+      const ASYM_GENERATE = {
+        "RSASSA-PKCS1-V1_5": "rsa",
+        "RSA-PSS": "rsa",
+        "ED25519": "ed25519",
+        "NODE-ED25519": "ed25519",
+        "ECDSA": "ec",
+        "ECDH": "ec",
+      };
+      const kind = ASYM_GENERATE[name];
+      if (kind !== undefined) {
+        const options = { type: kind };
+        if (kind === "rsa") {
+          // Only 3 and 65537 are legal exponents, and celld generates with
+          // 65537. Rejecting the rest here is what stops a pathological
+          // exponent reaching the prime search at all.
+          const raw = algorithm?.publicExponent;
+          const bytes = raw ? Array.from(_toBuf(raw)) : [1, 0, 1];
+          let exponent = 0;
+          for (const byte of bytes) exponent = exponent * 256 + byte;
+          if (exponent !== 3 && exponent !== 65537) {
+            throw new DOMException(
+              `The "publicExponent" must be either 3 or 65537, but got ` +
+                `${exponent}.`,
+              "OperationError",
+            );
+          }
+          if (exponent !== 65537) {
+            throw _notSupported("publicExponent 3 is not implemented");
+          }
+          options.modulusLength = Number(algorithm?.modulusLength ?? 2048);
+        }
+        if (kind === "ec" && _curveName(algorithm?.namedCurve) !== "P-256")
+          throw _notSupported("unsupported curve: " + algorithm?.namedCurve);
+        const pair = _extra("asym-key-generate", options);
+        // The algorithm is echoed back with the exponent as a Uint8Array,
+        // which is what `crypto_preserve_public_exponent` fixed upstream --
+        // an ArrayBuffer there is the bug that flag names.
+        const reported = { ...algorithm, name };
+        if (kind === "rsa") {
+          reported.publicExponent = Uint8Array.from(
+            algorithm?.publicExponent ? _toBuf(algorithm.publicExponent) : [1, 0, 1],
+          );
+        }
+        const half = (der, type, allowed) =>
+          _makeKey(type, reported, type === "public" ? true : extractable,
+            (usages || []).filter((usage) => allowed.includes(usage)), {
+              bytes: Uint8Array.from(der),
+              keyType: pair.keyType,
+              details: pair.details,
+            });
+        return {
+          publicKey: half(pair.publicDer, "public", ["verify", "encrypt"]),
+          privateKey: half(pair.privateDer, "private",
+            ["sign", "decrypt", "deriveKey", "deriveBits"]),
         };
       }
       throw _notSupported("unsupported key algorithm: " + name);

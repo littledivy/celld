@@ -1210,6 +1210,17 @@ const FIXTURE_SOURCES: &[(&str, &str)] = &[
     ("x448_public.pem", include_str!("fixtures/x448_public.pem")),
 ];
 
+/// Named in `PORT-CHECKLIST.md:642` as a WebCrypto source and never ported,
+/// which is why the asymmetric gap it covers stayed invisible for so long.
+/// Vendored once celld had asymmetric keys to test.
+#[test]
+fn workerd_crypto_impl_asymmetric_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("crypto-impl-asymmetric-test.js"));
+    check_suite(&results, CRYPTO_ASYMMETRIC_KNOWN_FAILURES);
+}
+
+const CRYPTO_ASYMMETRIC_KNOWN_FAILURES: &[&str] = &[];
+
 #[test]
 fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     let results = run_suite_with(
