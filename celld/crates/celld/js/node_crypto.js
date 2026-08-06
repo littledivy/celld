@@ -546,6 +546,21 @@
           ext: true,
         };
       }
+      if (options.format === "jwk") {
+        return keyOp("asym-key-export", {
+          der: Array.from(bytes),
+          visibility: this.type,
+        }).jwk;
+      }
+      // Otherwise the normalized DER: PKCS#8 for private, SPKI for public.
+      // PKCS#1 and SEC1 export are not converted back yet, so an explicit
+      // request for one is refused rather than answered with the wrong
+      // structure.
+      if (this.type !== "secret" && options.type !== undefined &&
+          options.type !== (this.type === "private" ? "pkcs8" : "spki")) {
+        throw ERR_METHOD_NOT_IMPLEMENTED(
+          `export({ type: "${options.type}" })`);
+      }
       return Buffer.from(bytes);
     }
     equals(otherKeyObject) {
@@ -565,15 +580,47 @@
   const isKeyObject = (obj) =>
     obj != null && typeof obj === "object" && kHandle in obj;
 
+  // The host normalizes every accepted input to one DER — PKCS#8 for
+  // private keys, SPKI for public — and reports the type and details beside
+  // it. Everything below reads that one shape.
+  const keyOp = (operation, input) =>
+    JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
+  const asymmetricMaterial = (key) => key.__celldMaterial ?? {};
+  // Node names the Web Crypto algorithm, not the key type, on the CryptoKey.
+  const WEB_CRYPTO_ALGORITHM = {
+    rsa: "RSASSA-PKCS1-v1_5",
+    ec: "ECDSA",
+    ed25519: "Ed25519",
+  };
+
+  function asymmetricKeyObject(result, visibility) {
+    const material = {
+      bytes: Uint8Array.from(result.der),
+      keyType: result.keyType,
+      details: result.details,
+    };
+    const algorithm = { name: WEB_CRYPTO_ALGORITHM[result.keyType] };
+    if (result.keyType === "ec") algorithm.namedCurve = "P-256";
+    if (result.keyType === "rsa") {
+      algorithm.modulusLength = result.details.modulusLength;
+      algorithm.hash = { name: "SHA-256" };
+    }
+    return KeyObject.from(
+      new CryptoKey(visibility, algorithm, true, [], material));
+  }
+
   class AsymmetricKeyObject extends KeyObject {
     get asymmetricKeyDetails() {
-      throw ERR_METHOD_NOT_IMPLEMENTED("asymmetricKeyDetails");
+      return { ...asymmetricMaterial(this[kHandle]).details };
     }
     get asymmetricKeyType() {
-      throw ERR_METHOD_NOT_IMPLEMENTED("asymmetricKeyType");
+      return asymmetricMaterial(this[kHandle]).keyType;
     }
+    // The handle already *is* a CryptoKey; Node's contract is only that the
+    // result is usable with Web Crypto, and this key was built with the
+    // algorithm Web Crypto expects.
     toCryptoKey() {
-      throw ERR_METHOD_NOT_IMPLEMENTED("toCryptoKey");
+      return this[kHandle];
     }
   }
   class PublicKeyObject extends AsymmetricKeyObject {
@@ -665,18 +712,40 @@
     }
     return { key: data, format: "jwk", type: undefined, passphrase: undefined };
   }
+  // A JWK arrives as an object and crosses as one; every other format is
+  // bytes, and the host reads a plain array.
+  function importAsymmetric(prepared, visibility) {
+    return asymmetricKeyObject(
+      keyOp("asym-key-import", {
+        key: prepared.format === "jwk"
+          ? prepared.key
+          : Array.from(asU8(prepared.key)),
+        format: prepared.format,
+        type: prepared.type ?? null,
+        visibility,
+      }),
+      visibility,
+    );
+  }
   function createPrivateKey(key) {
-    prepareAsymmetricKey(key, KeyContext.kCreatePrivate);
-    throw ERR_METHOD_NOT_IMPLEMENTED("createPrivateKey");
+    return importAsymmetric(
+      prepareAsymmetricKey(key, KeyContext.kCreatePrivate), "private");
   }
   function createPublicKey(key) {
+    // Node also derives the public half of a private key it is handed.
     if (isKeyObject(key) || key instanceof CryptoKey) {
       if (key.type !== "private")
         throw ERR_INVALID_ARG_TYPE("key", "PrivateKeyObject", key);
-      throw ERR_METHOD_NOT_IMPLEMENTED("createPublicKey");
+      const handle = key instanceof CryptoKey ? key : key[kHandle];
+      return asymmetricKeyObject(
+        keyOp("asym-key-public-from-private", {
+          der: Array.from(asU8(asymmetricMaterial(handle).bytes)),
+        }),
+        "public",
+      );
     }
-    prepareAsymmetricKey(key, KeyContext.kCreatePublic);
-    throw ERR_METHOD_NOT_IMPLEMENTED("createPublicKey");
+    return importAsymmetric(
+      prepareAsymmetricKey(key, KeyContext.kCreatePublic), "public");
   }
 
   function generateKey(type, options, callback) {

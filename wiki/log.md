@@ -15960,3 +15960,43 @@ paths that are not teardown.
   break on Cloudflare. Catching it needs a value walk on every RPC, which is
   precisely what the plain-clone fast path exists to avoid. Not taken
   unilaterally.
+
+- 2026-08-06 **node:crypto reads asymmetric keys.** ry chose import first out
+  of the crypto-keys ledger, on the reasoning that it is what `jose` and
+  `jsonwebtoken` actually call. Ported from deno's
+  `ext/node_crypto/keys.rs` (4,861 lines, and the reference for this),
+  restricted to what celld's existing crates cover: RSA via `rsa`, EC P-256
+  via `p256`, Ed25519 via `ed25519-dalek`. **No new dependencies.**
+
+  The shape that made it small: the host normalizes every accepted input to
+  one DER — PKCS#8 for private, SPKI for public — so PEM label dispatch,
+  PKCS#1, SEC1 and JWK all converge before anything downstream sees them. The
+  existing `p256-sign`/`rsa-pkcs1-verify` ops already took exactly those
+  encodings, so they needed no change. Three ops: `asym-key-import`,
+  `asym-key-public-from-private`, `asym-key-export`.
+
+  `createPublicKey`, `createPrivateKey`, `asymmetricKeyType`,
+  `asymmetricKeyDetails`, `toCryptoKey()` and `export()` to DER or JWK all
+  work. Argument validation was already complete and untouched — only the
+  parsing was missing.
+
+  **The vendored `crypto-keys-test.js` ledger did not move, and that is the
+  interesting part.** All 28 entries still fail, but no longer for the reason
+  written next to them: each group reads a PEM fixture bound onto `env` by an
+  upstream `.wd-test` that was never vendored, so they die before calling the
+  code they name. The ledger now overstates the gap — the same failure mode
+  `designs/wpt-harness.md` warns about, caught this time by implementing the
+  feature and watching nothing turn green. Vendoring the ~50 fixtures is now
+  the work.
+
+  Verified instead by `tests/workerd/js/node-crypto-keys.js`, celld-authored
+  with its own throwaway `openssl` keys checked in — which also settles the
+  question #124 left open about where corpus signing keys live. Seven groups:
+  RSA/EC/Ed25519 import, SEC1 and PKCS#8 both, public-derived-from-private
+  asserted byte-identical to the direct import, JWK round trips, the Web
+  Crypto algorithm names on `toCryptoKey()`, and a public key refused where a
+  private one is required.
+
+  Still throwing: key generation, encrypted PKCS#8, `export()` back to PKCS#1
+  or SEC1, and DSA, DH, X25519 and the P-384/P-521/secp256k1 curves — celld
+  carries no crate for those, and adding them is a dependency decision.

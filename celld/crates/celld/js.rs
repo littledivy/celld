@@ -5174,6 +5174,239 @@ fn rsa_jwk_encode(value: &rsa::BigUint) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_bytes_be())
 }
 
+/// Algorithm OIDs, so a parsed key can say what it is. Same constants as
+/// Node's, via deno's `ext/node_crypto/keys.rs`.
+const RSA_ENCRYPTION_OID: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const EC_PUBLIC_KEY_OID: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const SECP256R1_OID: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const ED25519_OID: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.3.101.112");
+
+/// A key normalized to one DER encoding: PKCS#8 for private, SPKI for public.
+/// Every consumer — the sign and verify ops, `toCryptoKey`, export — then
+/// reads one shape rather than five.
+struct ParsedKey {
+    kind: &'static str,
+    der: Vec<u8>,
+    details: serde_json::Value,
+}
+
+fn base64url(value: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value)
+}
+
+fn jwk_bytes(value: &serde_json::Value, name: &str) -> Result<Vec<u8>> {
+    use base64::Engine;
+    let encoded = value
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("JWK missing {name}"))?;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| anyhow!("invalid JWK {name}"))
+}
+
+/// Identify an already-normalized PKCS#8 or SPKI blob and describe it. Node
+/// reports `asymmetricKeyType` and `asymmetricKeyDetails` from exactly this.
+fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
+    use rsa::pkcs8::der::Decode;
+    use rsa::traits::PublicKeyParts;
+
+    let (algorithm, curve) = if private {
+        let info = rsa::pkcs8::PrivateKeyInfo::from_der(der)
+            .map_err(|_| anyhow!("invalid PKCS#8 private key"))?;
+        (info.algorithm.oid, info.algorithm.parameters_oid().ok())
+    } else {
+        let info = rsa::pkcs8::SubjectPublicKeyInfoRef::from_der(der)
+            .map_err(|_| anyhow!("invalid SPKI public key"))?;
+        (info.algorithm.oid, info.algorithm.parameters_oid().ok())
+    };
+
+    match algorithm {
+        RSA_ENCRYPTION_OID => {
+            // Node reports the modulus length and exponent, so the key has to
+            // be parsed rather than merely recognized.
+            let (modulus, exponent) = if private {
+                use rsa::pkcs8::DecodePrivateKey;
+                let key = rsa::RsaPrivateKey::from_pkcs8_der(der)
+                    .map_err(|_| anyhow!("invalid RSA private key"))?;
+                (key.n().bits(), key.e().clone())
+            } else {
+                use rsa::pkcs8::DecodePublicKey;
+                let key = rsa::RsaPublicKey::from_public_key_der(der)
+                    .map_err(|_| anyhow!("invalid RSA public key"))?;
+                (key.n().bits(), key.e().clone())
+            };
+            Ok(ParsedKey {
+                kind: "rsa",
+                der: der.to_vec(),
+                details: serde_json::json!({
+                    "modulusLength": modulus,
+                    "publicExponent": exponent.to_string(),
+                }),
+            })
+        }
+        EC_PUBLIC_KEY_OID => {
+            // celld carries P-256 only, matching its Web Crypto surface. A
+            // P-384 key parses far enough to be named, then is refused here
+            // rather than silently treated as something else.
+            match curve {
+                Some(SECP256R1_OID) => Ok(ParsedKey {
+                    kind: "ec",
+                    der: der.to_vec(),
+                    details: serde_json::json!({ "namedCurve": "prime256v1" }),
+                }),
+                Some(other) => Err(anyhow!(
+                    "unsupported EC curve {other}; celld implements P-256 (prime256v1)"
+                )),
+                None => Err(anyhow!("EC key has no named curve")),
+            }
+        }
+        ED25519_OID => Ok(ParsedKey {
+            kind: "ed25519",
+            der: der.to_vec(),
+            details: serde_json::json!({}),
+        }),
+        other => Err(anyhow!(
+            "unsupported key algorithm {other}; celld implements RSA, EC P-256 and Ed25519"
+        )),
+    }
+}
+
+/// PEM label -> the DER structure inside it. Node keys the whole import off
+/// this, because the label is the only self-description a PEM file carries.
+fn pem_structure(label: &str) -> Result<&'static str> {
+    Ok(match label {
+        "PRIVATE KEY" => "pkcs8",
+        "RSA PRIVATE KEY" => "pkcs1",
+        "EC PRIVATE KEY" => "sec1",
+        "PUBLIC KEY" => "spki",
+        "RSA PUBLIC KEY" => "pkcs1-public",
+        "ENCRYPTED PRIVATE KEY" => {
+            return Err(anyhow!(
+                "encrypted private keys are not supported; decrypt the key before importing it"
+            ))
+        }
+        other => return Err(anyhow!("unsupported PEM label \"{other}\"")),
+    })
+}
+
+/// Re-encode any accepted private structure as PKCS#8, and any public one as
+/// SPKI.
+fn normalize_key(der: &[u8], structure: &str) -> Result<(Vec<u8>, bool)> {
+    use rsa::pkcs8::EncodePrivateKey;
+    use rsa::pkcs8::EncodePublicKey;
+    match structure {
+        "pkcs8" => Ok((der.to_vec(), true)),
+        "spki" => Ok((der.to_vec(), false)),
+        "pkcs1" => {
+            use rsa::pkcs1::DecodeRsaPrivateKey;
+            let key = rsa::RsaPrivateKey::from_pkcs1_der(der)
+                .map_err(|_| anyhow!("invalid PKCS#1 RSA private key"))?;
+            Ok((key.to_pkcs8_der()?.as_bytes().to_vec(), true))
+        }
+        "pkcs1-public" => {
+            use rsa::pkcs1::DecodeRsaPublicKey;
+            let key = rsa::RsaPublicKey::from_pkcs1_der(der)
+                .map_err(|_| anyhow!("invalid PKCS#1 RSA public key"))?;
+            Ok((key.to_public_key_der()?.as_bytes().to_vec(), false))
+        }
+        "sec1" => {
+            // SEC1 names no algorithm, so P-256 is the only reading celld has.
+            let key = p256::SecretKey::from_sec1_der(der)
+                .map_err(|_| anyhow!("invalid SEC1 EC private key (celld implements P-256)"))?;
+            Ok((
+                p256::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?
+                    .as_bytes()
+                    .to_vec(),
+                true,
+            ))
+        }
+        other => Err(anyhow!("unsupported key structure \"{other}\"")),
+    }
+}
+
+/// A JWK becomes the same normalized DER, so JWK input costs nothing extra
+/// downstream.
+fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> {
+    use rsa::pkcs8::EncodePrivateKey;
+    use rsa::pkcs8::EncodePublicKey;
+    let kty = jwk
+        .get("kty")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("JWK missing kty"))?;
+    let curve = jwk.get("crv").and_then(serde_json::Value::as_str);
+    match (kty, curve) {
+        ("RSA", _) => {
+            let n = rsa_jwk_uint(jwk, "n")?;
+            let e = rsa_jwk_uint(jwk, "e")?;
+            if want_private {
+                // The CRT primes are required: RSA private operations need
+                // them, and a JWK carrying only `d` cannot be completed here.
+                let d = rsa_jwk_uint(jwk, "d")?;
+                let p = rsa_jwk_uint(jwk, "p")?;
+                let q = rsa_jwk_uint(jwk, "q")?;
+                let mut key = rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q])?;
+                key.precompute()?;
+                Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
+            } else {
+                let key = rsa::RsaPublicKey::new(n, e)?;
+                Ok(key.to_public_key_der()?.as_bytes().to_vec())
+            }
+        }
+        ("EC", Some("P-256")) => {
+            if want_private {
+                let d = jwk_bytes(jwk, "d")?;
+                let key = p256::SecretKey::from_slice(&d)
+                    .map_err(|_| anyhow!("invalid P-256 JWK private scalar"))?;
+                Ok(p256::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?
+                    .as_bytes()
+                    .to_vec())
+            } else {
+                let x = jwk_bytes(jwk, "x")?;
+                let y = jwk_bytes(jwk, "y")?;
+                let mut sec1 = Vec::with_capacity(65);
+                sec1.push(0x04); // uncompressed point
+                sec1.extend_from_slice(&x);
+                sec1.extend_from_slice(&y);
+                let key = p256::PublicKey::from_sec1_bytes(&sec1)
+                    .map_err(|_| anyhow!("invalid P-256 JWK public point"))?;
+                Ok(key.to_public_key_der()?.as_bytes().to_vec())
+            }
+        }
+        ("OKP", Some("Ed25519")) => {
+            if want_private {
+                let d = jwk_bytes(jwk, "d")?;
+                let seed: [u8; 32] = d
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("Ed25519 JWK private key must be 32 bytes"))?;
+                let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                use ed25519_dalek::pkcs8::EncodePrivateKey;
+                Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
+            } else {
+                let x = jwk_bytes(jwk, "x")?;
+                let point: [u8; 32] = x
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("Ed25519 JWK public key must be 32 bytes"))?;
+                let key = ed25519_dalek::VerifyingKey::from_bytes(&point)
+                    .map_err(|_| anyhow!("invalid Ed25519 JWK public key"))?;
+                use ed25519_dalek::pkcs8::EncodePublicKey;
+                Ok(key.to_public_key_der()?.as_bytes().to_vec())
+            }
+        }
+        (kty, curve) => Err(anyhow!(
+            "unsupported JWK kty {kty}{}; celld implements RSA, EC P-256 and OKP Ed25519",
+            curve.map(|c| format!(" crv {c}")).unwrap_or_default()
+        )),
+    }
+}
+
 fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
     match operation {
         "hmac-sign" => {
@@ -5312,6 +5545,180 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let data = crypto_bytes(args, "data")?;
             let bytes = key.decrypt(rsa::Oaep::new::<sha2::Sha256>(), &data)?;
             Ok(serde_json::json!({ "bytes": bytes }))
+        }
+        // `createPublicKey` / `createPrivateKey`. Accepts every input shape
+        // Node does — PEM, bare DER with a stated structure, or a JWK — and
+        // answers with one normalized DER plus what Node reports as
+        // `asymmetricKeyType` and `asymmetricKeyDetails`.
+        "asym-key-import" => {
+            let format = args
+                .get("format")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("pem");
+            let want_private = args
+                .get("visibility")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|visibility| visibility == "private");
+
+            let (der, is_private) = if format == "jwk" {
+                let jwk = args.get("key").ok_or_else(|| anyhow!("missing JWK"))?;
+                (key_from_jwk(jwk, want_private)?, want_private)
+            } else {
+                let key = crypto_bytes(args, "key")?;
+                let stated = args.get("type").and_then(serde_json::Value::as_str);
+                if format == "pem" {
+                    use rsa::pkcs8::der::pem::PemLabel;
+                    let text = std::str::from_utf8(&key)
+                        .map_err(|_| anyhow!("PEM key is not valid UTF-8"))?;
+                    let (label, document) = rsa::pkcs8::Document::from_pem(text)
+                        .map_err(|_| anyhow!("invalid PEM key"))?;
+                    let _ = rsa::pkcs8::PrivateKeyInfo::PEM_LABEL;
+                    normalize_key(document.as_bytes(), pem_structure(label)?)?
+                } else {
+                    // Bare DER is self-describing only for PKCS#8 and SPKI;
+                    // PKCS#1 and SEC1 need the caller's `type`, which Node's
+                    // own argument validation has already constrained.
+                    let structure = stated.unwrap_or(if want_private { "pkcs8" } else { "spki" });
+                    normalize_key(&key, structure)?
+                }
+            };
+
+            if is_private != want_private {
+                return Err(anyhow!(
+                    "expected a {} key, got a {} key",
+                    if want_private { "private" } else { "public" },
+                    if is_private { "private" } else { "public" }
+                ));
+            }
+            let parsed = describe_key(&der, is_private)?;
+            Ok(serde_json::json!({
+                "keyType": parsed.kind,
+                "der": parsed.der,
+                "details": parsed.details,
+            }))
+        }
+        // `createPublicKey(privateKeyObject)`: derive the public half from an
+        // already-normalized PKCS#8 key, so the caller never re-parses.
+        "asym-key-public-from-private" => {
+            use rsa::pkcs8::EncodePublicKey;
+            let der = crypto_bytes(args, "der")?;
+            let parsed = describe_key(&der, true)?;
+            let public = match parsed.kind {
+                "rsa" => {
+                    use rsa::pkcs8::DecodePrivateKey;
+                    let key = rsa::RsaPrivateKey::from_pkcs8_der(&der)
+                        .map_err(|_| anyhow!("invalid RSA private key"))?;
+                    rsa::RsaPublicKey::from(&key)
+                        .to_public_key_der()?
+                        .as_bytes()
+                        .to_vec()
+                }
+                "ec" => {
+                    use p256::pkcs8::DecodePrivateKey;
+                    let key = p256::SecretKey::from_pkcs8_der(&der)
+                        .map_err(|_| anyhow!("invalid P-256 private key"))?;
+                    key.public_key().to_public_key_der()?.as_bytes().to_vec()
+                }
+                "ed25519" => {
+                    use ed25519_dalek::pkcs8::DecodePrivateKey;
+                    use ed25519_dalek::pkcs8::EncodePublicKey;
+                    let key = ed25519_dalek::SigningKey::from_pkcs8_der(&der)
+                        .map_err(|_| anyhow!("invalid Ed25519 private key"))?;
+                    key.verifying_key().to_public_key_der()?.as_bytes().to_vec()
+                }
+                other => return Err(anyhow!("cannot derive a public key for {other}")),
+            };
+            let parsed = describe_key(&public, false)?;
+            Ok(serde_json::json!({
+                "keyType": parsed.kind,
+                "der": parsed.der,
+                "details": parsed.details,
+            }))
+        }
+        // Export a normalized key back out. `jwk` is the shape `toCryptoKey`
+        // and Node's `export({format:"jwk"})` both want.
+        "asym-key-export" => {
+            let der = crypto_bytes(args, "der")?;
+            let private = args
+                .get("visibility")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|visibility| visibility == "private");
+            let parsed = describe_key(&der, private)?;
+            let jwk = match (parsed.kind, private) {
+                ("rsa", false) => {
+                    use rsa::pkcs8::DecodePublicKey;
+                    use rsa::traits::PublicKeyParts;
+                    let key = rsa::RsaPublicKey::from_public_key_der(&der)?;
+                    serde_json::json!({
+                        "kty": "RSA",
+                        "n": rsa_jwk_encode(key.n()),
+                        "e": rsa_jwk_encode(key.e()),
+                    })
+                }
+                ("rsa", true) => {
+                    use rsa::pkcs8::DecodePrivateKey;
+                    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+                    let key = rsa::RsaPrivateKey::from_pkcs8_der(&der)?;
+                    serde_json::json!({
+                        "kty": "RSA",
+                        "n": rsa_jwk_encode(key.n()),
+                        "e": rsa_jwk_encode(key.e()),
+                        "d": rsa_jwk_encode(key.d()),
+                        "p": rsa_jwk_encode(&key.primes()[0]),
+                        "q": rsa_jwk_encode(&key.primes()[1]),
+                    })
+                }
+                ("ec", false) => {
+                    use p256::elliptic_curve::sec1::ToEncodedPoint;
+                    use p256::pkcs8::DecodePublicKey;
+                    let key = p256::PublicKey::from_public_key_der(&der)?;
+                    let point = key.to_encoded_point(false);
+                    serde_json::json!({
+                        "kty": "EC",
+                        "crv": "P-256",
+                        "x": base64url(point.x().ok_or_else(|| anyhow!("no x"))?),
+                        "y": base64url(point.y().ok_or_else(|| anyhow!("no y"))?),
+                    })
+                }
+                ("ec", true) => {
+                    use p256::elliptic_curve::sec1::ToEncodedPoint;
+                    use p256::pkcs8::DecodePrivateKey;
+                    let key = p256::SecretKey::from_pkcs8_der(&der)?;
+                    let point = key.public_key().to_encoded_point(false);
+                    serde_json::json!({
+                        "kty": "EC",
+                        "crv": "P-256",
+                        "x": base64url(point.x().ok_or_else(|| anyhow!("no x"))?),
+                        "y": base64url(point.y().ok_or_else(|| anyhow!("no y"))?),
+                        "d": base64url(&key.to_bytes()),
+                    })
+                }
+                ("ed25519", false) => {
+                    use ed25519_dalek::pkcs8::DecodePublicKey;
+                    let key = ed25519_dalek::VerifyingKey::from_public_key_der(&der)
+                        .map_err(|_| anyhow!("invalid Ed25519 public key"))?;
+                    serde_json::json!({
+                        "kty": "OKP", "crv": "Ed25519", "x": base64url(key.as_bytes()),
+                    })
+                }
+                ("ed25519", true) => {
+                    use ed25519_dalek::pkcs8::DecodePrivateKey;
+                    let key = ed25519_dalek::SigningKey::from_pkcs8_der(&der)
+                        .map_err(|_| anyhow!("invalid Ed25519 private key"))?;
+                    serde_json::json!({
+                        "kty": "OKP",
+                        "crv": "Ed25519",
+                        "x": base64url(key.verifying_key().as_bytes()),
+                        "d": base64url(&key.to_bytes()),
+                    })
+                }
+                (other, _) => return Err(anyhow!("cannot export {other} as JWK")),
+            };
+            Ok(serde_json::json!({
+                "keyType": parsed.kind,
+                "jwk": jwk,
+                "details": parsed.details,
+            }))
         }
         _ => Err(anyhow!("unsupported crypto operation")),
     }

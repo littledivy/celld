@@ -1091,22 +1091,26 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// What an application cannot do while these fail: parse a PEM, DER or JWK
-/// key, export a key as JWK, or generate an RSA, EC, Ed25519, X25519 or DH
-/// key pair. `createPublicKey`, `createPrivateKey` and `generateKeyPairSync`
-/// validate their arguments like Workerd and then throw
-/// `ERR_METHOD_NOT_IMPLEMENTED`, so the failure is loud. The secret-key
-/// surface beside them is real and passing.
+/// **These do not all mean what they look like.** Key *import* now works —
+/// `createPublicKey`/`createPrivateKey` read PEM, DER and JWK for RSA, EC
+/// P-256 and Ed25519 — and is covered by
+/// `node_crypto_asymmetric_keys_import_and_export` below. Every group here
+/// still fails because each one reads a PEM fixture bound onto `env` by an
+/// upstream `.wd-test` that is not vendored, so they fail before reaching the
+/// code under test. Vendor the ~50 fixtures and most of this list should
+/// clear at once.
 ///
-/// This is `node:crypto` only. Web Crypto grew `spki` public-key import and
-/// RSASSA-PKCS1-v1_5 / ECDSA-P256 `verify` in `4e71ab71`, so verifying an
-/// RS256 or ES256 JWT works through that API — an earlier version of this
-/// comment claimed no asymmetric import existed anywhere, which is what let
-/// denoland/celld#124 sit unnoticed. Keep this split accurate; it is the
-/// sentence a user with a JWT actually needs.
+/// What genuinely remains: key **generation** (`generateKeyPairSync` for
+/// every type), encrypted PKCS#8 import and export, `export()` back to PKCS#1
+/// or SEC1, and the algorithms celld carries no crate for — DSA, DH, X25519,
+/// and the P-384/P-521/secp256k1 curves.
 ///
-/// The ~50 upstream PEM fixtures are deliberately not vendored, and land with
-/// asymmetric key support. See `crypto-keys-cases.md`.
+/// Signing and verifying stay on Web Crypto, which grew `spki` import and
+/// RSASSA-PKCS1-v1_5 / ECDSA-P256 `verify` in `4e71ab71`. An earlier version
+/// of this comment said no asymmetric import existed anywhere, which is what
+/// let denoland/celld#124 sit unnoticed — keep the split accurate.
+///
+/// See `crypto-keys-cases.md`.
 const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "asymmetric_key_equals_test",
     "create_private_key_test_generic",
@@ -1606,3 +1610,17 @@ fn worker_loader_perf_probe() {
     );
 }
 
+
+
+/// celld's own asymmetric key coverage. The vendored `crypto-keys-test.js`
+/// above cannot reach this surface — its groups read PEM fixtures bound onto
+/// `env` by a `.wd-test` that is not vendored — so every group there stays
+/// ledgered while `createPublicKey`/`createPrivateKey` are demonstrably
+/// working. This suite carries its own throwaway keys instead, and covers
+/// what an application actually does: import a PEM, derive a public key from
+/// a private one, round-trip through JWK, and hand the result to Web Crypto.
+#[test]
+fn node_crypto_asymmetric_keys_import_and_export() {
+    let results = run_suite(include_str!("node-crypto-keys.js"));
+    check_suite(&results, &[]);
+}

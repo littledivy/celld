@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// celld-authored, not vendored from workerd: the upstream crypto-keys suite
+// binds ~50 PEM fixtures onto `env` from its `.wd-test`, and those are not
+// vendored yet. This covers the asymmetric key surface celld does implement,
+// with its own fixtures.
+//
+// The keys below are throwaway test material generated with `openssl` for
+// this file. They protect nothing and are checked in deliberately, so the
+// suite needs no key-generation step and no environment binding.
+//
+// Run by `node_crypto_asymmetric_keys_import_and_export` in web_platform.rs.
+
+import { createPrivateKey, createPublicKey } from "node:crypto";
+import { strictEqual, deepStrictEqual, throws } from "node:assert";
+const RSA = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDE5dOv04NiRVRL\nObJyVgIv7M3F50qyif+1uBPGjup4MYSemtjqilAgsgoU1ULPz1a3Rv+ving9FejK\n8jgD6Tziquo26S8NMJNbZ+CQb4t9Xhp5PWlANScS4cxphA9Kwdpl8ihH1ziXcB/X\nmF0nMDypLG8/DRC7eFFI81icUCAOaKliwBri3NJhpoFPZ7wQ3AmHIuE9dnrsb16U\nO7yIUOCO4Kn/AO+aRUwD/CYba+UV7UhdRxSOd8bFyIfJUr3GR6Zrv5a2B8x92UnJ\nVp6TdZ2s1NaQEo2S8PsymT3/HLgF9L9mllBSYyzMjU+vK/jQT4R7OijTm0GSxZ2w\nqVMfxskZAgMBAAECggEAA1Zu7eIThq9iyaRFgaTQNZnqydAtHki8kWOMWGw62Aep\n7sR+bg3UUKhWad9ggXqGbj5yoKZe3FVMvkyQ0eZOZl7FyLAyTME+z3KeQUXCyAW3\n4cfIQRyvZGpkrW5xpcM57tR3QMuUZYpQQlQYPuqVVUW53GqsvhbyCJA7I9ZDj+wq\nplOmgeIY9j00GPKFoei9SAzLrZTXYl4pMhASxS/r5Jppc7EdTFQXPKoY+YTbBOfH\n6VmXWy6Ruvn9hp7TBwTLRdCqSHYkedkb74p3F16MVeyYRtbZx5bcLBHkzFVYqfz/\nLgl3ssGxSpVq6103udkd8r4NsFpXTJ7AYukViVoWqQKBgQDgsy87dceyyTd/QkQk\nPvcLgjFIqjyeSVmsu5jrbAWpx6GqWB6Lc5mblaCT1knEZxfh3c4oLM1vnjvbeEFo\nHnKT6MGPmTUSp4bbTbneDDoDdVLLKZiKRyQu5neLVWUFgY/KFJULxxVaF3xY1XX5\nCsOIw0B6ras20lrlDBY7duTZlwKBgQDgUzb8kaLX+bYwdXlKAmnpYas3GeU6Tn6O\ncuo8/AzaVwppEAv2DwXooEAbszdGY2Jh8pf+dhFLxc0mstW/8R4bhJoZ2vYalpqO\nPXF2C8PgqGLM4wIl+SfJrB7x/8MYhkfUv+9Imt22WlKYJ6N9c73gPXzcNpfhuYcH\nP02uMgbozwKBgEnKTk6GhUgvUCxYhKwqiVKcNLcaQMHycKKLENLvLITu7CZWveEp\n213+qzchfiQjfvJLtvH2lJh9LEcMnN4mcZYlL7uKoqU3os/OHKXQ+hQ8qS3SwSdX\n6YgFY2i8aGqAe8nvLGsru9VUNR+vKgjZAhGdnUUsVzevqO3jJEHu74SNAoGBANQp\n4DfBBmN+qfHrKWv2HHW/ClBzDXq4Arp3tVM4kG9xI0d7BdUTIGOELR4FwqGwHbzF\n1Tu2L2WbDw0q1z9SrUcZgyYxEdLT3hnpwwYC2qAAonFlwwJnRFpZkGsRm1P2rLlr\nTsU8s7Vkd/mwg9CDR3JutUkR2VSERFF2beHzLtXBAoGBAI1ZLPNKR/5SOk7yBJ5h\nVgVVB/HIgOvec0s9gt2sZdNA5J0PPAr27rSG4jk6/Rraf22RA1vfK0cqJ5giwm2l\nu2u5UKQg8Gj79ZNail5f/uoKwgj8wxzpGmWaiuR8MNMo+hsYj3EJXj+adUEDQEju\n2HGY/sQeHVh3owyYr97tojqC\n-----END PRIVATE KEY-----\n";
+const RSA_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxOXTr9ODYkVUSzmyclYC\nL+zNxedKson/tbgTxo7qeDGEnprY6opQILIKFNVCz89Wt0b/r4p4PRXoyvI4A+k8\n4qrqNukvDTCTW2fgkG+LfV4aeT1pQDUnEuHMaYQPSsHaZfIoR9c4l3Af15hdJzA8\nqSxvPw0Qu3hRSPNYnFAgDmipYsAa4tzSYaaBT2e8ENwJhyLhPXZ67G9elDu8iFDg\njuCp/wDvmkVMA/wmG2vlFe1IXUcUjnfGxciHyVK9xkema7+WtgfMfdlJyVaek3Wd\nrNTWkBKNkvD7Mpk9/xy4BfS/ZpZQUmMszI1Pryv40E+Eezoo05tBksWdsKlTH8bJ\nGQIDAQAB\n-----END PUBLIC KEY-----\n";
+const EC = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPj3DaMmA23fdh3XK\nIUnIhRb+y/oZdpZouJCum4+b+iGhRANCAASVfyMYrYClzWFor1rPaYO44K2X2wyH\n5rVogt7gc6TS+EwoEO9+wtX3vJgu4mVU3HC/2/RIDNZdeFoJYbJfUghV\n-----END PRIVATE KEY-----\n";
+const EC_SEC1 = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEID49w2jJgNt33Yd1yiFJyIUW/sv6GXaWaLiQrpuPm/ohoAoGCCqGSM49\nAwEHoUQDQgAElX8jGK2Apc1haK9az2mDuOCtl9sMh+a1aILe4HOk0vhMKBDvfsLV\n97yYLuJlVNxwv9v0SAzWXXhaCWGyX1IIVQ==\n-----END EC PRIVATE KEY-----\n";
+const EC_PUB = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAElX8jGK2Apc1haK9az2mDuOCtl9sM\nh+a1aILe4HOk0vhMKBDvfsLV97yYLuJlVNxwv9v0SAzWXXhaCWGyX1IIVQ==\n-----END PUBLIC KEY-----\n";
+const ED = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIFqew/lSAIgNL/pS5Cf549AFy+L0yZw/nFfES2T+E6TB\n-----END PRIVATE KEY-----\n";
+const ED_PUB = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAPUw1mf0LpRrpgzsWlT6LrmMVaE16XTnJpXsFG0+eE40=\n-----END PUBLIC KEY-----\n";
+
+export const rsaImport = { test() {
+  const k = createPrivateKey(RSA);
+  strictEqual(k.type, "private");
+  strictEqual(k.asymmetricKeyType, "rsa");
+  strictEqual(k.asymmetricKeyDetails.modulusLength, 2048);
+  strictEqual(k.asymmetricKeyDetails.publicExponent, "65537");
+  const p = createPublicKey(RSA_PUB);
+  strictEqual(p.type, "public");
+  strictEqual(p.asymmetricKeyType, "rsa");
+} };
+
+export const rsaPublicFromPrivate = { test() {
+  const derived = createPublicKey(createPrivateKey(RSA));
+  strictEqual(derived.type, "public");
+  strictEqual(derived.asymmetricKeyType, "rsa");
+  const direct = createPublicKey(RSA_PUB);
+  deepStrictEqual(
+    Array.from(derived.export({ format: "der", type: "spki" })),
+    Array.from(direct.export({ format: "der", type: "spki" })));
+} };
+
+export const ecImport = { test() {
+  for (const pem of [EC, EC_SEC1]) {
+    const k = createPrivateKey(pem);
+    strictEqual(k.type, "private");
+    strictEqual(k.asymmetricKeyType, "ec");
+    strictEqual(k.asymmetricKeyDetails.namedCurve, "prime256v1");
+  }
+  strictEqual(createPublicKey(EC_PUB).asymmetricKeyType, "ec");
+} };
+
+export const edImport = { test() {
+  const k = createPrivateKey(ED);
+  strictEqual(k.asymmetricKeyType, "ed25519");
+  strictEqual(createPublicKey(ED_PUB).asymmetricKeyType, "ed25519");
+  deepStrictEqual(
+    Array.from(createPublicKey(createPrivateKey(ED)).export({format:"der",type:"spki"})),
+    Array.from(createPublicKey(ED_PUB).export({format:"der",type:"spki"})));
+} };
+
+export const jwkExportImport = { test() {
+  const rsaJwk = createPublicKey(RSA_PUB).export({ format: "jwk" });
+  strictEqual(rsaJwk.kty, "RSA");
+  strictEqual(rsaJwk.e, "AQAB");
+  const rsaBack = createPrivateKey({ key: createPrivateKey(RSA).export({format:"jwk"}), format: "jwk" });
+  strictEqual(rsaBack.asymmetricKeyDetails.modulusLength, 2048);
+
+  const ecJwk = createPrivateKey(EC).export({ format: "jwk" });
+  strictEqual(ecJwk.kty, "EC");
+  strictEqual(ecJwk.crv, "P-256");
+  strictEqual(createPrivateKey({ key: ecJwk, format: "jwk" }).asymmetricKeyType, "ec");
+
+  const edJwk = createPrivateKey(ED).export({ format: "jwk" });
+  strictEqual(edJwk.kty, "OKP");
+  strictEqual(edJwk.crv, "Ed25519");
+  strictEqual(createPrivateKey({ key: edJwk, format: "jwk" }).asymmetricKeyType, "ed25519");
+} };
+
+export const toCryptoKeySurface = { test() {
+  const ec = createPrivateKey(EC).toCryptoKey();
+  strictEqual(ec.type, "private");
+  strictEqual(ec.algorithm.name, "ECDSA");
+  strictEqual(ec.algorithm.namedCurve, "P-256");
+  const rsa = createPublicKey(RSA_PUB).toCryptoKey();
+  strictEqual(rsa.algorithm.name, "RSASSA-PKCS1-v1_5");
+} };
+
+export const wrongVisibilityThrows = { test() {
+  throws(() => createPrivateKey(RSA_PUB));
+} };

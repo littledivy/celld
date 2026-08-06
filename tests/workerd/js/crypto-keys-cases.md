@@ -31,14 +31,28 @@ eager `_SECRET_KEY_ALGS` for it), `secret_key_test`,
 `generate_key_pair_arg_validation` (validation-only, no generation needed),
 `regression_create_secret_key_dataview`.
 
-## Not implemented — asymmetric key machinery
+## Why every group below still fails, and what that no longer means
 
-Everything below needs PEM/DER/JWK key parsing, asymmetric key generation,
-or WebCrypto asymmetric import (spki/pkcs8/EC-JWK) that Cells lacks.
-`createPrivateKey`/`createPublicKey` validate their arguments like Workerd
-and then throw `ERR_METHOD_NOT_IMPLEMENTED`; `generateKeyPairSync` does the
-same after validation, so these groups fail loudly at the first real
-operation.
+**Key import works now.** `createPublicKey` and `createPrivateKey` read PEM,
+DER and JWK for RSA, EC P-256 and Ed25519, report `asymmetricKeyType` and
+`asymmetricKeyDetails`, derive a public key from a private one, and export to
+DER or JWK. That is covered by `node-crypto-keys.js`, a celld-authored suite
+carrying its own throwaway keys.
+
+These groups still fail for a reason that has nothing to do with the code
+under test: each reads a PEM fixture bound onto `env` by the upstream
+`.wd-test`, and those ~50 fixtures are not vendored, so the groups die before
+they call anything. **Vendoring the fixtures is now the work**, and most of
+this list should clear when they land. Until then the ledger overstates the
+gap, which is exactly the failure mode `wiki/designs/wpt-harness.md` warns
+about — recorded here rather than left for the next reader to rediscover.
+
+What genuinely remains unimplemented: key **generation**
+(`generateKeyPairSync`, every type), encrypted PKCS#8 import and export,
+`export()` back to PKCS#1 or SEC1, and the algorithms celld carries no crate
+for — DSA, DH, X25519, and the P-384/P-521/secp256k1 curves. Those throw
+`ERR_METHOD_NOT_IMPLEMENTED` after Workerd's argument validation, so they fail
+loudly.
 
 - [~] `asymmetric_key_equals_test` — spki + EC-JWK WebCrypto import.
 - [~] `create_private_key_test_generic`, `private_key_import_type`,

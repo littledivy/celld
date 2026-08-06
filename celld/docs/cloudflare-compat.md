@@ -117,16 +117,18 @@ use the Wrangler-style unenv polyfills):
   `AsyncLocalStorage`), `node:buffer`, `node:events`, `node:path`,
   `node:stream` (+ `stream/web`, `stream/promises`, `stream/consumers`),
   `node:timers/promises`, `node:util`.
-- **Partial**: `node:crypto` (hashes, HMAC, HKDF, PBKDF2, `webcrypto`, and
-  secret key objects — `createSecretKey`, `generateKey`, `KeyObject.from`.
-  Signatures, ciphers, and DH throw. **Every asymmetric key operation
-  throws** `ERR_METHOD_NOT_IMPLEMENTED`: `createPublicKey`,
-  `createPrivateKey` and `generateKeyPair`/`generateKeyPairSync` validate
-  their arguments and then refuse, so an application cannot parse a PEM, DER
-  or JWK key, and cannot generate an RSA, EC, Ed25519 or X25519 key pair. To
-  verify an RS256 or ES256 JWT, use Web Crypto `importKey` with `spki`
-  instead), `node:zlib` (only the sync `gzip`/`deflate` family), `node:fs`
-  (reads fail with `ENOENT`, `existsSync` is `false`).
+- **Partial**: `node:crypto` (hashes, HMAC, HKDF, PBKDF2, `webcrypto`, secret
+  key objects, and asymmetric key **import**: `createPublicKey` and
+  `createPrivateKey` read PEM, DER and JWK for RSA, EC P-256 and Ed25519,
+  and give a key with `asymmetricKeyType`, `asymmetricKeyDetails`,
+  `toCryptoKey()` and `export()` to DER or JWK. `createPublicKey` also
+  derives a public key from a private one. What still throws: key
+  **generation** (`generateKeyPair`/`generateKeyPairSync`), encrypted private
+  keys, `export()` back to PKCS#1 or SEC1, the curves celld does not carry
+  (P-384, P-521, secp256k1, X25519), and DSA and DH throughout. Signing and
+  verifying go through Web Crypto, not `node:crypto`), `node:zlib` (only the
+  sync `gzip`/`deflate` family), `node:fs` (reads fail with `ENOENT`,
+  `existsSync` is `false`).
 - **Not implemented**: the rest — `node:http(s)`, `node:net`,
   `node:tls`, `node:dns`, `node:os`, `node:process` (the `process`
   global exists, the module does not), `node:worker_threads`, `node:vm`,
