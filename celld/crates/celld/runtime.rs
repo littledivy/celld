@@ -1520,24 +1520,36 @@ impl StatelessRuntime {
         }
     }
 
+    /// An entrypoint RPC, on the isolate pool like fetch.
+    ///
+    /// It used to go to the worker threads, because `dispatch_entrypoint_rpc`
+    /// blocked inside `run_event_value` while the handler awaited — and a
+    /// blocking call cannot hold a pool slot without parking a tokio worker
+    /// on V8. Turning it into `begin`/`drive` removes the blocking, and with
+    /// it the last reason `WorkerPool` existed.
     async fn rpc(
         &self,
         entrypoint: String,
         method: String,
         args: Vec<u8>,
     ) -> anyhow::Result<Vec<u8>> {
+        let shedding = crate::ownership_store::node_is_shedding();
+        let slot = self.isolates.admit(shedding)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
-        self.pool
-            .send(crate::WorkerJob::Rpc {
-                entrypoint,
-                method,
-                args,
-                reply,
-            })
-            .map_err(|_| anyhow!("stateless Worker pool stopped"))?;
-        receive
-            .await
-            .context("stateless Worker dropped RPC result")?
+        let job = crate::WorkerJob::Rpc {
+            entrypoint,
+            method,
+            args,
+            reply,
+        };
+        let driving = tokio::spawn(drive(slot, job, self.node.clone(), self.region.clone()));
+        match receive.await {
+            Ok(result) => result,
+            Err(_) => match driving.await {
+                Err(error) => Err(anyhow!("stateless RPC task died: {error}")),
+                Ok(()) => Err(anyhow!("stateless Worker dropped RPC result")),
+            },
+        }
     }
 }
 

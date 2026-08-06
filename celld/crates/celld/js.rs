@@ -2684,6 +2684,31 @@ impl std::error::Error for AlarmRunError {
 /// Owned by the request's own tokio task, which is why every field is
 /// `Send`: the task suspends between turns and can resume on any worker,
 /// then re-enters the isolate it is affiliated with.
+/// Where a finished handler's result goes, and in what shape.
+///
+/// A fetch answers an `HttpResponse` and an entrypoint RPC answers bytes.
+/// Everything between — the turn loop, the op region, cancellation, the
+/// budget — is identical, so the difference lives here rather than in two
+/// copies of `drive`.
+pub enum Answer {
+    Fetch(tokio::sync::oneshot::Sender<Result<HttpResponse>>),
+    Rpc(tokio::sync::oneshot::Sender<Result<Vec<u8>>>),
+}
+
+impl Answer {
+    /// Send an error, whichever shape the caller is waiting for.
+    fn fail(self, error: anyhow::Error) {
+        match self {
+            Answer::Fetch(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Answer::Rpc(reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
 pub struct InFlight {
     /// The handler's promise. A `Global` because it outlives the turn that
     /// created it: Locals never cross a turn, exactly as workerd's
@@ -2692,7 +2717,7 @@ pub struct InFlight {
     context: Arc<IoContext>,
     request_id: Option<RequestId>,
     active_request_id: Option<RequestId>,
-    reply: Option<tokio::sync::oneshot::Sender<Result<HttpResponse>>>,
+    reply: Option<Answer>,
     /// `waitUntil` work still running after the response was sent. The
     /// request stays in flight until it settles, as the single-request loop
     /// keeps driving it.
@@ -2704,10 +2729,42 @@ pub struct InFlight {
 }
 
 impl InFlight {
+    /// Answer a fetch. Panics if this entry is an RPC, which would mean
+    /// `settle` read the promise in the wrong shape.
     fn answer(&mut self, result: Result<HttpResponse>) {
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(result);
+        match self.reply.take() {
+            Some(Answer::Fetch(reply)) => {
+                let _ = reply.send(result);
+            }
+            Some(Answer::Rpc(reply)) => {
+                let _ = reply.send(Err(anyhow!("fetch answered an RPC entry")));
+            }
+            None => {}
         }
+    }
+
+    /// Answer an entrypoint RPC.
+    fn answer_rpc(&mut self, result: Result<Vec<u8>>) {
+        match self.reply.take() {
+            Some(Answer::Rpc(reply)) => {
+                let _ = reply.send(result);
+            }
+            Some(Answer::Fetch(reply)) => {
+                let _ = reply.send(Err(anyhow!("RPC answered a fetch entry")));
+            }
+            None => {}
+        }
+    }
+
+    /// Fail whichever shape is waiting, without knowing which.
+    fn fail(&mut self, error: anyhow::Error) {
+        if let Some(reply) = self.reply.take() {
+            reply.fail(error);
+        }
+    }
+
+    fn is_rpc(&self) -> bool {
+        matches!(self.reply, Some(Answer::Rpc(_)))
     }
 
     /// Done when the response has been sent and nothing is left running.
@@ -2728,10 +2785,7 @@ impl InFlight {
 
     /// Give up on a handler that will not settle.
     pub fn time_out(&mut self, budget: Duration) {
-        self.answer(Err(anyhow!(
-            "handler exceeded {}s budget",
-            budget.as_secs()
-        )));
+        self.fail(anyhow!("handler exceeded {}s budget", budget.as_secs()));
     }
 
     /// Nothing this request awaits can move it, so it will never settle on
@@ -2739,7 +2793,7 @@ impl InFlight {
     /// request could resolve — which the pump concealed, because it settled
     /// every entry on every turn whoever the turn belonged to.
     pub fn stuck(&mut self) {
-        self.answer(Err(anyhow!("handler is waiting on nothing")));
+        self.fail(anyhow!("handler is waiting on nothing"));
         self.background = None;
     }
 
@@ -3107,6 +3161,15 @@ fn begin<'s>(
     fetch: v8::Local<'s, v8::Function>,
     job: crate::WorkerJob,
 ) -> Begun {
+    let job = match job {
+        crate::WorkerJob::Rpc {
+            entrypoint,
+            method,
+            args,
+            reply,
+        } => return begin_entrypoint_rpc(tc, &entrypoint, &method, args, reply),
+        job => job,
+    };
     let crate::WorkerJob::Fetch {
         url,
         method,
@@ -3142,7 +3205,7 @@ fn begin<'s>(
                 context,
                 request_id,
                 active_request_id,
-                reply: Some(reply),
+                reply: Some(Answer::Fetch(reply)),
                 background: None,
                 ops: std::collections::HashSet::new(),
                 started: Instant::now(),
@@ -3151,6 +3214,68 @@ fn begin<'s>(
             Begun::Running(Box::new(entry))
         }
         Err(error) => {
+            drop(guard);
+            let _ = reply.send(Err(error));
+            Begun::Nothing
+        }
+    }
+}
+
+/// Start an entrypoint RPC's first turn.
+///
+/// The same shape as a fetch and deliberately so: call the handler, keep the
+/// promise, and let `drive` pump it with no isolate held across the awaits.
+/// `dispatch_entrypoint_rpc` did this by blocking inside `run_event_value`,
+/// which is why RPC needed a thread of its own and why `WorkerPool` outlived
+/// the fetch path.
+fn begin_entrypoint_rpc(
+    tc: &mut v8::PinScope,
+    entrypoint: &str,
+    method: &str,
+    args: Vec<u8>,
+    reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
+) -> Begun {
+    let context = IoContext::new();
+    let guard = CurrentGuard::enter(context.clone());
+    let global = tc.get_current_context().global(tc);
+    let started = (|| {
+        let key = v8::String::new(tc, "__dispatchEntrypointRpc").unwrap();
+        let f: v8::Local<v8::Function> = global
+            .get(tc, key.into())
+            .ok_or_else(|| anyhow!("no __dispatchEntrypointRpc"))?
+            .try_into()
+            .map_err(|_| anyhow!("__dispatchEntrypointRpc is not a function"))?;
+        let entrypoint = v8::String::new(tc, entrypoint).unwrap();
+        let method = v8::String::new(tc, method).unwrap();
+        let args = bytes_value(tc, args);
+        let recv = v8::undefined(tc).into();
+        begin_event_context(tc)?;
+        let ret = f
+            .call(tc, recv, &[entrypoint.into(), method.into(), args])
+            .ok_or_else(|| anyhow!("entrypoint RPC threw"))?;
+        match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
+        }
+    })();
+    match started {
+        Ok(promise) => {
+            tc.perform_microtask_checkpoint();
+            let entry = InFlight {
+                promise: v8::Global::new(tc, promise),
+                context,
+                request_id: None,
+                active_request_id: None,
+                reply: Some(Answer::Rpc(reply)),
+                background: None,
+                ops: std::collections::HashSet::new(),
+                started: Instant::now(),
+            };
+            drop(guard);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            let _ = end_event_context(tc);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -3199,7 +3324,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight) {
     let background = end_event_context(tc).ok().flatten();
     entry.background = background.map(|promise| v8::Global::new(tc, promise));
     drop(guard);
-    entry.answer(Err(anyhow!("The client has disconnected")));
+    entry.fail(anyhow!("The client has disconnected"));
 }
 
 /// Move ops the JS just enqueued into the shared region, remembering which
@@ -3223,6 +3348,23 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
         let promise = v8::Local::new(tc, &entry.promise);
         match promise.state() {
             v8::PromiseState::Pending => {}
+            v8::PromiseState::Fulfilled if entry.is_rpc() => {
+                // An entrypoint RPC answers bytes, not a Response. Same turn
+                // loop, same region, same budget — only the shape differs.
+                let guard = CurrentGuard::enter(entry.context.clone());
+                let value = promise.result(tc);
+                let answer = view_bytes(value)
+                    .ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"))
+                    .and_then(|bytes| Ok((bytes, end_event_context(tc)?)));
+                match answer {
+                    Ok((bytes, background)) => {
+                        entry.background = background.map(|p| v8::Global::new(tc, p));
+                        entry.answer_rpc(Ok(bytes));
+                    }
+                    Err(error) => entry.answer_rpc(Err(error)),
+                }
+                drop(guard);
+            }
             v8::PromiseState::Fulfilled => {
                 let guard = CurrentGuard::enter(entry.context.clone());
                 let value = promise.result(tc);
@@ -3253,7 +3395,7 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                     finish_incoming_request(tc, request_id);
                 }
                 drop(guard);
-                entry.answer(Err(anyhow!("rejected: {reason}")));
+                entry.fail(anyhow!("rejected: {reason}"));
             }
         }
     }
