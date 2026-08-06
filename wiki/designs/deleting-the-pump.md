@@ -732,22 +732,46 @@ isolate — `storage::Cells`, one per `WorkerIsolate`, installed for the
 duration of a turn by `WorkerIsolate::lock`, which takes the V8 lock and
 installs the cells together so no call site has to remember both.
 
-The two kinds of state move differently. Storage is per *cell* and lives
-for as long as the cell does, so it belongs to the isolate. The output gate
-is per *event* — `WS_CAPTURE` and `EGRESS_GATE` are stacks pushed when an
-event starts and popped when it ends — and an event will span many turns on
-many threads, so that state belongs to the entry, not the isolate.
+The three kinds of state move differently. Storage is per *cell* and lives
+for as long as the cell does, so it belongs to the isolate. `WS_CAPTURE` and
+`EGRESS_GATE` are per *event* — stacks pushed when an event starts and
+popped when it ends — and an event will span many turns on many threads, so
+they belong to the entry. `WS_DEFERRED` is per *socket*, because what it
+orders is one socket's frames.
+
+`WS_DEFERRED` was not a future problem. It was already broken, and the
+audit is what found it: the queue is filled inside the isolate and drained
+by an op, and an op runs on the host runtime. A thread-local queue was
+therefore filled on one thread and taken, empty, on another, so a frame the
+output gate held **never left the process** — and because the queue stayed
+non-empty on the isolate's thread, every later frame joined it. Measured
+before and after with a cell that writes and then sends on a socket it
+opened itself: before, the peer received nothing; after, it received the
+frame. Nothing covered this, which is why it survived; `outbound-ws` now
+has the case.
+
+The lesson generalises past this bug. Thread-local state is only safe here
+while the thread that fills it is the thread that reads it, and an op
+already breaks that today — so every thread-local these steps touch has to
+be judged against *where its readers run*, not against whether the cell
+model is still blocking.
 
 ### Order of work
 
 0. **Cell storage moves from the thread to the isolate.** Nothing is driven
    yet, so this changes no behaviour; it removes the reason a cell cannot
    be. Verify: the whole private corpus, which drives storage directly.
+   *Done.*
 1. **Per-socket read loops**, still under the blocking run loop. Ordering
    stops depending on the channel before anything else moves. Verify: the
-   WebSocket suites, unchanged.
-2. **The output gate moves from the thread to the entry**, for the same
-   reason and with the opposite answer about where.
+   WebSocket suites, unchanged. *Done — and it needed no code: the read
+   loop already awaited each dispatch before reading the next frame. Only
+   the test that says so was missing.*
+2. **The output gate moves off the thread**, for the same reason and with
+   two different answers about where. *`WS_DEFERRED` done, keyed by socket,
+   and it was a live bug rather than preparation. `WS_CAPTURE` and
+   `EGRESS_GATE` move with step 4: they are per event, and only under
+   drives does an event outlive the turn that started it.*
 3. **Restore `InputGate`'s waiter queue** and gate at a single point.
 4. **Drive cell events**, deleting `service_reentrant`, the deferral queue
    and `CELLS_IN_FLIGHT` together — they are one mechanism and removing

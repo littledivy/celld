@@ -1520,11 +1520,20 @@ async function outboundWebSocketClients(): Promise<void> {
             () => resolve({ ok: false, stage: "stuck" }),
             25000,
           );
-          socket.addEventListener("open", () => {
+          socket.addEventListener("open", async () => {
             if (hold) {
               this.held.push(socket);
               clearTimeout(timer);
               resolve({ ok: true, held: true, protocol: socket.protocol });
+              return;
+            }
+            // A write before the send arms the output gate: the frame
+            // describes an effect of a write the fleet has not yet proven
+            // durable, so the host holds it until it has.
+            if (mode === "gated") {
+              const n = ((await this.state.storage.get("n")) ?? 0) + 1;
+              await this.state.storage.put("n", n);
+              socket.send("gated-" + n);
               return;
             }
             if (mode === "binary") socket.send(new Uint8Array([7, 8, 9]));
@@ -1782,6 +1791,22 @@ async function outboundWebSocketClients(): Promise<void> {
       text.protocol,
       "chat.v1",
       "the negotiated subprotocol must reach the socket",
+    );
+
+    // A frame the output gate held must still be sent once the write behind
+    // it is durable. The queue of held frames is filled inside the isolate
+    // and drained by an op, and an op runs on the host runtime — so while
+    // that queue was thread-local it was drained empty on the wrong thread
+    // and the frame never left the process. Nothing covered this.
+    const gated = await call(
+      "/connect",
+      `url=${encodeURIComponent(wsUrl())}&cell=gated&mode=gated`,
+    );
+    assert.equal(gated.ok, true, `gated round trip failed: ${JSON.stringify(gated)}`);
+    assert.equal(
+      gated.data,
+      "gated-1",
+      "a frame held by the output gate must still reach the peer",
     );
 
     const binary = await call(

@@ -940,12 +940,23 @@ fn ws_gate_may_hold(id: u64) -> bool {
         .is_some_and(|meta| meta.hibernatable)
 }
 
-thread_local! {
-    // Frames held back because the handler that produced them has written
-    // something not yet durable. Non-empty means a flush is already scheduled,
-    // and every later frame joins the queue rather than overtaking it -- a
-    // socket's frames must arrive in the order the script sent them.
-    static WS_DEFERRED: RefCell<Vec<(u64, WsOut)>> = const { RefCell::new(Vec::new()) };
+static WS_DEFERRED: OnceLock<std::sync::Mutex<HashMap<u64, Vec<WsOut>>>> = OnceLock::new();
+
+/// Frames held back because the handler that produced them has written
+/// something not yet durable, one queue per socket.
+///
+/// A socket with a queue has a flush already scheduled, and every later frame
+/// for that socket joins the queue rather than overtaking it: a socket's
+/// frames must arrive in the order the script sent them. Ordering is a
+/// property of one socket, which is what the key says.
+///
+/// Process-wide, not thread-local. It is filled inside the isolate and
+/// drained by an op, and an op runs on the host runtime — so a thread-local
+/// queue was filled on one thread and taken, empty, on another. The frames
+/// never left the process, and because the queue stayed non-empty every
+/// later frame joined them.
+fn ws_deferred() -> &'static std::sync::Mutex<HashMap<u64, Vec<WsOut>>> {
+    WS_DEFERRED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 fn ws_emit(id: u64, out: WsOut) {
@@ -961,13 +972,18 @@ fn ws_emit(id: u64, out: WsOut) {
     // is resolved by the replicator, which does not need this event loop -- so
     // the frame can be held without deadlocking the script that sent it.
     let pending = egress_gate_pending();
-    let already_deferring = WS_DEFERRED.with(|q| !q.borrow().is_empty());
+    // Held until this frame is either queued or sent. A flush runs on another
+    // thread, so releasing here would let it drain its queue between the test
+    // below and the send, putting a later frame ahead of an earlier one.
+    let mut deferred = ws_deferred().lock().unwrap();
+    let already_deferring = deferred.contains_key(&id);
     if pending.is_some() || already_deferring {
-        WS_DEFERRED.with(|q| q.borrow_mut().push((id, out)));
+        deferred.entry(id).or_default().push(out);
         if !already_deferring {
             asyncrt::enqueue(async move {
                 let held = await_egress_gate(pending).await;
-                let frames = WS_DEFERRED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+                let mut deferred = ws_deferred().lock().unwrap();
+                let frames = deferred.remove(&id).unwrap_or_default();
                 match held {
                     // Unprovable: these frames describe a write the fleet may
                     // never have, so they must not be delivered. Dropping them
@@ -982,25 +998,18 @@ fn ws_emit(id: u64, out: WsOut) {
                     // but that is a separate path and this must not depend on
                     // its timing.
                     Err(error) => {
-                        let mut closing: Vec<(u64, WsOut)> = Vec::new();
-                        for (id, _) in &frames {
-                            if !closing.iter().any(|(closed, _)| closed == id) {
-                                closing.push((
-                                    *id,
-                                    WsOut::Close(
-                                        1011,
-                                        "celld could not prove the write behind this message \
-                                         durable"
-                                            .to_string(),
-                                    ),
-                                ));
-                            }
-                        }
-                        ws_emit_batch(closing);
+                        ws_emit_batch(vec![(
+                            id,
+                            WsOut::Close(
+                                1011,
+                                "celld could not prove the write behind this message durable"
+                                    .to_string(),
+                            ),
+                        )]);
                         Err(error)
                     }
                     Ok(()) => {
-                        ws_emit_batch(frames);
+                        ws_emit_batch(frames.into_iter().map(|out| (id, out)).collect());
                         Ok(String::new())
                     }
                 }
@@ -1024,7 +1033,6 @@ pub fn ws_emit_batch(frames: Vec<(u64, WsOut)>) {
 /// close every socket the cell owns rather than let a client keep a connection
 /// whose acknowledged effects may not have persisted (a reset DO).
 pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
-    tracing::warn!(scope, code, "PROBE close_scope");
     let mut registry = ws_registry().lock().unwrap();
     let ids: Vec<u64> = registry
         .metadata
