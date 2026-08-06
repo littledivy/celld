@@ -3080,7 +3080,22 @@ impl Worker {
             inner: Some(WorkerIsolate {
                 // Every setup scope above has closed, so nothing is entered
                 // on top of this isolate and it can be handed over.
-                isolate: isolate.into_shared(),
+                // SAFETY: `into_shared` requires every piece of embedder
+                // state hanging off this isolate to be `Send`, because it
+                // migrates between threads and is dropped on whichever one
+                // holds the lock last. This isolate carries exactly:
+                //
+                // - three slots, whose types the assertion below pins as
+                //   `Send + Sync`;
+                // - `near_heap_limit`, a bare fn pointer whose only captured
+                //   state is a raw pointer into the `HeapLimitState` above;
+                // - `host_import_module_dynamically`, a bare fn pointer that
+                //   captures nothing;
+                // - a default `CreateParams` allocator, owned by V8.
+                //
+                // Nothing else is attached, and the assertion fails the build
+                // if a slot type ever stops being thread-safe.
+                isolate: unsafe { isolate.into_shared() },
                 realms: Mutex::new(HashMap::from([(
                     DEFAULT_REALM.to_string(),
                     Realm { context, fetch },
@@ -7107,6 +7122,17 @@ impl IoContext {
         self.events.lock().unwrap().len()
     }
 }
+
+/// What `OwnedIsolate::into_shared` demands of us: every slot value on a
+/// shared isolate is reachable, and droppable, from whichever thread holds
+/// the lock. The type system cannot check it at the call site, so it is
+/// checked here instead.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<HeapLimitState>();
+    assert_send_sync::<ActorRuntimeState>();
+    assert_send_sync::<ModuleRegistry>();
+};
 
 /// A request must be able to carry its own context across a suspension. A
 /// compile-time check, because losing it would surface as an unrelated
