@@ -259,6 +259,25 @@ Follow-ups, in the order they matter:
    ack. The position contract already makes a two-speed replicator honest: it can
    report "durable up to position X" from the fast tier, and the core still
    rejects anything short. This is the largest remaining latency win.
+
+   Design constraints adopted up front from Cellarium §6.5/§6.6
+   (`raw/2026-08-06-cellarium-design-v1.8.md`; its v1.0 got each of
+   these wrong once so we do not have to):
+   - The witness set (which quorum acks) is recorded atomically with
+     the cell's epoch and is immutable within it; on/off is an epoch
+     transition, never a mid-epoch mode flip.
+   - Degrading fast-tier → bucket-only is never an unconditional
+     fallback: it requires proving `acked ≤ bucket-archived` first
+     (flush the backlog, then switch) — the unconditional form loses
+     acked writes.
+   - Takeover of a fast-tier cell collects unarchived frames from the
+     old epoch's recovery quorum and seals it before opening
+     (write quorum ∩ recovery quorum ≠ ∅ across reconfigurations).
+   - Owner plus the whole quorum lost before archive is declared
+     outside the fault model; quorum placement is anti-correlated.
+   See also [`write-ack-fencing.md`](write-ack-fencing.md): the tier's
+   quorum certificates and a per-cell head CAS want the same protocol
+   revision.
 3. **Density measurement** at ≥1,000 resident cells (throughput, tail, and
    replication memory) to confirm the in-process design's memory and fan-out
    claims at scale.
