@@ -116,7 +116,7 @@ jobs:
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
       - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
       - uses: actions/cache@v5
         with:
           path: |
@@ -126,6 +126,31 @@ jobs:
             celld/target/
           key: engine-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock') }}
           restore-keys: engine-${{ runner.os }}-
+      # Formatting was checked nowhere, so a fmt-only break could only be
+      # found by a human running it. Seconds, and no build needed.
+      - run: cargo fmt --manifest-path celld/Cargo.toml --all --check
       # Public tree only: the private corpus needs the conformance harness
       # and runs in the release gate.
       - run: cargo test --locked --manifest-path celld/Cargo.toml
+      # Type-check the private corpus against this engine. It is not *run*
+      # here — that needs the full harness and stays in the release gate —
+      # but it `include!`s engine internals, so an engine change can stop it
+      # compiling while every public test still passes. That is exactly how
+      # four breaks reached main: the RPC output-gate change altered
+      # `CellJob::Rpc`'s reply type, and the `_cf_*` table rename moved the
+      # tables five cpp-port triggers name. Both were invisible until
+      # someone ran `deno task test:private` by hand.
+      - name: Type-check the private conformance corpus
+        working-directory: celld
+        env:
+          RUSTFLAGS: --cfg celld_internal_tests
+          CELLD_CONFORMANCE_ACTOR_CACHE_TESTS: ${{ github.workspace }}/tests/workerd/cpp-ports/actor_cache.rs
+          CELLD_CONFORMANCE_ACTOR_SQLITE_TESTS: ${{ github.workspace }}/tests/workerd/cpp-ports/actor_sqlite.rs
+          CELLD_CONFORMANCE_SQLITE_KV_TESTS: ${{ github.workspace }}/tests/workerd/cpp-ports/sqlite_kv.rs
+          CELLD_CONFORMANCE_JS_RUNTIME_TESTS: ${{ github.workspace }}/tests/workerd/js/actor_sqlite_runtime.rs
+          CELLD_CONFORMANCE_WEB_PLATFORM_TESTS: ${{ github.workspace }}/tests/workerd/js/web_platform.rs
+          CELLD_CONFORMANCE_STARTUP_TESTS: ${{ github.workspace }}/tests/p0/perf/listen_backlog.rs
+          CELLD_CONFORMANCE_MAIN_TESTS: ${{ github.workspace }}/tests/p0/perf/pressure_hysteresis.rs
+          CELLD_CONFORMANCE_OWNERSHIP_TESTS: ${{ github.workspace }}/tests/p0/perf/capacity_lookup.rs
+          CELLD_CONFORMANCE_WEBSOCKET_REGISTRY_TESTS: ${{ github.workspace }}/tests/p0/runtime/websocket_registration.rs
+        run: cargo check --locked -p celld --all-targets
