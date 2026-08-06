@@ -17,7 +17,6 @@ mod tests {
             grow_at: 8,
             shrink_under: 4,
             max_stateless: 4,
-            max_cell: 4,
             max_requests: None,
         }
     }
@@ -26,10 +25,9 @@ mod tests {
         PoolLoad { isolates: isolates.to_vec(), limits: limits() }
     }
 
-    /// A stateless isolate carrying `turns` in flight.
-    fn with(turns: usize, cells: usize) -> IsolateLoad {
-        let kind = if cells > 0 { IsolateType::Cell } else { IsolateType::Stateless };
-        IsolateLoad { kind, turns, requests: turns, cells, retiring: false }
+    /// An isolate carrying `turns` in flight.
+    fn with(turns: usize, _unused: usize) -> IsolateLoad {
+        IsolateLoad { turns, requests: turns, retiring: false }
     }
 
     fn draining(turns: usize, cells: usize) -> IsolateLoad {
@@ -37,30 +35,14 @@ mod tests {
     }
 
     fn stateless(turns: usize, requests: usize) -> IsolateLoad {
-        IsolateLoad {
-            kind: IsolateType::Stateless,
-            turns,
-            requests,
-            cells: 0,
-            retiring: false,
-        }
-    }
-
-    fn cell_isolate(cells: usize, requests: usize) -> IsolateLoad {
-        IsolateLoad {
-            kind: IsolateType::Cell,
-            turns: 0,
-            requests,
-            cells,
-            retiring: false,
-        }
+        IsolateLoad { turns, requests, retiring: false }
     }
 
     // -- placing a request ---------------------------------------------------
 
     #[test]
     fn an_idle_node_holds_no_isolates_until_the_first_request() {
-        assert_eq!(place(&pool(&[])), Placement::Grow(IsolateType::Stateless));
+        assert_eq!(place(&pool(&[])), Placement::Grow);
     }
 
     #[test]
@@ -78,7 +60,7 @@ mod tests {
     #[test]
     fn growth_waits_until_every_isolate_is_committed() {
         assert_eq!(place(&pool(&[with(8, 0), with(7, 0)])), Placement::Existing(1));
-        assert_eq!(place(&pool(&[with(8, 0), with(8, 0)])), Placement::Grow(IsolateType::Stateless));
+        assert_eq!(place(&pool(&[with(8, 0), with(8, 0)])), Placement::Grow);
     }
 
     /// Past the ceiling the pool packs. Refusing work is admission's job, not
@@ -99,7 +81,7 @@ mod tests {
 
     #[test]
     fn a_pool_that_is_entirely_draining_grows() {
-        assert_eq!(place(&pool(&[draining(1, 0), draining(0, 0)])), Placement::Grow(IsolateType::Stateless));
+        assert_eq!(place(&pool(&[draining(1, 0), draining(0, 0)])), Placement::Grow);
     }
 
     /// The ceiling counts live isolates. A draining one is on its way out and
@@ -107,107 +89,21 @@ mod tests {
     #[test]
     fn draining_isolates_do_not_consume_the_ceiling() {
         let load = pool(&[with(8, 0), with(8, 0), with(8, 0), draining(8, 0)]);
-        assert_eq!(place(&load), Placement::Grow(IsolateType::Stateless));
+        assert_eq!(place(&load), Placement::Grow);
     }
 
-    // -- placing a cell ------------------------------------------------------
 
-    /// At the ceiling, residency packs onto the least-loaded cell isolate.
-    #[test]
-    fn a_cell_goes_to_the_isolate_holding_fewest_cells() {
-        let at_ceiling = [
-            cell_isolate(4, 0),
-            cell_isolate(1, 0),
-            cell_isolate(9, 0),
-            cell_isolate(7, 0),
-        ];
-        assert_eq!(place_cell(&pool(&at_ceiling)), Placement::Existing(1));
-    }
 
-    /// Below the ceiling a cell would rather have its own isolate than share
-    /// one, because unlike a request it cannot be re-placed later.
-    #[test]
-    fn a_cell_spreads_before_it_packs() {
-        assert_eq!(place_cell(&pool(&[cell_isolate(1, 0)])), Placement::Grow(IsolateType::Cell));
-        assert_eq!(place_cell(&pool(&[cell_isolate(0, 0)])), Placement::Existing(0));
-    }
 
-    /// Stateless isolates are not cell homes, however idle. A pool with only
-    /// stateless isolates must grow a cell isolate.
-    #[test]
-    fn a_cell_will_not_be_placed_on_a_stateless_isolate() {
-        assert_eq!(place_cell(&pool(&[stateless(0, 0)])), Placement::Grow(IsolateType::Cell));
-    }
 
-    /// And the reverse: a request is never placed on a cell isolate, so a
-    /// burst cannot push a cell's working set out of memory.
-    #[test]
-    fn a_request_will_not_be_placed_on_a_cell_isolate() {
-        assert_eq!(place(&pool(&[cell_isolate(3, 0)])), Placement::Grow(IsolateType::Stateless));
-    }
 
-    #[test]
-    fn a_cell_will_not_be_placed_on_a_retiring_isolate() {
-        let mut load = pool(&[cell_isolate(7, 0), cell_isolate(0, 0)]);
-        load.isolates[1].retiring = true;
-        assert_eq!(load.limits.max_cell, 4);
-        // Only isolate 0 is live, and it already holds cells, so spread wins.
-        assert_eq!(place_cell(&load), Placement::Grow(IsolateType::Cell));
-    }
 
-    #[test]
-    fn a_cell_has_nowhere_to_go_until_the_pool_grows() {
-        assert_eq!(place_cell(&pool(&[])), Placement::Grow(IsolateType::Cell));
-        assert_eq!(place_cell(&pool(&[draining(0, 0)])), Placement::Grow(IsolateType::Cell));
-    }
 
-    // -- shedding under pressure ---------------------------------------------
 
-    /// The ordering the type exists for. A node whose memory went to
-    /// stateless traffic used to shed cells instead — relieving nothing and
-    /// destroying the working set. Transient work goes first, however much
-    /// more a cell isolate appears to be holding.
-    #[test]
-    fn shedding_drains_stateless_work_before_it_touches_a_working_set() {
-        let load = pool(&[cell_isolate(50, 0), stateless(0, 3)]);
-        assert_eq!(shed_from(&load), Some(1));
-    }
 
-    /// Only once there is no transient work left does a cell isolate go.
-    #[test]
-    fn cells_are_shed_only_when_nothing_transient_remains() {
-        let load = pool(&[cell_isolate(2, 0), cell_isolate(9, 0), stateless(0, 0)]);
-        assert_eq!(shed_from(&load), Some(1));
-    }
 
-    /// Shedding and retiring look at the same pool and disagree, which is the
-    /// distinction: retirement gives back what is cheapest, shedding takes
-    /// back what is heaviest.
-    #[test]
-    fn shedding_and_retiring_pull_in_opposite_directions() {
-        let load = pool(&[stateless(0, 1), stateless(0, 9)]);
-        assert_eq!(shed_from(&load), Some(1));
-        assert_eq!(retire(&load), Some(0));
-    }
 
-    /// A node under pressure with nothing resident learns that shedding will
-    /// not save it, rather than being handed an isolate that frees nothing.
-    #[test]
-    fn shedding_an_empty_pool_reports_that_there_is_nothing_to_give() {
-        assert_eq!(shed_from(&pool(&[])), None);
-        assert_eq!(shed_from(&pool(&[stateless(0, 0)])), None);
-        let mut draining_only = pool(&[cell_isolate(5, 0)]);
-        draining_only.isolates[0].retiring = true;
-        assert_eq!(shed_from(&draining_only), None);
-    }
 
-    /// Retirement gives back elastic capacity before it disturbs a sticky
-    /// isolate, even when the cell isolate looks emptier.
-    #[test]
-    fn retirement_gives_back_stateless_isolates_first() {
-        let load = pool(&[cell_isolate(1, 0), stateless(0, 3)]);
-        assert_eq!(retire(&load), Some(1));
-    }
 
     // -- retiring an isolate -------------------------------------------------
 
@@ -234,20 +130,21 @@ mod tests {
         assert_eq!(retire(&pool(&[with(5, 0), with(0, 0)])), None);
     }
 
-    /// Cells dominate the choice: each one costs a deactivate and a
-    /// reactivate, where requests only have to finish.
+    /// The cheapest isolate to empty wins: an affiliated request pins a
+    /// promise in that heap until it finishes, so fewer of them means the
+    /// isolate is given back sooner.
     #[test]
     fn the_cheapest_isolate_to_empty_is_the_victim() {
-        let load = pool(&[with(0, 5), with(3, 0), with(1, 2)]);
+        let load = pool(&[stateless(0, 5), stateless(0, 1), stateless(0, 3)]);
         assert_eq!(retire(&load), Some(1));
     }
 
-    /// Affiliated requests break a tie on cells: an isolate with fewer of
-    /// them finishes draining sooner. Turns do not, because they are over in
-    /// microseconds either way.
+    /// A tie goes to the newest, so a pool that grew for a burst gives back
+    /// what the burst added rather than an isolate that has been serving all
+    /// along. Turns do not enter it: they are over in microseconds either way.
     #[test]
-    fn affiliated_requests_break_a_tie_on_cells() {
-        let load = pool(&[with(3, 2), with(1, 2)]);
+    fn the_newest_isolate_loses_a_tie_on_requests() {
+        let load = pool(&[stateless(3, 2), stateless(1, 2)]);
         assert_eq!(retire(&load), Some(1));
     }
 
@@ -298,7 +195,7 @@ mod tests {
 
     #[test]
     fn an_idle_node_admits_and_says_where() {
-        assert_eq!(admit(&pool(&[]), false), Ok(Placement::Grow(IsolateType::Stateless)));
+        assert_eq!(admit(&pool(&[]), false), Ok(Placement::Grow));
         assert_eq!(admit(&pool(&[stateless(0, 0)]), false), Ok(Placement::Existing(0)));
     }
 
@@ -321,7 +218,7 @@ mod tests {
     #[test]
     fn a_shedding_node_serves_on_what_it_has_rather_than_growing() {
         let load = pool(&[stateless(8, 8)]);
-        assert_eq!(admit(&load, false), Ok(Placement::Grow(IsolateType::Stateless)));
+        assert_eq!(admit(&load, false), Ok(Placement::Grow));
         assert_eq!(admit(&load, true), Ok(Placement::Existing(0)));
     }
 
@@ -330,9 +227,9 @@ mod tests {
     /// rule exists to prevent.
     #[test]
     fn a_shedding_node_with_no_isolate_still_builds_one() {
-        assert_eq!(admit(&pool(&[]), true), Ok(Placement::Grow(IsolateType::Stateless)));
+        assert_eq!(admit(&pool(&[]), true), Ok(Placement::Grow));
         let draining = pool(&[draining(0, 0)]);
-        assert_eq!(admit(&draining, true), Ok(Placement::Grow(IsolateType::Stateless)));
+        assert_eq!(admit(&draining, true), Ok(Placement::Grow));
     }
 
     /// Pressure does not lift the ceiling. `max_requests` is the figure that
@@ -382,7 +279,7 @@ mod tests {
         // Thirty sessions arrive.
         for _ in 0..30 {
             match place(&PoolLoad { isolates: isolates.clone(), limits: limits() }) {
-                Placement::Grow(_) => isolates.push(with(1, 0)),
+                Placement::Grow => isolates.push(with(1, 0)),
                 Placement::Existing(id) => {
                     isolates[id].turns += 1;
                     isolates[id].requests += 1;

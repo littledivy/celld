@@ -38,8 +38,6 @@ const ALLOWED: &[&str] =
     // mentions: production's only two "activating"s are prose ("without
     // claiming or activating it"). An accessor like the three above.
     "activating",
-    "place_cell",
-    "shed_from",
     // The input gate, landed ahead of the shell that will call it. Cells
     // cannot interleave safely without it and D1 is what makes them
     // interleave, so it exists before step 5 rather than after.

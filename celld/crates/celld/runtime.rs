@@ -50,7 +50,6 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
         grow_at: env_usize("CELLD_ISOLATE_GROW_AT").unwrap_or(2),
         shrink_under: env_usize("CELLD_ISOLATE_SHRINK_UNDER").unwrap_or(1),
         max_stateless: env_usize("CELLD_MAX_STATELESS_ISOLATES").unwrap_or(cores),
-        max_cell: env_usize("CELLD_MAX_CELL_ISOLATES").unwrap_or(cores),
         max_requests: env_usize("CELLD_MAX_REQUESTS"),
     }
 }
@@ -1343,14 +1342,14 @@ impl StatelessRuntime {
         }
         let build = {
             let config = config.clone();
-            move |_kind| Worker::load_config(config.clone(), &[])
+            move || Worker::load_config(config.clone(), &[])
         };
         let isolates = Arc::new(crate::pool::Pool::new(pool_limits(), Box::new(build)));
         // Eagerly, so a script that does not load fails here rather than on
         // every request, and so the first request does not pay for compiling
         // it. Growth past this one stays lazy.
         isolates
-            .warm(celld_logic::isolate::IsolateType::Stateless)
+            .warm()
             .context("stateless Worker failed to load")?;
         // Give isolates back when the burst that grew them is over. Without
         // this the pool only grows, and every heap a burst created is held

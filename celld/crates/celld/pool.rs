@@ -17,7 +17,6 @@
 //! reached without the permit would park a tokio worker on V8, which is the
 //! one thing this runtime refuses to do.
 
-use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -27,7 +26,6 @@ use std::sync::RwLock;
 use anyhow::Result;
 use celld_logic::isolate::IsolateId;
 use celld_logic::isolate::IsolateLoad;
-use celld_logic::isolate::IsolateType;
 use celld_logic::isolate::Placement;
 use celld_logic::isolate::PoolLimits;
 use celld_logic::isolate::PoolLoad;
@@ -38,7 +36,6 @@ use crate::js;
 /// One isolate, and everything the decision core needs to know about it.
 pub struct Slot {
     pub id: IsolateId,
-    pub kind: IsolateType,
     /// The async gate, holding the isolate it guards. Locking this is what
     /// makes the V8 `Locker` beneath it uncontended.
     ///
@@ -49,17 +46,14 @@ pub struct Slot {
     worker: tokio::sync::Mutex<Option<js::Worker>>,
     turns: AtomicUsize,
     requests: AtomicUsize,
-    cells: AtomicUsize,
     retiring: AtomicBool,
 }
 
 impl Slot {
     fn observe(&self) -> IsolateLoad {
         IsolateLoad {
-            kind: self.kind,
             turns: self.turns.load(Ordering::Relaxed),
             requests: self.requests.load(Ordering::Relaxed),
-            cells: self.cells.load(Ordering::Relaxed),
             retiring: self.retiring.load(Ordering::Relaxed),
         }
     }
@@ -129,13 +123,10 @@ impl Drop for Affiliation {
     }
 }
 
-type Build = Box<dyn Fn(IsolateType) -> Result<js::Worker> + Send + Sync>;
+type Build = Box<dyn Fn() -> Result<js::Worker> + Send + Sync>;
 
 pub struct Pool {
     slots: RwLock<Vec<Arc<Slot>>>,
-    /// Where each resident cell lives. A cell's JS object is in exactly one
-    /// isolate, so this is the affinity every later turn of that cell obeys.
-    cells: RwLock<HashMap<String, IsolateId>>,
     limits: PoolLimits,
     build: Build,
 }
@@ -144,7 +135,6 @@ impl Pool {
     pub fn new(limits: PoolLimits, build: Build) -> Self {
         Pool {
             slots: RwLock::new(Vec::new()),
-            cells: RwLock::new(HashMap::new()),
             limits,
             build,
         }
@@ -175,28 +165,26 @@ impl Pool {
     /// The isolate is constructed before the lock is taken: loading a script
     /// runs JS and can take milliseconds, and holding the pool lock across it
     /// would stall every other placement on the node.
-    fn grow(&self, kind: IsolateType) -> Result<Arc<Slot>> {
-        let worker = (self.build)(kind)?;
+    fn grow(&self) -> Result<Arc<Slot>> {
+        let worker = (self.build)()?;
         let mut slots = self.slots.write().expect("pool poisoned");
         let id = slots.len();
         let slot = Arc::new(Slot {
             id,
-            kind,
             worker: tokio::sync::Mutex::new(Some(worker)),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
-            cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
         });
         slots.push(slot.clone());
-        tracing::info!(isolate = id, ?kind, total = slots.len(), "isolate started");
+        tracing::info!(isolate = id, total = slots.len(), "isolate started");
         Ok(slot)
     }
 
     fn resolve(&self, placement: Placement) -> Result<Arc<Slot>> {
         match placement {
             Placement::Existing(id) => Ok(self.get(id)),
-            Placement::Grow(kind) => self.grow(kind),
+            Placement::Grow => self.grow(),
         }
     }
 
@@ -208,8 +196,8 @@ impl Pool {
     /// *then*, not once per request forever after; and compiling the script
     /// inside the first request adds its whole cost to that request's latency,
     /// which a startup probe reads as a node that never came up.
-    pub fn warm(&self, kind: IsolateType) -> Result<()> {
-        self.grow(kind)?;
+    pub fn warm(&self) -> Result<()> {
+        self.grow()?;
         Ok(())
     }
 
@@ -220,43 +208,6 @@ impl Pool {
     pub fn admit(&self, shedding: bool) -> Result<Arc<Slot>, AdmitError> {
         let placement = celld_logic::isolate::admit(&self.load(), shedding)?;
         self.resolve(placement).map_err(AdmitError::Build)
-    }
-
-    /// The isolate a cell lives in, placing it on first touch.
-    ///
-    /// Placement is remembered: a cell's JS object cannot move, so every
-    /// later turn for that cell must return to the same isolate.
-    pub fn for_cell(&self, cell: &str) -> Result<Arc<Slot>> {
-        if let Some(id) = self.cells.read().expect("pool poisoned").get(cell) {
-            return Ok(self.get(*id));
-        }
-        let slot = self.resolve(celld_logic::isolate::place_cell(&self.load()))?;
-        let mut cells = self.cells.write().expect("pool poisoned");
-        // Another task may have placed it while the isolate was being built.
-        if let Some(id) = cells.get(cell) {
-            return Ok(self.get(*id));
-        }
-        cells.insert(cell.to_string(), slot.id);
-        slot.cells.fetch_add(1, Ordering::Relaxed);
-        Ok(slot)
-    }
-
-    /// Forget a cell's placement, freeing its isolate to be retired.
-    pub fn release_cell(&self, cell: &str) {
-        let Some(id) = self.cells.write().expect("pool poisoned").remove(cell) else {
-            return;
-        };
-        let slots = self.slots.read().expect("pool poisoned");
-        if let Some(slot) = slots.get(id) {
-            slot.cells.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    /// Which isolate to take memory back from, under pressure. Stateless work
-    /// drains first: it gives memory back on its own, where evicting a cell
-    /// destroys a working set that has to be rebuilt.
-    pub fn shed_target(&self) -> Option<Arc<Slot>> {
-        celld_logic::isolate::shed_from(&self.load()).map(|id| self.get(id))
     }
 
     /// One maintenance pass: give back an isolate the pool no longer needs,
@@ -274,7 +225,7 @@ impl Pool {
         if let Some(id) = celld_logic::isolate::retire(&self.load()) {
             let slot = self.get(id);
             if !slot.retiring.swap(true, Ordering::Relaxed) {
-                tracing::info!(isolate = id, kind = ?slot.kind, "isolate retiring");
+                tracing::info!(isolate = id, "isolate retiring");
             }
         }
         // A retiring isolate takes no new work, so once its counters reach

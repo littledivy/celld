@@ -205,6 +205,25 @@ must be re-read — in particular the `background`/`waitUntil` path, which
 outlives the response and must not be attributed to whichever request
 happens to be entering next.
 
+## The cell half of the pool was deleted, not kept waiting
+
+`place_cell`, `shed_from`, `Pool::for_cell`, `release_cell`, `shed_target`,
+`IsolateType` and `PoolLimits::max_cell` are gone, with the twelve DST tests
+that exercised them. They modelled cells sharing isolates, which step 5 has
+not built, so nothing in production could reach them — and the twin gate's
+allowlist made that look deliberate rather than dead.
+
+The rule this follows (ry): **either celld-logic is used in production or it
+goes.** Code that is modelled and tested but unreachable is worse than
+absent, because the tests passing reads as the behaviour being verified.
+`retire` is the case in point — it was allowlisted alongside these, and the
+thing it was hiding was a pool that only ever grew. Wiring it took an
+afternoon; the allowlist entry had been making that invisible.
+
+Step 5 reintroduces this deliberately, with its tests, when cells actually
+share isolates. The design is recorded in `isolate-threading.md`, so nothing
+is lost but the code.
+
 ## Resolved: the reentrant dispatch never gated its writes
 
 The durability failure below was real, and the cause was not the pool.
@@ -357,7 +376,7 @@ build must not.
 
    Still no flag: the old path goes in the same commit rather than being kept
    beside it (ry).
-5. **Route cells through `pool.for_cell`**, replacing the per-cell thread
+5. **Route cells through the pool**, replacing the per-cell thread
    at `runtime.rs:579`. This is where the 1,000-1,200 threads per node
    from the tenk run go away, and where cells begin sharing isolates.
 6. **Wire `blockConcurrencyWhile` to the input gate.** A JS-to-host seam
