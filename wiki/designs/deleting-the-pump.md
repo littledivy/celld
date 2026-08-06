@@ -708,18 +708,53 @@ event needs somewhere to wait. workerd keeps exactly this —
 again. The deletion was correct then and must be reversed now; it is in the
 history, with the FIFO reasoning intact.
 
+### The blocker the plan missed: a cell's host state is thread-local
+
+A drive is a tokio task, so its turns run on whichever worker holds the
+isolate at that moment. A cell's host state does not follow: eleven
+thread-locals hold it, and each is correct only because a cell isolate
+*is* a thread today.
+
+`storage.rs` — `DBS`, `ACTIVE_ALARMS`, `ALARM_WATCHERS`,
+`ALARM_DIRTY_TRANSACTIONS`, `SYNC_LIST_CURSORS`, `SQL_CURSORS`,
+`SQL_STATEMENT_CACHES`, `SQL_CRITICAL_ERRORS`.
+`js.rs` — `WS_CAPTURE`, `EGRESS_GATE`, `WS_DEFERRED`, the output gate.
+
+This is not a prediction. Step 5 hit its failure mode directly: `storage::open`
+called from a tokio worker gave `no db for <scope>`, because the connection
+went into that worker's map and the cell's thread could not see it. Every
+storage call in a driven cell fails the same way.
+
+So the state has to move before anything is driven, and where it moves is
+decided by what serialises it. The isolate lock does: a cell lives in one
+isolate, and one turn runs there at a time. So the state belongs to the
+isolate — `storage::Cells`, one per `WorkerIsolate`, installed for the
+duration of a turn by `WorkerIsolate::lock`, which takes the V8 lock and
+installs the cells together so no call site has to remember both.
+
+The two kinds of state move differently. Storage is per *cell* and lives
+for as long as the cell does, so it belongs to the isolate. The output gate
+is per *event* — `WS_CAPTURE` and `EGRESS_GATE` are stacks pushed when an
+event starts and popped when it ends — and an event will span many turns on
+many threads, so that state belongs to the entry, not the isolate.
+
 ### Order of work
 
+0. **Cell storage moves from the thread to the isolate.** Nothing is driven
+   yet, so this changes no behaviour; it removes the reason a cell cannot
+   be. Verify: the whole private corpus, which drives storage directly.
 1. **Per-socket read loops**, still under the blocking run loop. Ordering
    stops depending on the channel before anything else moves. Verify: the
    WebSocket suites, unchanged.
-2. **Restore `InputGate`'s waiter queue** and gate at a single point.
-3. **Drive cell events**, deleting `service_reentrant`, the deferral queue
+2. **The output gate moves from the thread to the entry**, for the same
+   reason and with the opposite answer about where.
+3. **Restore `InputGate`'s waiter queue** and gate at a single point.
+4. **Drive cell events**, deleting `service_reentrant`, the deferral queue
    and `CELLS_IN_FLIGHT` together — they are one mechanism and removing
    them piecemeal leaves a half-guarded stack.
-4. **Cells join the stateless pool**; `CellIsolates` goes, `place_cell` and
+5. **Cells join the stateless pool**; `CellIsolates` goes, `place_cell` and
    `Residency` return.
-5. **Re-enable the in-isolate fast path** and measure it against the 2x in
+6. **Re-enable the in-isolate fast path** and measure it against the 2x in
    `engine/load-under-pressure.md`.
 
 ### What to verify, not assume

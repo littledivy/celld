@@ -12,7 +12,6 @@ use crate::js::{
 };
 use crate::ltx_repl::LtxRepl;
 use crate::replication::{ActivationOptions, StorageCredentials, SyncWait};
-use crate::storage;
 use crate::wake::WakeFlusher;
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
@@ -1579,19 +1578,7 @@ fn run_cell_isolate(
                 let result = if now < scheduled_ms {
                     Err(anyhow!("alarm dispatched before its deadline"))
                 } else {
-                    if let Some((scheduled_at, retry)) = storage::due_alarm_entry(&scope, now) {
-                        storage::begin_alarm_handler(&scope, scheduled_at);
-                        match worker.fire_alarm(&scope, retry, &rx) {
-                            Ok(()) => storage::finish_alarm_handler(&scope, true, now),
-                            Err(error) => storage::finish_alarm_handler_with_retry_policy(
-                                &scope,
-                                false,
-                                now,
-                                error.counts_against_limit(),
-                            ),
-                        }
-                    }
-                    Ok(storage::get_alarm(&scope))
+                    Ok(worker.run_due_alarm(&scope, now, &rx))
                 };
                 let _ = reply.send(result);
             }

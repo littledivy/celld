@@ -23,6 +23,9 @@ struct TestDatabase {
 
 impl TestDatabase {
     fn new() -> Self {
+        // A cell.s storage belongs to the isolate that hosts it. A test has
+        // no isolate, so the thread stands in for one.
+        crate::storage::install_for_test();
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
         let scope = format!("WorkerdActorSqlite:{sequence}");
         let path = std::env::temp_dir().join(format!(

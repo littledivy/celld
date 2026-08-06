@@ -402,6 +402,10 @@ fn run_suite_with(
     reject_stubbed_imports(source, &extra.stubbed_ok);
     init_engine_for_tests();
     asyncrt::init();
+    // A cell's storage belongs to the isolate that hosts it. This suite opens
+    // a database before it builds the worker that serves it, so the thread
+    // stands in for the isolate and the worker joins it.
+    storage::install_for_test();
     let sequence = NEXT_SUITE.fetch_add(1, Ordering::Relaxed);
     let scope = format!("SuiteDO:{sequence}");
     let path = std::env::temp_dir().join(format!(

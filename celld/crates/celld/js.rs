@@ -2489,6 +2489,12 @@ pub struct WorkerIsolate {
     realms: Mutex<HashMap<String, Realm>>,
     original_heap_limit: usize,
     runtime_state: Arc<ActorRuntimeState>,
+    /// The storage of the cells this isolate hosts.
+    ///
+    /// It lives here, and not in a thread-local, because a driven cell's
+    /// turns run on whatever tokio worker holds the isolate. See
+    /// `storage::Cells`.
+    cells: storage::Cells,
 }
 
 /// The key of the realm every non-cell path runs in: the stateless Worker
@@ -2506,6 +2512,18 @@ struct Realm {
 }
 
 impl WorkerIsolate {
+    /// Take the isolate for one turn, and make the cells it hosts reachable
+    /// while it is held.
+    ///
+    /// The two belong together. The lock is what makes this thread the only
+    /// one that can touch the isolate, and a cell's SQLite handles are part
+    /// of what it may touch — so a locker taken without installing them
+    /// would let a turn reach no storage at all, or another isolate's.
+    /// Pairing them here is why no call site has to remember.
+    fn lock(&self) -> (v8::Locker<'_>, storage::Installed) {
+        (self.isolate.lock(), self.cells.install())
+    }
+
     /// Localise this cell's realm, falling back to the default one.
     ///
     /// **Taking the scope is the point.** Reaching a realm means touching
@@ -2648,7 +2666,7 @@ fn v8_heap_limit_bytes() -> usize {
 impl Drop for WorkerIsolate {
     fn drop(&mut self) {
         let limit = self.original_heap_limit;
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         locker.remove_near_heap_limit_callback(near_heap_limit, limit);
     }
 }
@@ -2842,8 +2860,6 @@ impl InFlight {
     }
 }
 
-impl Worker {}
-
 /// The isolate, entered for one turn. Everything a request does to a shared
 /// isolate goes through one of these, and none of them may be held across an
 /// await: the caller takes the pool's async permit first, runs a turn, and
@@ -2858,7 +2874,7 @@ impl Worker {
         let Some(inner) = self.inner.as_mut() else {
             return (None, Vec::new());
         };
-        let mut locker = inner.isolate.lock();
+        let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs, DEFAULT_REALM);
         let context = realm.context;
@@ -2891,7 +2907,7 @@ impl Worker {
         let Some(inner) = self.inner.as_mut() else {
             return Vec::new();
         };
-        let mut locker = inner.isolate.lock();
+        let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs, DEFAULT_REALM);
         let context = realm.context;
@@ -2914,7 +2930,7 @@ impl Worker {
         let Some(inner) = self.inner.as_mut() else {
             return Vec::new();
         };
-        let mut locker = inner.isolate.lock();
+        let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs, DEFAULT_REALM);
         let context = realm.context;
@@ -3474,6 +3490,7 @@ impl Worker {
                 )])),
                 original_heap_limit,
                 runtime_state,
+                cells: storage::Cells::default(),
             }),
             config,
             owned,
@@ -3521,7 +3538,7 @@ impl Worker {
         alarm_watcher: Option<Arc<std::sync::atomic::AtomicI64>>,
         owned: bool,
     ) -> Result<Option<i64>> {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, DEFAULT_REALM);
         let context = realm.context;
@@ -3531,13 +3548,42 @@ impl Worker {
     }
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, scope);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         register_actor_name(&mut tc.init(), scope, Some(name))
+    }
+
+    /// Run a cell's due alarm and answer whatever alarm it leaves armed.
+    ///
+    /// The bookkeeping around the handler — claiming the due entry, recording
+    /// the outcome, re-reading the alarm — is all reads and writes of the
+    /// cell's storage, so it belongs to the isolate that owns that storage.
+    /// The caller used to do it, which was only correct while the caller and
+    /// the isolate were the same thread.
+    pub fn run_due_alarm(
+        &mut self,
+        scope: &str,
+        now: i64,
+        rx: &std::sync::mpsc::Receiver<CellJob>,
+    ) -> Option<i64> {
+        let _cells = self.cells.install();
+        if let Some((scheduled_at, retry)) = storage::due_alarm_entry(scope, now) {
+            storage::begin_alarm_handler(scope, scheduled_at);
+            match self.fire_alarm(scope, retry, rx) {
+                Ok(()) => storage::finish_alarm_handler(scope, true, now),
+                Err(error) => storage::finish_alarm_handler_with_retry_policy(
+                    scope,
+                    false,
+                    now,
+                    error.counts_against_limit(),
+                ),
+            }
+        }
+        storage::get_alarm(scope)
     }
 
     /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
@@ -3548,12 +3594,12 @@ impl Worker {
         retry: i64,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> std::result::Result<(), AlarmRunError> {
+        let (mut locker, _cells) = self.lock();
         let scheduled_time = storage::active_alarm_scheduled_time(scope).ok_or_else(|| {
             AlarmRunError::infrastructure(anyhow!(
                 "alarm handler started without a scheduled alarm",
             ))
         })?;
-        let mut locker = self.isolate.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, scope);
         let context = realm.context;
@@ -3576,7 +3622,7 @@ impl Worker {
         rx: &std::sync::mpsc::Receiver<CellJob>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, scope);
         let context = realm.context;
@@ -3658,7 +3704,7 @@ impl Worker {
         args: RpcData,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<RpcOutcome> {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, scope);
         let context = realm.context;
@@ -3721,7 +3767,7 @@ impl Worker {
         method: &str,
         args: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, DEFAULT_REALM);
         let context = realm.context;
@@ -3755,7 +3801,7 @@ impl Worker {
         protocol: &str,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<()> {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, scope);
         let context = realm.context;
@@ -3776,7 +3822,7 @@ impl Worker {
         data: WsIn,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<WsDispatch> {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, scope);
         let context = realm.context;
@@ -3795,7 +3841,7 @@ impl Worker {
         was_clean: bool,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<()> {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, scope);
         let context = realm.context;
@@ -3878,7 +3924,7 @@ impl Worker {
         request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, DEFAULT_REALM);
         let context = realm.context;
@@ -3928,7 +3974,7 @@ impl Worker {
         rx: &std::sync::mpsc::Receiver<CellJob>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
-        let mut locker = self.isolate.lock();
+        let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, DEFAULT_REALM);
         let context = realm.context;

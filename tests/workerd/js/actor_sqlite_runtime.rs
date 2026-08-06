@@ -267,6 +267,10 @@ impl TestDatabase {
         scope: String,
         open: fn(&str, &str) -> anyhow::Result<()>,
     ) -> Self {
+        // A cell's storage belongs to the isolate that hosts it. These tests
+        // open a database before they build the worker that serves it, so the
+        // thread stands in for the isolate and the worker joins it.
+        storage::install_for_test();
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "cells-workerd-js-storage-{}-{sequence}.sqlite",

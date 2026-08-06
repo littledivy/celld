@@ -16,23 +16,130 @@ use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// The storage of every cell one isolate hosts.
+///
+/// This state was thread-local, which was correct while a cell isolate *was*
+/// a thread. It is not correct once a cell event is driven by a tokio task:
+/// its turns run on whatever worker holds the isolate, so state keyed by
+/// thread would be invisible to the next turn. The state therefore belongs
+/// to the isolate, which is the thing a cell truly lives in.
+///
+/// Nothing here is synchronised, and it does not need to be: a turn holds
+/// the isolate lock, so exactly one thread can reach these maps at a time.
+/// That is the same guarantee the thread gave, obtained from the isolate
+/// instead. See `wiki/designs/deleting-the-pump.md`.
+#[derive(Default)]
+pub struct Cells {
+    dbs: RefCell<HashMap<String, Connection>>,
+    active_alarms: RefCell<HashMap<String, ActiveAlarm>>,
+    alarm_watchers: RefCell<HashMap<String, Arc<AtomicI64>>>,
+    alarm_dirty: RefCell<HashSet<String>>,
+    sync_list_cursors: RefCell<HashMap<u64, SyncListCursor>>,
+    sql_cursors: RefCell<HashMap<u64, SqlCursor>>,
+    sql_statement_caches: RefCell<HashMap<String, SqlStatementCache>>,
+    sql_critical_errors: RefCell<HashMap<String, String>>,
+}
+
+/// SAFETY: the cursors and statement caches hold raw SQLite handles, so this
+/// is not `Send` by inference. It is `Send` in fact: the handles move
+/// between threads only with the isolate that owns them, and a thread
+/// reaches them only while it holds that isolate's lock.
+unsafe impl Send for Cells {}
+
 thread_local! {
-    static DBS: RefCell<HashMap<String, Connection>> =
-        RefCell::new(HashMap::new());
-    static ACTIVE_ALARMS: RefCell<HashMap<String, ActiveAlarm>> =
-        RefCell::new(HashMap::new());
-    static ALARM_WATCHERS: RefCell<HashMap<String, Arc<AtomicI64>>> =
-        RefCell::new(HashMap::new());
-    static ALARM_DIRTY_TRANSACTIONS: RefCell<HashSet<String>> =
-        RefCell::new(HashSet::new());
-    static SYNC_LIST_CURSORS: RefCell<HashMap<u64, SyncListCursor>> =
-        RefCell::new(HashMap::new());
-    static SQL_CURSORS: RefCell<HashMap<u64, SqlCursor>> =
-        RefCell::new(HashMap::new());
-    static SQL_STATEMENT_CACHES: RefCell<HashMap<String, SqlStatementCache>> =
-        RefCell::new(HashMap::new());
-    static SQL_CRITICAL_ERRORS: RefCell<HashMap<String, String>> =
-        RefCell::new(HashMap::new());
+    /// The cells of the isolate this thread currently holds, or null.
+    ///
+    /// A pointer rather than the state itself: the state belongs to the
+    /// isolate and only its address is thread business. `install` sets it
+    /// for one turn, so the pointer is live exactly when a turn is running.
+    static CURRENT_CELLS: std::cell::Cell<*const Cells> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+    /// Set once a test has given this thread cells of its own. Production
+    /// never sets it, because no thread there owns a cell's storage.
+    static THREAD_OWNS_CELLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Cells {
+    /// Make these cells reachable by the storage API for one turn.
+    ///
+    /// Restores whatever was installed before, so a nested entry — which the
+    /// blocking cell run loop still does — leaves the outer turn's cells in
+    /// place on the way out.
+    pub fn install(&self) -> Installed {
+        if THREAD_OWNS_CELLS.get() {
+            // A test opened this cell's database on the thread, before the
+            // isolate that serves it existed. There the thread's cells are
+            // the isolate's, so entering must not shadow them.
+            return Installed(CURRENT_CELLS.get());
+        }
+        Installed(CURRENT_CELLS.replace(self))
+    }
+}
+
+pub struct Installed(*const Cells);
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        CURRENT_CELLS.set(self.0);
+    }
+}
+
+/// Give this thread cells of its own, as though it were an isolate.
+///
+/// A test drives the storage API directly and has no isolate to own the
+/// state. Production has one and must use it: `cells` asserts rather than
+/// falling back to a per-thread map, so a storage call that escapes a turn
+/// fails loudly instead of quietly reading state no cell can see.
+pub fn install_for_test() {
+    thread_local! {
+        static OWN: Cells = Cells::default();
+    }
+    OWN.with(|cells| CURRENT_CELLS.set(cells));
+    THREAD_OWNS_CELLS.set(true);
+}
+
+/// Reach the current isolate's cells.
+fn cells<T>(f: impl FnOnce(&Cells) -> T) -> T {
+    let cells = CURRENT_CELLS.get();
+    assert!(!cells.is_null(), "cell storage reached outside a turn");
+    // SAFETY: non-null only between `Cells::install` and dropping its guard,
+    // which spans one turn and therefore holds the isolate lock. The isolate
+    // owns the state and outlives the turn.
+    f(unsafe { &*cells })
+}
+
+// One accessor per map, so a call site names the state it wants and nothing
+// else. Each takes the closure the thread-local `with` took, unchanged.
+fn dbs<T>(f: impl FnOnce(&RefCell<HashMap<String, Connection>>) -> T) -> T {
+    cells(|c| f(&c.dbs))
+}
+
+fn active_alarms<T>(f: impl FnOnce(&RefCell<HashMap<String, ActiveAlarm>>) -> T) -> T {
+    cells(|c| f(&c.active_alarms))
+}
+
+fn alarm_watchers<T>(f: impl FnOnce(&RefCell<HashMap<String, Arc<AtomicI64>>>) -> T) -> T {
+    cells(|c| f(&c.alarm_watchers))
+}
+
+fn alarm_dirty<T>(f: impl FnOnce(&RefCell<HashSet<String>>) -> T) -> T {
+    cells(|c| f(&c.alarm_dirty))
+}
+
+fn sync_list_cursors<T>(f: impl FnOnce(&RefCell<HashMap<u64, SyncListCursor>>) -> T) -> T {
+    cells(|c| f(&c.sync_list_cursors))
+}
+
+fn sql_cursors<T>(f: impl FnOnce(&RefCell<HashMap<u64, SqlCursor>>) -> T) -> T {
+    cells(|c| f(&c.sql_cursors))
+}
+
+fn sql_statement_caches<T>(f: impl FnOnce(&RefCell<HashMap<String, SqlStatementCache>>) -> T) -> T {
+    cells(|c| f(&c.sql_statement_caches))
+}
+
+fn sql_critical_errors<T>(f: impl FnOnce(&RefCell<HashMap<String, String>>) -> T) -> T {
+    cells(|c| f(&c.sql_critical_errors))
 }
 
 const SQL_STATEMENT_CACHE_MAX_SIZE: usize = 1024 * 1024;
@@ -440,8 +547,8 @@ fn finish_open(scope: &str, c: Connection) -> anyhow::Result<()> {
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
-    SQL_CRITICAL_ERRORS.with(|errors| errors.borrow_mut().remove(scope));
-    DBS.with(|d| d.borrow_mut().insert(scope.to_string(), c));
+    sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
+    dbs(|d| d.borrow_mut().insert(scope.to_string(), c));
     Ok(())
 }
 
@@ -451,20 +558,20 @@ pub fn close(scope: &str) {
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
-    SQL_CRITICAL_ERRORS.with(|errors| errors.borrow_mut().remove(scope));
-    DBS.with(|d| d.borrow_mut().remove(scope));
-    ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
-    ALARM_DIRTY_TRANSACTIONS.with(|dirty| {
+    sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
+    dbs(|d| d.borrow_mut().remove(scope));
+    active_alarms(|alarms| alarms.borrow_mut().remove(scope));
+    alarm_dirty(|dirty| {
         dirty.borrow_mut().remove(scope);
     });
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
-    DBS.with(|d| d.borrow().get(scope).map(f))
+    dbs(|d| d.borrow().get(scope).map(f))
 }
 
 fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
-    DBS.with(|d| d.borrow_mut().get_mut(scope).map(f))
+    dbs(|d| d.borrow_mut().get_mut(scope).map(f))
 }
 
 static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
@@ -788,7 +895,7 @@ enum SqlStatementCacheLookup {
 }
 
 fn take_cached_sql_statement(scope: &str, query: &str) -> SqlStatementCacheLookup {
-    SQL_STATEMENT_CACHES.with(|caches| {
+    sql_statement_caches(|caches| {
         let mut caches = caches.borrow_mut();
         let Some(cache) = caches.get_mut(scope) else {
             return SqlStatementCacheLookup::Miss;
@@ -822,7 +929,7 @@ fn take_cached_sql_statement(scope: &str, query: &str) -> SqlStatementCacheLooku
 }
 
 fn register_cached_sql_statement(scope: &str, query: &str) -> Option<Arc<str>> {
-    SQL_STATEMENT_CACHES.with(|caches| {
+    sql_statement_caches(|caches| {
         let mut caches = caches.borrow_mut();
         let cache = caches.entry(scope.to_string()).or_default();
         cache.clock = cache.clock.wrapping_add(1);
@@ -858,7 +965,7 @@ fn register_cached_sql_statement(scope: &str, query: &str) -> Option<Arc<str>> {
 }
 
 fn discard_cached_sql_statement(scope: &str, query: &str) {
-    SQL_STATEMENT_CACHES.with(|caches| {
+    sql_statement_caches(|caches| {
         let mut caches = caches.borrow_mut();
         let Some(cache) = caches.get_mut(scope) else {
             return;
@@ -880,7 +987,7 @@ fn recycle_sql_statement(scope: &str, query: &str, statement: *mut rusqlite::ffi
     };
     let mut retained = false;
     if reusable {
-        SQL_STATEMENT_CACHES.with(|caches| {
+        sql_statement_caches(|caches| {
             if let Some(entry) = caches
                 .borrow_mut()
                 .get_mut(scope)
@@ -905,7 +1012,7 @@ fn recycle_sql_statement(scope: &str, query: &str, statement: *mut rusqlite::ffi
 }
 
 fn close_sql_statement_cache(scope: &str) {
-    SQL_STATEMENT_CACHES.with(|caches| {
+    sql_statement_caches(|caches| {
         caches.borrow_mut().remove(scope);
     });
 }
@@ -1111,7 +1218,7 @@ pub fn sql_cursor_start(
         return Ok((0, columns, row, rows_written, reused_cached_query));
     }
     let id = NEXT_SQL_CURSOR.fetch_add(1, Ordering::Relaxed);
-    SQL_CURSORS.with(|cursors| {
+    sql_cursors(|cursors| {
         cursors.borrow_mut().insert(
             id,
             SqlCursor {
@@ -1127,7 +1234,7 @@ pub fn sql_cursor_start(
 }
 
 pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<serde_json::Value>>, u64), String> {
-    SQL_CURSORS.with(|cursors| {
+    sql_cursors(|cursors| {
         let mut cursors = cursors.borrow_mut();
         let cursor = cursors
             .get_mut(&cursor_id)
@@ -1173,7 +1280,7 @@ pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<serde_json::Value>>
 }
 
 pub fn sql_cursor_close(cursor_id: u64) {
-    SQL_CURSORS.with(|cursors| {
+    sql_cursors(|cursors| {
         cursors.borrow_mut().remove(&cursor_id);
     });
 }
@@ -1398,7 +1505,7 @@ pub fn sql_limit_for_test(scope: &str, category: i32) -> anyhow::Result<i32> {
 
 #[cfg(all(test, celld_internal_tests))]
 pub fn sql_statement_cache_stats(scope: &str) -> (usize, usize, usize) {
-    SQL_STATEMENT_CACHES.with(|caches| {
+    sql_statement_caches(|caches| {
         caches.borrow().get(scope).map_or((0, 0, 0), |cache| {
             (
                 cache.entries.len(),
@@ -1718,7 +1825,7 @@ fn sqlite_failure(database: *mut rusqlite::ffi::sqlite3, operation: &str) -> any
 }
 
 pub fn sql_critical_error(scope: &str) -> Option<String> {
-    SQL_CRITICAL_ERRORS.with(|errors| errors.borrow().get(scope).cloned())
+    sql_critical_errors(|errors| errors.borrow().get(scope).cloned())
 }
 
 fn require_sql_healthy(scope: &str) -> Result<(), String> {
@@ -1750,7 +1857,7 @@ fn sqlite_operation_failure(
         celld_logic::sqlite::classify_failure(result_code, started_in_transaction, now_autocommit)
             == celld_logic::sqlite::Disposition::Poison;
     if poison {
-        SQL_CRITICAL_ERRORS.with(|errors| {
+        sql_critical_errors(|errors| {
             errors
                 .borrow_mut()
                 .entry(scope.to_string())
@@ -1794,7 +1901,7 @@ unsafe fn bind_cursor_value(
 }
 
 fn close_sync_list_cursors(scope: &str) {
-    SYNC_LIST_CURSORS.with(|cursors| {
+    sync_list_cursors(|cursors| {
         cursors
             .borrow_mut()
             .retain(|_, cursor| cursor.scope != scope);
@@ -1802,7 +1909,7 @@ fn close_sync_list_cursors(scope: &str) {
 }
 
 fn close_sql_cursors(scope: &str) {
-    SQL_CURSORS.with(|cursors| {
+    sql_cursors(|cursors| {
         cursors
             .borrow_mut()
             .retain(|_, cursor| cursor.scope != scope);
@@ -1853,12 +1960,12 @@ pub fn sync_list_start(
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))?;
     let id = NEXT_SYNC_LIST_CURSOR.fetch_add(1, Ordering::Relaxed);
-    SYNC_LIST_CURSORS.with(|cursors| cursors.borrow_mut().insert(id, cursor));
+    sync_list_cursors(|cursors| cursors.borrow_mut().insert(id, cursor));
     Ok(id)
 }
 
 pub fn sync_list_next(cursor_id: u64) -> anyhow::Result<Option<(String, StoredValue)>> {
-    SYNC_LIST_CURSORS.with(|cursors| {
+    sync_list_cursors(|cursors| {
         let mut cursors = cursors.borrow_mut();
         let cursor = cursors
             .get_mut(&cursor_id)
@@ -2217,7 +2324,7 @@ pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<Option<i64>> {
 
 pub fn get_alarm(scope: &str) -> Option<i64> {
     let alarm = alarm_state(scope);
-    let hidden_during_handler = ACTIVE_ALARMS.with(|alarms| {
+    let hidden_during_handler = active_alarms(|alarms| {
         alarms
             .borrow()
             .get(scope)
@@ -2250,13 +2357,13 @@ pub fn watch_alarm(scope: &str, watcher: Arc<AtomicI64>) {
         alarm_state(scope).map_or(-1, |(at_ms, _)| at_ms),
         Ordering::Release,
     );
-    ALARM_WATCHERS.with(|watchers| {
+    alarm_watchers(|watchers| {
         watchers.borrow_mut().insert(scope.to_string(), watcher);
     });
 }
 
 pub fn unwatch_alarm(scope: &str) {
-    ALARM_WATCHERS.with(|watchers| {
+    alarm_watchers(|watchers| {
         watchers.borrow_mut().remove(scope);
     });
 }
@@ -2287,17 +2394,17 @@ fn publish_alarm(scope: &str) -> Option<i64> {
     let at_ms = match state {
         Some(Ok(at_ms)) => at_ms,
         Some(Err(())) => {
-            ALARM_DIRTY_TRANSACTIONS.with(|dirty| {
+            alarm_dirty(|dirty| {
                 dirty.borrow_mut().insert(scope.to_string());
             });
             return None;
         }
         None => return None,
     };
-    ALARM_DIRTY_TRANSACTIONS.with(|dirty| {
+    alarm_dirty(|dirty| {
         dirty.borrow_mut().remove(scope);
     });
-    ALARM_WATCHERS.with(|watchers| {
+    alarm_watchers(|watchers| {
         if let Some(watcher) = watchers.borrow().get(scope) {
             watcher.store(at_ms, Ordering::Release);
         }
@@ -2306,7 +2413,7 @@ fn publish_alarm(scope: &str) -> Option<i64> {
 }
 
 fn publish_alarm_if_transaction_dirty(scope: &str) -> Option<i64> {
-    let dirty = ALARM_DIRTY_TRANSACTIONS.with(|scopes| scopes.borrow().contains(scope));
+    let dirty = alarm_dirty(|scopes| scopes.borrow().contains(scope));
     if dirty {
         publish_alarm(scope)
     } else {
@@ -2375,7 +2482,7 @@ pub fn persisted_alarm(db_path: &str, scope: &str) -> Option<(i64, i64, u32, u32
 /// observes null as required by the Durable Object contract.
 pub fn begin_alarm_handler(scope: &str, fired_at_ms: i64) {
     let generation = alarm_state(scope).map(|(_, generation)| generation);
-    ACTIVE_ALARMS.with(|alarms| {
+    active_alarms(|alarms| {
         alarms.borrow_mut().insert(
             scope.to_string(),
             ActiveAlarm {
@@ -2387,7 +2494,7 @@ pub fn begin_alarm_handler(scope: &str, fired_at_ms: i64) {
 }
 
 pub fn active_alarm_scheduled_time(scope: &str) -> Option<i64> {
-    ACTIVE_ALARMS.with(|alarms| alarms.borrow().get(scope).map(|active| active.fired_at_ms))
+    active_alarms(|alarms| alarms.borrow().get(scope).map(|active| active.fired_at_ms))
 }
 
 /// Finish an alarm handler. A successful handler consumes its original alarm;
@@ -2403,7 +2510,7 @@ pub fn finish_alarm_handler_with_retry_policy(
     now_ms: i64,
     retry_counts_against_limit: bool,
 ) {
-    let active = ACTIVE_ALARMS.with(|alarms| alarms.borrow_mut().remove(scope));
+    let active = active_alarms(|alarms| alarms.borrow_mut().remove(scope));
     let Some(active) = active else {
         return;
     };
