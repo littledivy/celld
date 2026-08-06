@@ -1148,14 +1148,26 @@ impl State {
         self.fenced
     }
 
+    /// Authority is the lease's published validity evaluated at ask time on
+    /// the monotonic clock — not the `Held` variant. A peer treats the record
+    /// as dead the instant `now_ms` reaches `expires_ms`, so a holder whose
+    /// lease lapsed must answer `false` here even if `Timer::NodeLeaseFence`
+    /// has not fired yet: the timer is the liveness backstop that halts the
+    /// process, never the safety mechanism. A suspended VM's timer fires
+    /// late, but a request evaluated after resume still refuses. The `<` /
+    /// `>=` polarity matches the fence timer at `handle_timer`, so the
+    /// predicate and the timer cannot disagree.
     pub fn node_authoritative(&self) -> bool {
         if !self.config.require_node_lease {
             return !self.fenced;
         }
+        let fresh = |held: &HeldNodeLease| {
+            self.now_mono_ms.saturating_sub(held.last_ok_mono_ms) < held.spec.ttl_ms
+        };
         match &self.node_authority {
-            NodeAuthority::Held(_) => true,
+            NodeAuthority::Held(held) => fresh(held),
             NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
-                pending.prior.is_some()
+                pending.prior.as_ref().is_some_and(fresh)
             }
             _ => false,
         }

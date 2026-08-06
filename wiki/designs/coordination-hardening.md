@@ -134,12 +134,15 @@ Tracked in the session task list; statuses maintained here.
 | 1 | Empty-epoch resurrection: takeover marker + seal, restore excludes sealed epochs, DST scenario | Cellarium §5.6 | open |
 | 2 | Review and land Heyang's patch (BUG-1..4, C1, C2, C3), with the TLC counterexample traces ported as DST scenarios in the same change; his `crates/logic/tests/` placement is not taken — coverage stays in `tests/` | Heyang | **landed 2026-08-06** — see the landing notes below |
 | 3 | Adopt the TLA+ specs themselves; TLC in CI | Heyang + Cellarium M0 | **deferred to last** — sync burden; DST scenarios carry the ratchet meanwhile |
-| 4 | Read authority: a stale owner serves reads for up to a TTL; decide and enforce the read promise | Cellarium inv. 10; Heyang residual | open |
-| 5 | `deleteAll`/recreate lineage; incarnation dimension; conformance case | Cellarium §8.3 | open |
-| 6 | Wake-token attempt-uniqueness; delete-after-completion lifecycle | Cellarium §7.7 | open |
-| 7 | SQLite pragma/`VACUUM` surface vs celld-ltx (`wal_autocheckpoint`, checkpoint pragmas, `ATTACH`) | Cellarium §8.4 | open |
+| 4 | Read authority: a stale owner serves reads for up to a TTL; decide and enforce the read promise | Cellarium inv. 10; Heyang residual | **fixed 2026-08-06** (audited, then `node_authoritative` became a freshness predicate — see audit notes) |
+| 5 | `deleteAll`/recreate lineage; incarnation dimension; conformance case | Cellarium §8.3 | **audited 2026-08-06; the real finding fixed** — deleteAll bypassed the output gate entirely (see audit notes); incarnation folded into items 1/8 |
+| 6 | Wake-token attempt-uniqueness; delete-after-completion lifecycle | Cellarium §7.7 | **audited 2026-08-06** — both hazards safe today; immortal-orphan cost leak recorded with a fix menu (see audit notes) |
+| 7 | SQLite pragma/`VACUUM` surface vs celld-ltx (`wal_autocheckpoint`, checkpoint pragmas, `ATTACH`) | Cellarium §8.4 | **audited 2026-08-06, evidence pinned** — nothing load-bearing reachable; six replication-critical denials now in the conformance test |
 | 8 | Design record: write-ack fencing — status quo timing vs C1 GET vs per-commit head CAS | Cellarium §5.4/§6.2; Heyang C1 | **recorded 2026-08-06** — [`write-ack-fencing.md`](write-ack-fencing.md); C1 is the landed floor, head CAS the recommended target, decision open |
 | 9 | Tier-2 degradation rules recorded before the fast-durability tier starts | Cellarium §6.5/§6.6 | **done 2026-08-06** — constraints recorded in [`rpo-zero.md`](rpo-zero.md) follow-up 2 |
+| 10 | Wake-entry orphan reclamation: position-gated consume, scanned-key adoption, retry failed consume DELETEs, `forget` on fence | item-6 audit | open |
+| 11 | WS-upgrade frame gate: frames from a *writing* connect handler are never delivered (pre-existing; probed) | item-5 fix attempt | open — blocks widening `write_position` to DDL |
+| 12 | `write_position` counts user DDL, so DDL-only handlers gate like deleteAll | item-5 audit | open — blocked by 11 |
 
 Costs acknowledged up front: C1 adds one GET per durability proof (on
 a path already waiting for replication); C2 makes an outbound `fetch`
@@ -187,3 +190,90 @@ Two follow-ups recorded rather than taken here:
   pinned the wedged-resident behavior C3 removes — it now asserts the
   reset and, once replication heals, that the unacknowledged write
   never reappears (the black-box `FailedIsNotServed`).
+
+## Audit notes (items 4–7, 2026-08-06)
+
+Four parallel code audits, one per item; findings and what was done.
+
+**Item 4 — read authority.** Confirmed: every dispatch path consults
+`node_authoritative()`, but it was a variant check with no clock, so a
+holder whose lease lapsed served reads at full speed until the fence
+timer fired — the bound was exactly timer lateness on
+`CLOCK_MONOTONIC`, unbounded under VM suspend. Fixed: the predicate
+now compares `now_mono_ms` against the lease anchor with the fence
+timer's polarity, so a request evaluated after the published expiry is
+refused even if no fence ever fired; the timer is demoted to the
+liveness backstop that halts the process. Residuals recorded, not
+taken: a long read that started fresh can still release after expiry
+(closing it means asking the core again at release time — a read
+fast-path cost, decide separately); spontaneous WS frames
+(`ws_emit`'s direct branch) still consult nothing — widening the
+egress gate to "durability outstanding **or** authority unproven"
+reuses the existing plumbing; and monotonic time itself stalls across
+suspend, which the head-CAS half of
+[`write-ack-fencing.md`](write-ack-fencing.md) is the real answer to.
+
+**Item 5 — deleteAll.** The lineage question was fine (drops are
+ordinary WAL commits; each epoch's first sync is a full snapshot);
+the audit instead found that **deleteAll bypassed the output gate
+entirely**: `write_position` was `sqlite3_total_changes64`, which
+`DROP TABLE` does not advance, so a deleteAll-only (or DDL-only)
+handler was acknowledged with no durability proof and no upload even
+scheduled — SIGKILL resurrected deleted data after an acked delete,
+single-node, no zombie, no skew. workerd forces confirmation on
+deleteAll (`actor-sqlite.c++:863`). Fixed: deleteAll performs a
+counted sentinel write inside its own transaction, so the response is
+gated; the conformance test "holds an acknowledged deleteAll to the
+same durability bar" reproduces the resurrection without it. What
+deleteAll deliberately preserves — `_cf_METADATA` (the actor name)
+and, without the compat flag, the alarm — matches workerd. Old epoch
+prefixes still hold full pre-deleteAll snapshots forever (no GC):
+that is items 1/8 territory.
+
+The first fix — adding the schema cookie to `write_position` so *all*
+DDL gates — was reverted after it deterministically broke WS
+upgrades, which exposed **item 12**: a connect handler that writes
+(rows or DDL — the chatroom lazily CREATEs its tables) produces
+accept-time frames that are never delivered. The upgrade path stopped
+capturing frames into the barrier during the isolate-sharing
+refactor, so they land in C2's deferred queue, built for self-opened
+sockets, whose flush stalls; probed directly — a row-writing connect
+handler drops its `ready` frame on the pre-change engine too.
+Sequencing: fix the upgrade-path frame gate first, then widen
+`write_position` to count DDL (user-DDL-only handlers are still
+acknowledged ungated today).
+
+**Item 6 — wake tokens.** Cellarium's two hazards are safe today, for
+structural reasons: no counter ever leaves the process (the entry key
+is `wake/<minute>/<cell>`, the body write-only), alarm truth is
+re-read from the cell's SQLite twice before any fire, and there is no
+durable claim — the entry delete happens only after the completion
+commit, gated on its replication (`consume_durable`), with DST teeth.
+The cost of that tokenlessness: an orphan entry (arm whose commit
+never replicated; the over-refusing epoch-probe consume gate; a
+failed consume DELETE that is never retried) is **immortal** — one
+spurious activation per waker tick, forever. Fix menu recorded from
+the audit, cheapest first: gate the alarm handler's consuming write
+through the same position-based `gate_write` as requests (replacing
+the epoch probe — `wake-entry-consume.md` steps 1–2); adopt the
+*scanned* key at activation so `decide` reclaims orphans with no
+schema change; full §7.7 tokens only if those prove insufficient.
+Also: `WakeFlusher::forget` is defined and never called, and no DST
+scenario yet asserts orphan reclamation.
+
+**Item 7 — SQL surface.** Nothing load-bearing is reachable: the
+authorizer is a default-deny allowlist identical to workerd's, always
+installed, and every `without_sql_authorizer` site runs
+engine-authored constant SQL only. celld-ltx registers no SQLite
+hooks at all, so Cellarium's `wal_autocheckpoint`-clobbers-the-hook
+hazard is structurally inapplicable; `VACUUM`/`VACUUM INTO` are
+blocked by the ATTACH deny (SQLite implements VACUUM via an internal
+ATTACH — now documented at the deny, since it is the only thing
+standing between cell SQL and whole-file rewrites plus arbitrary file
+writes). Evidence pinned: the conformance authorization exercise now
+denies `wal_autocheckpoint`, `wal_checkpoint(TRUNCATE)`,
+`journal_mode`, `synchronous`, `locking_mode`, `VACUUM`, and
+`VACUUM INTO` explicitly. One nuance recorded at
+`crates/ltx/src/db.rs`: autocheckpoint-0 is per-connection; the
+cell's writer connection keeps the default and is safe because the
+replicator's read transaction pins the WAL read mark.

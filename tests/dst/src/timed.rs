@@ -479,11 +479,17 @@ mod tests {
         }
     }
 
-    /// TOOTH. The fence must not depend on renewal noticing anything. An
-    /// executor that arms only the renewal timer leaves the node claiming
-    /// authority forever once renewal itself stops answering.
+    /// TOOTH, updated for the freshness predicate. Without the fence timer
+    /// nothing halts — that liveness is what the timer buys, and dropping it
+    /// must be visible here. But safety no longer rides on the timer:
+    /// `node_authoritative` compares the monotonic clock against the lease
+    /// anchor at ask time, so a request arriving after the published expiry
+    /// is refused even though no fence ever fired. (The bare
+    /// `node_authoritative()` call goes stale-true only because no event has
+    /// advanced the core's clock — every real request carries `now_mono_ms`
+    /// and advances it before the check.)
     #[test]
-    fn without_an_independent_fence_timer_the_node_never_fences() {
+    fn without_the_fence_timer_nothing_halts_but_authority_still_expires() {
         for order in ORDERS {
             let mut sim = Sim::held(TTL_MS, order, Bug::DropFenceTimer);
             sim.break_across_next_renewal(u64::MAX, Fault::Silence);
@@ -493,9 +499,29 @@ mod tests {
                 sim.run_until_fenced(last_ok + TTL_MS * 4).is_none(),
                 "{order:?}: without the fence timer nothing fences"
             );
+            let refused = celld_logic::on_event(
+                &mut sim.state,
+                Event::RequestAt {
+                    request: 999,
+                    cell: "past-expiry".into(),
+                    now_ms: sim.now_ms,
+                    now_mono_ms: sim.now_mono_ms,
+                },
+            );
             assert!(
-                sim.state.node_authoritative(),
-                "{order:?}: and it still claims authority long past its TTL"
+                matches!(
+                    refused.as_slice(),
+                    [Effect::Complete {
+                        result: Err(celld_logic::RequestError::NodeUnavailable),
+                        ..
+                    }]
+                ),
+                "{order:?}: a request after the published expiry must be \
+                 refused even with no fence: {refused:?}"
+            );
+            assert!(
+                !sim.state.node_authoritative(),
+                "{order:?}: the request advanced the clock; authority is gone"
             );
         }
     }
