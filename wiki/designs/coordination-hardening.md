@@ -131,7 +131,7 @@ Tracked in the session task list; statuses maintained here.
 
 | # | Item | Source | Status |
 | --- | --- | --- | --- |
-| 1 | Empty-epoch resurrection: takeover marker + seal, restore excludes sealed epochs, DST scenario | Cellarium §5.6 | open |
+| 1 | Empty-epoch resurrection: takeover marker + seal, restore excludes sealed epochs, DST scenario | Cellarium §5.6 | **fixed 2026-08-06** — the first restore of a prefix seals it at the TXID it read; every later restore caps there, so a fenced owner's late uploads never resurrect. Corpus: `tests/p0/runtime/epoch_seal.rs` (red without the seal). The takeover-marker half is unnecessary under this shape; head-CAS ([`write-ack-fencing.md`](write-ack-fencing.md)) would subsume both |
 | 2 | Review and land Heyang's patch (BUG-1..4, C1, C2, C3), with the TLC counterexample traces ported as DST scenarios in the same change; his `crates/logic/tests/` placement is not taken — coverage stays in `tests/` | Heyang | **landed 2026-08-06** — see the landing notes below |
 | 3 | Adopt the TLA+ specs themselves; TLC in CI | Heyang + Cellarium M0 | **deferred to last** — sync burden; DST scenarios carry the ratchet meanwhile |
 | 4 | Read authority: a stale owner serves reads for up to a TTL; decide and enforce the read promise | Cellarium inv. 10; Heyang residual | **fixed 2026-08-06** (audited, then `node_authoritative` became a freshness predicate — see audit notes) |

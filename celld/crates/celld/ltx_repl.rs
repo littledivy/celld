@@ -83,6 +83,26 @@ pub struct LtxRepl {
 }
 
 impl LtxRepl {
+    /// Private-corpus constructor over an injected store, so the epoch-seal
+    /// protocol runs against an in-memory bucket instead of S3.
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn start_with_store_for_test(watch: &Path, store: Arc<dyn ObjectStore>) -> Self {
+        let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
+        let dirty = Arc::new(Notify::new());
+        let slots = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
+        tokio::spawn(sync_loop(cells.clone(), dirty.clone(), slots));
+        Self {
+            watch: watch.to_path_buf(),
+            bucket: "test".into(),
+            endpoint: None,
+            region: "auto".into(),
+            credentials: None,
+            store,
+            cells,
+            dirty,
+        }
+    }
+
     pub fn start(
         watch: &Path,
         bucket: String,
@@ -152,6 +172,103 @@ impl LtxRepl {
         Ok(best)
     }
 
+    /// The seal for a restore-source epoch: a file *beside* the epoch
+    /// directories (`cells/<cell>/ltx/e<from>.seal.json`), so nothing that
+    /// lists an epoch's LTX contents parses it, and `highest_nonempty_epoch`'s
+    /// prefix listing never mistakes it for an epoch.
+    fn seal_key(cell: &str, epoch: u64) -> String {
+        format!("cells/{cell}/ltx/e{epoch}.seal.json")
+    }
+
+    /// Read the source epoch's seal, writing it first if this activation is
+    /// the first to restore from `from` (Cellarium §5.6, tracker item 1 in
+    /// wiki/designs/coordination-hardening.md).
+    ///
+    /// Restore's rule is "highest non-empty epoch", so if a takeover's new
+    /// epoch stays empty (it dies before its first sync) while the fenced old
+    /// owner keeps uploading into the old prefix — its PUTs are unconditional
+    /// and S3 checks nothing — the *next* activation restores the old prefix
+    /// again, now including the zombie's tail: writes no client was ever
+    /// acknowledged (the ownership re-read refuses the zombie's acks), and
+    /// possibly writes a client was told had definitively failed, resurrect.
+    ///
+    /// The seal closes this by fixing, before the first restore reads a byte,
+    /// the TXID every restore of this epoch may read through. Ordering makes
+    /// it safe for acknowledged writes: an ack requires the ownership record
+    /// to still name the writer, the takeover's record CAS precedes this seal,
+    /// and the acked write's upload preceded its ownership read — so every
+    /// acked write is at or below the sealed TXID. Conversely a fenced owner's
+    /// later uploads land above the seal and are never restored again.
+    /// First-writer-wins (conditional create) keeps every later restorer on
+    /// the same cut. A seal-write failure fails the activation: restoring an
+    /// unsealed prefix reopens the hole.
+    async fn read_or_seal(
+        &self,
+        cell: &str,
+        from: u64,
+        by_epoch: u64,
+        client: &ObjectStoreClient,
+    ) -> anyhow::Result<u64> {
+        use celld_ltx::object_store::path::Path as ObjPath;
+        use celld_ltx::object_store::PutMode;
+        use celld_ltx::object_store::PutOptions;
+        use celld_ltx::object_store::PutPayload;
+
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct EpochSeal {
+            max_txid: u64,
+            sealed_by_epoch: u64,
+        }
+
+        let key = ObjPath::from(Self::seal_key(cell, from));
+        let existing = |bytes: Vec<u8>| -> anyhow::Result<u64> {
+            let seal: EpochSeal = serde_json::from_slice(&bytes)?;
+            Ok(seal.max_txid)
+        };
+        match self.store.get(&key).await {
+            Ok(get) => return existing(get.bytes().await?.to_vec()),
+            Err(celld_ltx::object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(anyhow!("read seal for {cell} e{from}: {error}")),
+        }
+        let plan = replica::calc_restore_plan(client, TXID(0))
+            .await
+            .map_err(|error| anyhow!("plan seal for {cell} e{from}: {error}"))?;
+        let cap = plan
+            .iter()
+            .map(|info| info.max_txid.0)
+            .max()
+            .ok_or_else(|| anyhow!("seal target {cell} e{from} is empty"))?;
+        let seal = EpochSeal {
+            max_txid: cap,
+            sealed_by_epoch: by_epoch,
+        };
+        let put = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&key, PutPayload::from(serde_json::to_vec(&seal)?), put)
+            .await
+        {
+            Ok(_) => {
+                info!(cell, from, to = by_epoch, cap, "sealed restore source");
+                Ok(cap)
+            }
+            Err(celld_ltx::object_store::Error::AlreadyExists { .. }) => {
+                // A racing claimant sealed first; its cut is the one every
+                // restore must share.
+                let get = self
+                    .store
+                    .get(&key)
+                    .await
+                    .map_err(|error| anyhow!("reread seal for {cell} e{from}: {error}"))?;
+                existing(get.bytes().await?.to_vec())
+            }
+            Err(error) => Err(anyhow!("seal {cell} e{from}: {error}")),
+        }
+    }
+
     /// Does the bucket hold any LTX for this cell at this epoch? The fail-closed
     /// eviction gate: never delete the last local copy of state the bucket
     /// cannot restore.
@@ -205,14 +322,18 @@ impl LtxRepl {
             info!(cell, epoch, "reused local eviction snapshot");
             restored = true;
         } else if !fresh {
-            // Restore the newest durable epoch into this epoch's path.
+            // Restore the newest durable epoch into this epoch's path — up to
+            // its seal, never past it. Sealing before reading fixes the cut
+            // every later restore of this prefix shares, so a fenced owner's
+            // late uploads into it can never resurrect (see `read_or_seal`).
             if let Some(from) = self.highest_nonempty_epoch(cell).await? {
                 let client = self.client_for(cell, from);
+                let cap = self.read_or_seal(cell, from, epoch, &client).await?;
                 let _ = std::fs::remove_file(&dst);
-                replica::restore(&client, &dst, TXID(0))
+                replica::restore(&client, &dst, TXID(cap))
                     .await
-                    .map_err(|error| anyhow!("restore {cell} e{from}: {error}"))?;
-                info!(cell, from, to = epoch, "restored remote replica");
+                    .map_err(|error| anyhow!("restore {cell} e{from}@{cap}: {error}"))?;
+                info!(cell, from, to = epoch, cap, "restored remote replica");
                 restored = true;
             }
         }
