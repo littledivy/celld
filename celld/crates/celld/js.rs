@@ -10,10 +10,10 @@
 //! `async` by the JS harness.
 use crate::asyncrt;
 use crate::storage;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context as _, Result};
 use futures_util::StreamExt as _;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -460,9 +460,20 @@ pub enum CellJob {
     /// tokio worker parked on V8 is the one thing this runtime refuses.
     Adopt {
         scope: String,
-        name: Option<String>,
+        /// The cell's SQLite, when it is arriving. `None` when it leaves.
+        ///
+        /// Opened here rather than by the caller because `storage`'s
+        /// connections are thread-local: a connection belongs to the thread
+        /// that opened it, and the thread that must use it is this one.
+        /// Closing has the same constraint, which is what makes deferring
+        /// this job out of reentrant dispatch load-bearing rather than
+        /// tidy — the close must not happen while a handler is suspended.
+        db_path: Option<String>,
+        alarm_watcher: Option<Arc<std::sync::atomic::AtomicI64>>,
         owned: bool,
-        reply: tokio::sync::oneshot::Sender<Result<()>>,
+        /// The cell's next alarm, so the caller can tell the observer
+        /// without needing the connection itself.
+        reply: tokio::sync::oneshot::Sender<Result<Option<i64>>>,
     },
     Fetch {
         request_id: Option<RequestId>,
@@ -1563,11 +1574,18 @@ fn handle_reentrant_job(
         }
         CellJob::Adopt {
             scope,
-            name,
+            db_path,
+            alarm_watcher,
             owned,
             reply,
         } => {
-            let _ = reply.send(adopt_cell(tc, &scope, name.as_deref(), owned));
+            let _ = reply.send(adopt_cell(
+                tc,
+                &scope,
+                db_path.as_deref(),
+                alarm_watcher,
+                owned,
+            ));
         }
         CellJob::Shutdown => return Ok(false),
     }
@@ -1590,6 +1608,54 @@ fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Resul
     Ok(result.boolean_value(tc))
 }
 
+thread_local! {
+    /// Lifecycle jobs taken off the channel that must not run *here*.
+    ///
+    /// `CellJob::Adopt` is only safe between events. Run reentrantly it can
+    /// give a cell back while a handler for that same cell is suspended in
+    /// an enclosing run loop — the caller then closes the cell's SQLite and
+    /// the handler resumes against it. Deferring rebuilds the barrier that
+    /// a per-cell thread's exit used to give for free.
+    ///
+    /// Thread-local, unlike the rest of this file, and correctly so: an
+    /// isolate serving cells *is* a thread, and a deferred job belongs to
+    /// that loop and no other. The stateless path has no cell jobs at all.
+    static DEFERRED_CELL_JOBS: RefCell<VecDeque<CellJob>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+/// A lifecycle job the cell loop must run itself, if one was deferred.
+///
+/// Drained after every event and before the loop blocks for the next job:
+/// deferral happens *during* an event, so the loop that owns the event is
+/// the one that must come back for it.
+pub fn take_deferred_cell_job() -> Option<CellJob> {
+    DEFERRED_CELL_JOBS.with(|queue| queue.borrow_mut().pop_front())
+}
+
+/// Whether this job may run inside another event, or has to wait for the
+/// loop to be between them.
+fn is_reentrant_safe(job: &CellJob) -> bool {
+    !matches!(job, CellJob::Adopt { .. })
+}
+
+/// The cell an incoming job is addressed to, when it has one.
+///
+/// `WorkerFetch` is the top-level Worker handler rather than a cell event,
+/// and `AbortFetch`/`Shutdown` carry no cell, so none of them are gated.
+fn job_scope(job: &CellJob) -> Option<&str> {
+    match job {
+        CellJob::Fetch { scope, .. }
+        | CellJob::Rpc { scope, .. }
+        | CellJob::WsOpen { scope, .. }
+        | CellJob::WsMessage { scope, .. }
+        | CellJob::WsClosed { scope, .. }
+        | CellJob::Alarm { scope, .. }
+        | CellJob::Adopt { scope, .. } => Some(scope),
+        CellJob::WorkerFetch { .. } | CellJob::AbortFetch { .. } | CellJob::Shutdown => None,
+    }
+}
+
 /// Take one queued event for this cell and run it, if the gate allows.
 ///
 /// **The delivery point the input gate governs**, and the one that matters:
@@ -1602,17 +1668,26 @@ fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Resul
 /// other event walked straight into the critical section.
 fn service_reentrant(
     tc: &mut v8::PinScope,
-    scope: Option<&str>,
+    _scope: Option<&str>,
     rx: &std::sync::mpsc::Receiver<CellJob>,
 ) -> Result<bool> {
-    if !may_deliver(scope) {
-        return Ok(false);
-    }
     let job = match rx.try_recv() {
         Ok(job) => job,
         Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
         Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(false),
     };
+    // Gated on the job's OWN cell, not the running event's. An isolate used
+    // to serve one cell, so those were the same thing; now a block held by
+    // cell A must not hold off an event for cell B sharing the isolate.
+    //
+    // A refused job is deferred rather than dropped: the loop takes it once
+    // the current event ends, by which point no suspended event can be
+    // holding a gate, because a suspended event's run loop sits between the
+    // loop and here.
+    if !is_reentrant_safe(&job) || !may_deliver(job_scope(&job)) {
+        DEFERRED_CELL_JOBS.with(|queue| queue.borrow_mut().push_back(job));
+        return Ok(false);
+    }
     handle_reentrant_job(tc, rx, job)
 }
 
@@ -2019,7 +2094,7 @@ pub struct Compat {
 
 pub struct WorkerConfig {
     src: String,
-    script_name: String,
+    pub script_name: String,
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
     r2_bindings: Vec<String>,
@@ -3238,14 +3313,20 @@ impl Worker {
     /// list is a cell this isolate would try to serve without hosting it, so
     /// the shell sets it when it takes a residency and clears it when the
     /// residency ends.
-    pub fn own_cell(&mut self, cell: &str, name: Option<&str>, owned: bool) -> Result<()> {
+    pub fn own_cell(
+        &mut self,
+        cell: &str,
+        db_path: Option<&str>,
+        alarm_watcher: Option<Arc<std::sync::atomic::AtomicI64>>,
+        owned: bool,
+    ) -> Result<Option<i64>> {
         let mut locker = self.isolate.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs, DEFAULT_REALM);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        adopt_cell(&mut tc.init(), cell, name, owned)
+        adopt_cell(&mut tc.init(), cell, db_path, alarm_watcher, owned)
     }
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
@@ -8793,17 +8874,30 @@ fn inject_routing(scope: &mut v8::PinScope, owned: &[String], node: &str) -> Res
 fn adopt_cell(
     tc: &mut v8::PinScope,
     cell: &str,
-    name: Option<&str>,
+    db_path: Option<&str>,
+    alarm_watcher: Option<Arc<std::sync::atomic::AtomicI64>>,
     owned: bool,
-) -> Result<()> {
+) -> Result<Option<i64>> {
+    if owned {
+        if let Some(path) = db_path {
+            storage::open(cell, path).context("cell storage open failed")?;
+        }
+    }
     let source = format!("(() => {{ __cell.owned[{cell:?}] = {owned}; }})();");
     let code = v8::String::new(tc, &source).unwrap();
     let script = v8::Script::compile(tc, code, None).ok_or_else(|| anyhow!("adopt compile"))?;
     script.run(tc).ok_or_else(|| anyhow!("adopt run"))?;
-    if owned {
-        register_actor_name(tc, cell, name)?;
+    if !owned {
+        storage::unwatch_alarm(cell);
+        storage::close(cell);
+        return Ok(None);
     }
-    Ok(())
+    let name = storage::get_actor_name(cell).context("read actor name")?;
+    register_actor_name(tc, cell, name.as_deref())?;
+    if let Some(watcher) = alarm_watcher {
+        storage::watch_alarm(cell, watcher);
+    }
+    Ok(storage::get_alarm(cell))
 }
 
 fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Compat) -> Result<()> {

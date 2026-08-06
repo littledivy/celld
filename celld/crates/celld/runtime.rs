@@ -18,7 +18,7 @@ use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -94,11 +94,99 @@ struct StatelessRuntime {
     isolates: Arc<crate::pool::Pool>,
 }
 
+/// One isolate serving cells, and the thread that runs its loop.
+///
+/// Cells get their own isolates rather than joining the stateless pool
+/// because the two are *entered* differently: a stateless turn takes an
+/// isolate and gives it back, a cell's blocking run loop holds it for the
+/// event. Step 7 merges them when the pump goes.
+struct CellIsolate {
+    tx: mpsc::Sender<CellJob>,
+    /// Cells placed here. Not a count of live work — a cell stays until it
+    /// is evicted or handed to another node.
+    cells: AtomicUsize,
+}
+
+impl CellIsolate {
+    fn observe(&self) -> celld_logic::isolate::IsolateLoad {
+        celld_logic::isolate::IsolateLoad {
+            cells: self.cells.load(Ordering::Relaxed),
+            ..Default::default()
+        }
+    }
+}
+
+/// The isolates one Worker script's cells run on.
+struct CellIsolates {
+    config: Arc<WorkerConfig>,
+    isolates: Mutex<Vec<Arc<CellIsolate>>>,
+    limits: celld_logic::isolate::PoolLimits,
+}
+
+impl CellIsolates {
+    fn new(config: Arc<WorkerConfig>) -> Self {
+        Self {
+            config,
+            isolates: Mutex::new(Vec::new()),
+            limits: pool_limits(),
+        }
+    }
+
+    /// Choose the isolate that will host a cell, growing the set if the
+    /// decision core says to. Consulted once per cell.
+    async fn place(&self) -> anyhow::Result<Arc<CellIsolate>> {
+        let load = celld_logic::isolate::PoolLoad {
+            isolates: self
+                .isolates
+                .lock()
+                .expect("cell isolates poisoned")
+                .iter()
+                .map(|isolate| isolate.observe())
+                .collect(),
+            limits: self.limits,
+        };
+        match celld_logic::isolate::place_cell(&load) {
+            celld_logic::isolate::Placement::Existing(id) => {
+                let isolate = self.isolates.lock().expect("cell isolates poisoned")[id].clone();
+                isolate.cells.fetch_add(1, Ordering::Relaxed);
+                Ok(isolate)
+            }
+            celld_logic::isolate::Placement::Grow => self.grow().await,
+        }
+    }
+
+    /// Start an isolate and its loop. Awaited, so a script that does not
+    /// load fails the cell that asked for it rather than every later one.
+    async fn grow(&self) -> anyhow::Result<Arc<CellIsolate>> {
+        let (tx, rx) = mpsc::channel::<CellJob>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let config = self.config.clone();
+        let name = config.script_name.clone();
+        std::thread::Builder::new()
+            .name(format!("celld-cells-{name}"))
+            .spawn(move || run_cell_isolate(config, rx, ready_tx))
+            .with_context(|| format!("spawn cell isolate for {name}"))?;
+        ready_rx
+            .await
+            .context("cell isolate exited during startup")??;
+        let isolate = Arc::new(CellIsolate {
+            tx,
+            cells: AtomicUsize::new(1),
+        });
+        let mut isolates = self.isolates.lock().expect("cell isolates poisoned");
+        isolates.push(isolate.clone());
+        tracing::info!(script = %name, total = isolates.len(), "cell isolate started");
+        Ok(isolate)
+    }
+}
+
 struct CellHandle {
     epoch: u64,
     startup_us: u64,
     tx: mpsc::Sender<CellJob>,
-    stopped: tokio::sync::oneshot::Receiver<()>,
+    /// The isolate hosting this cell, so stopping it gives the placement
+    /// back. Shared with every other cell placed there.
+    isolate: Arc<CellIsolate>,
     next_alarm_ms: Arc<AtomicI64>,
 }
 
@@ -115,6 +203,10 @@ pub struct RuntimeManager {
     stateless: StatelessRuntime,
     services: Arc<HashMap<String, StatelessRuntime>>,
     cell_configs: Arc<HashMap<String, Arc<WorkerConfig>>>,
+    /// Cell isolates per Worker script. Cells of one script share them, so
+    /// cells of one class share module scope exactly when they are
+    /// colocated — which is what Durable Objects do.
+    cell_isolates: Arc<HashMap<String, Arc<CellIsolates>>>,
     cells: Arc<Mutex<CellRegistry>>,
     /// A peer abort can arrive before the forwarded fetch. The tombstone and
     /// cell enqueue share this lock so neither ordering can lose cancellation.
@@ -366,6 +458,17 @@ impl RuntimeManager {
         Ok(Self {
             stateless,
             services: Arc::new(service_pools),
+            cell_isolates: Arc::new(
+                cell_configs
+                    .values()
+                    .map(|config| {
+                        (
+                            config.script_name.clone(),
+                            Arc::new(CellIsolates::new(config.clone())),
+                        )
+                    })
+                    .collect(),
+            ),
             cell_configs: Arc::new(cell_configs),
             cells: Arc::new(Mutex::new(CellRegistry::default())),
             remote_aborts: Arc::new(Mutex::new(HashMap::new())),
@@ -595,9 +698,6 @@ impl RuntimeManager {
     /// Materialize an isolate and retain it as non-routable until publication.
     pub async fn start_cell(&self, cell: String, epoch: u64, fresh: bool) -> anyhow::Result<()> {
         let db_path = self.db_path(&cell, epoch);
-        let (tx, rx) = mpsc::channel::<CellJob>();
-        let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
-        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
         let class = cell
             .split_once(':')
             .map(|(class, _)| class)
@@ -607,10 +707,7 @@ impl RuntimeManager {
             .get(class)
             .cloned()
             .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
-        let thread_tx = tx.clone();
         let next_alarm_ms = Arc::new(AtomicI64::new(-1));
-        let thread_alarm = next_alarm_ms.clone();
-        let alarm_observer = self.alarm_observer.clone();
         let startup_timing = CellIsolateStartupTiming {
             started: Instant::now(),
             scope: cell.clone(),
@@ -619,62 +716,67 @@ impl RuntimeManager {
             epoch,
             fresh,
         };
-        std::thread::Builder::new()
-            .name(format!("celld-cell-{cell}"))
-            .spawn(move || {
-                run_cell(
-                    db_path,
-                    config,
-                    rx,
-                    startup_tx,
-                    thread_alarm,
-                    alarm_observer,
-                    startup_timing,
-                );
-                let _ = stopped_tx.send(());
-            })
-            .with_context(|| format!("spawn cell isolate {cell}"))?;
+
+        let isolates = self
+            .cell_isolates
+            .get(&config.script_name)
+            .cloned()
+            .ok_or_else(|| anyhow!("no cell isolates for script {}", config.script_name))?;
+        let isolate = match isolates.place().await {
+            Ok(isolate) => isolate,
+            Err(error) => {
+                startup_timing.emit("error", "worker_load");
+                return Err(error);
+            }
+        };
+
+        // Everything the cell needs, run on the isolate's thread: its SQLite
+        // (whose connection is thread-local), its persisted id name, its
+        // alarm watch, and the `__cell.owned` entry that lets the harness
+        // dispatch to it without a host round trip.
+        let (adopted_tx, adopted_rx) = tokio::sync::oneshot::channel();
+        let adopt = CellJob::Adopt {
+            scope: cell.clone(),
+            db_path: Some(path_text(&db_path).to_string()),
+            alarm_watcher: Some(next_alarm_ms.clone()),
+            owned: true,
+            reply: adopted_tx,
+        };
+        let thread_tx = isolate.tx.clone();
+        let adopted = match thread_tx.send(adopt) {
+            Ok(()) => adopted_rx
+                .await
+                .unwrap_or(Err(anyhow!("cell isolate stopped"))),
+            Err(_) => Err(anyhow!("cell isolate stopped")),
+        };
+        let alarm = match adopted {
+            Ok(alarm) => alarm,
+            Err(error) => {
+                startup_timing.emit("error", "storage_open");
+                isolate.cells.fetch_sub(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        (self.alarm_observer)(cell.clone(), alarm);
+        let startup_us = startup_timing.emit("ready", "");
 
         {
             let mut cells = self.cells.lock().expect("cell registry poisoned");
             if cells.starting.contains_key(&cell) || cells.published.contains_key(&cell) {
-                let _ = thread_tx.send(CellJob::Shutdown);
                 return Err(anyhow!("cell runtime already exists: {cell}"));
             }
             cells.starting.insert(
                 cell.clone(),
                 CellHandle {
                     epoch,
-                    startup_us: 0,
+                    startup_us,
                     tx: thread_tx,
-                    stopped: stopped_rx,
+                    isolate,
                     next_alarm_ms,
                 },
             );
+            Ok(())
         }
-
-        let result = match startup_rx.await {
-            Ok(result) => result,
-            Err(error) => {
-                self.remove_starting(&cell, epoch);
-                return Err(error).context("cell isolate exited during startup");
-            }
-        };
-        let startup_us = match result {
-            Ok(startup_us) => startup_us,
-            Err(error) => {
-                self.remove_starting(&cell, epoch);
-                return Err(error);
-            }
-        };
-        let mut cells = self.cells.lock().expect("cell registry poisoned");
-        let handle = cells
-            .starting
-            .get_mut(&cell)
-            .filter(|handle| handle.epoch == epoch)
-            .ok_or_else(|| anyhow!("started cell runtime disappeared: {cell} epoch {epoch}"))?;
-        handle.startup_us = startup_us;
-        Ok(())
     }
 
     /// Make the exact started generation visible to request dispatch.
@@ -736,8 +838,24 @@ impl RuntimeManager {
         }
         let stopped_runtime = !stopped.is_empty();
         for handle in stopped {
-            let _ = handle.tx.send(CellJob::Shutdown);
-            let _ = handle.stopped.await;
+            // Give the cell back rather than shutting the isolate down: it
+            // serves other cells. The reply is the barrier a per-cell
+            // thread's exit used to be — `Adopt` is deferred out of
+            // reentrant dispatch, so it runs only between events, and by the
+            // time it answers no handler for this cell can run again. Only
+            // then is closing its SQLite safe.
+            let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+            let sent = handle.tx.send(CellJob::Adopt {
+                scope: cell.to_string(),
+                db_path: None,
+                alarm_watcher: None,
+                owned: false,
+                reply: released_tx,
+            });
+            if sent.is_ok() {
+                let _ = released_rx.await;
+            }
+            handle.isolate.cells.fetch_sub(1, Ordering::Relaxed);
         }
         if stopped_runtime && evict {
             if let Some(replication) = &self.replication {
@@ -995,23 +1113,6 @@ impl RuntimeManager {
             .join("db.sqlite")
     }
 
-    fn remove_starting(&self, cell: &str, epoch: u64) {
-        let handle = {
-            let mut cells = self.cells.lock().expect("cell registry poisoned");
-            if cells
-                .starting
-                .get(cell)
-                .is_some_and(|handle| handle.epoch == epoch)
-            {
-                cells.starting.remove(cell)
-            } else {
-                None
-            }
-        };
-        if let Some(handle) = handle {
-            let _ = handle.tx.send(CellJob::Shutdown);
-        }
-    }
 }
 
 /// An op in flight, carrying the id of the promise it will resolve.
@@ -1466,16 +1567,17 @@ impl CellIsolateStartupTiming {
     }
 }
 
-fn run_cell(
-    db_path: PathBuf,
+/// One isolate serving every cell placed on it.
+///
+/// What used to be `run_cell`, minus everything that belonged to a single
+/// cell. Opening SQLite, watching an alarm and reading a persisted id name
+/// are per-cell and touch no isolate, so they moved to `start_cell`; what
+/// is left here is per-isolate and happens once.
+fn run_cell_isolate(
     config: Arc<WorkerConfig>,
     rx: mpsc::Receiver<CellJob>,
-    startup: tokio::sync::oneshot::Sender<anyhow::Result<u64>>,
-    next_alarm_ms: Arc<AtomicI64>,
-    alarm_observer: AlarmObserver,
-    startup_timing: CellIsolateStartupTiming,
+    ready: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
 ) {
-    let cell = startup_timing.scope.clone();
     asyncrt::init();
     #[cfg(debug_assertions)]
     if let Ok(barrier) = std::env::var("CELLD_TEST_CELL_STARTUP_BARRIER") {
@@ -1483,55 +1585,35 @@ fn run_cell(
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    let opened = storage::open(&cell, path_text(&db_path));
-    if let Err(error) = opened {
-        startup_timing.emit("error", "storage_open");
-        let _ = startup.send(Err(error.context("cell storage open failed")));
-        return;
-    }
     #[cfg(debug_assertions)]
     if std::env::var("CELLD_TEST_CELL_STARTUP_FAILURE").as_deref() == Ok("1") {
-        let error = anyhow!("injected cell isolate startup failure");
-        startup_timing.emit("error", "worker_load");
-        storage::close(&cell);
-        let _ = startup.send(Err(error));
+        let _ = ready.send(Err(anyhow!("injected cell isolate startup failure")));
         return;
     }
-    storage::watch_alarm(&cell, next_alarm_ms);
-    alarm_observer(cell.clone(), storage::get_alarm(&cell));
-    let mut worker = match Worker::load_config(config, std::slice::from_ref(&cell)) {
+    // No cells yet: `__cell.owned` is filled in by `CellJob::Adopt` as each
+    // one is placed here, because this isolate outlives any of them.
+    let mut worker = match Worker::load_config(config, &[]) {
         Ok(worker) => worker,
         Err(error) => {
-            startup_timing.emit("error", "worker_load");
-            storage::close(&cell);
-            let _ = startup.send(Err(error.context("cell isolate load failed")));
+            let _ = ready.send(Err(error.context("cell isolate load failed")));
             return;
         }
     };
-    match storage::get_actor_name(&cell) {
-        Ok(Some(name)) => {
-            if let Err(error) = worker.set_id_name(&cell, &name) {
-                startup_timing.emit("error", "actor_name_restore");
-                storage::close(&cell);
-                let _ = startup.send(Err(error.context("restore actor name")));
-                return;
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
-            startup_timing.emit("error", "actor_name_read");
-            storage::close(&cell);
-            let _ = startup.send(Err(error.context("read actor name")));
-            return;
-        }
-    }
-    let startup_us = startup_timing.emit("ready", "");
-    if startup.send(Ok(startup_us)).is_err() {
-        storage::close(&cell);
+    if ready.send(Ok(())).is_err() {
         return;
     }
 
-    for job in &rx {
+    loop {
+        // Lifecycle jobs a reentrant dispatch took off the channel and could
+        // not safely run. Drained here, between events, which is the whole
+        // point of deferring them — see `js::take_deferred_cell_job`.
+        let job = match js::take_deferred_cell_job() {
+            Some(job) => job,
+            None => match rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+        };
         match job {
             CellJob::Fetch {
                 request_id,
@@ -1583,7 +1665,7 @@ fn run_cell(
                     &rx,
                     reply,
                 ) {
-                    tracing::warn!(%error, cell, "cell Worker isolate reload failed");
+                    tracing::warn!(%error, "cell Worker isolate reload failed");
                     break;
                 }
             }
@@ -1664,17 +1746,24 @@ fn run_cell(
             }
             CellJob::Adopt {
                 scope,
-                name,
+                db_path,
+                alarm_watcher,
                 owned,
                 reply,
             } => {
-                let _ = reply.send(worker.own_cell(&scope, name.as_deref(), owned));
+                let _ = reply.send(worker.own_cell(
+                    &scope,
+                    db_path.as_deref(),
+                    alarm_watcher,
+                    owned,
+                ));
             }
             CellJob::Shutdown => break,
         }
     }
-    storage::unwatch_alarm(&cell);
-    storage::close(&cell);
+    // Nothing to close: a cell's SQLite belongs to the cell, and `stop_cell`
+    // closes it when the cell leaves. This isolate may have hosted many and
+    // may still hold none.
 }
 
 fn path_text(path: &Path) -> &str {
