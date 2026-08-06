@@ -73,6 +73,13 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 # already pulls pkcs8 in; naming it here adds the pkcs5 cipher suite on top.
 # Feature set follows deno's ext/node_crypto.
 pkcs8 = { version = "0.10", features = ["std", "pkcs5", "encryption"] }
+# X25519 key parsing and generation. `static_secrets` gives the owned
+# StaticSecret that a stored key needs; the ephemeral default cannot be
+# serialized. Version and feature follow deno's ext/node_crypto.
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+# DSA, for reading legacy keys. Signing with DSA is not offered; the suite
+# only parses these. Version follows deno's ext/node_crypto.
+dsa = "0.6"
 percent-encoding = "2"
 proptest = "1"
 rand = "0.8"

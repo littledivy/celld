@@ -616,6 +616,7 @@
     rsa: "RSASSA-PKCS1-v1_5",
     ec: "ECDSA",
     ed25519: "Ed25519",
+    x25519: "X25519",
   };
 
   function asymmetricKeyObject(result, visibility) {
@@ -878,7 +879,7 @@
     }
     // Everything above is Workerd's argument validation, unchanged. Below is
     // the generation itself, for the algorithms celld carries a crate for.
-    if (type === "x25519" || type === "dh")
+    if (type === "dh")
       throw ERR_METHOD_NOT_IMPLEMENTED(`generateKeyPairSync ${type}`);
     if (type === "rsa") {
       // Node's ceiling. Beyond it the prime search is effectively unbounded,

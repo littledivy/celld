@@ -5537,6 +5537,10 @@ const SECP256R1_OID: rsa::pkcs8::ObjectIdentifier =
     rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const ED25519_OID: rsa::pkcs8::ObjectIdentifier =
     rsa::pkcs8::ObjectIdentifier::new_unwrap("1.3.101.112");
+const X25519_OID: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.3.101.110");
+const DSA_OID: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10040.4.1");
 
 /// A key normalized to one DER encoding: PKCS#8 for private, SPKI for public.
 /// Every consumer — the sign and verify ops, `toCryptoKey`, export — then
@@ -5545,6 +5549,30 @@ struct ParsedKey {
     kind: &'static str,
     der: Vec<u8>,
     details: serde_json::Value,
+}
+
+/// X25519 has no DER codec in `x25519-dalek`, and both structures are a
+/// fixed shape for a 32-byte key, so they are written out directly. Verified
+/// against the `x25519_private.pem` / `x25519_public.pem` fixtures.
+fn x25519_pkcs8(scalar: &[u8; 32]) -> Vec<u8> {
+    let mut der = vec![
+        0x30, 0x2e, // SEQUENCE, 46 bytes
+        0x02, 0x01, 0x00, // version 0
+        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, // AlgorithmIdentifier, X25519
+        0x04, 0x22, 0x04, 0x20, // OCTET STRING(34) wrapping OCTET STRING(32)
+    ];
+    der.extend_from_slice(scalar);
+    der
+}
+
+fn x25519_spki(point: &[u8; 32]) -> Vec<u8> {
+    let mut der = vec![
+        0x30, 0x2a, // SEQUENCE, 42 bytes
+        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, // AlgorithmIdentifier, X25519
+        0x03, 0x21, 0x00, // BIT STRING(33), no unused bits
+    ];
+    der.extend_from_slice(point);
+    der
 }
 
 /// PEM armour: 64-character base64 lines between the labelled delimiters.
@@ -5637,6 +5665,34 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
             der: der.to_vec(),
             details: serde_json::json!({}),
         }),
+        DSA_OID => {
+            use dsa::pkcs8::DecodePrivateKey;
+            use dsa::pkcs8::DecodePublicKey;
+            use dsa::Components;
+            let sizes = |components: &Components| (components.p().bits(), components.q().bits());
+            let (modulus, divisor) = if private {
+                let key = dsa::SigningKey::from_pkcs8_der(der)
+                    .map_err(|_| anyhow!("invalid DSA private key"))?;
+                sizes(key.verifying_key().components())
+            } else {
+                let key = dsa::VerifyingKey::from_public_key_der(der)
+                    .map_err(|_| anyhow!("invalid DSA public key"))?;
+                sizes(key.components())
+            };
+            Ok(ParsedKey {
+                kind: "dsa",
+                der: der.to_vec(),
+                details: serde_json::json!({
+                    "modulusLength": modulus,
+                    "divisorLength": divisor,
+                }),
+            })
+        }
+        X25519_OID => Ok(ParsedKey {
+            kind: "x25519",
+            der: der.to_vec(),
+            details: serde_json::json!({}),
+        }),
         other => Err(anyhow!(
             "unsupported key algorithm {other}; celld implements RSA, EC P-256 and Ed25519"
         )),
@@ -5650,6 +5706,7 @@ fn pem_structure(label: &str) -> Result<&'static str> {
         "PRIVATE KEY" => "pkcs8",
         "RSA PRIVATE KEY" => "pkcs1",
         "EC PRIVATE KEY" => "sec1",
+        "DSA PRIVATE KEY" => "dsa-traditional",
         "PUBLIC KEY" => "spki",
         "RSA PUBLIC KEY" => "pkcs1-public",
         // Handled before this point, where the passphrase is in scope.
@@ -5677,6 +5734,34 @@ fn normalize_key(der: &[u8], structure: &str) -> Result<(Vec<u8>, bool)> {
             let key = rsa::RsaPublicKey::from_pkcs1_der(der)
                 .map_err(|_| anyhow!("invalid PKCS#1 RSA public key"))?;
             Ok((key.to_public_key_der()?.as_bytes().to_vec(), false))
+        }
+        // OpenSSL's traditional DSA key: a bare SEQUENCE of six INTEGERs
+        // with no algorithm identifier, so it has to be read field by field
+        // and rebuilt as PKCS#8. Same shape deno parses.
+        "dsa-traditional" => {
+            use dsa::pkcs8::der::asn1::UintRef;
+            use dsa::pkcs8::der::{Decode, Reader, SliceReader};
+            use dsa::pkcs8::EncodePrivateKey;
+            let mut reader =
+                SliceReader::new(der).map_err(|_| anyhow!("invalid DSA private key"))?;
+            let key = reader
+                .sequence(|seq| {
+                    let _version = UintRef::decode(seq)?;
+                    let mut field = || -> Result<rsa::BigUint, dsa::pkcs8::der::Error> {
+                        Ok(rsa::BigUint::from_bytes_be(
+                            UintRef::decode(seq)?.as_bytes(),
+                        ))
+                    };
+                    let (p, q, g, y, x) = (field()?, field()?, field()?, field()?, field()?);
+                    let bad = || dsa::pkcs8::der::Tag::Sequence.value_error();
+                    let components =
+                        dsa::Components::from_components(p, q, g).map_err(|_| bad())?;
+                    let verifying =
+                        dsa::VerifyingKey::from_components(components, y).map_err(|_| bad())?;
+                    dsa::SigningKey::from_components(verifying, x).map_err(|_| bad())
+                })
+                .map_err(|_| anyhow!("invalid DSA private key"))?;
+            Ok((key.to_pkcs8_der()?.as_bytes().to_vec(), true))
         }
         "sec1" => {
             // SEC1 names no algorithm, so P-256 is the only reading celld has.
@@ -5783,6 +5868,28 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                 let key = p256::PublicKey::from_sec1_bytes(&sec1)
                     .map_err(|_| anyhow!("invalid P-256 JWK public point"))?;
                 Ok(key.to_public_key_der()?.as_bytes().to_vec())
+            }
+        }
+        ("OKP", Some("X25519")) => {
+            // x25519-dalek has no DER codec, so the 32 raw bytes are wrapped
+            // by hand. Both structures are fixed-shape for this algorithm:
+            // PKCS#8 carries the scalar in an OCTET STRING inside an OCTET
+            // STRING, SPKI the public point as a BIT STRING.
+            let _ = jwk_bytes(jwk, "OKP", "x")?;
+            if want_private {
+                let d = jwk_bytes(jwk, "OKP", "d")?;
+                let seed: [u8; 32] = d
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("X25519 JWK private key must be 32 bytes"))?;
+                Ok(x25519_pkcs8(&seed))
+            } else {
+                let x = jwk_bytes(jwk, "OKP", "x")?;
+                let point: [u8; 32] = x
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("X25519 JWK public key must be 32 bytes"))?;
+                Ok(x25519_spki(&point))
             }
         }
         ("OKP", Some("Ed25519")) => {
@@ -6046,6 +6153,13 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         .map_err(|_| anyhow!("invalid Ed25519 private key"))?;
                     key.verifying_key().to_public_key_der()?.as_bytes().to_vec()
                 }
+                "x25519" => {
+                    let scalar: [u8; 32] = der[der.len() - 32..]
+                        .try_into()
+                        .expect("X25519 PKCS#8 ends with the 32-byte scalar");
+                    let secret = x25519_dalek::StaticSecret::from(scalar);
+                    x25519_spki(x25519_dalek::PublicKey::from(&secret).as_bytes())
+                }
                 other => return Err(anyhow!("cannot derive a public key for {other}")),
             };
             let parsed = describe_key(&public, false)?;
@@ -6103,6 +6217,14 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     (
                         key.to_pkcs8_der()?.as_bytes().to_vec(),
                         key.verifying_key().to_public_key_der()?.as_bytes().to_vec(),
+                    )
+                }
+                "x25519" => {
+                    let secret = x25519_dalek::StaticSecret::random_from_rng(rng);
+                    let public = x25519_dalek::PublicKey::from(&secret);
+                    (
+                        x25519_pkcs8(&secret.to_bytes()),
+                        x25519_spki(public.as_bytes()),
                     )
                 }
                 other => return Err(anyhow!("cannot generate a {other} key pair")),
@@ -6253,6 +6375,21 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         "d": base64url(&key.to_bytes()),
                     })
                 }
+                ("x25519", _) => {
+                    let raw = &der[der.len() - 32..];
+                    let mut jwk = serde_json::json!({ "kty": "OKP", "crv": "X25519" });
+                    if private {
+                        let scalar: [u8; 32] = raw.try_into().unwrap();
+                        let secret = x25519_dalek::StaticSecret::from(scalar);
+                        jwk["x"] = serde_json::Value::String(base64url(
+                            x25519_dalek::PublicKey::from(&secret).as_bytes(),
+                        ));
+                        jwk["d"] = serde_json::Value::String(base64url(raw));
+                    } else {
+                        jwk["x"] = serde_json::Value::String(base64url(raw));
+                    }
+                    jwk
+                }
                 ("ed25519", false) => {
                     use ed25519_dalek::pkcs8::DecodePublicKey;
                     let key = ed25519_dalek::VerifyingKey::from_public_key_der(&der)
@@ -6272,6 +6409,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         "d": base64url(&key.to_bytes()),
                     })
                 }
+                ("dsa", _) => return Err(anyhow!("Key type is invalid for JWK export")),
                 (other, _) => return Err(anyhow!("cannot export {other} as JWK")),
             };
             Ok(serde_json::json!({

@@ -1218,41 +1218,40 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// 20 of 33 groups pass, up from 6. Fixtures, then import, then generation,
-/// then encrypted PKCS#8 each took a bite. The 13 that remain:
+/// 23 of 33 groups pass, up from 6. The 10 that remain, and why:
 ///
-/// - **An algorithm celld carries no crate for, 11 entries.** DSA:
-///   `export_public_key_jwk`, `private_key_hmac_fails`,
-///   `private_key_jwk_export`, `private_key_tocryptokey`,
-///   `public_key_tocryptokey`. DH: `create_public_key`,
-///   `create_private_key_test_generic`, both `generate_dh_*`. X25519:
-///   `ed_private_key_jwk_import`, `generate_x25519_key_pair`.
+/// - **Diffie-Hellman, 4 entries** — `create_public_key`,
+///   `create_private_key_test_generic`, both `generate_dh_*`. celld carries no
+///   DH implementation; deno writes its own over `num-bigint`.
+/// - **Curves beyond P-256, 2 entries** — `export_public_key_jwk` and
+///   `private_key_jwk_export` reach secp384r1. Adding `p384` (and `p521`,
+///   `k256`) would clear them.
+/// - **`toCryptoKey()` divergence, 2 entries** — `private_key_tocryptokey`
+///   and `public_key_tocryptokey` assert it *throws*, which workerd still
+///   does; its own TODO says the conversion "currently does not work". celld
+///   implements it. **Deliberate:** celld is more capable here, the mismatch
+///   fails loudly on Cloudflare rather than silently, and Cloudflare intends
+///   to implement it. Removing working code to match a TODO is the worse
+///   trade.
 /// - **Web Crypto `importKey` for a pkcs8 asymmetric key, 1 entry** —
 ///   `asymmetric_key_equals_test`.
 /// - **`node:crypto` one-shot `sign()`, 1 entry** — `ed_public_key_jwk_import`
 ///   imports fine and then signs.
 ///
 /// An earlier version of this comment claimed every group failed only because
-/// the fixtures were missing. That was wrong, and vendoring them is what
-/// proved it. **A ledger entry is a claim about code nobody ran.**
-///
-/// `private_key_tocryptokey` will not clear by implementing anything: it
-/// asserts `toCryptoKey()` *throws*, which workerd still does (its own TODO).
-/// celld implements it, so celld is more capable than Cloudflare there —
-/// its own compatibility question. See `crypto-keys-cases.md`.
+/// the upstream PEM fixtures were missing. That was wrong, and vendoring them
+/// is what proved it. **A ledger entry is a claim about code nobody ran.**
+/// See `crypto-keys-cases.md`.
 const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "asymmetric_key_equals_test",
     "create_private_key_test_generic",
     "private_key_jwk_export",
-    "ed_private_key_jwk_import",
-    "private_key_hmac_fails",
     "private_key_tocryptokey",
     "create_public_key",
     "public_key_tocryptokey",
     "export_public_key_jwk",
     "ed_public_key_jwk_import",
     "generate_dh_key_pair_prime_size_cap",
-    "generate_x25519_key_pair",
     "generate_dh_key_pair_by_length",
 ];
 
@@ -1736,7 +1735,14 @@ fn worker_loader_perf_probe() {
 /// a private one, round-trip through JWK, and hand the result to Web Crypto.
 #[test]
 fn node_crypto_asymmetric_keys_import_and_export() {
-    let results = run_suite(include_str!("node-crypto-keys.js"));
+    // DSA and X25519 read the same vendored fixtures the upstream suite uses.
+    let results = run_suite_with(
+        include_str!("node-crypto-keys.js"),
+        SuiteBindings {
+            env_json: crypto_key_fixture_bindings(),
+            ..Default::default()
+        },
+    );
     check_suite(&results, &[]);
 }
 

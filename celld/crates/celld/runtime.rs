@@ -1116,7 +1116,6 @@ impl RuntimeManager {
             .join(format!("e{epoch}"))
             .join("db.sqlite")
     }
-
 }
 
 /// An op in flight, carrying the id of the promise it will resolve.
@@ -1758,12 +1757,8 @@ fn run_cell_isolate(
                 owned,
                 reply,
             } => {
-                let _ = reply.send(worker.own_cell(
-                    &scope,
-                    db_path.as_deref(),
-                    alarm_watcher,
-                    owned,
-                ));
+                let _ =
+                    reply.send(worker.own_cell(&scope, db_path.as_deref(), alarm_watcher, owned));
             }
             CellJob::Shutdown => break,
         }

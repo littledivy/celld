@@ -266,8 +266,7 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
         // No isolate, or every one of them is draining.
         None => Placement::Grow,
         Some((id, l)) => {
-            if l.cells >= load.limits.max_cells
-                && load.live_count() < load.limits.max_cell_isolates
+            if l.cells >= load.limits.max_cells && load.live_count() < load.limits.max_cell_isolates
             {
                 Placement::Grow
             } else {

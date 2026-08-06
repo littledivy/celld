@@ -220,3 +220,41 @@ export const encryptedPrivateKeys = {
       "ec");
   },
 };
+
+export const dsaAndX25519 = {
+  test(_, env) {
+    // DSA: import only. celld reads the key and reports its sizes; JWK
+    // export is undefined for DSA and must say so in Node's words.
+    const dsa = createPrivateKey(env["dsa_private.pem"]);
+    strictEqual(dsa.asymmetricKeyType, "dsa");
+    strictEqual(typeof dsa.asymmetricKeyDetails.modulusLength, "number");
+    strictEqual(typeof dsa.asymmetricKeyDetails.divisorLength, "number");
+    throws(() => dsa.export({ format: "jwk" }), {
+      message: "Key type is invalid for JWK export",
+    });
+
+    // X25519 has no DER codec in x25519-dalek, so both structures are
+    // hand-encoded. These fixtures are what prove the byte layout right.
+    const x = createPrivateKey(env["x25519_private.pem"]);
+    strictEqual(x.asymmetricKeyType, "x25519");
+    const pub = createPublicKey(env["x25519_public.pem"]);
+    strictEqual(pub.asymmetricKeyType, "x25519");
+
+    const jwk = x.export({ format: "jwk" });
+    strictEqual(jwk.kty, "OKP");
+    strictEqual(jwk.crv, "X25519");
+    strictEqual(createPrivateKey({ key: jwk, format: "jwk" })
+      .asymmetricKeyType, "x25519");
+
+    // A generated pair round-trips through the same hand-written encoders.
+    const pair = generateKeyPairSync("x25519", {});
+    strictEqual(pair.privateKey.asymmetricKeyType, "x25519");
+    deepStrictEqual(
+      Array.from(createPublicKey(pair.privateKey).export({
+        format: "der",
+        type: "spki",
+      })),
+      Array.from(pair.publicKey.export({ format: "der", type: "spki" })),
+    );
+  },
+};
