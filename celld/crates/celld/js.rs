@@ -1451,6 +1451,7 @@ fn handle_reentrant_job(
     rx: &std::sync::mpsc::Receiver<CellJob>,
     job: CellJob,
 ) -> Result<bool> {
+    let _in_flight = InFlightCell::enter(job_scope(&job));
     match job {
         CellJob::Fetch {
             request_id,
@@ -1629,14 +1630,82 @@ thread_local! {
 /// Drained after every event and before the loop blocks for the next job:
 /// deferral happens *during* an event, so the loop that owns the event is
 /// the one that must come back for it.
+/// Mark a cell's handler as running for the life of the returned guard.
+/// The outer cell loop's own job needs this too, or a release deferred by a
+/// nested dispatch would see an empty map and run anyway.
+pub fn enter_cell_job(job: &CellJob) -> impl Drop {
+    InFlightCell::enter(job_scope(job))
+}
+
 pub fn take_deferred_cell_job() -> Option<CellJob> {
     DEFERRED_CELL_JOBS.with(|queue| queue.borrow_mut().pop_front())
 }
 
-/// Whether this job may run inside another event, or has to wait for the
-/// loop to be between them.
-fn is_reentrant_safe(job: &CellJob) -> bool {
-    !matches!(job, CellJob::Adopt { .. })
+thread_local! {
+    /// Cells with a handler on this thread's stack, and how deep.
+    ///
+    /// Reentrant dispatch nests events, so "is anything running" is not the
+    /// question — "is *this cell* running" is.
+    static CELLS_IN_FLIGHT: RefCell<HashMap<String, usize>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Mark a cell's handler as running for as long as the guard lives.
+struct InFlightCell(Option<String>);
+
+impl InFlightCell {
+    fn enter(scope: Option<&str>) -> Self {
+        if let Some(scope) = scope {
+            CELLS_IN_FLIGHT.with(|cells| {
+                *cells.borrow_mut().entry(scope.to_string()).or_insert(0) += 1;
+            });
+        }
+        Self(scope.map(str::to_string))
+    }
+}
+
+impl Drop for InFlightCell {
+    fn drop(&mut self) {
+        let Some(scope) = self.0.take() else { return };
+        CELLS_IN_FLIGHT.with(|cells| {
+            let mut cells = cells.borrow_mut();
+            if let Some(depth) = cells.get_mut(&scope) {
+                *depth -= 1;
+                if *depth == 0 {
+                    cells.remove(&scope);
+                }
+            }
+        });
+    }
+}
+
+fn cell_in_flight(scope: &str) -> bool {
+    CELLS_IN_FLIGHT.with(|cells| cells.borrow().contains_key(scope))
+}
+
+/// Whether this job may run inside another event, or has to wait.
+///
+/// Only *releasing* a cell has to wait, and only on that cell. Release
+/// closes the cell's SQLite, so it must not run while a handler for **that
+/// cell** is suspended in an enclosing run loop — the connection would go
+/// out from under it.
+///
+/// Both halves of that are load-bearing, and each was learned by breaking
+/// it. Deferring the *take* deadlocks cold start: cell A fetches cell B, B
+/// is cold, so B's `Adopt` arrives with A mid-flight, and A waits for B
+/// while B waits for A to finish. Deferring a release behind *any* running
+/// handler deadlocks eviction: a waterfall nests four handlers deep and the
+/// evicting task waits for a loop that cannot become idle until the
+/// waterfall it is blocking completes.
+fn may_run_reentrantly(job: &CellJob) -> bool {
+    match job {
+        CellJob::Adopt {
+            scope,
+            owned: false,
+            ..
+        } => !cell_in_flight(scope),
+        _ => true,
+    }
 }
 
 /// The cell an incoming job is addressed to, when it has one.
@@ -1684,7 +1753,7 @@ fn service_reentrant(
     // the current event ends, by which point no suspended event can be
     // holding a gate, because a suspended event's run loop sits between the
     // loop and here.
-    if !is_reentrant_safe(&job) || !may_deliver(job_scope(&job)) {
+    if !may_run_reentrantly(&job) || !may_deliver(job_scope(&job)) {
         DEFERRED_CELL_JOBS.with(|queue| queue.borrow_mut().push_back(job));
         return Ok(false);
     }
@@ -8883,7 +8952,20 @@ fn adopt_cell(
             storage::open(cell, path).context("cell storage open failed")?;
         }
     }
-    let source = format!("(() => {{ __cell.owned[{cell:?}] = {owned}; }})();");
+    // NOT marked local, deliberately. `__cell.owned[scope]` turns a cell
+    // dispatch into an in-isolate call, and with one cell per isolate the
+    // only reachable case was a cell calling itself. Now that cells share an
+    // isolate the same flag makes A->B run B's handler *nested inside* A's,
+    // and a cycle back to A nests again on one thread — which times out
+    // (`actor lab self and cycle paths`).
+    //
+    // So every cell dispatch goes back out through the host and arrives as
+    // an ordinary reentrant `CellJob::Fetch`, which the run loop already
+    // supports. That costs a round trip and is the behaviour cells had
+    // before they shared isolates. Re-enabling the fast path needs the
+    // target checked against what is already on the stack; correctness
+    // first.
+    let source = format!("(() => {{ delete __cell.owned[{cell:?}]; }})();");
     let code = v8::String::new(tc, &source).unwrap();
     let script = v8::Script::compile(tc, code, None).ok_or_else(|| anyhow!("adopt compile"))?;
     script.run(tc).ok_or_else(|| anyhow!("adopt run"))?;

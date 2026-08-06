@@ -16236,3 +16236,97 @@ paths that are not teardown.
 
   The 13 remaining entries are 11 waiting on DSA, DH or X25519, 1 on Web
   Crypto `importKey` for pkcs8, and 1 on `node:crypto`'s one-shot `sign()`.
+- 2026-08-06 **Step 5: cells share isolates, and the per-cell thread is
+  gone.** One thread now serves every cell placed on its isolate, and cells
+  of one class share a V8 context — which is what Durable Objects do.
+
+  **The route was smaller than the design assumed.** The plan said cells had
+  to be ported to the turn model first. They did not: every `CellJob`
+  already carries its own `scope` and `handle_reentrant_job` dispatches on
+  it, so one blocking loop serves N cells and interleaves them exactly as it
+  already interleaved concurrent requests to one cell. The pump dies in step
+  7 as planned.
+
+  **The semantics were verified before they were changed** (ry asked, and
+  was right to). Cloudflare: "A given instance of a Durable Object may share
+  global memory with other instances defined in the same Worker code... Two
+  different instances of Counter will each have their own separate memory
+  for this.value, but might share memory for the global variable value"
+  (durable-objects/reference/in-memory-state/). workerd agrees in source:
+  `worker.c++:1424` creates one context per *script* for module workers
+  ("Modules can't be compiled for multiple contexts"), `worker.c++:2357`
+  resolves every entry to the Worker's or the Script's context with no
+  per-Actor branch, and `server.c++:3862` builds every actor against
+  `*service->worker`. And a live check through wrangler: three distinct
+  object ids reported one module instantiation and one shared counter, while
+  `this` state stayed private.
+
+  celld was *stricter* than Cloudflare, which is the wrong direction — code
+  that passes locally must not fail in production. The surprise belongs on
+  the developer's machine.
+
+  **The sharing boundary is the class; the parallelism boundary is the
+  isolate; neither is the cell.** A `v8::Context` belongs to one isolate, so
+  cells that share globals cannot run in parallel and cells that run in
+  parallel cannot share globals. That is also why Cloudflare says *may*:
+  whether two cells share depends on colocation, which nothing promises.
+
+  ### Three things it forced, each a bug if missed
+
+  **Storage connections are `thread_local!`.** `open`, `get_actor_name`,
+  `watch_alarm` and `close` belong to the thread that uses them, so they
+  moved into `CellJob::Adopt`. The first attempt opened the SQLite on a
+  tokio worker and every request answered `no db for <scope>`.
+
+  **`CellJob::Shutdown` was a barrier, not just cleanup.** A cell's loop
+  cannot break mid-handler, so the thread exit proved no handler could touch
+  that cell again and `storage::close` was safe. Nothing replaces that for
+  free. It had to be rebuilt: a release is deferred out of reentrant
+  dispatch, so its reply proves the loop reached it safely — and since the
+  close now happens *inside* that job, the barrier is load-bearing rather
+  than tidy.
+
+  **The input gate had to become per-cell.** `service_reentrant` gated on
+  the running event's scope, which was the only scope an isolate had.
+  Sharing makes those different, and a `blockConcurrencyWhile` on one cell
+  would have silently held off every other cell in its isolate.
+
+  ### The barrier was wrong twice before it was right
+
+  Both failures were caught by `actor lab self and cycle paths`, and both
+  were the same mistake at different scopes.
+
+  Deferring the *take* deadlocks cold start: cell A fetches cell B, B is
+  cold, so B's `Adopt` arrives with A mid-flight — deferred, B waits for A
+  to finish and A waits for B to start. Only the *release* needs to wait.
+
+  Deferring a release behind *any* running handler deadlocks eviction: a
+  four-hop waterfall nests four handlers, and the evicting task waits for a
+  loop that cannot go idle until the waterfall it is blocking completes.
+
+  So the barrier is per-cell — a release waits only while **that cell** has
+  a handler on the stack, tracked by `CELLS_IN_FLIGHT`. Which is the same
+  correction the input gate needed an hour earlier: per-cell, not
+  per-isolate, in two mechanisms on the same day.
+
+  Two wrong diagnoses preceded the right one, both plausible and both
+  disproved by testing rather than by reasoning. The stack sample that
+  cracked the morning's deadlock should have come first here too; instead it
+  showed `/pair` succeeding standalone, which is what redirected the search
+  to eviction.
+
+  ### Also
+
+  `max_cell_isolates` split out of `max_stateless`. Cell isolates hold
+  memory where stateless ones use CPU, so a core-count ceiling meant
+  `max_cells` stopped bounding anything past a few hundred cells — the pool
+  hit the ceiling and crammed every later cell into the emptiest isolate,
+  which is the exact failure `max_cells` exists to stop. Default 512, so
+  32 x 512 is 16k cells before cramming starts.
+
+  The in-isolate fast path (`__cell.owned`) is off for now. With one cell
+  per isolate the only reachable case was a cell calling itself; sharing
+  makes A->B run B's handler nested inside A's. Every cell dispatch goes
+  back out through the host and arrives as an ordinary reentrant
+  `CellJob::Fetch`. Re-enabling it needs the target checked against what is
+  already on the stack — correctness first, optimisation later (ry).

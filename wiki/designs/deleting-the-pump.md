@@ -406,9 +406,9 @@ build must not.
 
    Still no flag: the old path goes in the same commit rather than being kept
    beside it (ry).
-5. **Route cells through the pool**, replacing the per-cell thread
-   at `runtime.rs:579`. This is where the 1,000-1,200 threads per node
-   from the tenk run go away, and where cells begin sharing isolates.
+5. **Route cells through the pool** — **done**, replacing the per-cell
+   thread at `runtime.rs:579`. This is where the 1,000-1,200 threads per
+   node from the tenk run go away, and where cells begin sharing isolates.
 
    **Thread-per-isolate, not the turn model.** The plan assumed cells had
    to be ported to `begin`/`deliver` first. They do not. Every `CellJob`
@@ -487,6 +487,28 @@ build must not.
    hold is: **a cell's storage closes only when no handler for that cell can
    run again**, and today that is bought by a thread exit that is about to
    stop existing.
+
+   ### Built, and the invariant is narrower than it looks
+
+   Deferral, and the emphasis above turned out to be exact: *no handler for
+   **that cell***, not no handler at all. Both halves were learned by
+   breaking them, and both breaks were caught by `actor lab self and cycle
+   paths`.
+
+   Deferring the *take* deadlocks cold start. Cell A fetches cell B, B is
+   cold, so B's `Adopt` arrives while A is mid-flight; deferred, B waits for
+   A to finish and A waits for B to start. Only a release needs to wait —
+   opening a database endangers no one.
+
+   Deferring a release behind *any* running handler deadlocks eviction. A
+   four-hop waterfall nests four handlers, and the evicting task waits for a
+   loop that cannot go idle until the waterfall it is blocking completes.
+
+   So `CELLS_IN_FLIGHT` tracks which cells have a handler on the stack, and
+   a release waits only on its own. Which is the same correction the input
+   gate needed: **per-cell, not per-isolate** — the same mistake made twice
+   in one day, in two mechanisms, because an isolate used to have exactly
+   one cell and the distinction did not exist.
 6. **Wire `blockConcurrencyWhile` to the input gate.** **Done, ahead of
    step 5** — cells already interleave, so this was a live defect on
    `origin/main` and not a D1 prerequisite. Concurrent blocks wedged a

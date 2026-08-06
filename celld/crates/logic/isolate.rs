@@ -75,6 +75,16 @@ pub struct PoolLimits {
     /// buffers wherever it landed, and spreading the same requests over more
     /// isolates does not make them cheaper.
     pub max_requests: Option<usize>,
+    /// Isolates the pool may build for cells.
+    ///
+    /// Separate from `max_stateless`, which is derived from core count
+    /// because stateless isolates exist to use CPU. Cell isolates exist to
+    /// hold memory, and a node serving ten thousand cells needs far more of
+    /// them than it has cores. Sharing the stateless ceiling meant
+    /// `max_cells` stopped bounding anything past a few hundred cells: the
+    /// pool hit the ceiling and every later cell was crammed into the
+    /// emptiest isolate, which is the failure `max_cells` exists to stop.
+    pub max_cell_isolates: usize,
     /// Cells one isolate may host. Past it, cell placement builds another
     /// isolate rather than adding a realm.
     ///
@@ -245,12 +255,20 @@ pub fn place(load: &PoolLoad) -> Placement {
 /// There is no refusal here. Whether this node should host the cell at all
 /// is ownership's question, answered before the shell gets this far; by the
 /// time a cell needs a realm the node has already agreed to serve it.
+///
+/// So the ceiling is a *last* resort, not a bound: at `max_cell_isolates`
+/// the emptiest isolate takes the cell however full it is. That is
+/// deliberate — a cell the node owns and cannot place is a cell nobody
+/// serves — but it means the ceiling must be set from memory the node
+/// actually has, or it silently becomes the common case.
 pub fn place_cell(load: &PoolLoad) -> Placement {
     match load.live().min_by_key(|(_, l)| l.cells) {
         // No isolate, or every one of them is draining.
         None => Placement::Grow,
         Some((id, l)) => {
-            if l.cells >= load.limits.max_cells && load.live_count() < load.limits.max_stateless {
+            if l.cells >= load.limits.max_cells
+                && load.live_count() < load.limits.max_cell_isolates
+            {
                 Placement::Grow
             } else {
                 // At the pool ceiling the emptiest isolate takes it anyway.

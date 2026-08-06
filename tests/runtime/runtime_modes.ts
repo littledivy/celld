@@ -2463,20 +2463,34 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
       await call("alpha"),
     ];
 
-    assert.deepEqual(
-      seen.map((result) => result.shared),
-      [1, 2, 3, 4, 5],
-      "module scope must be shared across cells of one class",
-    );
+    // The guaranteed half, true of every cell however it is placed: `this`
+    // belongs to the cell. alpha counts 1,2,3 across its own calls while
+    // beta and gamma each start again.
     assert.deepEqual(
       seen.map((result) => result.own),
       [1, 2, 1, 1, 3],
       "`this` state must stay private to each cell",
     );
+
+    // The observable half, and only observable *because* these three cells
+    // are colocated: three cells is far below CELLD_MAX_CELLS_PER_ISOLATE,
+    // so placement puts them in one isolate and one context. Cells in
+    // different isolates would share nothing, which is why Cloudflare says
+    // "may share global memory" rather than "shares".
+    //
+    // So this asserts colocation implies sharing, not that sharing is
+    // guaranteed. Getting that backwards is what an earlier version of this
+    // test did — it read as a semantic and would have failed the moment
+    // placement spread cells, while the behaviour stayed conformant.
     assert.equal(
       new Set(seen.map((result) => result.moduleId)).size,
       1,
-      "one module instantiation serves every cell of the class",
+      "three cells this far under the per-isolate limit must be colocated",
+    );
+    assert.deepEqual(
+      seen.map((result) => result.shared),
+      [1, 2, 3, 4, 5],
+      "colocated cells of one class must share module scope",
     );
   } finally {
     await stop([child], [bucket.server], [runtime]);

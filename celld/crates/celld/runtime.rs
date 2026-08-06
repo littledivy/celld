@@ -52,6 +52,10 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
         max_stateless: env_usize("CELLD_MAX_STATELESS_ISOLATES").unwrap_or(cores),
         max_requests: env_usize("CELLD_MAX_REQUESTS"),
         max_cells: env_usize("CELLD_MAX_CELLS_PER_ISOLATE").unwrap_or(32),
+        // Not core count: cell isolates hold memory rather than use CPU, and
+        // a node serving ten thousand cells needs far more than it has
+        // cores. 32 x 512 is 16k cells before the ceiling starts cramming.
+        max_cell_isolates: env_usize("CELLD_MAX_CELL_ISOLATES").unwrap_or(512),
     }
 }
 
@@ -1614,6 +1618,9 @@ fn run_cell_isolate(
                 Err(_) => break,
             },
         };
+        // The outermost handler's cell, so a release deferred by a nested
+        // dispatch can tell whether that cell is the one still running.
+        let _in_flight = js::enter_cell_job(&job);
         match job {
             CellJob::Fetch {
                 request_id,
