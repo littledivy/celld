@@ -518,8 +518,23 @@ build must not.
    the *acquire*: it has to be synchronous, so there is no window between a
    block starting and the gate shutting. See the section above for what
    that deleted, and `history/log.md` (2026-08-06) for the measured before/after.
-7. **Delete `pump_stateless`, `WorkerPool` and the worker threads.**
-   Mostly deletions.
+7. **Delete `pump_stateless`, `WorkerPool` and the worker threads** —
+   **done**. Not quite "mostly deletions": entrypoint RPC had to move
+   first, and it could not simply be rerouted. `dispatch_entrypoint_rpc`
+   ended in `run_event_value`, which *blocks* while the handler awaits, and
+   a blocking call cannot hold a pool slot without parking a tokio worker
+   on V8. So RPC got the turn model too, and `InFlight` grew an `Answer`
+   enum because a fetch answers a response and an RPC answers bytes while
+   everything between them is identical.
+
+   `fallback_workers` became a `Reschedule` closure — the cell isolate
+   hands the event back rather than knowing what a pool is.
+
+   Cells still run a blocking `run_loop_then` on one thread per isolate.
+   That is the remaining pump, and porting it to the turn model is what
+   would let `service_reentrant`, the deferral queue and `CELLS_IN_FLIGHT`
+   go, since delivery would become "start a drive" instead of "recurse
+   inside the current event".
 
 Steps 1 to 3 are refactors under the existing pump and should stay green
 throughout — deliberately, so the two risky moves (`IoContext`, per-cell
