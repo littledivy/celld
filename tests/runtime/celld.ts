@@ -2657,19 +2657,12 @@ async function evictionUnderSync(sync: string): Promise<{ before: number; after:
     args,
   );
   try {
-    // Make the cell resident with healthy replication, then (for `reject`)
-    // fail replica PUTs and commit one more write. The gated fetch cannot be
-    // acknowledged while its upload fails -- residency is the subject here,
-    // so it is fired and abandoned; what follows tests whether a cell with
-    // an unprovable replica may be hibernated.
+    // Make the cell resident with healthy replication, then evict and watch
+    // whether the durability proof lets it go. (The unprovable-replica case
+    // is no longer expressible through this helper: a failed write proof
+    // resets the cell before any eviction is asked for -- see the reset test
+    // below.)
     await fetch(`${origin}/counter?name=gated`).then((response) => response.text());
-    if (sync === "reject") {
-      s3.failReplicaWrites = true;
-      fetch(`${origin}/counter?name=gated`, {
-        signal: AbortSignal.timeout(2_000),
-      }).then((response) => response.body?.cancel()).catch(() => {});
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
     const before = (await json(origin, "/state")).body.occupied as number;
     assertEquals(before, 1, "the cell must be resident before the eviction");
     const resident = (await json(origin, "/state")).body.residents[0];
@@ -2752,21 +2745,69 @@ Deno.test("celld refuses to hibernate a cell with no replica objects", async () 
   }
 });
 
-Deno.test("celld refuses to hibernate state the bucket cannot restore", async () => {
-  // Hibernation throws away the only local copy. It is only safe if the
-  // bucket already holds the current epoch, so the durability proof is not
-  // bookkeeping -- it is the difference between evicting a cell and losing
-  // it. The gate has to fail closed: an unprovable replica keeps the cell
-  // resident, however much the node would prefer the room.
-  const wedged = await evictionUnderSync("reject");
-  assertEquals(
-    wedged.after,
-    wedged.before,
-    "a cell was hibernated while replication could not prove its epoch durable",
+Deno.test("celld resets a cell rather than keep state it cannot prove durable", async () => {
+  // This test used to assert the weaker contract: an unprovable replica kept
+  // the cell resident ("refuses to hibernate"). Resident was itself the bug
+  // -- the cell kept serving, from local memory, the very write whose
+  // failure the caller had just been told about (Heyang Zhou's
+  // FailedIsNotServed, CelldPersistence.tla). With StopCause::Reset the cell
+  // is stopped, the local image discarded, and the next activation restores
+  // the acked history from the bucket. Nothing unproven survives -- in
+  // memory, on disk, or in a hibernation snapshot -- so the old observable
+  // (a cell wedged resident) is gone by design, and the assertion moves to
+  // the thing that actually matters: the unacknowledged write never
+  // reappears.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-reset-unproven-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const { child, origin } = await start(
+    { ...credentials, CELLD_NODE: "reset-unproven", CELLD_TEST_DATA_DIR: dataDir },
+    args,
   );
+  try {
+    // An acked write, durable in the bucket.
+    assertEquals(await (await fetch(`${origin}/counter?name=gated`)).text(), "1");
+    // Break replication and commit one more. Its gate can never open, so the
+    // caller is abandoned without an acknowledgement.
+    s3.failReplicaWrites = true;
+    fetch(`${origin}/counter?name=gated`, {
+      signal: AbortSignal.timeout(2_000),
+    }).then((response) => response.body?.cancel()).catch(() => {});
+    // The failed proof resets the cell -- no eviction was asked for.
+    const deadline = Date.now() + 15_000;
+    let occupied = 1;
+    while (Date.now() < deadline) {
+      occupied = (await json(origin, "/state")).body.occupied as number;
+      if (occupied === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assertEquals(
+      occupied,
+      0,
+      "a cell holding state it could not prove durable must reset, not stay \
+       resident serving that state",
+    );
+    // Replication heals; the next request restores from the bucket. "2" is
+    // the acked history plus this request; "3" would be the node serving a
+    // write it told no one about.
+    s3.failReplicaWrites = false;
+    assertEquals(await (await fetch(`${origin}/counter?name=gated`)).text(), "2");
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
 
-  // And the same eviction goes through once the proof succeeds, so the
-  // refusal above is the gate deciding rather than eviction being broken.
+  // And a healthy eviction still goes through: the reset above is the
+  // durability verdict deciding, not eviction being broken.
   const healthy = await evictionUnderSync("ok");
   assertEquals(healthy.after, 0, "a provable replica must let the cell go");
 });

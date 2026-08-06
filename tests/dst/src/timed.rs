@@ -125,8 +125,11 @@ struct Sim {
     order: Order,
     latency_ms: u64,
     seq: u64,
-    /// When the lease was last written successfully. The core measures the TTL
-    /// from this, so a property about *when* it fences must too.
+    /// When the lease was last written successfully, at the *completion* of
+    /// the CAS. The core anchors its fence to the instant `expires_ms` was
+    /// sampled -- before the round trip -- so this trails the anchor by the
+    /// store latency; properties about *when* the node fences compare against
+    /// the published expiry, not this.
     last_ok_mono_ms: u64,
     timers: BTreeMap<(u64, u64), Timer>,
     completions: BTreeMap<(u64, u64), Pending>,
@@ -380,6 +383,20 @@ impl Sim {
             .any(|effect| matches!(effect, Effect::Halt { .. }))
     }
 
+    /// The deadline every peer reads from the lease now in the store, on the
+    /// monotonic clock. Wall and mono advance in lockstep from a 1_000 offset,
+    /// so the record's `expires_ms` maps directly. This is the instant the
+    /// fence must fire: not later, since a peer takes over then, and not
+    /// meaningfully earlier, since that forfeits availability.
+    fn published_expiry_mono(&self) -> u64 {
+        self.store
+            .lease
+            .as_ref()
+            .expect("a lease is published")
+            .expires_ms
+            - 1_000
+    }
+
     /// When the core will next touch the store, so a scenario can place an
     /// outage across that operation instead of harmlessly beside it.
     fn next_renewal_at(&self) -> u64 {
@@ -404,10 +421,14 @@ mod tests {
     use super::*;
 
     const TTL_MS: u64 = 10_000;
-    /// The core arms the fence at `last_ok + ttl + 1`, and virtual time has no
-    /// scheduler jitter, so the deadline is exact. A loose bound would hide a
-    /// substantial regression.
-    const FENCE_AFTER: u64 = TTL_MS + 1;
+    /// The core arms the fence at exactly `last_ok + ttl` -- the published
+    /// deadline. A peer treats the lease as live only while
+    /// `expires_ms > now_ms`, so authority must end the instant `now` reaches
+    /// the expiry, not one millisecond after it (TLC counterexample BUG-1,
+    /// Heyang Zhou: the old `ttl + 1` overlapped a takeover already entitled
+    /// to proceed). Virtual time has no scheduler jitter, so the deadline is
+    /// exact; a loose bound would hide a substantial regression.
+    const FENCE_AFTER: u64 = TTL_MS;
 
     /// INV-FENCE-TIMELY. A store that goes silent across the renewal costs the
     /// node its authority exactly when the lease lapses — not later, since a
@@ -421,15 +442,14 @@ mod tests {
             sim.break_across_next_renewal(u64::MAX, Fault::Silence);
             let last_ok = sim.last_ok_mono_ms;
 
+            let expiry = sim.published_expiry_mono();
             let fenced_at = sim
                 .run_until_fenced(last_ok + TTL_MS * 4)
                 .unwrap_or_else(|| panic!("{order:?}: a node that cannot renew must fence"));
 
             assert_eq!(
-                fenced_at - last_ok,
-                FENCE_AFTER,
-                "{order:?}: fenced {}ms after its last write",
-                fenced_at - last_ok,
+                fenced_at, expiry,
+                "{order:?}: fenced at {fenced_at}, published expiry {expiry}",
             );
             assert!(
                 !sim.state.node_authoritative(),
@@ -449,11 +469,12 @@ mod tests {
             sim.break_across_next_renewal(u64::MAX, Fault::Error);
             let last_ok = sim.last_ok_mono_ms;
 
+            let expiry = sim.published_expiry_mono();
             let fenced_at = sim
                 .run_until_fenced(last_ok + TTL_MS * 4)
                 .unwrap_or_else(|| panic!("{order:?}: repeated failure must fence"));
 
-            assert_eq!(fenced_at - last_ok, FENCE_AFTER, "{order:?}");
+            assert_eq!(fenced_at, expiry, "{order:?}");
             assert!(sim.halted(), "{order:?}: fencing must halt the process");
         }
     }
@@ -539,11 +560,12 @@ mod tests {
             // Silence covers one renewal and lifts almost immediately.
             sim.break_across_next_renewal(renewal + 1, Fault::Silence);
 
+            let expiry = sim.published_expiry_mono();
             let fenced_at = sim.run_until_fenced(last_ok + TTL_MS * 4);
 
             assert_eq!(
                 fenced_at,
-                Some(last_ok + FENCE_AFTER),
+                Some(expiry),
                 "{order:?}: a lost renewal is not retried, so the lease lapses"
             );
         }

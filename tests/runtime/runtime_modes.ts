@@ -5711,13 +5711,25 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       "fresh activation must not publish a node-cell marker",
     );
     assert.ok(ownershipPut >= 0, "fresh activation must CAS its ownership");
-    assert.equal(
-      freshRequests.filter((request) =>
+    const ownershipReads = freshRequests
+      .map((request, index) => ({ request, index }))
+      .filter(({ request }) =>
         request.method === "GET" &&
         decodeURIComponent(request.pathname) === freshOwnershipPath
-      ).length,
+      );
+    assert.equal(
+      ownershipReads.filter(({ index }) => index < ownershipPut).length,
       1,
       "fresh activation must not reread a missing ownership record",
+    );
+    // After the CAS, exactly one more read: the write's durability proof
+    // confirms the record still names this node before the response is
+    // acknowledged, so a write proven durable into an orphaned epoch can
+    // never be acked. One GET per gated proof is that check's whole budget.
+    assert.equal(
+      ownershipReads.filter(({ index }) => index > ownershipPut).length,
+      1,
+      "the durability proof confirms ownership exactly once before acking",
     );
     assert.equal(
       freshRequests.filter((request) =>
@@ -5918,14 +5930,18 @@ async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       "an expired route must refresh the shared owner lease once for all cells",
     );
     for (const cachedScope of cachedScopes) {
+      // Two reads, each with one owner: the ingress peer reads the stable
+      // ownership mapping once to route, and the owner's durability proof
+      // confirms the record once before acknowledging the forwarded write
+      // (a write proven durable into an orphaned epoch must not be acked).
       assert.equal(
         routeRefreshes.filter((request) =>
           request.method === "GET" &&
           decodeURIComponent(request.pathname) ===
             `/managed-test/cells/${cachedScope}/own.json`
         ).length,
-        1,
-        "a newly routed cell must read its stable ownership mapping once",
+        2,
+        "route read plus ack-time ownership confirmation, nothing more",
       );
     }
 

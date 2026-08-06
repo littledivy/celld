@@ -806,6 +806,104 @@ thread_local! {
     static WS_CAPTURE: RefCell<Vec<Vec<(u64, WsOut)>>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    // Which cell an event belongs to, and the committed-write position it
+    // started at. An outbound effect raised during that event consults this:
+    // if the handler has advanced the position, the effect waits for the
+    // output gate before leaving the process.
+    //
+    // A stack, like WS_CAPTURE, so a reentrant event nests. Empty for
+    // stateless Worker code, which owns no cell and gates nothing.
+    static EGRESS_GATE: RefCell<Vec<(String, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Held for the duration of one cell event; pops on every exit path.
+pub struct EgressGateScope;
+
+impl Drop for EgressGateScope {
+    fn drop(&mut self) {
+        EGRESS_GATE.with(|gate| {
+            gate.borrow_mut().pop();
+        });
+    }
+}
+
+pub fn egress_gate_enter(cell: &str, position: Option<u64>) -> EgressGateScope {
+    EGRESS_GATE.with(|gate| {
+        gate.borrow_mut()
+            .push((cell.to_string(), position.unwrap_or(0)))
+    });
+    EgressGateScope
+}
+
+/// What an outbound effect must wait for, if the running handler has written
+/// anything this event. `None` means there is nothing outstanding and the
+/// effect may go straight out -- the ordinary read-only case, which must not
+/// pay a durability round trip.
+fn egress_gate_pending() -> Option<(String, u64)> {
+    EGRESS_GATE.with(|gate| {
+        let stack = gate.borrow();
+        let (cell, before) = stack.last()?;
+        let position = storage::write_position(cell)?;
+        (position > *before).then(|| (cell.clone(), position))
+    })
+}
+
+/// Wait for the cell's outstanding write to be proven durable before an
+/// outbound effect leaves the process.
+///
+/// This is the output gate applied to egress rather than to the response.
+/// It cannot deadlock the handler that is awaiting it: the ticket is served by
+/// `dispatch_gate` on the host's own loop and resolved by the replicator's
+/// independent task, neither of which needs the isolate's event loop to run.
+async fn await_egress_gate(pending: Option<(String, u64)>) -> std::result::Result<(), String> {
+    let Some((cell, position)) = pending else {
+        return Ok(());
+    };
+    let (tx, receive) = tokio::sync::oneshot::channel();
+    let sent = GATE_TX
+        .get()
+        .map(|gate| {
+            gate.send(GateReq {
+                scope: cell,
+                position,
+                reply: tx,
+            })
+            .is_ok()
+        })
+        .unwrap_or(false);
+    if !sent {
+        return Err("no output-gate channel".into());
+    }
+    match receive.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!(
+            "refusing to send: the write this request follows is not durable ({error:?})"
+        )),
+        Err(_) => Err("output gate dropped".into()),
+    }
+}
+
+/// Hold an outbound request until the write it follows is durable, then hand
+/// it to the host.
+///
+/// The send moves inside the future deliberately. These channels dispatch as
+/// soon as `send` is called, so gating anywhere after it would let the effect
+/// leave first -- the request would already be on its way while the caller
+/// waited for a durability answer that no longer decides anything.
+async fn gated_channel_send<T>(
+    gate: Option<(String, u64)>,
+    channel: &'static OnceLock<tokio::sync::mpsc::UnboundedSender<T>>,
+    request: T,
+    missing: &'static str,
+) -> std::result::Result<(), String> {
+    await_egress_gate(gate).await?;
+    match channel.get() {
+        Some(tx) if tx.send(request).is_ok() => Ok(()),
+        _ => Err(missing.to_string()),
+    }
+}
+
 fn ws_capture_begin() {
     WS_CAPTURE.with(|c| c.borrow_mut().push(Vec::new()));
 }
@@ -830,10 +928,72 @@ fn ws_gate_may_hold(id: u64) -> bool {
         .is_some_and(|meta| meta.hibernatable)
 }
 
+thread_local! {
+    // Frames held back because the handler that produced them has written
+    // something not yet durable. Non-empty means a flush is already scheduled,
+    // and every later frame joins the queue rather than overtaking it -- a
+    // socket's frames must arrive in the order the script sent them.
+    static WS_DEFERRED: RefCell<Vec<(u64, WsOut)>> = const { RefCell::new(Vec::new()) };
+}
+
 fn ws_emit(id: u64, out: WsOut) {
     let capturing = WS_CAPTURE.with(|c| !c.borrow().is_empty());
     if capturing && ws_gate_may_hold(id) {
         WS_CAPTURE.with(|c| c.borrow_mut().last_mut().unwrap().push((id, out)));
+        return;
+    }
+    // A socket the isolate opened itself, which the capture above deliberately
+    // will not hold: releasing captured frames waits for the handler to
+    // return, and this handler may be awaiting a reply to the very frame being
+    // held. Waiting on the DURABILITY ticket instead has no such cycle -- it
+    // is resolved by the replicator, which does not need this event loop -- so
+    // the frame can be held without deadlocking the script that sent it.
+    let pending = egress_gate_pending();
+    let already_deferring = WS_DEFERRED.with(|q| !q.borrow().is_empty());
+    if pending.is_some() || already_deferring {
+        WS_DEFERRED.with(|q| q.borrow_mut().push((id, out)));
+        if !already_deferring {
+            asyncrt::enqueue(async move {
+                let held = await_egress_gate(pending).await;
+                let frames = WS_DEFERRED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+                match held {
+                    // Unprovable: these frames describe a write the fleet may
+                    // never have, so they must not be delivered. Dropping them
+                    // and leaving the socket open is not an option -- a
+                    // WebSocket is an ordered stream, and a peer cannot see a
+                    // hole in one. It would read the frames on either side of
+                    // the gap as consecutive.
+                    //
+                    // Close instead. A truncated stream is something the peer
+                    // can detect and resynchronise from; a silently incomplete
+                    // one is not. The cell is reset underneath this as well,
+                    // but that is a separate path and this must not depend on
+                    // its timing.
+                    Err(error) => {
+                        let mut closing: Vec<(u64, WsOut)> = Vec::new();
+                        for (id, _) in &frames {
+                            if !closing.iter().any(|(closed, _)| closed == id) {
+                                closing.push((
+                                    *id,
+                                    WsOut::Close(
+                                        1011,
+                                        "celld could not prove the write behind this message \
+                                         durable"
+                                            .to_string(),
+                                    ),
+                                ));
+                            }
+                        }
+                        ws_emit_batch(closing);
+                        Err(error)
+                    }
+                    Ok(()) => {
+                        ws_emit_batch(frames);
+                        Ok(String::new())
+                    }
+                }
+            });
+        }
         return;
     }
     ws_registry().lock().unwrap().emit(id, out);
@@ -1783,6 +1943,11 @@ fn call_fire_alarm(
         .ok_or_else(|| AlarmRunError::infrastructure(anyhow!("no __fireAlarm")))?
         .try_into()
         .map_err(|_| AlarmRunError::infrastructure(anyhow!("__fireAlarm is not a function")))?;
+    // An alarm handler's egress is gated exactly as a request handler's is.
+    // "Write, then tell someone" is the canonical alarm shape -- retry a
+    // charge, send the reminder, post the webhook -- so leaving this dispatch
+    // outside the gate would leave the most likely case for it uncovered.
+    let _egress = egress_gate_enter(scope, storage::write_position(scope));
     let scope = v8::String::new(tc, scope).unwrap();
     let scheduled_time = v8::Number::new(tc, scheduled_time as f64);
     let retry = v8::Number::new(tc, retry as f64);
@@ -1872,6 +2037,7 @@ fn call_dispatch_to(
     // being a corner and became the common path — 18 of 20 acknowledged
     // writes lost in `cold-restores every acknowledged write after a SIGKILL`.
     let before = storage::write_position(scope);
+    let _egress = egress_gate_enter(scope, before);
     begin_event_context(tc)?;
     let Some(ret) = f.call(
         tc,
@@ -1935,6 +2101,7 @@ fn call_dispatch_rpc(
     // returns no position, the output gate has nothing to hold the reply
     // behind, and the write is acknowledged before it is durable.
     let before = storage::write_position(scope);
+    let _egress = egress_gate_enter(scope, before);
     begin_event_context(tc)?;
     let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args]) else {
         let _ = end_event_context(tc);
@@ -1993,6 +2160,7 @@ fn call_dispatch_ws(
     // handler: the output gate holds a message's frames until its write proves
     // durable (the same delta discipline as the fetch path).
     let before = storage::write_position(scope);
+    let _egress = egress_gate_enter(scope, before);
     ws_capture_begin();
     begin_event_context(tc)?;
     let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), data]) else {
@@ -2044,6 +2212,10 @@ fn call_dispatch_ws_open(
     let id = v8::Number::new(tc, ws_id as f64);
     let protocol = v8::String::new(tc, protocol).unwrap();
     let recv = v8::undefined(tc).into();
+    // Every cell event is a place a handler can write and then emit, so
+    // each one enters the egress gate. Missing one leaves a hole exactly
+    // the shape of the bug this closes.
+    let _egress = egress_gate_enter(scope, storage::write_position(scope));
     begin_event_context(tc)?;
     let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), protocol.into()]) else {
         let _ = end_event_context(tc);
@@ -2076,6 +2248,10 @@ fn call_dispatch_ws_closed(
     let reason = v8::String::new(tc, reason).unwrap();
     let was_clean = v8::Boolean::new(tc, was_clean);
     let recv = v8::undefined(tc).into();
+    // Every cell event is a place a handler can write and then emit, so
+    // each one enters the egress gate. Missing one leaves a hole exactly
+    // the shape of the bug this closes.
+    let _egress = egress_gate_enter(scope, storage::write_position(scope));
     begin_event_context(tc)?;
     let Some(ret) = f.call(
         tc,
@@ -3485,6 +3661,7 @@ impl Worker {
         // Sample the committed-write position before the handler runs, so the
         // output gate can tell an app write from celld's own activation writes.
         let writes_before = storage::write_position(scope);
+        let _egress = egress_gate_enter(scope, writes_before);
         if let Err(error) = begin_event_context(tc) {
             let _ = reply.send(Err(error));
             return;
@@ -4043,23 +4220,16 @@ fn op_svc_rpc(
     let method = args.get(2).to_rust_string_lossy(scope);
     let call_args = view_bytes(args.get(3)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let sent = SVC_RPC_TX
-        .get()
-        .map(|t| {
-            t.send(SvcRpcReq {
-                script,
-                entrypoint,
-                method,
-                args: call_args,
-                reply: tx,
-            })
-            .is_ok()
-        })
-        .unwrap_or(false);
+    let gate = egress_gate_pending();
+    let request = SvcRpcReq {
+        script,
+        entrypoint,
+        method,
+        args: call_args,
+        reply: tx,
+    };
     let id = asyncrt::enqueue(async move {
-        if !sent {
-            return Err("no service binding channel".into());
-        }
+        gated_channel_send(gate, &SVC_RPC_TX, request, "no service binding channel").await?;
         match rx.await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(error)) => Err(format!("{error}")),
@@ -4118,26 +4288,19 @@ fn op_svc_call_impl(
     } else {
         (None, None, None)
     };
-    let sent = SVC_CALL_TX
-        .get()
-        .map(|t| {
-            t.send(SvcCallReq {
-                cancel,
-                script,
-                url,
-                method,
-                body,
-                headers,
-                reply: tx,
-            })
-            .is_ok()
-        })
-        .unwrap_or(false);
+    let gate = egress_gate_pending();
+    let request = SvcCallReq {
+        cancel,
+        script,
+        url,
+        method,
+        body,
+        headers,
+        reply: tx,
+    };
     let id = asyncrt::enqueue(async move {
         let _cancel_guard = cancel_guard;
-        if !sent {
-            return Err("no service binding channel".into());
-        }
+        gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         match rx.await {
             Ok(Ok(response)) => Ok(encode_http_response(response, false)),
             Ok(Err(error)) => Err(format!("{error}")),
@@ -4586,28 +4749,21 @@ fn op_do_call_impl(
     } else {
         (None, None, None)
     };
-    let sent = DO_CALL_TX
-        .get()
-        .map(|t| {
-            t.send(DoCallReq {
-                request_id,
-                cancel,
-                scope: cell,
-                name,
-                url,
-                method,
-                body,
-                headers,
-                reply: tx,
-            })
-            .is_ok()
-        })
-        .unwrap_or(false);
+    let gate = egress_gate_pending();
+    let request = DoCallReq {
+        request_id,
+        cancel,
+        scope: cell,
+        name,
+        url,
+        method,
+        body,
+        headers,
+        reply: tx,
+    };
     let id = asyncrt::enqueue(async move {
         let _cancel_guard = cancel_guard;
-        if !sent {
-            return Err("no proxy channel".into());
-        }
+        gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         match rx.await {
             Ok(Ok(response)) => Ok(encode_http_response(response, true)),
             Ok(Err(e)) => Err(format!("{e}")),
@@ -4652,23 +4808,16 @@ fn op_rpc_call(
     let method = args.get(2).to_rust_string_lossy(scope);
     let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default());
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let sent = RPC_CALL_TX
-        .get()
-        .map(|t| {
-            t.send(RpcCallReq {
-                scope: cell,
-                name,
-                method,
-                args,
-                reply: tx,
-            })
-            .is_ok()
-        })
-        .unwrap_or(false);
+    let gate = egress_gate_pending();
+    let request = RpcCallReq {
+        scope: cell,
+        name,
+        method,
+        args,
+        reply: tx,
+    };
     let id = asyncrt::enqueue(async move {
-        if !sent {
-            return Err("no RPC channel".into());
-        }
+        gated_channel_send(gate, &RPC_CALL_TX, request, "no RPC channel").await?;
         match rx.await {
             Ok(Ok(RpcData::V8(bytes))) => Ok(bytes),
             Ok(Ok(RpcData::Json(_))) => Err("RPC answered JSON to a structured-clone call".into()),
@@ -4713,7 +4862,12 @@ fn op_fetch(
     } else {
         HTTP.with(|client| client.clone())
     };
+    // Whatever this handler has written must be durable before the request
+    // leaves: a third party that has acted on a write celld then loses cannot
+    // be told to un-act.
+    let gate = egress_gate_pending();
     let id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.

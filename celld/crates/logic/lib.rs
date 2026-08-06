@@ -713,6 +713,12 @@ pub enum StopCause {
         rebalance: bool,
     },
     Fence,
+    /// A durability proof came back negative, so this runtime's memory and its
+    /// local database may hold writes the bucket does not. celld has just told
+    /// the caller those writes failed; continuing to serve them is the
+    /// divergence, not the failure. Stop, keep no local snapshot, and let the
+    /// next activation restore from the bucket.
+    Reset,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -920,6 +926,15 @@ struct PendingNodeLease {
     /// desired record landed, but must not turn a failed create into an
     /// unbounded read/write loop.
     readback_only: bool,
+    /// The monotonic instant `desired.expires_ms` was computed from.
+    ///
+    /// Authority is bounded by what the *bucket* says, and the bucket says
+    /// `expires_ms`, which is sampled here rather than when the write lands.
+    /// Anchoring the local fence deadline to the write's completion instead
+    /// would let this node serve for the whole duration of the round trip
+    /// after every peer is entitled to declare it dead -- the store is under
+    /// no obligation to answer quickly, so that window is unbounded.
+    anchor_mono_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -939,6 +954,19 @@ enum NodeAuthority {
         pending: PendingNodeLease,
     },
     Held(HeldNodeLease),
+    /// A continuous node whose initial acquisition did not succeed, waiting to
+    /// try again.
+    ///
+    /// `StartNodeLease` is emitted exactly once, at process start, so without
+    /// this the first failed acquisition is permanent: the process stays up,
+    /// holds no authority, and answers every request `NodeUnavailable` for as
+    /// long as it runs. One slow or rate-limited bucket response at startup
+    /// should not cost a node its whole lifetime. A lazy node already
+    /// recovers, because its next request re-acquires from `Lapsed`.
+    Retrying {
+        spec: NodeLeaseSpec,
+        generation: u64,
+    },
     Failed,
     Fenced,
 }
@@ -1848,6 +1876,7 @@ impl State {
             desired,
             prior: None,
             readback_only: false,
+            anchor_mono_ms: self.now_mono_ms,
         };
         let op = self.op();
         self.node_authority = NodeAuthority::Reading { op, pending };
@@ -1856,9 +1885,24 @@ impl State {
 
     fn fail_initial_node_lease(&mut self, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
         self.node_authority = if spec.mode == NodeLeaseMode::Lazy {
+            // The next request re-acquires from here.
             NodeAuthority::Lapsed(spec)
         } else {
-            NodeAuthority::Failed
+            // Nothing else will ever ask: `StartNodeLease` is a one-shot at
+            // process start. Arm the retry here or this node is done serving.
+            // The renewal cadence is the right interval -- it is already the
+            // rate this fleet has decided its bucket can carry.
+            let generation = self.next_timer_generation;
+            self.next_timer_generation = self
+                .next_timer_generation
+                .checked_add(1)
+                .expect("timer generation exhausted");
+            let retry_after = (spec.ttl_ms / 3).max(1);
+            effects.push(Effect::ScheduleTimer {
+                timer: Timer::NodeLeaseRenew { generation },
+                at_mono_ms: self.now_mono_ms.saturating_add(retry_after),
+            });
+            NodeAuthority::Retrying { spec, generation }
         };
         for (request, _) in std::mem::take(&mut self.node_lease_waiters) {
             effects.push(Effect::Complete {
@@ -1869,12 +1913,73 @@ impl State {
         self.node_wake_waiters.clear();
     }
 
+    /// A lease write landed. Decide whether it actually preserved authority,
+    /// and if so install it anchored to the instant its `expires_ms` was
+    /// sampled.
+    ///
+    /// A renewal that lands at or after the PRIOR lease's expiry has not
+    /// extended anything: every peer was already entitled to read that record,
+    /// find it dead, and seize this node's cells, and one of them may have
+    /// begun doing exactly that. Rewriting `nodes/<node>.json` does not
+    /// retract a takeover already in flight -- the ownership compare-and-swap
+    /// a peer is about to issue is guarded on the ownership record's ETag,
+    /// which a resident owner never touches -- so resurrecting the lease here
+    /// is precisely how two nodes end up serving one cell. The gap is a fence,
+    /// not a hiccup.
+    fn complete_node_lease_write(
+        &mut self,
+        pending: PendingNodeLease,
+        record: NodeLeaseRecord,
+        now_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        // The record just published expires at `anchor + ttl`. A round trip
+        // that outlived that window landed a lease which is already dead to
+        // every peer reading the bucket, so this process must not act on it --
+        // and acting on it is exactly what installing it does, because
+        // `hold_node_lease` drains the waiting requests inline, before the
+        // past-due fence timer it arms can possibly be delivered.
+        let expired = now_mono_ms.saturating_sub(pending.anchor_mono_ms) >= pending.spec.ttl_ms;
+        match &pending.prior {
+            // A renewal only preserves authority if it lands while the PRIOR
+            // lease is still valid. Losing that continuity means peers were
+            // already entitled to seize this node's cells.
+            Some(prior) => {
+                if expired || now_mono_ms.saturating_sub(prior.last_ok_mono_ms) >= prior.spec.ttl_ms
+                {
+                    self.fence_node(effects);
+                    return;
+                }
+            }
+            // An initial acquisition that lands expired never became
+            // authoritative: this node owns nothing and is serving nothing, so
+            // there is no runtime to fence and no reason to halt. Fail the
+            // waiters and let a later request retry from a fresh sample.
+            None => {
+                if expired {
+                    self.fail_initial_node_lease(pending.spec, effects);
+                    return;
+                }
+            }
+        }
+        self.hold_node_lease(
+            pending.spec,
+            record,
+            pending.prior,
+            pending.anchor_mono_ms,
+            effects,
+        );
+    }
+
+    /// Install a held lease. `anchor_mono_ms` is the monotonic instant the
+    /// record's `expires_ms` was computed from -- NOT the instant the write
+    /// completed. See [`PendingNodeLease::anchor_mono_ms`].
     fn hold_node_lease(
         &mut self,
         spec: NodeLeaseSpec,
         record: NodeLeaseRecord,
         prior: Option<HeldNodeLease>,
-        now_mono_ms: u64,
+        anchor_mono_ms: u64,
         effects: &mut Vec<Effect>,
     ) {
         let generation = self.next_timer_generation;
@@ -1885,24 +1990,28 @@ impl State {
         let renew_after = (spec.ttl_ms / 3).max(1);
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
-            at_mono_ms: now_mono_ms.saturating_add(renew_after),
+            at_mono_ms: anchor_mono_ms.saturating_add(renew_after),
         });
+        // Exactly the published deadline. A peer treats the record as live
+        // while `expires_ms > now_ms`, so this node must have stopped serving
+        // by the time `now_ms` reaches `expires_ms` -- not one millisecond
+        // after it.
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseFence { generation },
-            at_mono_ms: now_mono_ms.saturating_add(spec.ttl_ms).saturating_add(1),
+            at_mono_ms: anchor_mono_ms.saturating_add(spec.ttl_ms),
         });
         let idle_since_mono_ms = prior
             .as_ref()
             .and_then(|held| held.idle_since_mono_ms)
-            .or_else(|| (self.node_lease_dependency_count() == 0).then_some(now_mono_ms));
+            .or_else(|| (self.node_lease_dependency_count() == 0).then_some(anchor_mono_ms));
         let shadow_release_reported = prior
             .as_ref()
             .is_some_and(|held| held.shadow_release_reported);
         self.node_authority = NodeAuthority::Held(HeldNodeLease {
             spec,
             record,
-            last_ok_mono_ms: now_mono_ms,
-            last_attempt_mono_ms: now_mono_ms,
+            last_ok_mono_ms: anchor_mono_ms,
+            last_attempt_mono_ms: anchor_mono_ms,
             timer_generation: generation,
             idle_since_mono_ms,
             shadow_release_reported,
@@ -1980,7 +2089,7 @@ impl State {
                 }
             }
             Ok(Some(record)) if same_node_lease(&record, &pending.desired) => {
-                self.hold_node_lease(pending.spec, record, pending.prior, now_mono_ms, effects);
+                self.complete_node_lease_write(pending, record, now_mono_ms, effects);
             }
             Ok(Some(record))
                 if pending
@@ -2040,9 +2149,9 @@ impl State {
         }
         match result {
             Ok(LeaseCasOutcome::Applied { etag }) => {
-                let mut record = pending.desired;
+                let mut record = pending.desired.clone();
                 record.etag = etag;
-                self.hold_node_lease(pending.spec, record, pending.prior, now_mono_ms, effects);
+                self.complete_node_lease_write(pending, record, now_mono_ms, effects);
             }
             Ok(LeaseCasOutcome::Rejected) if pending.prior.is_some() => {
                 self.release_or_fence_node_lease(pending.prior.expect("checked above"), effects);
@@ -2218,6 +2327,16 @@ impl State {
             }
             timer => timer,
         };
+        // A retry has no held lease to validate against, so it is resolved
+        // before the authority lookup below discards it.
+        if let NodeAuthority::Retrying { spec, generation } = &self.node_authority {
+            if matches!(timer, Timer::NodeLeaseRenew { generation: fired } if fired == *generation)
+            {
+                let spec = spec.clone();
+                self.begin_node_lease_acquisition(now_ms, spec, effects);
+            }
+            return;
+        }
         let active = match &self.node_authority {
             NodeAuthority::Held(held) => Some(held.clone()),
             NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
@@ -2229,9 +2348,23 @@ impl State {
             return;
         };
         match timer {
+            // `>=`, not `>`: a peer stops treating the record as live the
+            // instant `now_ms` reaches `expires_ms`, so authority must end
+            // there too. Serving through that one millisecond overlaps a
+            // takeover that is already entitled to proceed.
             Timer::NodeLeaseFence { generation }
                 if generation == held.timer_generation
-                    && now_mono_ms.saturating_sub(held.last_ok_mono_ms) > held.spec.ttl_ms =>
+                    && now_mono_ms.saturating_sub(held.last_ok_mono_ms) >= held.spec.ttl_ms =>
+            {
+                self.release_or_fence_node_lease(held, effects);
+            }
+            // A renew timer that arrives after the lease it belongs to has
+            // already expired is not a renewal opportunity; authority is
+            // already gone. Fence rather than issue a write that could
+            // resurrect it behind a peer's in-flight takeover.
+            Timer::NodeLeaseRenew { generation }
+                if generation == held.timer_generation
+                    && now_mono_ms.saturating_sub(held.last_ok_mono_ms) >= held.spec.ttl_ms =>
             {
                 self.release_or_fence_node_lease(held, effects);
             }
@@ -2278,6 +2411,7 @@ impl State {
                         desired,
                         prior: Some(prior),
                         readback_only: false,
+                        anchor_mono_ms: now_mono_ms,
                     },
                     guard,
                     effects,
@@ -3375,6 +3509,22 @@ impl State {
                 cell.phase = Phase::Dormant { epoch };
                 self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
             }
+            // `Inactive`, not `Dormant`: the next request re-reads the
+            // ownership record. A proof that could not be completed is exactly
+            // the moment to stop assuming this node still holds the cell, and
+            // the re-read costs one GET on a path that was already failing.
+            StopCause::Reset => {
+                cell.phase = Phase::Inactive;
+                cell.alarm = None;
+                cell.alarm_wake = false;
+                cell.websockets.clear();
+                self.finish_requests(
+                    &id,
+                    &mut cell,
+                    Err(RequestError::DurabilityUnproven),
+                    effects,
+                );
+            }
             StopCause::Evict { rebalance } if cell.requests.is_empty() => {
                 cell.phase = Phase::Dormant { epoch };
                 self.eviction_permits.remove(&id);
@@ -3747,9 +3897,11 @@ impl State {
         let Some(gate) = self.gated_writes.remove(&op) else {
             return;
         };
-        let result = match result {
-            Ok(durable) if durable >= gate.position => Ok(()),
-            _ => Err(RequestError::DurabilityUnproven),
+        let proven = matches!(result, Ok(durable) if durable >= gate.position);
+        let result = if proven {
+            Ok(())
+        } else {
+            Err(RequestError::DurabilityUnproven)
         };
         // Unpin before releasing: the cleanup this ends -- shedding, eviction --
         // is queued ahead of the response, so a caller that sees its write
@@ -3762,6 +3914,77 @@ impl State {
         effects.push(Effect::ReleaseResponse {
             request: gate.request,
             result,
+        });
+        if !proven {
+            let (id, epoch) = (gate.cell.clone(), gate.epoch);
+            self.reset_cell(&id, epoch, effects);
+        }
+    }
+
+    /// Discard a runtime whose durability could not be proved.
+    ///
+    /// The caller has been told its write failed. If the cell stays resident,
+    /// the very next read is served from the same unreplicated memory and
+    /// returns that write anyway -- the node disagreeing with what it just
+    /// told a client. Stopping with [`StopCause::Reset`] keeps no local
+    /// snapshot, so the next activation restores from the bucket.
+    ///
+    /// Note this is a stop, not a truncation. The restored database is not
+    /// invalidated by a failed proof; only this node's unreplicated additions
+    /// to it are in doubt, and re-reading durable state is how they are
+    /// discarded.
+    fn reset_cell(&mut self, id: &str, epoch: Epoch, effects: &mut Vec<Effect>) {
+        if !matches!(
+            self.cells.get(id).map(|cell| &cell.phase),
+            Some(Phase::Resident { epoch: current }) if *current == epoch
+        ) {
+            return;
+        }
+        // Every other write still on the gate for this cell loses its runtime
+        // here, so none of them may be acknowledged either.
+        let doomed: Vec<OpId> = self
+            .gated_writes
+            .iter()
+            .filter(|(_, gate)| gate.cell == id && gate.epoch == epoch)
+            .map(|(op, _)| *op)
+            .collect();
+        for op in doomed {
+            let Some(gate) = self.gated_writes.remove(&op) else {
+                continue;
+            };
+            self.gate_pinned.remove(&gate.request);
+            effects.push(Effect::ReleaseResponse {
+                request: gate.request,
+                result: Err(RequestError::DurabilityUnproven),
+            });
+        }
+        // Requests already running against this runtime lose it here, exactly
+        // as a fence does. Leaving them in `active_requests` would leave the
+        // core believing a stopped cell is still serving, which its own
+        // invariant catches.
+        let running: Vec<RequestId> = self
+            .active_requests
+            .iter()
+            .filter(|(_, cell)| cell.as_str() == id)
+            .map(|(request, _)| *request)
+            .collect();
+        for request in running {
+            self.active_requests.remove(&request);
+            self.gate_pinned.remove(&request);
+        }
+        let op = self.op();
+        if let Some(cell) = self.cells.get_mut(id) {
+            cell.phase = Phase::Cleaning {
+                op,
+                epoch,
+                cause: StopCause::Reset,
+            };
+        }
+        effects.push(Effect::StopRuntime {
+            op,
+            cell: id.to_string(),
+            epoch,
+            cause: StopCause::Reset,
         });
     }
 

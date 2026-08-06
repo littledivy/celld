@@ -1652,11 +1652,41 @@ impl Actor {
                 position,
             } => {
                 if let Some(runtime) = self.runtime.clone() {
+                    let ownership = self.ownership.clone();
+                    let node = self.state.node().to_string();
                     in_flight.push(Box::pin(async move {
                         // The replicator reports the position it actually proved
                         // durable; the core acks only if it covers this write.
                         let result = match runtime.await_durable(&cell, epoch, position).await {
-                            Ok(durable) => Ok(durable),
+                            // Durable in `e<epoch>/` is not the same as durable.
+                            // If the cell has been taken over, that prefix is
+                            // orphaned: the next owner restores a higher epoch
+                            // and this write is gone. Re-read the ownership
+                            // record before letting anything out.
+                            //
+                            // A read is enough, and is why this is one GET
+                            // rather than a compare-and-swap. If the record
+                            // still names us, no takeover linearised before
+                            // this read; the LTX went up before it; so any
+                            // later takeover restores from a lineage that
+                            // already contains this position.
+                            Ok(durable) => match ownership.read_owner(&cell).await {
+                                Ok(Some(record))
+                                    if record.node.as_deref() == Some(node.as_str())
+                                        && record.epoch == epoch =>
+                                {
+                                    Ok(durable)
+                                }
+                                Ok(record) => {
+                                    eprintln!(
+                                        "celld output gate: {cell} epoch {epoch} is no longer \
+                                         ours (record: {record:?}); refusing to acknowledge a \
+                                         write in an orphaned epoch"
+                                    );
+                                    Err(Failure::Definite)
+                                }
+                                Err(failure) => Err(failure),
+                            },
                             Err(error) => {
                                 eprintln!(
                                     "celld output-gate durability proof failed for {cell} \
@@ -1690,8 +1720,14 @@ impl Actor {
                 self.stops += 1;
                 let evicting = matches!(cause, StopCause::Evict { .. });
                 // Handing the cell away makes the local snapshot dead weight;
-                // keeping it is the whole point of an idle eviction.
-                let preserve_local = !matches!(cause, StopCause::Evict { rebalance: true });
+                // keeping it is the whole point of an idle eviction. A
+                // reset must keep nothing: the local database is precisely
+                // what could not be proved durable, so the next activation has
+                // to come from the bucket.
+                let preserve_local = !matches!(
+                    cause,
+                    StopCause::Evict { rebalance: true } | StopCause::Reset
+                );
                 if evicting {
                     if let Some(live) = &self.live_load {
                         live.shed_cells.fetch_add(1, Ordering::Relaxed);

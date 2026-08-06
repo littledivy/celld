@@ -27,6 +27,8 @@ mod activation_budget;
 #[cfg(test)]
 mod lazy_node_lease;
 #[cfg(test)]
+mod lease_safety;
+#[cfg(test)]
 mod node_route_cache;
 #[cfg(test)]
 mod presence;
@@ -61,7 +63,7 @@ use celld_logic::{
 };
 #[cfg(test)]
 use celld_logic::{
-    peer, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, Phase, Timer, WebSocketKind,
+    peer, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, Phase, StopCause, Timer, WebSocketKind,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -1726,9 +1728,11 @@ fn node_authority_is_required_and_schedules_explicit_timers() {
                 timer: Timer::NodeLeaseRenew { generation: 1 },
                 at_mono_ms: 30,
             },
+            // Exactly the published deadline: peers treat the record as dead
+            // the instant `now_ms` reaches `expires_ms`.
             Effect::ScheduleTimer {
                 timer: Timer::NodeLeaseFence { generation: 1 },
-                at_mono_ms: 91,
+                at_mono_ms: 90,
             },
         ]
     );
@@ -2095,7 +2099,12 @@ fn a_write_response_is_withheld_until_durable() {
 }
 
 #[test]
-fn a_failed_durability_proof_fails_the_write_rather_than_acking() {
+fn a_failed_durability_proof_fails_the_write_and_resets_the_cell() {
+    // TLC (Heyang Zhou, CelldPersistence.tla, FailedIsNotServed): a cell left
+    // resident after a failed proof serves the unproven write from local
+    // memory on the very next read -- the node disagreeing with what it just
+    // told the caller. The failed proof must release the error AND stop the
+    // runtime, keeping no local snapshot.
     let mut state = State::new("n1", config(1));
     resident_local(&mut state, 7, "a");
     let gate = one(on_event(
@@ -2105,20 +2114,47 @@ fn a_failed_durability_proof_fails_the_write_rather_than_acking() {
             position: 5,
         },
     ));
-    let release = one(on_event(
+    let effects = on_event(
         &mut state,
         Event::DurableReached {
             op: op(&gate),
             result: Err(Failure::Ambiguous),
         },
-    ));
+    );
     assert_eq!(
-        release,
+        effects[0],
         Effect::ReleaseResponse {
             request: 7,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
+    let stop = effects[1].clone();
+    assert!(
+        matches!(
+            stop,
+            Effect::StopRuntime {
+                cause: StopCause::Reset,
+                cell: ref id,
+                epoch: 1,
+                ..
+            } if id == "a"
+        ),
+        "a failed proof must reset the cell: {effects:?}"
+    );
+    assert_eq!(effects.len(), 2);
+    // After the stop the cell is Inactive, not Dormant: the next request
+    // re-reads the ownership record instead of trusting this node's claim.
+    assert!(on_event(&mut state, Event::RuntimeStopped { op: op(&stop) }).is_empty());
+    assert_eq!(state.phase("a"), Some(&Phase::Inactive));
+    let reread = one(on_event(
+        &mut state,
+        Event::Request {
+            request: 8,
+            cell: "a".into(),
+        },
+    ));
+    assert!(matches!(reread, Effect::ReadOwner { .. }));
+    state.validate().unwrap();
 }
 
 #[test]
@@ -2137,20 +2173,30 @@ fn a_short_durable_position_fails_the_write_rather_than_acking() {
         },
     ));
     // The replica only reached position 4 — one short of the write at 5.
-    let release = one(on_event(
+    let effects = on_event(
         &mut state,
         Event::DurableReached {
             op: op(&gate),
             result: Ok(4),
         },
-    ));
+    );
     assert_eq!(
-        release,
+        effects[0],
         Effect::ReleaseResponse {
             request: 7,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
+    // A short proof is a failed proof: the cell resets rather than serving
+    // the unproven tail from local memory.
+    assert!(matches!(
+        effects[1],
+        Effect::StopRuntime {
+            cause: StopCause::Reset,
+            ..
+        }
+    ));
+    assert_eq!(effects.len(), 2);
     state.validate().unwrap();
 }
 
@@ -2260,22 +2306,32 @@ fn a_swallowed_durability_proof_releases_the_client_on_deadline() {
     ));
     let gate_op = op(&gate);
     // The proof never answers; its deadline fires. The client is released as
-    // failed -- ambiguous durability must never be reported as success.
-    let release = one(on_event(
+    // failed -- ambiguous durability must never be reported as success -- and
+    // the cell resets, because its local memory now holds a write the caller
+    // was told failed.
+    let effects = on_event(
         &mut state,
         Event::TimerFired {
             timer: Timer::OperationDeadline { op: gate_op },
             now_ms: 200,
             now_mono_ms: 200,
         },
-    ));
+    );
     assert_eq!(
-        release,
+        effects[0],
         Effect::ReleaseResponse {
             request: 7,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
+    assert!(matches!(
+        effects[1],
+        Effect::StopRuntime {
+            cause: StopCause::Reset,
+            ..
+        }
+    ));
+    assert_eq!(effects.len(), 2);
 }
 
 #[test]

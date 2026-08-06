@@ -112,10 +112,14 @@ whole protocol surface plus faults, and its scenarios are regression
 ratchets — but exhaustiveness on a small hostile subspace is the one
 thing it does not do. This is exactly Cellarium §10.5's division of
 labor: protocol small-configs → exhaustive model checking;
-composition → DST. The two are complementary, and we should run both:
-adopt the specs (task #3), and port every TLC counterexample trace to
-a DST scenario so the fix is ratcheted in the harness we actually run
-per-commit.
+composition → DST. The two are complementary — but they carry
+different maintenance costs. A spec must be kept in sync with a moving
+implementation by hand or it silently checks yesterday's protocol; a
+DST scenario executes the real core and cannot drift. Decision (ry,
+2026-08-06): port every TLC counterexample trace to a DST scenario
+**now**, landing with the fixes; adopting the specs themselves into CI
+is deliberately the *last* work item, taken only once the protocol
+surface they would pin has stopped moving.
 
 Heyang's specs test their own teeth (`Broken*` configs re-derive each
 counterexample), which meets the house rule that a checker earns its
@@ -128,14 +132,14 @@ Tracked in the session task list; statuses maintained here.
 | # | Item | Source | Status |
 | --- | --- | --- | --- |
 | 1 | Empty-epoch resurrection: takeover marker + seal, restore excludes sealed epochs, DST scenario | Cellarium §5.6 | open |
-| 2 | Review and land Heyang's patch (BUG-1..4, C1, C2, C3), each fix with a DST scenario; decide test placement (his tests sit under `crates/logic/tests/`, our policy keeps coverage in `tests/`) | Heyang | open — priority: BUG-1/BUG-2 are live split-brain paths |
-| 3 | Adopt the TLA+ specs; TLC in CI; port counterexample traces to DST | Heyang + Cellarium M0 | open |
+| 2 | Review and land Heyang's patch (BUG-1..4, C1, C2, C3), with the TLC counterexample traces ported as DST scenarios in the same change; his `crates/logic/tests/` placement is not taken — coverage stays in `tests/` | Heyang | **landed 2026-08-06** — see the landing notes below |
+| 3 | Adopt the TLA+ specs themselves; TLC in CI | Heyang + Cellarium M0 | **deferred to last** — sync burden; DST scenarios carry the ratchet meanwhile |
 | 4 | Read authority: a stale owner serves reads for up to a TTL; decide and enforce the read promise | Cellarium inv. 10; Heyang residual | open |
 | 5 | `deleteAll`/recreate lineage; incarnation dimension; conformance case | Cellarium §8.3 | open |
 | 6 | Wake-token attempt-uniqueness; delete-after-completion lifecycle | Cellarium §7.7 | open |
 | 7 | SQLite pragma/`VACUUM` surface vs celld-ltx (`wal_autocheckpoint`, checkpoint pragmas, `ATTACH`) | Cellarium §8.4 | open |
-| 8 | Design record: write-ack fencing — status quo timing vs C1 GET vs per-commit head CAS | Cellarium §5.4/§6.2; Heyang C1 | open — C1 is the cheap middle; head CAS additionally buys clock-free write safety and a natural home for seals |
-| 9 | Tier-2 degradation rules recorded before the fast-durability tier starts | Cellarium §6.5/§6.6 | open |
+| 8 | Design record: write-ack fencing — status quo timing vs C1 GET vs per-commit head CAS | Cellarium §5.4/§6.2; Heyang C1 | **recorded 2026-08-06** — [`write-ack-fencing.md`](write-ack-fencing.md); C1 is the landed floor, head CAS the recommended target, decision open |
+| 9 | Tier-2 degradation rules recorded before the fast-durability tier starts | Cellarium §6.5/§6.6 | **done 2026-08-06** — constraints recorded in [`rpo-zero.md`](rpo-zero.md) follow-up 2 |
 
 Costs acknowledged up front: C1 adds one GET per durability proof (on
 a path already waiting for replication); C2 makes an outbound `fetch`
@@ -143,3 +147,43 @@ after a write wait for durability — correct, and the place an
 `allowUnconfirmed`-style opt-out will be asked for; C3 turns an
 unprovable write into a cell restart. These are the prices of the
 promises already claimed in [`rpo-zero`](rpo-zero.md).
+
+## Landing notes (item 2, 2026-08-06)
+
+Cherry-picked losfair/celld `f6bc32ab` with three drift resolutions
+against main: `NodeAuthority::Inactive` → `Lapsed` and
+`inactive_since_mono_ms` → `idle_since_mono_ms` (renames), his
+`Phase::Dormant` (unowned) → today's `Phase::Inactive` in the
+`StopCause::Reset` arm, and the two js.rs dispatch sites where main
+had since added the `before` write-position sample — both the sample
+and the egress-gate enter are kept.
+
+The TLC counterexamples live in `tests/dst/src/lease_safety.rs`
+(BUG-1 anchor + equality fence, BUG-2 late-landing renewal and late
+renew timer, BUG-3 expired install, BUG-4 retry-not-die), and C3 is
+asserted in the existing gate tests, which now require
+`ReleaseResponse(Err)` *and* `StopRuntime(Reset)` followed by an
+ownership re-read. Teeth verified: all six lease scenarios fail
+against the pre-patch core — the late renewal visibly re-arms
+generation-2 timers, the late renew timer visibly issues the CAS.
+`timed.rs` now pins the fence to the *published* `expires_ms` of the
+record in the modelled store rather than a constant offset from CAS
+completion, which is the property TLC actually checked.
+
+Two follow-ups recorded rather than taken here:
+
+- **C1 sits in the shell** (`main.rs` intercepts the durability proof
+  and re-reads `own.json`), which cuts against [`rpo-zero`](rpo-zero.md)'s
+  rule that gate behavior is modeled in `celld-logic`. The shell maps
+  an ownership mismatch to a definite failure, so the core's C3 reset
+  composes correctly — but the ownership-confirm step should migrate
+  into the core as an Effect/Event so DST can drive it. Folded into
+  item 8, which owns the C1-vs-head-CAS decision anyway.
+- **C2 has no conformance-level regression yet.** The egress gating is
+  V8-side; the private corpus should gain a black-box case shaped like
+  Heyang's repro (write, outbound call, kill before durability —
+  assert the call never left). C3 *does* have one: the former
+  "refuses to hibernate state the bucket cannot restore" runtime test
+  pinned the wedged-resident behavior C3 removes — it now asserts the
+  reset and, once replication heals, that the unacknowledged write
+  never reappears (the black-box `FailedIsNotServed`).
