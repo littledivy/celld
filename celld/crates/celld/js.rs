@@ -5336,12 +5336,12 @@ fn normalize_key(der: &[u8], structure: &str) -> Result<(Vec<u8>, bool)> {
 /// variations should work, despite the type being different"), so the stated
 /// structure is only a hint about which decoder to try first.
 fn normalize_key_sniffing(der: &[u8], stated: Option<&str>, want_private: bool) -> Result<Vec<u8>> {
-    // `pkcs8` is the one hint that is not merely advisory: the suite requires
-    // a SEC1 EC key declared as `pkcs8` to fail, while the same key declared
-    // `pkcs1` succeeds. So pkcs8 never falls back to sec1; everything else
-    // tries all three.
+    // `pkcs8` is exact; every other hint falls back. The suite pins both
+    // halves: a PKCS#8 blob imports whether it is called pkcs1, pkcs8 or
+    // sec1, but a PKCS#1 blob called `pkcs8` must fail -- "just like with
+    // Node.js ... tho oddly sec1 is ok. Silly software."
     let candidates: &[&str] = match (want_private, stated) {
-        (true, Some("pkcs8")) => &["pkcs8", "pkcs1"],
+        (true, Some("pkcs8")) => &["pkcs8"],
         (true, _) => &["pkcs8", "pkcs1", "sec1"],
         (false, _) => &["spki", "pkcs1-public"],
     };
@@ -5362,10 +5362,9 @@ fn normalize_key_sniffing(der: &[u8], stated: Option<&str>, want_private: bool) 
         }
         last = Some(structure);
     }
-    Err(anyhow!(
-        "could not read the DER key as {}",
-        last.unwrap_or("any known structure")
-    ))
+    let _ = last;
+    // Node's wording, which the suite matches on exactly.
+    Err(anyhow!("Failed to parse private key"))
 }
 
 /// A JWK becomes the same normalized DER, so JWK input costs nothing extra
@@ -5402,6 +5401,10 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
             }
         }
         ("EC", Some("P-256")) => {
+            // x and y are checked even for a private key, and before d,
+            // because that is the order Node reports missing parameters in.
+            let x = jwk_bytes(jwk, "EC", "x")?;
+            let y = jwk_bytes(jwk, "EC", "y")?;
             if want_private {
                 let d = jwk_bytes(jwk, "EC", "d")?;
                 let key = p256::SecretKey::from_slice(&d)
@@ -5410,8 +5413,6 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                     .as_bytes()
                     .to_vec())
             } else {
-                let x = jwk_bytes(jwk, "EC", "x")?;
-                let y = jwk_bytes(jwk, "EC", "y")?;
                 let mut sec1 = Vec::with_capacity(65);
                 sec1.push(0x04); // uncompressed point
                 sec1.extend_from_slice(&x);
@@ -5422,6 +5423,7 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
             }
         }
         ("OKP", Some("Ed25519")) => {
+            let _ = jwk_bytes(jwk, "OKP", "x")?;
             if want_private {
                 let d = jwk_bytes(jwk, "OKP", "d")?;
                 let seed: [u8; 32] = d

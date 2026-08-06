@@ -1218,42 +1218,40 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// 10 of 33 groups pass, up from 6 once the upstream PEM fixtures were
-/// vendored and key import landed. What each remaining entry is waiting on:
+/// 12 of 33 groups pass, up from 6, once the upstream PEM fixtures were
+/// vendored and asymmetric key import landed. What each of the 21 remaining
+/// entries waits on:
 ///
-/// - **`generateKeyPairSync`** (9 entries: every `generate_*`, plus the two
-///   `export_encrypted_*` which generate before they export). Key generation
-///   is not implemented for any type.
-/// - **An algorithm celld carries no crate for** (8 entries). DSA —
-///   `private_key_hmac_fails`, `private_key_jwk_export`,
-///   `private_key_tocryptokey` and `export_public_key_jwk` all read
-///   `dsa_private.pem`; DH — `create_public_key`,
-///   `create_private_key_test_generic`; X25519 —
-///   `ed_private_key_jwk_import`; and `public_key_tocryptokey` reads a DSA
-///   SPKI. Adding `dsa`, `dh` or `x25519-dalek` is a dependency decision.
-/// - **Encrypted PKCS#8** — `asymmetric_key_equals_test` needs Web Crypto to
-///   import a key celld refuses.
-/// - **Two genuine gaps in the import path**: `private_key_import_rsa_der`
-///   wants a SEC1 blob declared `pkcs8` to fail in a case the sniffing rule
-///   still admits, and `ec_private_key_jwk_import` needs an EC JWK error path
-///   celld words differently.
+/// - **`generateKeyPairSync`, 12 entries** — every `generate_*`, plus
+///   `ed_public_key_jwk_import` and both `export_encrypted_*`, which generate
+///   before they do anything else. Key generation is not implemented for any
+///   type.
+/// - **An algorithm celld carries no crate for, 8 entries.** DSA:
+///   `export_public_key_jwk`, `private_key_hmac_fails`,
+///   `private_key_jwk_export`, `private_key_tocryptokey` and
+///   `public_key_tocryptokey`. DH: `create_public_key`,
+///   `create_private_key_test_generic`. X25519: `ed_private_key_jwk_import`.
+///   Adding `dsa`, a DH implementation or `x25519-dalek` is a dependency
+///   decision, not an oversight.
+/// - **Encrypted PKCS#8, 1 entry** — `asymmetric_key_equals_test` needs Web
+///   Crypto to import a key celld refuses.
 ///
-/// An earlier version of this comment claimed every group here failed only
-/// because the fixtures were missing. That was wrong, and vendoring them is
-/// what proved it: the failures moved from "fixture undefined" to real
-/// algorithm errors, and four groups turned green. Do not guess at what a
-/// ledger is hiding — run it.
+/// An earlier version of this comment claimed every group failed only because
+/// the fixtures were missing. That was wrong, and vendoring them is what
+/// proved it: the failures moved from "fixture undefined" to real algorithm
+/// errors, and exposed three bugs in the import path — a string where Node
+/// reports a BigInt exponent, a DER type hint trusted where Node sniffs, and
+/// the host's `crypto: ` prefix leaking into messages the suite matches
+/// exactly. **A ledger entry is a claim about code nobody ran.**
 ///
-/// Note also that `private_key_tocryptokey` expects `toCryptoKey()` to
-/// *throw*, which workerd still does (its own TODO). celld implements it, so
-/// this group would need adjusting even with DSA support. See
-/// `crypto-keys-cases.md`.
+/// `private_key_tocryptokey` will not clear by implementing anything: it
+/// asserts `toCryptoKey()` *throws*, which workerd still does (its own TODO).
+/// celld implements it, so celld is more capable than Cloudflare there —
+/// its own compatibility question. See `crypto-keys-cases.md`.
 const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "asymmetric_key_equals_test",
     "create_private_key_test_generic",
-    "private_key_import_rsa_der",
     "private_key_jwk_export",
-    "ec_private_key_jwk_import",
     "ed_private_key_jwk_import",
     "private_key_hmac_fails",
     "private_key_tocryptokey",

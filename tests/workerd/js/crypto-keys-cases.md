@@ -31,7 +31,7 @@ eager `_SECRET_KEY_ALGS` for it), `secret_key_test`,
 `generate_key_pair_arg_validation` (validation-only, no generation needed),
 `regression_create_secret_key_dataview`.
 
-## Status: 10 of 33 groups pass, up from 6
+## Status: 12 of 33 groups pass, up from 6
 
 **Key import works.** `createPublicKey` and `createPrivateKey` read PEM, DER
 and JWK for RSA, EC P-256 and Ed25519, report `asymmetricKeyType` and
@@ -43,22 +43,34 @@ now vendored under `fixtures/`, so the groups reach the code they name.
 ledger said every group failed for want of asymmetric machinery, and a later
 edit of mine claimed they all failed merely because the fixtures were absent.
 Both were guesses. Running it with the fixtures bound moved the failures from
-"fixture undefined" to real algorithm errors and turned four groups green:
+"fixture undefined" to real algorithm errors and turned six groups green:
 `private_key_import_type`, `rsa_private_key_jwk_import`,
-`rsa_public_key_jwk_import`, `ec_public_key_jwk_import`.
+`rsa_public_key_jwk_import`, `ec_public_key_jwk_import`,
+`ec_private_key_jwk_import` and `private_key_import_rsa_der`.
 
-Three real bugs surfaced only once the fixtures were there, all now fixed:
-`asymmetricKeyDetails.publicExponent` was a string where Node reports a
-BigInt; DER import trusted the caller's `type` where Node sniffs (the suite
-requires the same PKCS#1 blob to import as `pkcs1`, `pkcs8` *and* `sec1`);
-and the host's `crypto: ` error prefix leaked into messages that
-`throws(fn, { message })` compares exactly.
+Five real bugs surfaced only once the fixtures were there, all now fixed:
+
+1. `asymmetricKeyDetails.publicExponent` was a string where Node reports a
+   BigInt.
+2. DER import trusted the caller's `type`. Node sniffs, but asymmetrically:
+   `pkcs8` is **exact**, and every other hint falls back. A PKCS#8 blob
+   imports whether it is called `pkcs1`, `pkcs8` or `sec1`; a PKCS#1 blob
+   called `pkcs8` must fail. The suite pins both halves, and its own comment
+   on the second is "just like with Node.js ... tho oddly sec1 is ok. Silly
+   software."
+3. The host's `crypto: ` throw prefix leaked into messages that
+   `throws(fn, { message })` compares exactly.
+4. A failed DER import reported celld's wording; Node says
+   `Failed to parse private key`.
+5. EC and OKP JWKs were validated in the wrong order. Node reports missing
+   parameters as crv, then x, then y, then d — so a *private* EC JWK with no
+   `x` names `x`, not `d`, even though only `d` is needed to build the key.
 
 ## What each remaining failure waits on
 
-- **`generateKeyPairSync`** — 9 entries: every `generate_*`, plus
-  `export_encrypted_private_key` and `export_encrypted_ec_private_key`, which
-  generate before they export. Not implemented for any type.
+- **`generateKeyPairSync`** — 12 entries: every `generate_*`, plus
+  `ed_public_key_jwk_import` and both `export_encrypted_*`, which generate
+  before they do anything else. Not implemented for any type.
 - **An algorithm celld carries no crate for** — 8 entries. DSA:
   `private_key_hmac_fails`, `private_key_jwk_export`,
   `private_key_tocryptokey` and `export_public_key_jwk` all read
@@ -67,10 +79,6 @@ and the host's `crypto: ` error prefix leaked into messages that
   `ed_private_key_jwk_import`. Adding `dsa`, a DH implementation or
   `x25519-dalek` is a dependency decision, not an oversight.
 - **Encrypted PKCS#8** — `asymmetric_key_equals_test`.
-- **Two genuine gaps in the import path** — `private_key_import_rsa_der`
-  wants a SEC1 blob declared `pkcs8` to fail in a case the sniffing rule still
-  admits; `ec_private_key_jwk_import` needs an EC JWK error path celld words
-  differently.
 
 One entry will not clear by implementing anything: `private_key_tocryptokey`
 asserts that `toCryptoKey()` **throws**, which workerd still does — its own

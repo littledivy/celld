@@ -16044,3 +16044,29 @@ paths that are not teardown.
   was executing the suite. The gate caught my own stale test too — the
   BigInt fix broke an assertion in `node-crypto-keys.js` I had written the
   same day.
+
+- 2026-08-06 **Closed the two remaining import gaps; 12 of 33 crypto-keys
+  groups pass, up from 6.** `ec_private_key_jwk_import` and
+  `private_key_import_rsa_der` both came down to reading the suite instead of
+  guessing at it.
+
+  The DER sniffing rule is asymmetric, and the suite pins both halves.
+  `pkcs8` is **exact**; every other hint falls back. A PKCS#8 blob imports
+  whether the caller calls it `pkcs1`, `pkcs8` or `sec1` — "All three of
+  these variations should work, despite the type being different" — but a
+  PKCS#1 blob called `pkcs8` must fail, which the suite annotates "just like
+  with Node.js ... tho oddly sec1 is ok. Silly software." My first attempt
+  let `pkcs8` fall back to `pkcs1`, which fixed one group and broke the
+  other.
+
+  JWK parameter validation runs crv, x, y, then d. A *private* EC JWK with no
+  `x` must name `x`, even though only `d` is needed to build the key — so
+  validation order is part of the contract, not an implementation detail.
+  A failed DER import also has to say `Failed to parse private key`, Node's
+  wording.
+
+  Five bugs in total came out of vendoring those fixtures, none of which any
+  amount of re-reading my own code would have found.
+
+  The 21 that remain are honest: 12 want `generateKeyPairSync`, 8 want DSA,
+  DH or X25519 — a dependency decision — and 1 wants encrypted PKCS#8.
