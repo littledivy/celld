@@ -120,46 +120,91 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
     // loss is LTX replication either way, and replicated-WAL setups
     // conventionally run NORMAL.
     c.pragma_update(None, "synchronous", "NORMAL")?;
+    // celld shipped these as `kv`, `alarms` and `cell_metadata` until
+    // 2026-08-06 -- names a userland table can collide with, and which a
+    // library that drops everything except `_cf_*` will happily delete
+    // (denoland/celld#122). Cloudflare's own names are `_cf_KV`, `_cf_ALARM`
+    // and `_cf_METADATA`; adopt them and carry existing cells across. The
+    // rename is a metadata-only operation, and it runs before the CREATE
+    // statements so an already-migrated cell falls straight through.
+    for (legacy, current) in [
+        ("kv", "_cf_KV"),
+        ("alarms", "_cf_ALARM"),
+        ("cell_metadata", "_cf_METADATA"),
+    ] {
+        let exists = |name: &str| -> rusqlite::Result<bool> {
+            c.query_row(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
+                [name],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|found| found.is_some())
+        };
+        if exists(legacy)? && !exists(current)? {
+            c.execute_batch(&format!("ALTER TABLE {legacy} RENAME TO {current}"))?;
+        }
+    }
     c.execute(
-        "CREATE TABLE IF NOT EXISTS kv \
+        "CREATE TABLE IF NOT EXISTS _cf_KV \
          (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k))",
         [],
     )?;
     c.execute(
-        "CREATE TABLE IF NOT EXISTS alarms \
+        "CREATE TABLE IF NOT EXISTS _cf_ALARM \
          (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0, \
           counted_retry INTEGER NOT NULL DEFAULT 0, \
           generation INTEGER NOT NULL DEFAULT 0)",
         [],
     )?;
     c.execute(
-        "CREATE TABLE IF NOT EXISTS cell_metadata \
+        "CREATE TABLE IF NOT EXISTS _cf_METADATA \
          (scope TEXT PRIMARY KEY, actor_name TEXT)",
         [],
     )?;
     let alarm_columns = {
-        let mut statement = c.prepare("PRAGMA table_info(alarms)")?;
+        let mut statement = c.prepare("PRAGMA table_info(_cf_ALARM)")?;
         let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
         columns.collect::<rusqlite::Result<Vec<_>>>()?
     };
     if !alarm_columns.iter().any(|column| column == "generation") {
         c.execute(
-            "ALTER TABLE alarms ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE _cf_ALARM ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
     if !alarm_columns.iter().any(|column| column == "counted_retry") {
         c.execute(
-            "ALTER TABLE alarms ADD COLUMN counted_retry INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE _cf_ALARM ADD COLUMN counted_retry INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
     Ok(())
 }
 
+thread_local! {
+    /// True only while a statement the application authored is running.
+    /// The `_cf_` reservation exists to keep application SQL out of celld's
+    /// own tables, and celld's tables now carry that prefix
+    /// (denoland/celld#122), so the engine's own statements must not be
+    /// judged by it. Everything else the authorizer denies -- pragmas,
+    /// ATTACH, load_extension -- stays denied for both.
+    static USER_SQL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `callback` with application-SQL restrictions in force.
+fn as_user_sql<T>(callback: impl FnOnce() -> T) -> T {
+    USER_SQL.with(|flag| flag.set(true));
+    let result = callback();
+    USER_SQL.with(|flag| flag.set(false));
+    result
+}
+
 fn is_reserved_sql_name(name: &str) -> bool {
-    name.get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_cf_"))
+    USER_SQL.with(std::cell::Cell::get)
+        && name
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_cf_"))
 }
 
 fn valid_sql_boolean(value: &str) -> bool {
@@ -514,31 +559,33 @@ type SqlExec = (Vec<String>, Vec<Vec<serde_json::Value>>, u64);
 pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result<SqlExec, String> {
     require_sql_healthy(scope)?;
     let run = with(scope, |c| {
-        let changes_before = total_changes(c);
-        if binds.is_empty() && query.matches(';').count() > 1 {
-            c.execute_batch(query).map_err(|e| e.to_string())?;
-            return Ok((
-                Vec::new(),
-                Vec::new(),
-                total_changes(c).saturating_sub(changes_before),
-            ));
-        }
-        let mut stmt = c.prepare(query).map_err(|e| e.to_string())?;
-        let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-        let n = cols.len();
-        let params = rusqlite::params_from_iter(binds.iter().map(json_to_sql));
-        let mut rows = stmt.query(params).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let mut r = Vec::with_capacity(n);
-            for i in 0..n {
-                r.push(vref_to_json(row.get_ref(i).map_err(|e| e.to_string())?));
+        as_user_sql(|| {
+            let changes_before = total_changes(c);
+            if binds.is_empty() && query.matches(';').count() > 1 {
+                c.execute_batch(query).map_err(|e| e.to_string())?;
+                return Ok((
+                    Vec::new(),
+                    Vec::new(),
+                    total_changes(c).saturating_sub(changes_before),
+                ));
             }
-            out.push(r);
-        }
-        drop(rows);
-        drop(stmt);
-        Ok((cols, out, total_changes(c).saturating_sub(changes_before)))
+            let mut stmt = c.prepare(query).map_err(|e| e.to_string())?;
+            let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+            let n = cols.len();
+            let params = rusqlite::params_from_iter(binds.iter().map(json_to_sql));
+            let mut rows = stmt.query(params).map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let mut r = Vec::with_capacity(n);
+                for i in 0..n {
+                    r.push(vref_to_json(row.get_ref(i).map_err(|e| e.to_string())?));
+                }
+                out.push(r);
+            }
+            drop(rows);
+            drop(stmt);
+            Ok((cols, out, total_changes(c).saturating_sub(changes_before)))
+        })
     });
     run.unwrap_or_else(|| Err(format!("no db for {scope}")))
 }
@@ -552,99 +599,103 @@ pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String
     require_sql_healthy(scope)?;
     let sql = CString::new(input).map_err(|error| error.to_string())?;
     let result = with(scope, |connection| -> anyhow::Result<_> {
-        // SAFETY: `sql` remains alive for the entire loop. Every prepared
-        // statement is finalized on all paths, and SQLite's tail points within
-        // the same NUL-terminated allocation.
-        unsafe {
-            let database = connection.handle();
-            let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
-            let start = sql.as_ptr();
-            let mut source = start;
-            let changes_before = total_changes_for_handle(database);
-            let mut statement_count = 0_u64;
+        // Application SQL, exactly like `sql_exec`: the `_cf_` reservation
+        // must hold here too, or the ingest path is a way around it.
+        as_user_sql(|| {
+            // SAFETY: `sql` remains alive for the entire loop. Every prepared
+            // statement is finalized on all paths, and SQLite's tail points within
+            // the same NUL-terminated allocation.
+            unsafe {
+                let database = connection.handle();
+                let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
+                let start = sql.as_ptr();
+                let mut source = start;
+                let changes_before = total_changes_for_handle(database);
+                let mut statement_count = 0_u64;
 
-            loop {
-                let offset = source.offset_from(start) as usize;
-                let remainder = input
-                    .get(offset..)
-                    .ok_or_else(|| anyhow::anyhow!("SQLite returned an invalid SQL tail"))?;
-                let mut statement = std::ptr::null_mut();
-                let mut tail = std::ptr::null();
-                let prepare = rusqlite::ffi::sqlite3_prepare_v2(
-                    database,
-                    source,
-                    -1,
-                    &mut statement,
-                    &mut tail,
-                );
-                if prepare != rusqlite::ffi::SQLITE_OK {
-                    if !statement.is_null() {
-                        rusqlite::ffi::sqlite3_finalize(statement);
+                loop {
+                    let offset = source.offset_from(start) as usize;
+                    let remainder = input
+                        .get(offset..)
+                        .ok_or_else(|| anyhow::anyhow!("SQLite returned an invalid SQL tail"))?;
+                    let mut statement = std::ptr::null_mut();
+                    let mut tail = std::ptr::null();
+                    let prepare = rusqlite::ffi::sqlite3_prepare_v2(
+                        database,
+                        source,
+                        -1,
+                        &mut statement,
+                        &mut tail,
+                    );
+                    if prepare != rusqlite::ffi::SQLITE_OK {
+                        if !statement.is_null() {
+                            rusqlite::ffi::sqlite3_finalize(statement);
+                        }
+                        if rusqlite::ffi::sqlite3_complete(source) == 0 {
+                            return Ok((
+                                remainder.to_string(),
+                                total_changes_for_handle(database).saturating_sub(changes_before),
+                                statement_count,
+                            ));
+                        }
+                        return Err(sqlite_operation_failure(
+                            scope,
+                            database,
+                            started_in_transaction,
+                            prepare,
+                            "prepare ingested SQL",
+                        ));
                     }
-                    if rusqlite::ffi::sqlite3_complete(source) == 0 {
+                    if statement.is_null() {
                         return Ok((
                             remainder.to_string(),
                             total_changes_for_handle(database).saturating_sub(changes_before),
                             statement_count,
                         ));
                     }
-                    return Err(sqlite_operation_failure(
-                        scope,
-                        database,
-                        started_in_transaction,
-                        prepare,
-                        "prepare ingested SQL",
-                    ));
-                }
-                if statement.is_null() {
-                    return Ok((
-                        remainder.to_string(),
-                        total_changes_for_handle(database).saturating_sub(changes_before),
-                        statement_count,
-                    ));
-                }
-                if tail.is_null() || tail < source {
-                    rusqlite::ffi::sqlite3_finalize(statement);
-                    return Err(anyhow::anyhow!("SQLite returned an invalid SQL tail"));
-                }
+                    if tail.is_null() || tail < source {
+                        rusqlite::ffi::sqlite3_finalize(statement);
+                        return Err(anyhow::anyhow!("SQLite returned an invalid SQL tail"));
+                    }
 
-                let consumed_length = tail.offset_from(source) as usize;
-                let consumed = CString::new(std::slice::from_raw_parts(
-                    source.cast::<u8>(),
-                    consumed_length,
-                ))?;
-                if rusqlite::ffi::sqlite3_complete(consumed.as_ptr()) == 0 {
-                    rusqlite::ffi::sqlite3_finalize(statement);
-                    return Ok((
-                        remainder.to_string(),
-                        total_changes_for_handle(database).saturating_sub(changes_before),
-                        statement_count,
-                    ));
-                }
+                    let consumed_length = tail.offset_from(source) as usize;
+                    let consumed = CString::new(std::slice::from_raw_parts(
+                        source.cast::<u8>(),
+                        consumed_length,
+                    ))?;
+                    if rusqlite::ffi::sqlite3_complete(consumed.as_ptr()) == 0 {
+                        rusqlite::ffi::sqlite3_finalize(statement);
+                        return Ok((
+                            remainder.to_string(),
+                            total_changes_for_handle(database).saturating_sub(changes_before),
+                            statement_count,
+                        ));
+                    }
 
-                loop {
-                    let step = rusqlite::ffi::sqlite3_step(statement);
-                    match step {
-                        rusqlite::ffi::SQLITE_ROW => {}
-                        rusqlite::ffi::SQLITE_DONE => break,
-                        _ => {
-                            let error = sqlite_operation_failure(
-                                scope,
-                                database,
-                                started_in_transaction,
-                                step,
-                                "step ingested SQL",
-                            );
-                            rusqlite::ffi::sqlite3_finalize(statement);
-                            return Err(error);
+                    loop {
+                        let step = rusqlite::ffi::sqlite3_step(statement);
+                        match step {
+                            rusqlite::ffi::SQLITE_ROW => {}
+                            rusqlite::ffi::SQLITE_DONE => break,
+                            _ => {
+                                let error = sqlite_operation_failure(
+                                    scope,
+                                    database,
+                                    started_in_transaction,
+                                    step,
+                                    "step ingested SQL",
+                                );
+                                rusqlite::ffi::sqlite3_finalize(statement);
+                                return Err(error);
+                            }
                         }
                     }
+                    rusqlite::ffi::sqlite3_finalize(statement);
+                    statement_count += 1;
+                    source = tail;
                 }
-                rusqlite::ffi::sqlite3_finalize(statement);
-                statement_count += 1;
-                source = tail;
             }
-        }
+        })
     });
     result
         .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
@@ -877,148 +928,153 @@ pub fn sql_cursor_start(
         };
     let sql = CString::new(query).map_err(|error| error.to_string())?;
     let result = with(scope, |connection| -> anyhow::Result<_> {
-        // SAFETY: the connection remains in DBS until close(), which drops all
-        // SQL cursors first. SQLite receives transient copies of every bind.
-        unsafe {
-            let database = connection.handle();
-            let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
-            let changes_before = total_changes_for_handle(database);
-            let start = sql.as_ptr();
-            let mut source = start;
-            let mut saw_prefix = false;
-            loop {
-                let using_cached = source == start && !cached_statement.is_null();
-                let mut cache_query =
-                    using_cached.then(|| cached_query.as_ref().expect("cached query key").clone());
-                let mut statement = if using_cached {
-                    cached_statement
-                } else {
-                    std::ptr::null_mut()
-                };
-                let mut tail = std::ptr::null();
-                if !using_cached {
-                    let prepare = rusqlite::ffi::sqlite3_prepare_v2(
-                        database,
-                        source,
-                        -1,
-                        &mut statement,
-                        &mut tail,
-                    );
-                    if prepare != rusqlite::ffi::SQLITE_OK {
-                        discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
-                        return Err(sqlite_operation_failure(
-                            scope,
+        // `storage.sql.exec` reaches SQLite here, so this is where the `_cf_`
+        // reservation has to hold -- the statement is prepared inside, and
+        // preparation is when SQLite consults the authorizer.
+        as_user_sql(|| {
+            // SAFETY: the connection remains in DBS until close(), which drops all
+            // SQL cursors first. SQLite receives transient copies of every bind.
+            unsafe {
+                let database = connection.handle();
+                let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
+                let changes_before = total_changes_for_handle(database);
+                let start = sql.as_ptr();
+                let mut source = start;
+                let mut saw_prefix = false;
+                loop {
+                    let using_cached = source == start && !cached_statement.is_null();
+                    let mut cache_query = using_cached
+                        .then(|| cached_query.as_ref().expect("cached query key").clone());
+                    let mut statement = if using_cached {
+                        cached_statement
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let mut tail = std::ptr::null();
+                    if !using_cached {
+                        let prepare = rusqlite::ffi::sqlite3_prepare_v2(
                             database,
-                            started_in_transaction,
-                            prepare,
-                            "prepare SQL cursor",
-                        ));
+                            source,
+                            -1,
+                            &mut statement,
+                            &mut tail,
+                        );
+                        if prepare != rusqlite::ffi::SQLITE_OK {
+                            discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
+                            return Err(sqlite_operation_failure(
+                                scope,
+                                database,
+                                started_in_transaction,
+                                prepare,
+                                "prepare SQL cursor",
+                            ));
+                        }
                     }
-                }
-                if statement.is_null() {
-                    return Err(anyhow::anyhow!("SQL code did not contain a statement"));
-                }
+                    if statement.is_null() {
+                        return Err(anyhow::anyhow!("SQL code did not contain a statement"));
+                    }
 
-                let has_more = !using_cached
-                    && !tail.is_null()
-                    && CStr::from_ptr(tail)
-                        .to_bytes()
-                        .iter()
-                        .any(|byte| !byte.is_ascii_whitespace());
-                if has_more {
-                    if rusqlite::ffi::sqlite3_bind_parameter_count(statement) != 0 {
-                        discard_in_use_sql_statement(scope, None, statement);
+                    let has_more = !using_cached
+                        && !tail.is_null()
+                        && CStr::from_ptr(tail)
+                            .to_bytes()
+                            .iter()
+                            .any(|byte| !byte.is_ascii_whitespace());
+                    if has_more {
+                        if rusqlite::ffi::sqlite3_bind_parameter_count(statement) != 0 {
+                            discard_in_use_sql_statement(scope, None, statement);
+                            return Err(anyhow::anyhow!(
+                                "Wrong number of parameter bindings for SQL query."
+                            ));
+                        }
+                        loop {
+                            let step = rusqlite::ffi::sqlite3_step(statement);
+                            match step {
+                                rusqlite::ffi::SQLITE_ROW => {}
+                                rusqlite::ffi::SQLITE_DONE => break,
+                                _ => {
+                                    let error = sqlite_operation_failure(
+                                        scope,
+                                        database,
+                                        started_in_transaction,
+                                        step,
+                                        "step SQL prefix",
+                                    );
+                                    discard_in_use_sql_statement(scope, None, statement);
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        rusqlite::ffi::sqlite3_finalize(statement);
+                        source = tail;
+                        saw_prefix = true;
+                        continue;
+                    }
+
+                    let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
+                    if expected != binds.len() {
+                        discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
                         return Err(anyhow::anyhow!(
                             "Wrong number of parameter bindings for SQL query."
                         ));
                     }
-                    loop {
-                        let step = rusqlite::ffi::sqlite3_step(statement);
-                        match step {
-                            rusqlite::ffi::SQLITE_ROW => {}
-                            rusqlite::ffi::SQLITE_DONE => break,
-                            _ => {
-                                let error = sqlite_operation_failure(
-                                    scope,
-                                    database,
-                                    started_in_transaction,
-                                    step,
-                                    "step SQL prefix",
-                                );
-                                discard_in_use_sql_statement(scope, None, statement);
-                                return Err(error);
-                            }
+                    for (offset, value) in binds.iter().map(json_to_sql).enumerate() {
+                        if let Err(error) =
+                            bind_cursor_value(database, statement, offset as i32 + 1, &value)
+                        {
+                            discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
+                            return Err(error);
                         }
                     }
-                    rusqlite::ffi::sqlite3_finalize(statement);
-                    source = tail;
-                    saw_prefix = true;
-                    continue;
-                }
-
-                let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
-                if expected != binds.len() {
-                    discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
-                    return Err(anyhow::anyhow!(
-                        "Wrong number of parameter bindings for SQL query."
-                    ));
-                }
-                for (offset, value) in binds.iter().map(json_to_sql).enumerate() {
-                    if let Err(error) =
-                        bind_cursor_value(database, statement, offset as i32 + 1, &value)
-                    {
-                        discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
-                        return Err(error);
+                    if cache_query.is_none() && !cache_busy && !saw_prefix {
+                        cache_query = register_cached_sql_statement(scope, query);
                     }
+                    let step = rusqlite::ffi::sqlite3_step(statement);
+                    return match step {
+                        rusqlite::ffi::SQLITE_ROW => {
+                            // Read metadata after the first step so SQLite has
+                            // automatically recompiled an expired cached statement.
+                            let columns = sql_cursor_columns(statement);
+                            let row = sql_cursor_row(statement);
+                            Ok((
+                                database,
+                                statement,
+                                changes_before,
+                                columns,
+                                Some(row),
+                                0,
+                                cache_query,
+                            ))
+                        }
+                        rusqlite::ffi::SQLITE_DONE => {
+                            let columns = sql_cursor_columns(statement);
+                            let rows_written =
+                                total_changes_for_handle(database).saturating_sub(changes_before);
+                            Ok((
+                                database,
+                                statement,
+                                changes_before,
+                                columns,
+                                None,
+                                rows_written,
+                                cache_query,
+                            ))
+                        }
+                        _ => {
+                            let error = sqlite_operation_failure(
+                                scope,
+                                database,
+                                started_in_transaction,
+                                step,
+                                "step SQL cursor",
+                            );
+                            discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
+                            Err(error)
+                        }
+                    };
                 }
-                if cache_query.is_none() && !cache_busy && !saw_prefix {
-                    cache_query = register_cached_sql_statement(scope, query);
-                }
-                let step = rusqlite::ffi::sqlite3_step(statement);
-                return match step {
-                    rusqlite::ffi::SQLITE_ROW => {
-                        // Read metadata after the first step so SQLite has
-                        // automatically recompiled an expired cached statement.
-                        let columns = sql_cursor_columns(statement);
-                        let row = sql_cursor_row(statement);
-                        Ok((
-                            database,
-                            statement,
-                            changes_before,
-                            columns,
-                            Some(row),
-                            0,
-                            cache_query,
-                        ))
-                    }
-                    rusqlite::ffi::SQLITE_DONE => {
-                        let columns = sql_cursor_columns(statement);
-                        let rows_written =
-                            total_changes_for_handle(database).saturating_sub(changes_before);
-                        Ok((
-                            database,
-                            statement,
-                            changes_before,
-                            columns,
-                            None,
-                            rows_written,
-                            cache_query,
-                        ))
-                    }
-                    _ => {
-                        let error = sqlite_operation_failure(
-                            scope,
-                            database,
-                            started_in_transaction,
-                            step,
-                            "step SQL cursor",
-                        );
-                        discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
-                        Err(error)
-                    }
-                };
             }
-        }
+        })
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
     .map_err(|error| error.to_string())?;
@@ -1340,7 +1396,7 @@ pub fn sql_statement_cache_stats(scope: &str) -> (usize, usize, usize) {
 pub fn get(scope: &str, key: &str) -> Option<String> {
     with(scope, |c| {
         c.query_row(
-            "SELECT v FROM kv WHERE scope=?1 AND k=?2",
+            "SELECT v FROM _cf_KV WHERE scope=?1 AND k=?2",
             [scope, key],
             |r| r.get::<_, String>(0),
         )
@@ -1351,7 +1407,7 @@ pub fn get(scope: &str, key: &str) -> Option<String> {
 pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>> {
     with(scope, |c| {
         c.query_row(
-            "SELECT v FROM kv WHERE scope=?1 AND k=?2",
+            "SELECT v FROM _cf_KV WHERE scope=?1 AND k=?2",
             [scope, key],
             |row| Ok(stored_value(row.get_ref(0)?)),
         )
@@ -1381,7 +1437,7 @@ pub fn get_many_stored(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(Stri
     keys.sort();
     keys.dedup();
     with(scope, |c| {
-        let mut statement = c.prepare("SELECT v FROM kv WHERE scope=?1 AND k=?2")?;
+        let mut statement = c.prepare("SELECT v FROM _cf_KV WHERE scope=?1 AND k=?2")?;
         let mut values = Vec::new();
         for key in keys {
             if let Some(value) = statement
@@ -1402,7 +1458,7 @@ pub fn get_many_stored(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(Stri
 pub fn put(scope: &str, key: &str, val: &str) {
     with(scope, |c| {
         c.execute(
-            "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+            "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
          ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
             [scope, key, val],
         )
@@ -1412,7 +1468,7 @@ pub fn put(scope: &str, key: &str, val: &str) {
 pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()> {
     with(scope, |c| {
         c.execute(
-            "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+            "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
              ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
             rusqlite::params![scope, key, value],
         )
@@ -1433,7 +1489,7 @@ pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()>
             if !c.is_autocommit() {
                 return with_batch_savepoint(c, |c| {
                     let mut statement = c.prepare(
-                        "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+                        "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
                      ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
                     )?;
                     for (key, value) in entries {
@@ -1446,7 +1502,7 @@ pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()>
                 c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             {
                 let mut statement = transaction.prepare(
-                    "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+                    "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
                  ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
                 )?;
                 for (key, value) in entries {
@@ -1468,7 +1524,7 @@ pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow
         without_sql_authorizer_mut(c, |c| {
             let write = |c: &Connection| -> anyhow::Result<()> {
                 let mut statement = c.prepare(
-                    "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+                    "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
                  ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
                 )?;
                 for (key, value) in entries {
@@ -1491,7 +1547,7 @@ pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow
 
 pub fn delete(scope: &str, key: &str) -> anyhow::Result<bool> {
     with(scope, |c| {
-        c.execute("DELETE FROM kv WHERE scope=?1 AND k=?2", [scope, key])
+        c.execute("DELETE FROM _cf_KV WHERE scope=?1 AND k=?2", [scope, key])
             .map(|n| n > 0)
             .map_err(Into::into)
     })
@@ -1507,7 +1563,7 @@ pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
         without_sql_authorizer_mut(c, |c| {
             if !c.is_autocommit() {
                 return with_batch_savepoint(c, |c| {
-                    let mut statement = c.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
+                    let mut statement = c.prepare("DELETE FROM _cf_KV WHERE scope=?1 AND k=?2")?;
                     let mut deleted = 0;
                     for key in keys {
                         deleted += statement.execute(rusqlite::params![scope, key])?;
@@ -1520,7 +1576,7 @@ pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
             let mut deleted = 0;
             {
                 let mut statement =
-                    transaction.prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
+                    transaction.prepare("DELETE FROM _cf_KV WHERE scope=?1 AND k=?2")?;
                 for key in keys {
                     deleted += statement.execute(rusqlite::params![scope, key])?;
                 }
@@ -1600,7 +1656,7 @@ fn list_query(
     use rusqlite::types::Value;
 
     let order = if reverse { "DESC" } else { "ASC" };
-    let mut query = String::from("SELECT k,v FROM kv WHERE scope=?");
+    let mut query = String::from("SELECT k,v FROM _cf_KV WHERE scope=?");
     let mut parameters = vec![Value::Text(scope.to_string())];
     if let Some(begin) = begin {
         query.push_str(" AND k>=?");
@@ -1878,7 +1934,7 @@ pub struct KvTransaction<'connection> {
 impl KvTransaction<'_> {
     pub fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
         match self.transaction.query_row(
-            "SELECT v FROM kv WHERE scope=?1 AND k=?2",
+            "SELECT v FROM _cf_KV WHERE scope=?1 AND k=?2",
             rusqlite::params![self.scope, key],
             |row| row.get(0),
         ) {
@@ -1894,7 +1950,7 @@ impl KvTransaction<'_> {
         keys.dedup();
         let mut statement = self
             .transaction
-            .prepare("SELECT v FROM kv WHERE scope=?1 AND k=?2")?;
+            .prepare("SELECT v FROM _cf_KV WHERE scope=?1 AND k=?2")?;
         let mut values = Vec::new();
         for key in keys {
             if let Some(value) = statement
@@ -1911,7 +1967,7 @@ impl KvTransaction<'_> {
 
     pub fn put(&self, key: &str, value: &str) -> anyhow::Result<()> {
         self.transaction.execute(
-            "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+            "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
              ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
             rusqlite::params![self.scope, key, value],
         )?;
@@ -1920,7 +1976,7 @@ impl KvTransaction<'_> {
 
     pub fn put_many(&self, entries: &[(String, String)]) -> anyhow::Result<()> {
         let mut statement = self.transaction.prepare(
-            "INSERT INTO kv(scope,k,v) VALUES(?1,?2,?3) \
+            "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
              ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v",
         )?;
         for (key, value) in entries {
@@ -1932,7 +1988,7 @@ impl KvTransaction<'_> {
     pub fn delete_many(&self, keys: &[String]) -> anyhow::Result<usize> {
         let mut statement = self
             .transaction
-            .prepare("DELETE FROM kv WHERE scope=?1 AND k=?2")?;
+            .prepare("DELETE FROM _cf_KV WHERE scope=?1 AND k=?2")?;
         let mut deleted = 0;
         for key in keys {
             deleted += statement.execute(rusqlite::params![self.scope, key])?;
@@ -1944,7 +2000,7 @@ impl KvTransaction<'_> {
         Ok(self
             .transaction
             .query_row(
-                "SELECT at_ms FROM alarms WHERE scope=?1",
+                "SELECT at_ms FROM _cf_ALARM WHERE scope=?1",
                 [self.scope.as_str()],
                 |row| row.get(0),
             )
@@ -1953,7 +2009,7 @@ impl KvTransaction<'_> {
 
     pub fn set_alarm(&self, at_ms: i64) -> anyhow::Result<()> {
         self.transaction.execute(
-            "INSERT INTO alarms(scope,at_ms,retry,counted_retry,generation) \
+            "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
              VALUES(?1,?2,0,0,random()) \
              ON CONFLICT(scope) DO UPDATE SET \
                at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
@@ -1963,8 +2019,10 @@ impl KvTransaction<'_> {
     }
 
     pub fn delete_alarm(&self) -> anyhow::Result<()> {
-        self.transaction
-            .execute("DELETE FROM alarms WHERE scope=?1", [self.scope.as_str()])?;
+        self.transaction.execute(
+            "DELETE FROM _cf_ALARM WHERE scope=?1",
+            [self.scope.as_str()],
+        )?;
         Ok(())
     }
 
@@ -1977,7 +2035,7 @@ impl KvTransaction<'_> {
     ) -> anyhow::Result<Vec<(String, String)>> {
         let order = if reverse { "DESC" } else { "ASC" };
         let query = format!(
-            "SELECT k,v FROM kv \
+            "SELECT k,v FROM _cf_KV \
              WHERE scope=?1 AND (?2 IS NULL OR k>=?2) AND (?3 IS NULL OR k<?3) \
              ORDER BY k {order} LIMIT ?4",
         );
@@ -2023,13 +2081,13 @@ pub fn transaction<T>(
 pub fn set_actor_name(scope: &str, name: &str) -> anyhow::Result<()> {
     with(scope, |connection| -> anyhow::Result<()> {
         connection.execute(
-            "INSERT INTO cell_metadata(scope, actor_name) VALUES(?1, ?2) \
+            "INSERT INTO _cf_METADATA(scope, actor_name) VALUES(?1, ?2) \
              ON CONFLICT(scope) DO NOTHING",
             rusqlite::params![scope, name],
         )?;
         let stored: Option<String> = connection
             .query_row(
-                "SELECT actor_name FROM cell_metadata WHERE scope=?1",
+                "SELECT actor_name FROM _cf_METADATA WHERE scope=?1",
                 [scope],
                 |row| row.get(0),
             )
@@ -2046,7 +2104,7 @@ pub fn get_actor_name(scope: &str) -> anyhow::Result<Option<String>> {
     with(scope, |connection| {
         connection
             .query_row(
-                "SELECT actor_name FROM cell_metadata WHERE scope=?1",
+                "SELECT actor_name FROM _cf_METADATA WHERE scope=?1",
                 [scope],
                 |row| row.get(0),
             )
@@ -2072,7 +2130,7 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
             c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
             let result = (|| -> anyhow::Result<()> {
                 for table in tables {
-                    if table == "cell_metadata" || (!delete_alarm && table == "alarms") {
+                    if table == "_cf_METADATA" || (!delete_alarm && table == "_cf_ALARM") {
                         continue;
                     }
                     let quoted = table.replace('"', "\"\"");
@@ -2107,7 +2165,7 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
 pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<Option<i64>> {
     with(scope, |c| {
         c.execute(
-            "INSERT INTO alarms(scope,at_ms,retry,counted_retry,generation) \
+            "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
              VALUES(?1,?2,0,0,random()) \
              ON CONFLICT(scope) DO UPDATE SET \
                at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
@@ -2137,7 +2195,7 @@ pub fn get_alarm(scope: &str) -> Option<i64> {
 
 pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {
     with(scope, |c| {
-        c.execute("DELETE FROM alarms WHERE scope=?1", [scope])
+        c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope])
             .map(|_| ())
             .map_err(Into::into)
     })
@@ -2178,9 +2236,11 @@ fn publish_alarm(scope: &str) -> Option<i64> {
     let state = with(scope, |connection| {
         if connection.is_autocommit() {
             Ok(connection
-                .query_row("SELECT at_ms FROM alarms WHERE scope=?1", [scope], |row| {
-                    row.get::<_, i64>(0)
-                })
+                .query_row(
+                    "SELECT at_ms FROM _cf_ALARM WHERE scope=?1",
+                    [scope],
+                    |row| row.get::<_, i64>(0),
+                )
                 .ok()
                 .unwrap_or(-1))
         } else {
@@ -2228,7 +2288,7 @@ pub fn due_alarm(scope: &str, now_ms: i64) -> Option<i64> {
 pub fn due_alarm_entry(scope: &str, now_ms: i64) -> Option<(i64, i64)> {
     with(scope, |c| {
         c.query_row(
-            "SELECT at_ms,retry FROM alarms WHERE scope=?1 AND at_ms<=?2",
+            "SELECT at_ms,retry FROM _cf_ALARM WHERE scope=?1 AND at_ms<=?2",
             rusqlite::params![scope, now_ms],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -2241,7 +2301,7 @@ fn alarm_state(scope: &str) -> Option<(i64, i64)> {
     with(scope, |connection| {
         connection
             .query_row(
-                "SELECT at_ms,generation FROM alarms WHERE scope=?1",
+                "SELECT at_ms,generation FROM _cf_ALARM WHERE scope=?1",
                 [scope],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -2260,7 +2320,7 @@ pub fn persisted_alarm(db_path: &str, scope: &str) -> Option<(i64, i64, u32, u32
             .ok()?;
     connection
         .query_row(
-            "SELECT at_ms,generation,retry,counted_retry FROM alarms WHERE scope=?1",
+            "SELECT at_ms,generation,retry,counted_retry FROM _cf_ALARM WHERE scope=?1",
             [scope],
             |row| {
                 Ok((
@@ -2317,7 +2377,7 @@ pub fn finish_alarm_handler_with_retry_policy(
     if succeeded {
         with(scope, |connection| {
             connection.execute(
-                "DELETE FROM alarms WHERE scope=?1 AND at_ms=?2",
+                "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
                 rusqlite::params![scope, active.fired_at_ms],
             )
         });
@@ -2332,7 +2392,7 @@ pub fn finish_alarm_handler_with_retry_policy(
 pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
     with(scope, |c| {
         c.execute(
-            "DELETE FROM alarms WHERE scope=?1 AND at_ms<=?2",
+            "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms<=?2",
             rusqlite::params![scope, fired_at_ms],
         )
     });
@@ -2343,7 +2403,7 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
     with(scope, |c| {
         let (retry, counted_retry): (i64, i64) = c
             .query_row(
-                "SELECT retry,counted_retry FROM alarms WHERE scope=?1",
+                "SELECT retry,counted_retry FROM _cf_ALARM WHERE scope=?1",
                 [scope],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -2352,11 +2412,11 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
         // is its executor, reading the counters and writing the new row.
         match celld_logic::alarm::alarm_retry(now_ms, retry, counted_retry, counts_against_limit) {
             celld_logic::alarm::AlarmRetry::GiveUp => {
-                let _ = c.execute("DELETE FROM alarms WHERE scope=?1", [scope]);
+                let _ = c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope]);
             }
             celld_logic::alarm::AlarmRetry::Retry { at_ms } => {
                 let _ = c.execute(
-                    "UPDATE alarms SET at_ms=?2, retry=retry+1, \
+                    "UPDATE _cf_ALARM SET at_ms=?2, retry=retry+1, \
                        counted_retry=counted_retry+?3 WHERE scope=?1",
                     rusqlite::params![scope, at_ms, i64::from(counts_against_limit)],
                 );
@@ -2383,4 +2443,59 @@ mod conformance_actor_sqlite_tests {
 #[cfg(all(test, celld_internal_tests))]
 mod conformance_sqlite_kv_tests {
     include!(env!("CELLD_CONFORMANCE_SQLITE_KV_TESTS"));
+}
+
+#[cfg(test)]
+mod internal_table_names {
+    use super::*;
+
+    /// denoland/celld#122: celld's tables were `kv`, `alarms` and
+    /// `cell_metadata`, which an application can collide with and which a
+    /// library that keeps only `_cf_*` will drop. Opening an existing cell
+    /// must carry it to the Cloudflare names without losing a row.
+    #[test]
+    fn legacy_tables_are_renamed_in_place() {
+        let file = std::env::temp_dir().join(format!("celld-rename-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let connection = Connection::open(&file).expect("open");
+
+        // The pre-2026-08-06 schema, with a row worth keeping.
+        connection
+            .execute_batch(
+                "CREATE TABLE kv (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k));
+                 CREATE TABLE alarms (scope TEXT PRIMARY KEY, at_ms INTEGER);
+                 CREATE TABLE cell_metadata (scope TEXT PRIMARY KEY, actor_name TEXT);
+                 INSERT INTO kv VALUES('s','k','v');",
+            )
+            .expect("legacy schema");
+
+        schema(&connection).expect("migrate");
+
+        let names: Vec<String> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT name FROM sqlite_schema WHERE type='table' \
+                     AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .expect("prepare");
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("query");
+            rows.collect::<rusqlite::Result<Vec<_>>>().expect("collect")
+        };
+        assert_eq!(names, ["_cf_ALARM", "_cf_KV", "_cf_METADATA"]);
+
+        let kept: String = connection
+            .query_row("SELECT v FROM _cf_KV WHERE k='k'", [], |row| row.get(0))
+            .expect("the row survives the rename");
+        assert_eq!(kept, "v");
+
+        // Idempotent: opening an already-migrated cell is a no-op.
+        schema(&connection).expect("second open");
+        let kept_again: String = connection
+            .query_row("SELECT v FROM _cf_KV WHERE k='k'", [], |row| row.get(0))
+            .expect("still there");
+        assert_eq!(kept_again, "v");
+        let _ = std::fs::remove_file(&file);
+    }
 }

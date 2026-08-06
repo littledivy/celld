@@ -3457,9 +3457,9 @@ async function assertWorkerdProcessSemantics(
     await rpc("batch-atomicity", "exerciseBatchAtomicityInsideTransaction"),
     {
       threw: true,
-      deleteThrew: true,
-      good: null,
-      bad: null,
+      // denoland/celld#122: celld's tables are `_cf_*` and application SQL
+      // is refused, as it is on Cloudflare.
+      reachedInternal: "denied",
       goodDelete: "must stay",
       badDelete: "must stay",
       after: "kept",

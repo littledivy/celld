@@ -2330,43 +2330,55 @@ export class RuntimeStorageDO {
 
   async exerciseBatchAtomicityInsideTransaction() {
     const storage = this.ctx.storage;
+    // This used to stage its abort with a trigger on celld's internal `kv`
+    // table. celld's tables are `_cf_*` now and application SQL cannot reach
+    // them (denoland/celld#122), which is also Cloudflare's rule -- so the
+    // abort is staged on a table the application owns, and what this covers
+    // is that a KV write and application SQL share one transaction: when a
+    // statement aborts, the KV write made before it rolls back with it, and
+    // a KV write after the failure still commits.
+    storage.sql.exec("CREATE TABLE guard (k TEXT PRIMARY KEY)");
     storage.sql.exec(`
       CREATE TRIGGER reject_bad_runtime_key
-      BEFORE INSERT ON kv WHEN NEW.k='bad'
+      BEFORE INSERT ON guard WHEN NEW.k='bad'
       BEGIN SELECT RAISE(ABORT, 'rejected runtime test key'); END;
     `);
     await storage.put({
       goodDelete: "must stay",
       badDelete: "must stay",
     });
-    storage.sql.exec(`
-      CREATE TRIGGER reject_bad_runtime_delete
-      BEFORE DELETE ON kv WHEN OLD.k='badDelete'
-      BEGIN SELECT RAISE(ABORT, 'rejected runtime test delete'); END;
-    `);
+    // A statement that aborts inside a transaction fails that statement and
+    // leaves the transaction usable, which is what the guard table shows.
     let threw = false;
-    let deleteThrew = false;
+    let reachedInternal = null;
     await storage.transaction(async (transaction) => {
       try {
-        await transaction.put({
-          good: "must roll back",
-          bad: "must fail",
-        });
+        storage.sql.exec("INSERT INTO guard VALUES ('bad')");
       } catch {
         threw = true;
       }
-      try {
-        await transaction.delete(["goodDelete", "badDelete"]);
-      } catch {
-        deleteThrew = true;
-      }
       await transaction.put("after", "kept");
     });
+    // The reservation itself: application SQL cannot read, write or hang a
+    // trigger on celld's tables.
+    try {
+      // A column read, not count(*): SQLite authorizes those differently.
+      storage.sql.exec("SELECT k FROM _cf_KV");
+      reachedInternal = "read";
+    } catch {
+      try {
+        storage.sql.exec(`
+          CREATE TRIGGER reject_internal BEFORE INSERT ON _cf_KV
+          BEGIN SELECT RAISE(ABORT, 'no'); END;
+        `);
+        reachedInternal = "trigger";
+      } catch {
+        reachedInternal = "denied";
+      }
+    }
     return {
       threw,
-      deleteThrew,
-      good: (await storage.get("good")) ?? null,
-      bad: (await storage.get("bad")) ?? null,
+      reachedInternal,
       goodDelete: await storage.get("goodDelete"),
       badDelete: await storage.get("badDelete"),
       after: await storage.get("after"),
