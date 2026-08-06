@@ -5708,8 +5708,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
         "asym-key-generate" => {
             use ed25519_dalek::pkcs8::EncodePublicKey as _;
             use p256::pkcs8::EncodePrivateKey as _;
-            use rsa::pkcs8::EncodePrivateKey as _;
-            use rsa::pkcs8::EncodePublicKey as _;
             let kind = args
                 .get("type")
                 .and_then(serde_json::Value::as_str)
