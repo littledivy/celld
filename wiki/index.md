@@ -154,7 +154,8 @@ path.
 fencing, protocol, simulation, deploy, and the remeasure chain. Alongside them
 are the dated audits ([`audit-2026-07-25.md`](history/audit-2026-07-25.md),
 [`test-vacuity-2026-07-25.md`](history/test-vacuity-2026-07-25.md),
-[`dst-production-audit-2026-08-02.md`](history/dst-production-audit-2026-08-02.md)),
+[`dst-production-audit-2026-08-02.md`](history/dst-production-audit-2026-08-02.md),
+[`cellarium-review-2026-08-06.md`](history/cellarium-review-2026-08-06.md)),
 the setup-friction logs, and superseded records. These pages are preserved as
 of their date. Do not modernize them: correct the current page and append to
 [`log.md`](log.md).

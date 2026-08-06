@@ -16106,3 +16106,29 @@ paths that are not teardown.
   209, `celld.ts` 55/55, assets, runtime-mode matrix and native deploy all
   green. A truncated run is not a green run, and exit 143 says so plainly if
   anyone reads it.
+
+- 2026-08-06 **Ingested Cellarium v1.8 — Yusuke's parallel DO-runtime
+  design — and reviewed it against celld.** Source verbatim at
+  `raw/2026-08-06-cellarium-design-v1.8.md`; the analysis is
+  [`history/cellarium-review-2026-08-06.md`](history/cellarium-review-2026-08-06.md).
+  Fourteen external review rounds, 30+ named counterexample
+  interleavings, one measured capture spike; its reference-
+  implementation numbers are cells v1, so the overlap in capture/
+  density/lease economics is shared ancestry — the independent value is
+  the coordination layer.
+
+  Two findings are concrete against today's engine. **Empty-epoch
+  resurrection**: restore selects `highest_nonempty_epoch`
+  (`ltx_repl.rs:138`) with no takeover marker and no seal, which is
+  exactly its §5.6 counterexample shape; the fix (new epoch made
+  non-empty at takeover + seal the old prefix) is cheap and also bounds
+  the dead-prefix GC debt. **Write-ack fencing is timing-based**: LTX
+  PUTs are unconditional, so a zombie's ack is excluded only by the
+  self-fence-before-TTL inequality, not structurally; Cellarium's
+  per-commit head CAS (412 ⇒ gate never opens) removes the clock
+  assumption from write safety and is the one architectural question
+  worth deciding deliberately. Smaller checks queued in the review
+  page: read/WS authority under an expired lease, ObjectIncarnation on
+  delete→recreate, attempt-unique wake tokens, Tier-2 degradation
+  rules for the planned fast-durability tier, and the
+  `wal_autocheckpoint`/`VACUUM`-vs-authorizer SQLite hazards.
