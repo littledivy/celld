@@ -64,7 +64,11 @@ impl Slot {
     pub async fn enter(&self) -> Turn<'_> {
         self.turns.fetch_add(1, Ordering::Relaxed);
         let worker = self.worker.lock().await;
-        assert!(worker.is_some(), "entered isolate {} after it was freed", self.id);
+        assert!(
+            worker.is_some(),
+            "entered isolate {} after it was freed",
+            self.id
+        );
         Turn { slot: self, worker }
     }
 

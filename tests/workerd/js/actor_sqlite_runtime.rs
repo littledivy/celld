@@ -6,7 +6,7 @@
 
 use super::{
     init_engine_for_tests, next_do_request_id, parse_request_id, request_id_string, CellJob,
-    Compat, DoCallReq, FetchRequest, RpcCallReq, Worker, WorkerConfig,
+    Compat, DoCallReq, FetchRequest, RpcCallReq, RpcOutcome, Worker, WorkerConfig,
     WorkerConfigOptions,
 };
 use crate::{asyncrt, storage};
@@ -125,12 +125,30 @@ pub(super) fn install_test_routes() {
                         .send(Err(anyhow::anyhow!("no test route for {}", request.scope)));
                     continue;
                 };
+                // `CellJob::Rpc` answers with an `RpcOutcome` — the data plus
+                // the write position the output gate holds the reply behind.
+                // This harness has no core to prove durability against, so it
+                // keeps the data and drops the position, which is what
+                // `dispatch_rpc_call` does when the output gate is off.
+                //
+                // Forwarded on its own thread, not awaited here: a reentrant
+                // RPC would otherwise wait for an outer call this loop has
+                // not gone back to receive.
+                let (reply, outcome) =
+                    tokio::sync::oneshot::channel::<anyhow::Result<RpcOutcome>>();
+                let caller = request.reply;
+                std::thread::spawn(move || {
+                    let _ = caller.send(match outcome.blocking_recv() {
+                        Ok(result) => result.map(|outcome| outcome.data),
+                        Err(_) => Err(anyhow::anyhow!("cell dropped the RPC reply")),
+                    });
+                });
                 let _ = route.send(CellJob::Rpc {
                     scope: request.scope,
                     name: request.name,
                     method: request.method,
                     args: request.args,
-                    reply: request.reply,
+                    reply,
                 });
             }
         });
@@ -2709,7 +2727,19 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
         rpc(&mut worker, &scope, "socketInventory"),
         json!({
             "count": 1,
-            "attachment": {"kind": "hibernation"},
+            // The whole point of denoland/celld#126: the attachment goes
+            // through a structured clone, so a Date is still a Date and a
+            // Map is still a Map. A JSON round trip answers
+            // "string"/"object" here and the fixture reports the types.
+            "attachment": {
+                "kind": "hibernation",
+                "atIsDate": true,
+                "atTime": 86_400_000,
+                "countsIsMap": true,
+                "countsA": 1,
+                "tagsIsSet": true,
+                "binIsU8": true,
+            },
         }),
     );
 
@@ -2719,7 +2749,19 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
         rpc(&mut reactivated, &scope, "socketInventory"),
         json!({
             "count": 1,
-            "attachment": {"kind": "hibernation"},
+            // The whole point of denoland/celld#126: the attachment goes
+            // through a structured clone, so a Date is still a Date and a
+            // Map is still a Map. A JSON round trip answers
+            // "string"/"object" here and the fixture reports the types.
+            "attachment": {
+                "kind": "hibernation",
+                "atIsDate": true,
+                "atTime": 86_400_000,
+                "countsIsMap": true,
+                "countsA": 1,
+                "tagsIsSet": true,
+                "binIsU8": true,
+            },
         }),
     );
     let dispatched = reactivated

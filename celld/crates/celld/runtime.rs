@@ -1348,9 +1348,7 @@ impl StatelessRuntime {
         // Eagerly, so a script that does not load fails here rather than on
         // every request, and so the first request does not pay for compiling
         // it. Growth past this one stays lazy.
-        isolates
-            .warm()
-            .context("stateless Worker failed to load")?;
+        isolates.warm().context("stateless Worker failed to load")?;
         // Give isolates back when the burst that grew them is over. Without
         // this the pool only grows, and every heap a burst created is held
         // for the life of the process. Long relative to a request, because
