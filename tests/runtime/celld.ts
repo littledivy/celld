@@ -3155,6 +3155,64 @@ Deno.test("celld cold-restores every acknowledged write after a SIGKILL", async 
   }
 });
 
+Deno.test("celld holds an acknowledged deleteAll to the same durability bar", async () => {
+  // deleteAll is a DROP TABLE sweep, and DROP changes no rows — so a handler
+  // whose only mutation is deleteAll() looked read-only to the output gate:
+  // acknowledged with no durability proof and no upload even scheduled. Kill
+  // the node after that ack and the deleted data resurrected on cold
+  // restore, after an acknowledged delete. workerd's contract is explicit:
+  // deleteAll always requires confirmation (actor-sqlite.c++:863). The fix
+  // is a counted sentinel write inside deleteAll's transaction; this test is
+  // red without it. (User DDL-only handlers remain a tracked gap — counting
+  // DDL in write_position stalls WS-upgrade frames behind a pre-existing
+  // hole in the accept path; see coordination-hardening.md.)
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const firstData = await Deno.makeTempDir({ prefix: "celld-wipe-kill-a-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-wipe-kill-b-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const first = await start(
+    { ...credentials, CELLD_NODE: "wipe-kill-a", CELLD_TEST_DATA_DIR: firstData },
+    args,
+  );
+  // A durable count, then an acknowledged wipe, then nothing — no eviction,
+  // no flush, no further write that could carry the wipe to the bucket.
+  assertEquals(await (await fetch(`${first.origin}/counter?name=wiped`)).text(), "1");
+  assertEquals(await (await fetch(`${first.origin}/counter?name=wiped&wipe`)).text(), "wiped");
+  first.child.kill("SIGKILL");
+  await first.child.status;
+
+  const lease = s3.read("nodes/wipe-kill-a.json");
+  s3.seed("nodes/wipe-kill-a.json", { ...lease, expires_ms: Date.now() - 1 });
+
+  const second = await start(
+    { ...credentials, CELLD_NODE: "wipe-kill-b", CELLD_TEST_DATA_DIR: secondData },
+    args,
+  );
+  try {
+    const response = await fetch(`${second.origin}/counter?name=wiped`);
+    assertEquals(response.status, 200);
+    assertEquals(
+      await response.text(),
+      "1",
+      "the acknowledged deleteAll died in the ack→upload window: the deleted \
+       count resurrected on cold restore",
+    );
+  } finally {
+    await stop(second.child, second.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
 Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(new URL("../lab/chatroom", import.meta.url).pathname);

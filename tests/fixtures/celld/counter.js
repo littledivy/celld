@@ -21,6 +21,15 @@ export class Counter {
         { headers: { "content-type": "text/plain" } },
       );
     }
+    // A handler whose only mutation is deleteAll: the DROP TABLE sweep
+    // changes no rows, so only deleteAll's counted sentinel write can put
+    // this response behind the output gate.
+    if (request && new URL(request.url).searchParams.has("wipe")) {
+      await this.state.storage.deleteAll();
+      return new Response("wiped", {
+        headers: { "content-type": "text/plain" },
+      });
+    }
     const count = (await this.state.storage.get("count")) ?? 0;
     await this.state.storage.put("count", count + 1);
     return new Response(String(count + 1), {

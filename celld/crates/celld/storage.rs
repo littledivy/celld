@@ -258,6 +258,12 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
     use rusqlite::hooks::{AuthAction, Authorization};
 
     let prohibited = match context.action {
+        // The Attach deny is also the only thing blocking VACUUM and VACUUM
+        // INTO: SQLite emits no distinct authorizer action for VACUUM and
+        // implements it via an internal ATTACH, which lands here. Relaxing
+        // Attach (or raising SQLITE_LIMIT_ATTACHED from 0) silently unblocks
+        // whole-file rewrites against a replicating database and, via VACUUM
+        // INTO, arbitrary file writes from cell SQL.
         AuthAction::Transaction { .. }
         | AuthAction::Savepoint { .. }
         | AuthAction::Attach { .. }
@@ -532,6 +538,16 @@ fn total_changes(connection: &Connection) -> u64 {
 /// this connection, monotonic for the life of the activation. The output gate
 /// samples it around a handler to tell a write from a read. `None` when the
 /// scope has no open connection (a Worker with no Durable Object storage).
+///
+/// Row changes only: DDL does not advance this. `delete_all_with_alarm`
+/// therefore performs a counted sentinel write inside its transaction, so an
+/// acknowledged deleteAll is always behind the gate (workerd:
+/// "deleteAll always requires confirmation", actor-sqlite.c++:863). A
+/// handler whose only mutation is *user DDL* still looks read-only — a known
+/// gap, tracked in wiki/designs/coordination-hardening.md: counting DDL here
+/// (the schema cookie) makes any lazily-CREATE-ing WebSocket connect handler
+/// a "writer", and the upgrade path's accept-time frames stall behind a gate
+/// that predates this work. Fix that path first, then widen this.
 pub fn write_position(scope: &str) -> Option<u64> {
     with(scope, total_changes)
 }
@@ -2142,6 +2158,21 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
                     let quoted = table.replace('"', "\"\"");
                     c.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\";"))?;
                 }
+                // DROP TABLE changes no rows, so without this the whole
+                // deleteAll is invisible to `write_position` and the response
+                // is acknowledged with no durability proof — SIGKILL after
+                // the ack and the deleted data resurrects on cold restore.
+                // A counted sentinel write in the same transaction puts the
+                // deleteAll behind the output gate; workerd's contract is
+                // explicit: deleteAll always requires confirmation
+                // (actor-sqlite.c++:863). Net no-op: `_cf_METADATA` survives
+                // deleteAll by design and the sentinel row does not persist.
+                c.execute_batch(
+                    "INSERT INTO _cf_METADATA(scope, actor_name) \
+                       VALUES('_cf_delete_all_sentinel', ''); \
+                     DELETE FROM _cf_METADATA \
+                       WHERE scope='_cf_delete_all_sentinel';",
+                )?;
                 c.execute_batch("COMMIT;")?;
                 schema(c)?;
                 Ok(())
