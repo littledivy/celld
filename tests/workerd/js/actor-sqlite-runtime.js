@@ -2687,7 +2687,16 @@ export class WebSocketHibernationDO {
     const server = pair[0];
     if (request.url.endsWith("/hibernation")) {
       this.state.acceptWebSocket(server, ["hibernation"]);
-      server.serializeAttachment({ kind: "hibernation" });
+      // Date, Map and Set are structured-cloneable and JSON is not enough
+      // for any of them: JSON turns the Date into a string and the Map and
+      // Set into `{}`. denoland/celld#126.
+      server.serializeAttachment({
+        kind: "hibernation",
+        at: new Date(86_400_000),
+        counts: new Map([["a", 1]]),
+        tags: new Set(["x"]),
+        bin: new Uint8Array([1, 2, 3]),
+      });
     } else {
       server.accept();
       server.addEventListener("message", () => {
@@ -2712,9 +2721,23 @@ export class WebSocketHibernationDO {
 
   socketInventory() {
     const sockets = this.state.getWebSockets("hibernation");
+    const attachment = sockets[0]?.deserializeAttachment() ?? null;
+    if (attachment === null) return { count: sockets.length, attachment: null };
+    // Report the reconstructed types, not the values: a JSON round trip
+    // answers "string"/"object"/"object" here instead.
     return {
       count: sockets.length,
-      attachment: sockets[0]?.deserializeAttachment() ?? null,
+      attachment: {
+        kind: attachment.kind,
+        atIsDate: attachment.at instanceof Date,
+        atTime: attachment.at instanceof Date ? attachment.at.getTime() : null,
+        countsIsMap: attachment.counts instanceof Map,
+        countsA: attachment.counts instanceof Map
+          ? attachment.counts.get("a")
+          : null,
+        tagsIsSet: attachment.tags instanceof Set,
+        binIsU8: attachment.bin instanceof Uint8Array,
+      },
     };
   }
 

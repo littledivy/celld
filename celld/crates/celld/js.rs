@@ -654,7 +654,9 @@ struct WsMeta {
     scope: String,
     hibernatable: bool,
     tags: Vec<String>,
-    attachment: Option<String>,
+    /// Structured-clone bytes, not JSON: `serializeAttachment` accepts
+    /// anything cloneable, so Date, Map and Set must survive a round trip.
+    attachment: Option<Vec<u8>>,
     pending: Vec<WsOut>,
 }
 #[derive(Default)]
@@ -5328,9 +5330,14 @@ fn op_ws_attachment_set(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let attachment = args.get(1).to_rust_string_lossy(scope);
+    let Some(attachment) = view_bytes(args.get(1)) else {
+        let message = v8::String::new(scope, "__ws_attachment_set expects bytes").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
     if let Some(meta) = ws_registry().lock().unwrap().metadata.get_mut(&id) {
-        meta.attachment = Some(attachment);
+        meta.attachment = Some(attachment.to_vec());
     }
 }
 

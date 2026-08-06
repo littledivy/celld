@@ -64,6 +64,32 @@ for the current flow is [[releases]].
    setting — the audit trail is the point.
 4. Announce. Discovery starts here, nothing before it.
 
+## Closing public issues
+
+Issues filed at `denoland/celld` stay open until the release that carries
+their fix, because an issue is only fixed for a user once the fix is in a
+release they can install. A merged patch is not a fix they have.
+
+Close them **explicitly at release time**, from the public repo, with a
+comment naming the version:
+
+```sh
+gh issue close 126 --repo denoland/celld \
+  --comment "Fixed in v0.1.1: serializeAttachment now uses structured clone."
+```
+
+Do not put `Closes denoland/celld#126` in a commit to this repository. It may
+well fire — GitHub keys cross-repository closing on the pusher's permissions
+in the target repo, not on repository visibility — and that is the problem,
+not the safeguard. The public issue would carry a timeline event pointing at
+a commit in this private repository, which every outside reader sees as an
+inaccessible reference. "Closed via <unreadable>" is a worse answer to
+someone who filed a bug than a sentence naming the release.
+
+Work done ahead of a release references the issue as plain text
+(`denoland/celld#126`), with no closing keyword, so an intermediate commit
+can neither close it early nor leak a private link.
+
 ## Flow
 
 `scripts/release.sh` drives it:

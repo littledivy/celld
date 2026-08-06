@@ -4188,8 +4188,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
   }
   serializeAttachment(value) {
+    // Structured clone, not JSON: Cloudflare accepts anything cloneable
+    // here, so a Date must come back a Date and a Map a Map.
     this._attachment = value;
-    __ws_attachment_set(this._id, JSON.stringify(value));
+    __ws_attachment_set(this._id, __sc_encode(value));
   }
   deserializeAttachment() { return this._attachment; }
   _dispatchMessage(data) {
@@ -4235,7 +4237,11 @@ globalThis.__socketFromRow = (row) => {
   ws._tags = row.tags || [];
   ws._hibernatable = true;
   if (row.attachment != null) {
-    try { ws._attachment = JSON.parse(row.attachment); } catch { ws._attachment = undefined; }
+    try {
+      ws._attachment = __sc_decode(new Uint8Array(row.attachment));
+    } catch {
+      ws._attachment = undefined;
+    }
   }
   return ws;
 };

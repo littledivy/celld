@@ -3373,7 +3373,18 @@ async function assertWorkerdWebSocketPath(
       await callWorkerdRpc(port, actorName, "socketInventory", [], "WS"),
       {
         count: 1,
-        attachment: { kind: "hibernation" },
+        // denoland/celld#126: the attachment is structured-cloned, so these
+        // come back as the types they went in as. Under the JSON encoding
+        // this used to use, every one of these booleans is false.
+        attachment: {
+          kind: "hibernation",
+          atIsDate: true,
+          atTime: 86_400_000,
+          countsIsMap: true,
+          countsA: 1,
+          tagsIsSet: true,
+          binIsU8: true,
+        },
       },
     );
   }
