@@ -31,7 +31,7 @@ eager `_SECRET_KEY_ALGS` for it), `secret_key_test`,
 `generate_key_pair_arg_validation` (validation-only, no generation needed),
 `regression_create_secret_key_dataview`.
 
-## Status: 18 of 33 groups pass, up from 6
+## Status: 20 of 33 groups pass, up from 6
 
 **Key import works.** `createPublicKey` and `createPrivateKey` read PEM, DER
 and JWK for RSA, EC P-256 and Ed25519, report `asymmetricKeyType` and
@@ -78,10 +78,10 @@ Five real bugs surfaced only once the fixtures were there, all now fixed:
   `create_public_key`, `create_private_key_test_generic`. X25519:
   `ed_private_key_jwk_import`. Adding `dsa`, a DH implementation or
   `x25519-dalek` is a dependency decision, not an oversight.
-- **Encrypted PKCS#8** — `asymmetric_key_equals_test` and both
-  `export_encrypted_*`. celld generates the key and exports the plain PEM but
-  cannot wrap it; `pkcs8`'s `encryption` feature would pull in pbkdf2, scrypt,
-  aes and cbc.
+- **Web Crypto `importKey` for a pkcs8 asymmetric key** —
+  `asymmetric_key_equals_test`. Encrypted PKCS#8 itself now works, in both
+  directions, via `pkcs8`'s `encryption` feature (6 added crates: pkcs5,
+  pbkdf2, scrypt, salsa20, cbc, block-padding).
 - **`node:crypto` one-shot `sign()`** — `ed_public_key_jwk_import` imports the
   key fine, then signs with it.
 

@@ -22,6 +22,25 @@ lto = "thin"
 codegen-units = 16
 incremental = true
 
+# Cryptographic primitives are optimized even in debug builds. They are
+# deliberately expensive -- scrypt's whole purpose is to be slow -- and
+# unoptimized they dominate the test suite rather than the code under test:
+# the conformance corpus went from 12.7 s to 62.8 s when encrypted PKCS#8
+# landed, and back to roughly 13 s with these. Debuggability of celld's own
+# code is unaffected; these are dependencies nobody steps through.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
+
 # Every direct dependency lives here so the crates can never drift onto two
 # versions of the same crate; members add their own features.
 [workspace.dependencies]
@@ -50,6 +69,10 @@ lz4_flex = { version = "0.11", features = ["frame"] }
 md-5 = "0.10"
 object_store = { version = "0.11", default-features = false }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+# Encrypted PKCS#8, for private keys that arrive password-protected. `rsa`
+# already pulls pkcs8 in; naming it here adds the pkcs5 cipher suite on top.
+# Feature set follows deno's ext/node_crypto.
+pkcs8 = { version = "0.10", features = ["std", "pkcs5", "encryption"] }
 percent-encoding = "2"
 proptest = "1"
 rand = "0.8"

@@ -5194,6 +5194,19 @@ struct ParsedKey {
     details: serde_json::Value,
 }
 
+/// PEM armour: 64-character base64 lines between the labelled delimiters.
+fn pem_wrap(label: &str, bytes: &[u8]) -> String {
+    use base64::Engine;
+    let body = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for line in body.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
 fn base64url(value: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value)
@@ -5286,11 +5299,8 @@ fn pem_structure(label: &str) -> Result<&'static str> {
         "EC PRIVATE KEY" => "sec1",
         "PUBLIC KEY" => "spki",
         "RSA PUBLIC KEY" => "pkcs1-public",
-        "ENCRYPTED PRIVATE KEY" => {
-            return Err(anyhow!(
-                "encrypted private keys are not supported; decrypt the key before importing it"
-            ))
-        }
+        // Handled before this point, where the passphrase is in scope.
+        "ENCRYPTED PRIVATE KEY" => "pkcs8",
         other => return Err(anyhow!("unsupported PEM label \"{other}\"")),
     })
 }
@@ -5612,13 +5622,26 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 let key = crypto_bytes(args, "key")?;
                 let stated = args.get("type").and_then(serde_json::Value::as_str);
                 if format == "pem" {
-                    use rsa::pkcs8::der::pem::PemLabel;
                     let text = std::str::from_utf8(&key)
                         .map_err(|_| anyhow!("PEM key is not valid UTF-8"))?;
-                    let (label, document) = rsa::pkcs8::Document::from_pem(text)
-                        .map_err(|_| anyhow!("invalid PEM key"))?;
-                    let _ = rsa::pkcs8::PrivateKeyInfo::PEM_LABEL;
-                    normalize_key(document.as_bytes(), pem_structure(label)?)?
+                    let passphrase = args
+                        .get("passphrase")
+                        .filter(|value| !value.is_null())
+                        .map(|_| crypto_bytes(args, "passphrase"))
+                        .transpose()?;
+                    if text.contains("ENCRYPTED PRIVATE KEY") {
+                        let passphrase = passphrase
+                            .ok_or_else(|| anyhow!("Passphrase required for encrypted key"))?;
+                        use pkcs8::DecodePrivateKey as _;
+                        let document =
+                            pkcs8::SecretDocument::from_pkcs8_encrypted_pem(text, &passphrase)
+                                .map_err(|_| anyhow!("Failed to decrypt private key"))?;
+                        (document.as_bytes().to_vec(), true)
+                    } else {
+                        let (label, document) = rsa::pkcs8::Document::from_pem(text)
+                            .map_err(|_| anyhow!("invalid PEM key"))?;
+                        normalize_key(document.as_bytes(), pem_structure(label)?)?
+                    }
                 } else {
                     (
                         normalize_key_sniffing(&key, stated, want_private)?,
@@ -5757,6 +5780,36 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(if private { "pkcs8" } else { "spki" });
             let described = describe_key(&der, private)?;
+            // A passphrase turns the export into encrypted PKCS#8, whatever
+            // structure was asked for -- that is the only structure the
+            // encryption wrapper defines.
+            if let Some(passphrase) = args
+                .get("passphrase")
+                .filter(|value| !value.is_null())
+                .map(|_| crypto_bytes(args, "passphrase"))
+                .transpose()?
+            {
+                if !private {
+                    return Err(anyhow!("only a private key can be encrypted"));
+                }
+                let info = pkcs8::PrivateKeyInfo::try_from(der.as_slice())
+                    .map_err(|_| anyhow!("invalid PKCS#8 private key"))?;
+                let mut rng = rand::rngs::OsRng;
+                let document = info
+                    .encrypt(&mut rng, &passphrase)
+                    .map_err(|_| anyhow!("could not encrypt the private key"))?;
+                let pem = args
+                    .get("format")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|format| format == "pem");
+                return Ok(if pem {
+                    serde_json::json!({
+                        "pem": pem_wrap("ENCRYPTED PRIVATE KEY", document.as_bytes()),
+                    })
+                } else {
+                    serde_json::json!({ "der": document.as_bytes() })
+                });
+            }
             let (label, bytes) = match (structure, described.kind) {
                 ("pkcs8", _) => ("PRIVATE KEY", der.clone()),
                 ("spki", _) => ("PUBLIC KEY", der.clone()),
@@ -5786,15 +5839,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|format| format == "pem");
             if pem {
-                use base64::Engine;
-                let body = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                let mut out = format!("-----BEGIN {label}-----\n");
-                for line in body.as_bytes().chunks(64) {
-                    out.push_str(std::str::from_utf8(line).unwrap());
-                    out.push('\n');
-                }
-                out.push_str(&format!("-----END {label}-----\n"));
-                Ok(serde_json::json!({ "pem": out }))
+                Ok(serde_json::json!({ "pem": pem_wrap(label, &bytes) }))
             } else {
                 Ok(serde_json::json!({ "der": bytes }))
             }

@@ -177,3 +177,46 @@ export const generatedKeyPairs = {
     });
   },
 };
+
+export const encryptedPrivateKeys = {
+  test() {
+    const key = createPrivateKey(RSA);
+    const plain = key.export({ format: "pem", type: "pkcs8" });
+    const sealed = key.export({
+      format: "pem",
+      type: "pkcs8",
+      cipher: "aes-256-cbc",
+      passphrase: "correct horse battery staple",
+    });
+    strictEqual(sealed.startsWith("-----BEGIN ENCRYPTED PRIVATE KEY-----"),
+      true);
+    strictEqual(sealed === plain, false);
+
+    // The passphrase is load-bearing: the right one recovers the same key,
+    // the wrong one fails rather than yielding garbage.
+    const back = createPrivateKey({
+      key: sealed,
+      passphrase: "correct horse battery staple",
+    });
+    strictEqual(back.asymmetricKeyType, "rsa");
+    deepStrictEqual(
+      Array.from(back.export({ format: "der", type: "pkcs8" })),
+      Array.from(key.export({ format: "der", type: "pkcs8" })),
+    );
+    throws(() => createPrivateKey({ key: sealed, passphrase: "wrong" }));
+    // An encrypted key with no passphrase must not silently import.
+    throws(() => createPrivateKey(sealed));
+
+    // Same round trip for an EC key, whose PKCS#8 body differs.
+    const ec = createPrivateKey(EC);
+    const ecSealed = ec.export({
+      format: "pem",
+      type: "pkcs8",
+      cipher: "aes-256-cbc",
+      passphrase: "pw",
+    });
+    strictEqual(
+      createPrivateKey({ key: ecSealed, passphrase: "pw" }).asymmetricKeyType,
+      "ec");
+  },
+};

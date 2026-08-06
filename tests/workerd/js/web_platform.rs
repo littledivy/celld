@@ -1218,35 +1218,23 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// 18 of 33 groups pass, up from 6. Vendoring the upstream PEM fixtures,
-/// then asymmetric key import, then key generation each took a bite. What the
-/// 15 remaining entries wait on:
+/// 20 of 33 groups pass, up from 6. Fixtures, then import, then generation,
+/// then encrypted PKCS#8 each took a bite. The 13 that remain:
 ///
-/// - **An algorithm celld carries no crate for, 8 entries.** DSA:
+/// - **An algorithm celld carries no crate for, 11 entries.** DSA:
 ///   `export_public_key_jwk`, `private_key_hmac_fails`,
-///   `private_key_jwk_export`, `private_key_tocryptokey` and
+///   `private_key_jwk_export`, `private_key_tocryptokey`,
 ///   `public_key_tocryptokey`. DH: `create_public_key`,
-///   `create_private_key_test_generic`, and both `generate_dh_*`. X25519:
-///   `ed_private_key_jwk_import`, `generate_x25519_key_pair`. Adding `dsa`, a
-///   DH implementation or `x25519-dalek` is a dependency decision.
-/// - **Encrypted PKCS#8, 3 entries** — `asymmetric_key_equals_test` and both
-///   `export_encrypted_*`. celld generates the key and exports the plain PEM;
-///   it cannot wrap it. `pkcs8`'s `encryption` feature would pull in pbkdf2,
-///   scrypt, aes and cbc, so this too is a dependency decision.
+///   `create_private_key_test_generic`, both `generate_dh_*`. X25519:
+///   `ed_private_key_jwk_import`, `generate_x25519_key_pair`.
+/// - **Web Crypto `importKey` for a pkcs8 asymmetric key, 1 entry** —
+///   `asymmetric_key_equals_test`.
 /// - **`node:crypto` one-shot `sign()`, 1 entry** — `ed_public_key_jwk_import`
-///   imports fine and then signs with the key. Earlier notes filed this under
-///   JWK export, which was wrong; it moved once generation landed.
-///
-/// Generation covers RSA, EC P-256 and Ed25519. X25519 and DH still throw
-/// after Workerd's argument validation. RSA generation costs about 3s of
-/// debug-build prime search here, which is why this suite runs ~13s rather
-/// than ~10s.
+///   imports fine and then signs.
 ///
 /// An earlier version of this comment claimed every group failed only because
 /// the fixtures were missing. That was wrong, and vendoring them is what
-/// proved it: the failures moved from "fixture undefined" to real algorithm
-/// errors, and exposed five bugs in code written the same day. **A ledger
-/// entry is a claim about code nobody ran.**
+/// proved it. **A ledger entry is a claim about code nobody ran.**
 ///
 /// `private_key_tocryptokey` will not clear by implementing anything: it
 /// asserts `toCryptoKey()` *throws*, which workerd still does (its own TODO).
@@ -1266,8 +1254,6 @@ const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "generate_dh_key_pair_prime_size_cap",
     "generate_x25519_key_pair",
     "generate_dh_key_pair_by_length",
-    "export_encrypted_private_key",
-    "export_encrypted_ec_private_key",
 ];
 
 #[test]

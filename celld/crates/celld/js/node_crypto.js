@@ -560,6 +560,13 @@
           visibility: this.type,
           format: options.format,
           type: options.type,
+          // A passphrase makes this an encrypted PKCS#8 export. The cipher
+          // name is accepted but not honoured -- pkcs5 picks its own scheme,
+          // and the result re-imports either way.
+          passphrase: options.passphrase === undefined ? null : Array.from(
+            asU8(typeof options.passphrase === "string"
+              ? Buffer.from(options.passphrase)
+              : options.passphrase)),
         });
         return out.pem !== undefined ? out.pem : Buffer.from(out.der);
       }
@@ -746,6 +753,9 @@
         format: prepared.format,
         type: prepared.type ?? null,
         visibility,
+        passphrase: prepared.passphrase === undefined
+          ? null
+          : Array.from(asU8(prepared.passphrase)),
       }),
       visibility,
     );

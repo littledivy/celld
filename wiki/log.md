@@ -16207,3 +16207,32 @@ paths that are not teardown.
 
   Note also that this suite runs close to the 8-minute mark on this machine;
   a 480 s budget killed it mid-run once and looked like a hang. It is not one.
+
+- 2026-08-06 **Encrypted PKCS#8, and a profile change that made the corpus
+  faster than before it landed.** 20 of 33 crypto-keys groups pass. Private
+  keys can now be exported password-protected and read back —
+  `export({format:"pem", type:"pkcs8", cipher, passphrase})` produces a real
+  `ENCRYPTED PRIVATE KEY`, and `createPrivateKey({key, passphrase})` reads
+  one. A wrong passphrase fails; an encrypted key with no passphrase fails
+  rather than importing silently.
+
+  Cost: `pkcs8`'s `encryption` feature, following deno's
+  `["std", "pkcs5", "encryption"]`, which added **6 crates** (pkcs5, pbkdf2,
+  scrypt, salsa20, cbc, block-padding) — 347 to 353. All pure-Rust cipher
+  primitives, no C.
+
+  **Then the corpus went from 12.7 s to 62.8 s.** scrypt is *designed* to be
+  expensive, and in a debug build it dominated everything around it. The fix
+  is `[profile.dev.package.<crate>] opt-level = 3` for the crypto
+  primitives — scrypt, salsa20, pbkdf2, sha2, num-bigint-dig, rsa. Result:
+  **1.85 s for the crypto suite, and 10.06 s for the whole corpus** — faster
+  than the 12.68 s it took *before* encrypted PKCS#8, because RSA keygen
+  (5.3 s of debug prime search, measured earlier) is now optimized too.
+
+  Worth remembering as a general rule: an expensive-by-design dependency
+  belongs at `opt-level = 3` even in dev. Nobody steps through scrypt, and
+  leaving it unoptimized makes every test that touches it look like the code
+  under test is slow.
+
+  The 13 remaining entries are 11 waiting on DSA, DH or X25519, 1 on Web
+  Crypto `importKey` for pkcs8, and 1 on `node:crypto`'s one-shot `sign()`.

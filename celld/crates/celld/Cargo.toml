@@ -40,6 +40,7 @@ md-5.workspace = true
 object_store = { workspace = true, features = ["aws"] }
 percent-encoding.workspace = true
 p256.workspace = true
+pkcs8.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls", "stream", "json"] }
