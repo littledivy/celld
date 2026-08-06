@@ -379,17 +379,29 @@ deadlocked, so it is the black-box test that holds this down.
 Each step ends with a buildable tree. Tests may fail in the middle; the
 build must not.
 
-1. **Make `IoContext` `Send + Sync`** so a request can carry its own. No
-   behaviour change, still under the pump. Verify: full private suite
-   green. (Superseded the original "move it into the isolate" — see hazard
-   1. It landed much smaller than planned.)
-2. **Split `turn()` into `begin` and `deliver`**, still called by
-   `pump_stateless`. The pump becomes a thin loop over the new pair.
-   Verify: full private suite green. Nothing has moved yet.
-3. **Give `WorkerIsolate` a context per cell**, still one cell per
-   isolate. Another pure refactor: nothing shares yet, but the shape that
-   allows sharing is in place. Verify: full private suite green.
-4. **Route stateless requests through the pool**, replacing
+1. **Make `IoContext` `Send + Sync`** so a request can carry its own —
+   **done**. No behaviour change, still under the pump. (Superseded the
+   original "move it into the isolate" — see hazard 1. It landed much
+   smaller than planned: `Rc`->`Arc`, `RefCell`->`Mutex`, and a
+   compile-time assertion to keep it that way.)
+2. **Split `turn()` into `begin` and `deliver`** — **done**, and `turn`
+   itself is now gone with the pump (step 7). The split into `begin`,
+   `deliver`, `cancelled`, `cancel`, `settle`, `finish_turn` and `adopt` is
+   what `drive` calls; `finish_turn` owns the ordering, including the
+   second microtask checkpoint that step 4 discovered was needed.
+3. **Give `WorkerIsolate` a context per cell** — **done, then found
+   unnecessary and left inert.** The `realms` map exists and is keyed by
+   cell, but only `DEFAULT_REALM` is ever populated and `realm()` falls
+   back to it.
+
+   That is correct, and the step was built on a wrong premise. A cell does
+   not need a realm: the harness already keys instances by scope
+   (`__cell.instances[scope]`), and Durable Objects **share** a context per
+   script rather than getting one each. A context per cell would also
+   duplicate the compiled module per cell, defeating most of the memory
+   saving that sharing an isolate is for. The map should collapse to one
+   context per isolate — a deletion nobody has done yet.
+4. **Route stateless requests through the pool** — **done**, replacing
    `fetch_worker_pool`'s send-and-await with the per-request loop.
 
    **This step is larger than the sentence above suggests, and the plan
@@ -541,6 +553,12 @@ throughout — deliberately, so the two risky moves (`IoContext`, per-cell
 contexts) each happen alone and verifiably. Step 4 onward is where tests
 legitimately go red.
 
+**Steps 1 to 7 are done.** The plan was right about the order and wrong
+about two sizes and one premise, all recorded above: step 4 was much larger
+than a channel swap, step 7 was not "mostly deletions" because RPC had to be
+ported before anything could be deleted, and step 3 solved a problem that
+does not exist. Step 8 is the remaining pump, which cells still run.
+
 **Steps 5 and 6 ideally land together**, because the moment the per-cell
 thread dies `blockConcurrencyWhile` stops blocking and nothing says so.
 The decision is to get the shape working first and close the gap after
@@ -581,10 +599,138 @@ aggravate it. Neither guess should be trusted; flip the flag and measure.
   in flight together, one suspended while the other runs — the property
   the per-cell thread accidentally forbids today. And a cell suspended on
   I/O must not block a different cell sharing its isolate.
-- **A cell cannot observe another cell's globals.** The correctness
-  requirement that per-cell contexts exist to satisfy, and the one worth a
-  direct test rather than trusting the context boundary.
+- **Cells of one class DO share globals, and `this` state stays private.**
+  The reverse of what this line said before step 5, and the reverse was
+  wrong. Cloudflare: cells "may share global memory with other instances
+  defined in the same Worker code"; workerd creates one context per
+  *script* (`worker.c++:1424`) and every actor takes the same `Worker`
+  (`server.c++:3862`). celld was stricter, which is the wrong direction —
+  code that passes locally must not fail in production. Pinned by
+  `cellsOfOneClassShareModuleScope`, which asserts the guaranteed half
+  (private `this`) separately from the observable half (colocated cells
+  share).
 - **Counters return to zero.** `turns` and `requests` are the input to
   every placement decision, so a leak silently corrupts placement forever.
   `Turn` and `Affiliation` are RAII for this reason; a test should drive
   errors and cancellations and assert the pool settles empty.
+
+## Step 8: cells on the turn model, and what it deletes
+
+Step 5 gave cells one thread per isolate instead of one per cell, and left
+`run_loop_then` blocking. That is the remaining pump. Porting cells to the
+same `drive` loop stateless already uses is the last structural change, and
+it is overwhelmingly a deletion.
+
+### The difference in one line
+
+Stateless concurrency is N tokio tasks each taking the isolate for one turn:
+
+```
+enter -> turn_begin -> leave -> await ops (holding nothing)
+enter -> turn_deliver -> leave -> await ops ...
+```
+
+Cell concurrency is **stack depth**. One thread runs `for job in rx`, each
+job blocks in `run_loop_then`, and other jobs are serviced *inside* it by
+`service_reentrant` -> `handle_reentrant_job`. Cell B's handler runs in a
+stack frame within cell A's handler.
+
+**workerd does not do this.** Its actor events are kj coroutines on one
+event loop — independent promise chains interleaved at await points, the
+same shape as tokio tasks. The nesting is ours, an artefact of a blocking
+run loop, not something inherited from the model being copied.
+
+### What deletes
+
+| exists only because delivery nests | becomes |
+|---|---|
+| `service_reentrant` | spawn a drive |
+| `DEFERRED_CELL_JOBS`, `is_reentrant_safe` | nothing: no "inside another event" to defer out of |
+| `CELLS_IN_FLIGHT`, `InFlightCell` | a count of live drives per cell |
+| the gate checked at three delivery points | one check, where a drive starts |
+| `run_loop_then`'s cell half | `drive`, about forty lines |
+| `CellIsolates`, one thread per isolate | cells join the stateless `Pool` |
+
+Both deadlocks step 5 hit were nesting artefacts and cannot be expressed
+without a stack: cold start (A waits for B while B's `Adopt` waits for A to
+finish) and eviction (a release waiting for a loop that cannot go idle
+under a four-hop waterfall). The barrier machinery that fixes them is not
+carried forward; it is deleted along with the thing it defends against.
+
+`Pool::place_cell` and `Residency` come back. They were written for this,
+deleted as orphans when step 5 built `CellIsolates` instead, and are in the
+history at the commit that removed them.
+
+### What it should win back
+
+Cells cost about **2x a stateless invocation** today
+(`engine/load-under-pressure.md`), which is the host round trip left in
+place when the in-isolate fast path was disabled. That path was disabled
+because `A->B` runs B's handler nested inside A's. Under drives, `A->B` is
+"start a drive for B" — no nesting — so the fast path becomes safe and the
+round trip goes away.
+
+### The one real hazard: ordering
+
+Today a cell's events are FIFO off one channel. Independent drive tasks
+carry no such guarantee, and WebSocket frames must be delivered in order.
+
+**workerd's answer is per-stream, not global.**
+`legacy-hibernation-manager.c++:301`:
+
+```cpp
+kj::Promise<void> LegacyHibernationManagerImpl::readLoop(HibernatableWebSocket& hib) {
+  auto& ws = *KJ_REQUIRE_NONNULL(hib.ws);
+  while (true) {
+    kj::WebSocket::Message message = co_await ws.receive();
+    ... dispatch the event ...
+    co_await promise;   // await THIS event before receiving the next frame
+  }
+}
+```
+
+One read loop per socket that does not pull the next frame until the
+current event completes. Ordering falls out of the loop; sockets are
+concurrent with each other, frames within a socket are sequential by
+construction. No sequencer, and nothing about ordering in the gate.
+
+So celld needs a per-socket task shaped the same way — await the drive,
+then read again — and nothing else. Storage needs none of it: every path is
+synchronous and completes inside its turn.
+
+### What comes back that step 6 deleted
+
+`InputGate` lost its waiter queue in step 6, on the argument that the cell's
+job channel already *was* the queue. That was true of the code as it stood
+and stops being true here: under drives there is no channel, so a refused
+event needs somewhere to wait. workerd keeps exactly this —
+`kj::List<Waiter, &Waiter::link> waiters`, FIFO — and celld will need it
+again. The deletion was correct then and must be reversed now; it is in the
+history, with the FIFO reasoning intact.
+
+### Order of work
+
+1. **Per-socket read loops**, still under the blocking run loop. Ordering
+   stops depending on the channel before anything else moves. Verify: the
+   WebSocket suites, unchanged.
+2. **Restore `InputGate`'s waiter queue** and gate at a single point.
+3. **Drive cell events**, deleting `service_reentrant`, the deferral queue
+   and `CELLS_IN_FLIGHT` together — they are one mechanism and removing
+   them piecemeal leaves a half-guarded stack.
+4. **Cells join the stateless pool**; `CellIsolates` goes, `place_cell` and
+   `Residency` return.
+5. **Re-enable the in-isolate fast path** and measure it against the 2x in
+   `engine/load-under-pressure.md`.
+
+### What to verify, not assume
+
+- **Frames within one socket stay ordered** under concurrent load to the
+  same cell. The property the channel gave for free.
+- **A cell's events still interleave**, and a cell suspended on I/O still
+  does not block a different cell sharing its isolate.
+- **`blockConcurrencyWhile` still excludes**, per cell rather than per
+  isolate — `concurrentBlockConcurrencyWhileStaysAtomic` and its `/plain`
+  control both matter, since a gate that shuts on everything passes the
+  first assertion and destroys the concurrency the second one pins.
+- **Cell cost falls.** The 2x is the reason to do the last step; if it does
+  not move, the fast path is not the cost and the measurement said so.
