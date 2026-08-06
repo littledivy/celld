@@ -15060,3 +15060,674 @@ hibernatable-WebSocket material; and the design records under `designs/`
 whose "fail-closed hibernation gate" wording describes an engine mechanism
 now renamed — those are records of what was believed and are lower value to
 rewrite than to leave dated.
+
+## 2026-08-05 — where the hello-world ceiling actually is (toy-server bisect)
+
+celld serves ~92k rps of hello world on a 12-core mac and does not scale
+with either `CELLD_WORKERS` or `CELLD_TOKIO_THREADS` — 12 tokio threads is
+*worse* than one (68k against 95k). Two celld processes reach 142k, so the
+limit is per-process, not the machine. A toy hyper server isolates which
+part.
+
+| shape | 1 thread | 4 threads | 12 threads |
+|-------|----------|-----------|------------|
+| toy, shared multi-thread runtime | 117k | **167k** | 163k |
+| toy, per-thread `SO_REUSEPORT` | 119k | 119k | 117k |
+| toy, shared runtime + celld-shaped handoff | — | 153k | 155k |
+| celld worker path | 94k | 90k | — |
+
+Three findings, two of which retract earlier guesses of mine.
+
+**`SO_REUSEPORT` does not load-balance on macOS.** Per-thread accept is flat
+at ~118k however many threads bind, consistent with BSD semantics allowing
+multiple binds without distributing across them; Linux has done the
+load-balancing variant since 3.9 and FreeBSD spells it `SO_REUSEPORT_LB`.
+So the per-thread-accept design cannot be evaluated on this laptop at all —
+it has to be measured on the Linux fleet, where the semantics are the ones
+we want.
+
+**The shared runtime is not the problem.** It scales 117k to 167k in the
+toy. celld's failure to scale is therefore not the ingress architecture,
+which is what I had assumed from the flat numbers.
+
+**The cross-thread handoff is not the problem either.** Modelling celld's
+exact shape — ingress hands each request to a pool of OS threads over one
+mutex-guarded queue and awaits a oneshot — costs 9% (167k to 153k). Real,
+not dominant.
+
+That leaves the gap between 153k and celld's 92k in celld's own per-request
+work: axum extraction, body collection, the header `Vec<(String, String)>`,
+request-id and abort-guard bookkeeping, and the V8 request/response
+marshalling. Inferred, not yet measured — profiling that path is the next
+step, and it is a different kind of work from adding parallelism.
+
+Also retracted: I used `/__celld/health` as an "ingress-only" probe and drew
+conclusions from it. `healthy()` does a core-loop round trip
+(`tx.send(Message::Health)` then awaits a oneshot), so it measures the
+single-threaded core loop, not ingress. The worker path has had no such
+round trip since `4329d55`. A probe has to be read before it is trusted.
+
+## 2026-08-05 — no blocking I/O, and the rusty_v8 constraint that shapes it
+
+`wiki/designs/no-blocking-io.md`. Nothing in celld should park a thread
+except SQLite, and today six sites do — `run_loop_then`, the new pump, both
+job receivers, and the cell event loop. Every op is already async and
+already spawned; they block because the request loop was written as a
+straight line, not because anything requires it. The visible cost is one OS
+thread per resident cell (`runtime.rs:579`), which the tenk run measured at
+1,000-1,200 threads per node with thread count tracking residents exactly.
+
+The constraint worth recording before anyone reaches for workerd's model:
+**rusty_v8 exposes no `Locker`**, and `OwnedIsolate` is neither `Send` nor
+`Sync` — only `IsolateHandle` is, for terminating execution. So celld
+cannot do what `io/io-context.h:216` describes, an isolate moving between
+threads with its heap. What is not constrained is the useful half: one
+thread may own many isolates, entered and exited on the stack. Thread-bound
+is a property of the isolate, not of the request.
+
+So the shape is N threads of about one per core, each with a current-thread
+runtime and a `LocalSet`, each owning many isolates; every request and cell
+event is a `spawn_local` task, a turn is a synchronous span inside it, and
+between turns the task awaits. `block_on` is called once per thread at
+startup rather than once per request. That removes the thread-per-cell debt
+(a thousand cells become a few hundred isolates on each of eight threads),
+gives cells and stateless workers one mechanism, and lets per-thread accept
+collapse the ingress handoff into the same thread. The pump is a half-step:
+it freed the isolate during an await and still parks its thread in
+`block_on`.
+
+## 2026-08-05 — V3b: the ingress is one task, and one thread is the ceiling
+
+The scaling sweep ran on n8 (4 vCPU) driven by four separate generator VMs,
+`CELLD_WORKERS` swept 1/2/4/8 against both the single-request loop and the
+multiplexing pump. It answers V3b, but only after two measurement errors
+were removed, and both are worth recording because either one alone would
+have produced a confident wrong conclusion.
+
+**Tailscale was eating a third of the box.** The first run sampled `vmstat`
+*after* the load stopped and reported the node 100% idle at every rung —
+an unfalsifiable plateau, exactly what V3b's "name the saturated resource"
+rule exists to catch. Sampling during the load instead showed 94-95% busy
+with a third of it system time. `pidstat` split it: `tailscaled` at **126%
+of a 400% box**, celld at 227% with `%wait` at 31% — runnable and starved.
+Userspace WireGuard was consuming more than a full core. Every fleet
+throughput number ever taken over the tailnet is contaminated this way;
+drive the public interface (INPUT policy is DROP, so n8 now has four
+`ACCEPT` rules for the generator IPs on 8080 — remove them when done).
+
+**Off the tailnet, nothing is saturated and more load makes it worse:**
+
+| offered load | rps | per-core idle |
+|--------------|--------|---------------|
+| 1 gen, c=200 | 19,682 | 39-46% |
+| 1 gen, c=800 | 20,644 | 24-39% |
+| 4 gens, c=200 | 19,202 | 30-42% |
+| 4 gens, c=800 | 17,777 | 24-43% |
+
+One generator beats four. celld never exceeds 270% of 400%, and
+`CELLD_WORKERS` moves nothing: single-request 11.0k/16.4k/16.7k/14.5k,
+multiplex 15.7k/16.6k/17.1k/17.9k across 1/2/4/8 workers.
+
+**The named resource is a single thread.** `pidstat -t` under load:
+
+```
+celld            233.50%
+|__celld          84.45%     <- accept + every HTTP connection
+|__celld-worker-0  34.00%
+|__celld-worker-1  34.50%
+|__celld-worker-2  34.00%
+|__celld-worker-3  33.50%
+```
+
+`main.rs:5036` is one `tokio::select!` loop owning the listener and a
+single `FuturesUnordered<ConnectionFuture>`. Every accepted connection is
+pushed there, so all HTTP parsing and response writing for the whole node
+runs inside **one task** — which tokio runs on one thread at a time no
+matter what `worker_threads` says. The JS workers are separate OS threads,
+which is why celld reaches 270% while the ingress core caps at ~84%. So
+`CELLD_WORKERS` was never a parallelism knob for ingress; it only sized a
+pool sitting behind a serial front door.
+
+This is the answer to V3b and it is a red: **there is no linear scaling to
+show, because the ingress does not scale at all.** It also retires the
+older unexplained finding that twelve tokio threads served fewer requests
+than one — same cause, one task, and adding threads only adds contention
+around it.
+
+Two results survive intact. The multiplexing pump is worth its complexity
+on real hardware: at one worker it is **15,727 rps against 11,000**, +43%,
+measured off the tailnet with the knob verified in `/proc/*/environ`. And
+the pump is the only configuration that improves monotonically with worker
+count, because it is the only one that stops re-serializing behind an
+isolate it already holds.
+
+The fix is the architecture already chosen and not a new one: N
+single-threaded runtimes, each accepting on its own `SO_REUSEPORT` socket,
+isolates pinned to the thread that owns them. That deletes the single
+ingress task rather than tuning it. Until it lands, no fleet throughput
+number should be read as a celld limit — the measured limit is one core of
+HTTP.
+
+## 2026-08-05 — pinned isolates on a work-stealing runtime: it scales (toy2)
+
+The shape decided (ry): keep tokio's multi-threaded runtime, because N
+single-threaded runtimes go against the grain and stop sockets moving
+between threads naturally. **IoContext moves, isolates do not.** And no
+queues — a queue between accept and the JS turn is latency on the
+hello-world path.
+
+**How an isolate is pinned, since a `ThreadId` lookup is not needed:** a
+`thread_local!` holding the `OwnedIsolate` and its `Global<Context>`,
+built in `Builder::on_thread_start` so the isolate is created on the
+worker thread and destroyed there. A task calls `PINNED.with(...)` and
+runs its turn synchronously inside one poll, on whichever thread it landed
+on. No routing, no channel, no lookup. `OwnedIsolate` being neither `Send`
+nor `Sync` is what makes this the natural expression rather than a
+workaround.
+
+This is only sound because **every isolate runs the same script and is
+therefore interchangeable** — the single-tenant case. Work-stealing stops
+mattering: the task does not care which worker polls it. The limit to
+remember: once a request awaits mid-JS, its promise continuation lives in
+the isolate that created it, and tokio offers no way to demand a specific
+worker for the resume. Every mechanism that does is a queue. So "no
+queues" holds exactly as far as turns that need no specific isolate.
+
+`/tmp/toy2` (tokio + rusty_v8 only, crude HTTP on purpose) on n8, 4 cores,
+driven by four separate generator VMs, every rung probed for HTTP 200
+first:
+
+| threads | rps | scaling | CPU used |
+|---------|--------|---------|-----------|
+| 1 | 46,895 | 1.00x | ~1.0 core |
+| 2 | 72,070 | 1.54x | ~2.0 cores |
+| 3 | 92,415 | 1.97x | ~2.7 cores |
+| 4 | 96,144 | 2.05x | ~2.9 cores |
+
+100% 200s throughout, and turns spread evenly across isolates without any
+balancing code (`227680 232273 223838 232847` at four threads). Pushing
+concurrency at four threads reaches 98,602 rps at `idle=11.7%` with
+`soft=19.1%` — softirq owns nearly a fifth of the box, which is why the
+fourth thread adds little: network interrupt processing already holds most
+of a core. That is the named saturated resource, so the curve is readable.
+
+Against the same node on the same day, celld served 11.0k-17.9k and did
+not scale at all. The comparison is of **shapes, not of products** — toy2
+concatenates a string and does not parse HTTP, so its absolute numbers are
+an upper bound and nothing else. What transfers is the structural result:
+one task owning every connection caps at one core, while spawn-per-
+connection with pinned interchangeable isolates reaches three.
+
+Two false results were caught in the process, both worth naming. The
+sweep first reported ~130k rps at every thread count with the node 75%
+idle: the server was never running, and oha was counting refused
+connections as fast requests. The cause was `pkill -f toy2` inside the
+remote shell, which matches its own command line and kills the session
+about to launch the server. `pkill -x` fixes it, and every rung now probes
+for a 200 and asserts the JS turn counter moved before its number counts.
+
+Lab state: n8 has `ACCEPT` rules for the four generator IPs on 8080, 9090
+and 3001 (INPUT policy is DROP); remove them when the fleet is done.
+
+## 2026-08-05 — decoupled isolates measured, and rejected: the shape is settled
+
+toy2 gained a second mode (`decoupled`): isolates live in a shared pool
+instead of a thread-local, and a task takes one, `enter()`s it on whichever
+worker is polling, runs, `exit()`s, and returns it. `OwnedIsolate` is not
+`Send`, so the pool carries an `unsafe impl Send` justified by exclusive
+ownership. It was built to answer whether pinning is actually needed.
+
+**It is.** Three results, all on n8 driven by four remote generators.
+
+*Migration works, but only between worker threads.* Creating the pool on
+the main thread and entering on a worker throws — `terminated=false
+can_continue=true`, an exception object that stringifies to empty.
+Creating it on a runtime worker instead works, and the isolates then
+migrate across all four workers cleanly. The cause is V8's stack limit:
+it is captured when the isolate is created and the main thread's stack
+does not resemble a spawned worker's, so entry looks like an overflow.
+Migration between workers survives only because their stacks are laid out
+alike. rusty_v8 exposes `stack_limit` on `CreateParams` and nowhere else,
+so it cannot be reset per thread the way workerd does when a lock moves.
+The dependency is on luck, not on an invariant.
+
+*And it stays unreliable.* With the pool built on a worker, `threads=4
+iso=4` still threw on the startup probe while `iso=16` served fine
+moments later — same binary, same node, nondeterministic.
+
+*Performance is a wash*, so nothing is bought with that risk:
+
+| threads | pinned | decoupled |
+|---------|--------|-----------|
+| 1 | 54,609 | 48,659 |
+| 2 | 71,660 | 73,078 |
+| 4 | 91,313 | threw at iso=4; 88,906 at iso=16 |
+
+A footnote on pool sizing: at `iso=16` only four isolates ever ran
+(`0 0 0 0 0 0 0 0 0 0 0 0 195255 172224 187301 191625`). The free list is
+a `Vec`, so it is LIFO and the hot isolates are reused while the rest sit
+cold. The earlier "provision isolates generously" note came from a toy
+whose contention was mutex-bound; it does not transfer to this shape.
+
+**Decision (ry): multi-threaded tokio runtime with isolates pinned to
+threads.** Sockets and IoContexts move freely, isolates do not, and
+nothing queues between accept and the JS turn.
+
+One more number that decides where effort goes next. With JS removed
+entirely, the same server reaches 59,397 rps against 56,178 with V8 at one
+thread, and 99,652 against 92,968 at four. **V8 costs 5-7%.** The
+remaining ~94% is the kernel network path, which is also why n8 gives
+46-56k per thread while the Mac gives 125k on cores 3.8x faster
+(sha256 525,104k vs 139,385k). Isolate strategy is not what limits
+throughput; syscalls per request are.
+
+## 2026-08-05 — two approved threading designs, and D2's pool logic lands
+
+The threading question is settled with two designs (ry), written up in
+`designs/isolate-threading.md`, which collapses three earlier notes.
+
+**D2, building now.** One accept thread owning the only listener and
+holding no isolate, so no GC pause can stall accepting. Isolate threads
+that grow and shrink on demand, each a `current_thread` runtime with one
+pinned isolate and the cells placed on it. Connections are handed off once
+via `into_std`/`from_std` — per connection, not per request, which
+keep-alive traffic amortises away. Stateless requests never leave their
+thread even across awaits, because a `current_thread` runtime polls its
+tasks on one thread, so only cells need a forward, and that forward
+already exists through `do_call_rx`.
+
+**D1, the destination.** Multi-threaded tokio with a `Locker`-ized
+rusty_v8. Verified in V8's source that `Locker` is what installs a
+thread's stack-guard state — `Locker::Initialize` takes the thread manager
+lock and calls `RestoreThread` (`v8threads.cc:46`), reaching `InitThread`
+(`:124`) and `stack_guard()->InitThread` (`:89`). So isolate migration
+under a `Locker` is sound rather than lucky, and the empty-exception
+failure seen earlier was exactly the stack guard. The cost is not the
+binding but deferred handle drop: Rust drops `Global<T>` at arbitrary
+points and an unlocked drop corrupts the handle table, which is why
+workerd carries a `DeleteQueue`. Background work, no date.
+
+First code for D2 has landed: `celld_logic::isolate` with `place`,
+`place_cell` and `retire`, and 22 unit tests in `tests/dst/`. The
+decisions are pure predicates over observed load, so growth and
+retirement are testable rather than heuristics in the runtime.
+
+Two judgements worth recording because both reversed an earlier position.
+Placement is by **connection count, not work in flight**: connections here
+are long-lived and cannot be moved, so the useful signal is how many
+sessions an isolate has committed to. A work-based signal inverts badly —
+a hundred idle websockets arriving at an idle node all have nothing in
+flight, would land on one isolate, and nothing could undo it when they
+woke. And **connections are never rebalanced**: shrink stops dispatching
+to a victim, migrates its cells with the existing deactivate/reactivate
+path run locally, and drains. workerd does not rebalance either, and is
+more exposed, since it pins requests to threads and additionally
+serializes each tenant's JS behind one isolate lock.
+
+Rejected along the way, all recorded in the design page: isolates in tokio
+worker thread-locals (no delivery mechanism for cell turns at all, since
+tokio cannot poll a task on a chosen worker); a pooled isolate migrating
+via `enter`/`exit` without a `Locker` (unsound, and nondeterministic even
+when it appeared to work); a multi-threaded I/O runtime submitting every
+turn to isolate threads (two thread pools and a channel on hello-world);
+and per-thread `SO_REUSEPORT` with an isolate each, in both fixed and
+dynamic forms — the first cannot size the pool independently of the
+threads, and the second breaks `hash(cell) % N` and cannot serve the load
+that prompted it, since resident cells do not move to a new thread.
+
+## 2026-08-05 — D2 dropped; D1 is the design, and celld-logic follows
+
+D2 lost the head-to-head and is gone (ry). Local A/B, three repeats, four
+isolates, everything else identical: **D1 169,242 rps against D2's
+159,867** — about 6% ahead, with tighter variance (0.4% against 1.9%) and
+one fewer thread. Unlike the fleet comparisons, the gap sits well above
+the within-config spread.
+
+The simplicity argument is the stronger one and does not depend on that
+6%. Everything D2 carried — accept thread, connection handoff, connection
+placement, cell forward, a lease lasting a whole session — existed only to
+work around not being able to reach a thread, which is exactly what
+`Locker` removes. A symptom worth recording: wiring D2's lease release
+produced a type-alias cycle, because the handoff message has to carry a
+handle to the slot that owns the channel. D1 had no equivalent knot and
+built first try.
+
+rusty_v8 `97c142f` (denoland/rusty_v8#2044) is what makes this possible.
+The archive already built carries the symbols, so toy4 links it with
+`RUSTY_V8_ARCHIVE` rather than rebuilding V8. celld uses none of the
+patch's documented limitations — no `v8::Weak`, no cppgc, no
+`SnapshotCreator` — checked rather than assumed.
+
+Two modelling corrections came out of building it, both mine and both
+recorded in `celld_logic::isolate`.
+
+**Affinity and occupancy are different.** A request runs its first turn on
+some isolate and its promise then lives in that heap, so every later turn
+must return — affinity is per request, fixed at the first turn. But the
+isolate is released across an await, so occupancy is per turn. An isolate
+holding a thousand suspended requests and running no JS is idle and should
+be given work. I had first written this as "the lease is per-request",
+which wrongly implied the isolate is held across the await.
+
+**Turns must count the queue, not the runner.** The first wiring
+incremented the turn counter after acquiring the async gate, so it
+measured JS actually executing. An isolate runs one turn at a time, so
+that value never exceeded one, `grow_at` was unreachable, and the pool
+stayed at a single isolate under any load. Counting from before the gate
+is awaited makes queueing visible as demand. With that fixed the pool
+grows as it should: 0 isolates idle, 1 at concurrency 1, 3 at 5, and the
+ceiling of 4 at 20.
+
+`celld_logic::isolate` now carries `turns`, `requests`, `cells` and
+`retiring`, with `place`, `place_cell` and `retire` over them; 23 unit
+tests in `tests/dst/`. toy4 depends on the crate directly rather than
+keeping a parallel copy, so the toy exercises the real decision code.
+
+## 2026-08-05 — the pool decisions, typed and merged
+
+`celld_logic::isolate` is the whole surface now; `worker.rs` is gone,
+folded into it.
+
+**Isolates are typed** (ry): `IsolateType { Cell, Stateless }`. Not
+because the code differs — every isolate in a single-tenant node runs the
+same script — but because what binds work to them has opposite lifetimes.
+A stateless isolate holds requests, which finish on their own, so that
+pool is elastic. A cell isolate holds cells, which stay until deactivated,
+so that pool is sticky and an isolate holding one cell can never retire
+however idle it looks. Mixing them makes the elastic pool hostage to the
+sticky one.
+
+The type earns itself three times over. `place` and `place_cell` never
+cross, so a stateless burst cannot land on a cell isolate and push a
+working set out of memory. `shed_from` drains transient work **first**,
+which is the ordering an untyped rule gets wrong — it picks the fullest
+isolate, usually a cell one, which is exactly the defect already on record
+(a node whose memory went to stateless traffic shedding cells instead,
+relieving nothing and destroying the working set). And `retire` gives back
+elastic capacity before disturbing residency.
+
+**Admission and placement are one call.** `admit(&PoolLoad, shedding) ->
+Result<Placement, Refusal>` replaces the separate `worker::may_admit`.
+They were two views of the same node that could disagree, and the shell
+could admit a request and then fail to place it, or place one it never
+admitted. `max_requests` is node-wide rather than per-isolate, because the
+memory a suspended request pins belongs to the node and spreading the same
+requests over more isolates does not make them cheaper.
+
+**`Placement::Grow` now carries the kind**, so the shell cannot grow the
+wrong sort by reading it from context.
+
+One correction worth recording because the wrong reason was written down
+first: cells spread across isolates before packing **not** because
+placement is permanent, but because an isolate runs one turn at a time —
+two cells sharing an isolate serialise against each other for as long as
+they both live. Packing is what you do when there is no more parallelism
+to buy.
+
+30 pool tests in `tests/dst/`. `place_cell` and `shed_from` are on the
+twin gate's allowlist with a reason until the shell calls them; the gate
+also has a blind spot worth knowing, in that it counts any word-boundary
+mention in production including prose, so `place` and `retire` would have
+passed regardless of being wired.
+
+## 2026-08-06 — the pump is gone from the stateless path, and it cost a durability gate
+
+Steps 1, 2 and 4 of `designs/deleting-the-pump.md`. Stateless requests no
+longer go through a worker thread and a blocking run loop; each request
+admits itself against `celld_logic::isolate`, takes an isolate for one
+turn at a time, and awaits its own ops holding nothing.
+
+**Step 1 landed much smaller than planned, and the plan was wrong.** It
+said to keep `IoContext` inside the isolate in a map keyed by request id.
+That map is `idmap` — the demultiplexing table this whole refactor exists
+to delete. The real blocker was only that `IoContext` was not `Send`, and
+`Global<T>` is already `Send + Sync`, so `Rc`→`Arc` and three
+`RefCell`→`Mutex` let the request simply own its context. A compile-time
+assertion holds it.
+
+**The hazard the plan missed was thread-locals, and it fails silently.**
+`PROMISES` — the map of JS promise resolvers awaiting an async op — was a
+`thread_local!`. Under the pump every turn of a request ran on one thread,
+so this was invisible. Under D1 turn 1 registers a resolver on one tokio
+worker and turn 2 looks it up on another, finds nothing, and `resolve_res`
+**returns silently**: the handler then awaits a promise nothing will ever
+settle. It is now process-wide, which is sound because op ids come from one
+process-wide counter. `CANCELLED_REQUESTS` had the same shape.
+
+Finding them one at a time was the mistake, so `designs/deleting-the-pump.md`
+now carries the whole audit of `js.rs`. Four more moved: `CANCELLED_REQUESTS`,
+`ZLIB_STREAMS`, `TEXT_DECODERS` (all process-wide, with their id counters,
+because a per-thread counter hands the *same id to two requests* — one
+request's `CompressionStream` answering another's push), and `MODREG` into a
+V8 isolate slot. `MODREG` was the sharpest: it holds `Global<Module>` handles
+into one isolate's heap, so two isolates entered from one tokio worker shared
+a table where `register_stubs` could clear a live isolate's stubs and
+`dynamic_namespace` could localise another isolate's handle — invalid rather
+than merely wrong.
+
+The lesson generalises past this change: **before moving any path off a
+thread, audit its `thread_local!`s**, and ask what each is really scoped to
+rather than reaching for a global. The ones that silently no-op are far worse
+than the ones that panic, and for `MODREG` a global would have swapped a
+silent bug for a louder one.
+
+A second miss, found by running rather than reading: a turn needs a
+**second microtask checkpoint after the response is marshalled**, because
+a streaming body registers its pump ops only then. `run_loop_then` does
+this at `published_this_turn`; without it a streaming handler answers with
+no ops outstanding and concludes it is waiting on nothing.
+
+**Step 4 is bigger than the plan said.** The send-and-await it replaces is
+thin, but `run_loop_then` on the far end also owns a reentrant `CellJob`
+receiver, cancellation polling, alarm deadlines, socket regions, execution
+termination and a resolver purge. Each has to be accounted for or lost
+silently.
+
+**And it found a durability bug that predates it.** `celld cold-restores
+every acknowledged write after a SIGKILL` failed on the pool path and
+passed without it, 3 of 3 each way — 18 of 20 acked writes did not survive.
+Instrumented, the shape was 21 `dispatch_do_call`, 21 `route Local`, but
+only **2** gated cell dispatches.
+
+The cause was not the pool. **`call_dispatch_to`, the reentrant
+`CellJob::Fetch` path, never sampled the committed-write position at all**,
+so it answered with `write_position: None` and the gate acknowledged a
+write it had never proved durable. `call_dispatch_ws`, twenty lines below
+it in the same file, does exactly the sampling that was missing.
+
+It was reachable before only when a cell called itself while one of its
+handlers was in flight. Once stateless requests run concurrently, a burst
+at one cell is serviced almost entirely through the reentrant path — so a
+rare corner became the common one, which is the general lesson: **the old
+serialisation was hiding this defect, not preventing it.** Fixed by
+sampling before and after; 21 of 21 gate now.
+
+Two holes the diagnosis exposed and did not close. **RPC never gates**,
+reentrant or not: `dispatch_rpc_call`'s local arm returns without a gate
+and `call_dispatch_rpc` returns `RpcData`, which has nowhere to carry a
+position — so an RPC that writes is acknowledged unproven. And the
+reentrant `WorkerFetch` arm reschedules to `WorkerPool`, which step 7
+deletes, so it must be redirected to the isolate pool in that commit.
+
+**Step 3 landed too, and its one bug is worth the space.** `WorkerIsolate`
+now holds `realms: HashMap<String, Realm>` — a context plus the `fetch`
+that lives in it — instead of one context and one fetch. Nothing creates a
+second realm yet, so it is a pure refactor; step 5 fills the map.
+
+The bug: `realm()` clones two `Global`s, and I called it on the line
+*before* taking the isolate's `Locker`. `isolate-threading.md` lists that
+exact restriction — "cloning a `Global` requires holding the lock" — and I
+wrote it there and then violated it. What made it expensive to find is the
+failure shape: the panic happens inside a spawned request task, where
+tokio swallows it, so it surfaced as a poisoned mutex on every *later*
+request and a probe reporting only "channel closed". The first panic was
+one line in 176.
+
+Two things came out of that. Request tasks are now joined and a task that
+dies is logged, rather than being visible only as a dropped reply. And
+**the first stateless isolate is built eagerly at startup**: purely lazy
+growth means a script that does not load stops failing once and starts
+failing per request forever, and the first request pays the compile —
+which `waitForBody`, polling with a 200 ms timeout, reads as a node that
+never came up.
+
+**Separately, the RSS guard was refusing the wrong thing.** Pressure closed
+stateless admission, which contradicted `shed_from` (transient work drains
+first precisely because it gives memory back on its own) and wedged
+clients: the stateless entry is also the ingress that routes a cell to its
+owner, so refusing it removes the node's only way to move load off itself.
+Two tests in this repo asserted opposite things —
+`a_shedding_node_refuses_stateless_work` against
+`rssLatchedNodeRefusesAdmissionToSpare`, the latter predating the former by
+a day. Pressure now stops the pool *growing* instead, and still grows when
+there is nothing to place onto, because an isolate the node cannot build is
+a request it cannot answer.
+
+## 2026-08-06 — D1 measured: interleaving proven, shedding exact, W2 gone
+
+Release build, 12-core mac, `oha`, a worker serving hello world and a
+`setTimeout` route. Numbers on a quiet machine; the earlier 77-81k readings
+in this session were contaminated by suites running alongside.
+
+| | |
+| --- | --- |
+| hello world, c=64 | **88.2k rps** median of 5 (88.0-88.4k) |
+| hello world latency | p50 **0.8 ms**, p99 **0.9 ms** |
+| 100 ms handler, c=200 | **1,941 rps** — 97% of the offered-concurrency ceiling |
+| the same if isolates were held | **70 rps** (7 isolates / 0.1 s) |
+| hello world with 150 slow requests in flight | **86.3k** against 88.6k |
+| ceiling 50, c=200 on the 100 ms route | **503**s, and the 200s land at ~503/s |
+
+**The interleaving claim is proven rather than inferred**, which is what
+`designs/deleting-the-pump.md` demanded of it: throughput above N/d is only
+reachable if a suspended request holds no isolate. 1,941 against a
+held-isolate ceiling of 70 is 28x, and p50 is the handler delay plus 0.2 ms.
+
+**W2 is gone.** A slow client used to collapse the stateless path at exactly
+`CELLD_WORKERS`; 150 concurrent 100 ms handlers now cost hello world 2.6%.
+
+**Shedding is exact.** With `CELLD_MAX_REQUESTS=50` and 200 offered, the node
+serves ~503/s — `ceiling / delay` is 500/s — and refuses the rest rather
+than holding connections open.
+
+**The measurement found a bug the tests did not.** The ceiling answered
+**500, not 503**, for 1.1M requests. `main.rs` downcast a private
+`WorkerRefused` that only its own inline check ever constructed, and that
+check asked `admit` against an **empty `PoolLoad`** — no isolates, no
+affiliations — so once pressure stopped refusing outright it could never
+refuse at all. A decision made against a fake reading is not a fast path; it
+is a decision that cannot be right. Deleted, and the real
+`pool::AdmitError` now maps to 503.
+
+**D1 costs 13% on hello world, and most of it is the Locker.** A/B against
+`origin/main` built with the *same* local V8, both verified serving before
+any load:
+
+| tokio threads | origin/main | D1 |
+| --- | --- | --- |
+| default | **102.0k** | **88.5k** (-13%) |
+| 1 | **99.9k** | **96.0k** (-4%) |
+| 4 | — | 85.0k |
+
+**pre-D1 is insensitive to worker count; D1 is strongly sensitive, and
+faster with fewer threads.** That is the signature of `v8::Locker`: work
+stealing hands consecutive turns of one isolate to different threads, and
+V8 archives and restores per-isolate thread state on each change. About 9
+of the 13 points are that migration; the residual ~4% is the rest of the
+per-request machinery.
+
+Two experiments narrowed it, and both were worth the time for what they
+ruled out. Bypassing `admit` entirely — no snapshot, no `Vec`, no decision
+— gained **1%**, so the placement decision is not the cost, and D1 with one
+isolate matched D1 with seven, so this is not about parallelism either.
+Removing the per-request `tokio::spawn` **halved** throughput to 45k,
+because the ingress is still a single `select!` task owning every
+connection: the spawn is what gets JS off that task and onto the pool. It
+is load-bearing, not waste.
+
+Which points at the same conclusion the design already reached from the
+other direction: **both configurations are ingress-bound**, which is why
+isolate count changes nothing. Per-thread accept is the fix, and until it
+lands the honest operational note is that celld runs *better* with fewer
+tokio workers than more — the opposite of the intuition.
+
+A measurement caveat recorded because it nearly produced a fabricated
+number: an earlier A/B attempt reported "72k rps" for `origin/main` when
+the binary did not exist and `oha` was counting connection-refused errors
+as requests. The build had failed and `| tail -4` masked its exit code. The
+probe said `[000]` and was ignored. Every figure above is gated on a
+verified `hello world` body first.
+
+**Cells were deliberately not measured.** They still own a thread each and
+run one fetch at a time; measuring them now would measure the pre-D1 design.
+
+## 2026-08-06 — cells already interleave, which the code says they do not
+
+Measured against the release build, one Durable Object, a handler that
+awaits a 100 ms timer, offered concurrency varied:
+
+| offered | rps | serialised would be |
+| --- | --- | --- |
+| c=1 | 9.66 | 10 |
+| c=10 | **92.5** | 10 |
+| c=50 | **393.7** | 10 |
+
+Linear in the offered concurrency, so **a single cell serves ~40 handlers at
+once**. `main.rs` says "a cell runs one fetch at a time" and
+`designs/deleting-the-pump.md` says requests "queue behind each other
+because each cell owns a thread running a blocking loop". Both are wrong.
+The mechanism is `service_reentrant`: while `run_loop_then` waits on its own
+handler's ops it drains further `CellJob::Fetch`es from the channel and runs
+them inline. The thread is not a lock.
+
+This matters more than a doc correction. The input gate was scheduled for
+*after* cells move onto the pool, on the reasoning that D1 is what makes
+cells interleave. They interleave now, on shipped code, so whatever
+`blockConcurrencyWhile` is providing today it is not exclusion by virtue of
+the thread. It is also the same reentrant path that was answering
+`write_position: None`, so this is the second defect traced to it.
+
+**And concurrent `blockConcurrencyWhile` permanently wedges the cell.** This
+is the answer to the question above, and it is worse than lost updates.
+Identical on this branch and on `origin/main`, so it is **shipped behaviour,
+not a D1 regression**:
+
+| | pre-D1 | D1 |
+| --- | --- | --- |
+| one request | ok | ok |
+| 40 concurrent, c=8 | **39x 500, 1x 200** | **39x 500, 1x 200** |
+| any request after | `handler stalled` | `handler stalled` |
+
+The cell does not recover. A plain `storage.get` afterwards fails the same
+way. The handler is a read-modify-write with a 15 ms await inside the block
+— the textbook use of the primitive, and the one the API exists for.
+
+**The mechanism is not yet known, and the obvious theory is wrong.**
+`blockConcurrencyWhile` chains blocks on `this._gate` (`harness.js:1009`:
+`const next = this._gate.then(...); this._gate = next;`), and `next` can
+reject — so a failed block looks like it should poison the chain, since
+`.then(onFulfilled)` on a rejected promise never runs its callback and never
+arms the block's watchdog op. **Tested and disproved**: one block that
+throws, caught by the handler, leaves the cell healthy — `ok`,
+`caught: boom`, `ok`, `ok`. `_resetAfterConcurrencyFailure` drops the
+instance so the next request builds a fresh state with a fresh gate.
+
+So the wedge needs genuine concurrency and is a race, not chain poisoning.
+Recorded unsolved rather than guessed at, with the disproof included so the
+next attempt does not re-run it.
+
+**This is the case for the input gate, and it is not hypothetical.** The
+plan had it landing after cells move onto the pool, on the reasoning that D1
+is what makes cells interleave. Cells interleave now, the JS-side gate does
+not hold under that concurrency, and the failure is a dead cell. It should
+come before step 5, not after.
+
+Two corrections to earlier entries in this session, both mine. I recorded
+that D1 broke `blockConcurrencyWhile` — it does not; a single-request test
+passed on both and only concurrency separates them. And I read
+`oha`'s "Success rate: 1.0000" as 2xx when it counts *responses received*:
+all 100 requests in the first attempt were 500s and the run was measuring
+errors.
+
+Cell writes for reference: one cell sustains **26.3k rps** of durable
+increments at c=32 on a node with no bucket configured.

@@ -92,6 +92,27 @@ pub struct S3Ownership {
 /// What this node currently looks like, for peers deciding where to place a
 /// cell. The executor owns these numbers and publishes them on every lease
 /// renewal; nothing here decides anything locally.
+/// The shedding latch, readable without the core loop.
+///
+/// Admission on the stateless path is a relaxed atomic load, not a message:
+/// that path is the hello-world path, and asking the core would reinstate the
+/// round trip removed to reach its throughput. Set once at startup, alongside
+/// the counters peers rank this node by.
+static NODE_LOAD: std::sync::OnceLock<std::sync::Arc<LiveLoad>> = std::sync::OnceLock::new();
+
+pub fn set_node_load(load: std::sync::Arc<LiveLoad>) {
+    let _ = NODE_LOAD.set(load);
+}
+
+/// Is this node over a resource ceiling and recovering? False when nothing
+/// publishes load (no bucket), which is also when there is no pressure
+/// sampler to say otherwise.
+pub fn node_is_shedding() -> bool {
+    NODE_LOAD
+        .get()
+        .is_some_and(|load| load.pressured.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[derive(Debug, Default)]
 pub struct LiveLoad {
     pub resident_cells: AtomicUsize,

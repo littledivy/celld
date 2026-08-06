@@ -1,0 +1,422 @@
+# Deleting the pump
+
+The implementation plan for the last piece of D1
+(`isolate-threading.md`). Everything else has landed: `WorkerIsolate`
+holds a `SharedIsolate`, `celld_logic::isolate` decides placement and
+lifecycle, and `crates/celld/pool.rs` owns the isolates and counters.
+
+What remains is the request path. Today it belongs to a pump thread; it
+has to belong to the requests.
+
+## The shape it becomes
+
+This is `runtime.rs::drive`, and it is worth keeping it readable as its own
+specification — if the loop stops looking like this, something has been put
+in the wrong place:
+
+```rust
+let slot = pool.admit(shedding)?;           // celld-logic, one snapshot
+let _affiliation = slot.affiliate();        // held while suspended too
+
+let entry = { let turn = slot.enter().await;    // gate, then Locker
+              turn.turn_begin(job) };           // → in flight + ops started
+
+while !entry.finished() {
+    match wake(&mut ops, &entry, budget).await {   // nothing held at all
+        Wake::Op(op, result) => { let turn = slot.enter().await;
+                                  turn.turn_deliver(&mut entry, op, result) }
+        Wake::Cancelled      => { let turn = slot.enter().await;
+                                  turn.turn_cancel(&mut entry) }
+        Wake::Expired        => { entry.time_out(budget); break }
+        Wake::Idle           => { entry.stuck(); break }
+    }
+}
+```
+
+**`wake` is the only place a request waits**, and it holds no isolate while
+it does. Everything else either holds the isolate for one turn or is
+arithmetic. That is the whole of D1's claim expressed as control flow: an
+awaiting handler occupies memory and nothing else.
+
+The four wakes are the complete set of things that can move a suspended
+request — its own op finishing, its client hanging up, its budget running
+out, or nothing at all. `Wake::Idle` is not a defensive branch: a handler
+can await a promise only some *other* request could resolve, which the pump
+concealed by settling every entry on every turn.
+
+The pump is not ported. Its job is redistributed to the requests, and
+most of its machinery has no counterpart.
+
+## What disappears, and why
+
+**`region: JoinSet` and `idmap: HashMap<task::Id, u64>`.** They exist to
+multiplex every request's ops onto one thread and attribute completions
+back. A request that awaits its own ops needs neither.
+
+**`inflight: Vec<InFlight>`.** Becomes one `InFlight` owned by the
+request. `finished()` and the `retain` sweep go with it.
+
+**`arrived: Notify` and the jobs channel.** There is no queue to be
+notified about. `WorkerPool` goes entirely.
+
+**The budget sweep.** A `tokio::time::timeout` around the request's own
+loop replaces scanning every entry for an expired deadline.
+
+**`pump_stateless`, and the worker threads that ran it.**
+
+## Cells share an isolate, and each gets its own context
+
+Decided (ry): cells sharing an isolate is enough isolation, and per-cell
+contexts are how it is expressed. `js.rs:3` still says "One isolate per
+cell" and `WorkerIsolate` holds a single `context`, so this is real work
+and not a rename:
+
+- `WorkerIsolate.context` becomes a **map from cell to
+  `Global<Context>`**, with the stateless entry keeping one of its own.
+- What is shared is the isolate, its heap, and the **compiled script**.
+  What is separate is each cell's globals and object graph. A cell must
+  never observe another cell's state, and that is the whole correctness
+  requirement here.
+- Every call site that reaches `self.context` picks the context for the
+  cell it is serving.
+
+**Step 3 has landed as a pure refactor.** `WorkerIsolate` no longer holds
+one `context` and one `fetch`; it holds `realms: Mutex<HashMap<String,
+Realm>>`, where a `Realm` is a context and the entry `fetch` that lives in
+it. `fetch` moved into the realm because a function is a value in the
+realm that created it — one entry per context, not one per isolate. Seven
+of the ten cell-facing `Worker` methods already took `scope: &str`, so
+naming the realm cost almost nothing; the other three are entry paths and
+use `DEFAULT_REALM`. Nothing creates a second realm yet, so behaviour is
+unchanged and the suite stays green. Step 5 is what fills the map.
+
+What remains for real sharing is the part the map does not give you: a
+function that builds a *second* realm inside a live isolate. Today the
+context, the prelude, the harness, the module compile/instantiate/evaluate
+and the `fetch` extraction are one block inside `load_config_owned`
+(`js.rs:2826` onward). It has to be factored out to take an entered
+isolate and return a `Realm`. `ScriptCompiler::CachedData` belongs there
+too, so realms after the first deserialise compiled code rather than
+re-parsing.
+
+## The first isolate is built eagerly, and that is not a compromise
+
+The pool is lazy and an idle node holding no isolates is the point, but
+the *first* stateless isolate is built at startup. Laziness cannot serve
+two things:
+
+- **A script that does not load must fail at startup.** With purely lazy
+  growth a bad script stops failing once and starts failing on every
+  request forever, and `StatelessRuntime::start` loses the error it used
+  to return.
+- **The first request must not pay to compile the script.** It did, and
+  `waitForBody` (`modes_shared.ts:489`) reads that as a node that never
+  came up: it polls with a 200 ms per-request timeout, which a debug-build
+  compile exceeds on every attempt until the 20 s deadline expires. The
+  node was healthy and the whole mode suite failed at its first probe.
+
+Growth past the first isolate stays lazy. Separately, `Pool::grow` still
+compiles on whichever tokio worker calls it, which blocks that worker for
+the duration; it belongs on `spawn_blocking`.
+
+**This makes hibernation much cheaper**, which is a larger prize than it
+first looks. celld's hibernation is storage-side today (`storage.rs:9`,
+open on activate and close on hibernate), but evicting a cell also tears
+down its isolate and its thread. With shared isolates it drops a
+*context*, and waking creates a context in an isolate that already has the
+script compiled rather than building an isolate and compiling from source.
+The resident cost of a cell falls from an isolate, a heap and a thread to
+one context — so more cells simply stay resident, and hibernation is both
+rarer and cheaper when it happens.
+
+## Four hazards, in the order they bite
+
+**1. `IoContext` is `Rc` and its interior is `RefCell`
+(`js.rs:6640`, `:6695`).** A request task on a multi-threaded runtime must
+be `Send`; `Rc<IoContext>` is not.
+
+This page used to say the answer was to keep the context **in the isolate**,
+in a map keyed by request id, so the task carried only the id. That was
+wrong, and worth recording as wrong: a live map keyed by request id *is*
+`idmap`, the demultiplexing table this whole refactor exists to delete.
+
+The actual answer was to make `IoContext` `Send + Sync` — `Rc` to `Arc`, the
+three `RefCell` interiors to `Mutex` — so the request simply owns its own
+context. `Global<T>` is already `Send + Sync` (`handle.rs:357`), so nothing
+else stood in the way. The locks are uncontended by construction, since only
+the isolate's holder can reach a context, and they are taken about twice per
+request. **Done**, with a compile-time assertion so it cannot regress.
+
+**1b. Thread-locals that are really isolate state — the hazard this page
+missed.** `IoContext` was not the only one. `PROMISES` (`js.rs:838`), the
+map of JS promise resolvers awaiting an async op, was a `thread_local!`.
+Under the pump every turn of a request ran on the one pump thread, so that
+was invisible; under D1 turn 1 registers a resolver on one tokio worker and
+turn 2 looks it up on another, finds nothing, and `resolve_res` **returns
+silently** (`js.rs:860`). The handler then awaits a promise nothing will
+ever settle.
+
+It is now a process-wide `Mutex<HashMap<..>>`, which is sound because op ids
+come from one process-wide counter, so an id names exactly one resolver in
+exactly one isolate's heap.
+
+**Finding one at a time was the mistake.** Here is the whole audit of
+`js.rs`, which should have been done before step 4 rather than during it.
+The question to ask of each is *what is this actually scoped to* — the
+thread was only ever standing in for something else:
+
+| thread_local | really scoped to | outcome |
+|---|---|---|
+| `PROMISES` | the process (ids are globally unique) | global `Mutex` |
+| `CANCELLED_REQUESTS` | the process | global `Mutex` |
+| `ZLIB_STREAMS` + `_NEXT` | the process | global `Mutex` + `AtomicU64` |
+| `TEXT_DECODERS` + `_NEXT` | the process | global `Mutex` + `AtomicU64` |
+| `MODREG` | **one isolate** | `v8` isolate slot |
+| `WS_CAPTURE` | one cell | left; step 5 moves it |
+| `CURRENT` | one turn | correct as a thread-local |
+| `HTTP`, `HTTP_MANUAL`, `DO_ID_KEYS` | one thread | correct |
+
+Three severities, and they are worth telling apart. `PROMISES` **silently
+no-ops** — the worst, because nothing fails where the bug is. The two
+`_NEXT` counters are worse than a lost lookup: a per-thread counter hands
+*the same id to two different requests*, so one request's
+`CompressionStream` answers another's push. And `MODREG` is the only one
+that is not merely wrong: it holds `Global<Module>` handles into one
+isolate's heap, so two isolates entered from the same tokio worker shared a
+table where `register_stubs` could clear a live isolate's stubs and
+`dynamic_namespace` could localise another isolate's handle. That belongs
+to the isolate, and now lives in an isolate slot beside `runtime_state`.
+
+The general lesson: **before moving any path off a thread, audit its
+`thread_local!`s** — and note that "make it global" is the right answer only
+when the state really is process-wide. For `MODREG` it would have swapped a
+silent bug for a louder one.
+
+**2. Ops must become per-request.** `adopt_spawns` currently pushes into
+the shared `region`. It becomes: return the started ops from `begin`, and
+have the request await them (a `FuturesUnordered` per request, or a plain
+await when there is one). The op ids in `InFlight.ops` stop being an
+attribution mechanism and become just the request's own bookkeeping.
+
+**3. `deliver` must be re-entrant against concurrent requests.** Several
+requests now share an isolate and each takes the gate per turn. Anything
+that assumed "one pump, one turn at a time, therefore no interleaving"
+must be re-read — in particular the `background`/`waitUntil` path, which
+outlives the response and must not be attributed to whichever request
+happens to be entering next.
+
+## Resolved: the reentrant dispatch never gated its writes
+
+The durability failure below was real, and the cause was not the pool.
+**`call_dispatch_to` — the reentrant `CellJob::Fetch` path — never sampled
+the committed-write position at all**, so it answered with
+`write_position: None` and `dispatch_do_call`'s gate acknowledged a write
+it had never proved durable. `call_dispatch_ws`, twenty lines below it in
+the same file, does exactly the sampling that was missing, which is how
+the omission is best seen.
+
+It was reachable before only when a cell called itself while one of its
+handlers was in flight — rare enough that nothing caught it. Once
+stateless requests run concurrently, a burst at one cell is serviced
+almost entirely through the reentrant path, so it stopped being a corner
+and became the common one. That is why 19 of 21 dispatches skipped the
+gate.
+
+Fixed by sampling before and after, as the other two dispatch paths do:
+21 of 21 now gate and the test passes. Two things are worth keeping in
+view from the diagnosis:
+
+- **RPC never gates at all**, reentrant or not. `dispatch_rpc_call`'s
+  `Route::Local` arm returns the result with no gate, and
+  `call_dispatch_rpc` has nowhere to carry a position because it returns
+  `RpcData`. Pre-existing, not caused by D1, and a real hole: an RPC that
+  writes is acknowledged unproven.
+- **The reentrant `WorkerFetch` arm reschedules to `WorkerPool`**
+  (`js.rs:1446`), which step 7 deletes. It has to be redirected to the
+  isolate pool in the same commit, or a nested Worker event goes nowhere.
+
+The original diagnosis follows, kept because the reasoning it records —
+that serialisation was hiding the defect rather than preventing it — is
+the part that generalises.
+
+## Was: step 4 loses the output gate under real concurrency
+
+**`celld cold-restores every acknowledged write after a SIGKILL` fails on
+the pool path and passes without it** (3 of 3 each way, so it is not a
+flake). 53 of the 54 tests in `tests/runtime/celld.ts` pass; this is the
+one, and it is the one that matters most, because it is a durability
+claim: 18 of 20 acknowledged writes did not survive a cold restore.
+
+What the instrumented run shows, for 20 concurrent writes to one cell:
+
+- `dispatch_do_call` ran **21** times, as expected;
+- the cell's gated dispatch (`complete_fetch_event` with a
+  `critical_scope`, `js.rs:3063`) ran **2** times;
+- `gate_write` therefore ran **2** times.
+
+So 19 DO calls never reached the path that samples
+`writes_before`/`write_position` and holds the response until durable, yet
+all 20 answered with correct counts 1..20. The acks are real and the gate
+is absent.
+
+**The cause is concurrency, not the pool itself.** Before this change the
+stateless path served one request per worker thread, so 20 writes to one
+cell arrived spread out; the pool runs them genuinely concurrently and they
+arrive as a burst. Two things follow that the serialised path never
+exercised: the co-hosted inline route disappears (the Worker entry used to
+run *on the cell's isolate* via `fetch_worker_on_cell`, where
+`env.NS.get(ownScope).fetch()` resolved in-isolate and gated through
+`dispatch_gate`), and whatever routing the burst takes instead is not
+reaching `Route::Local` for 19 of 21 calls.
+
+**`write_position` is still a weak signal** even with the reentrant path
+fixed (`main.rs:4899`: it is `sqlite3_total_changes` on the connection, and
+"must become the per-request delta of committed app writes before
+default-on"). Making cells interleave in step 5 puts more load on this
+seam, so correcting it is worth doing before, not after.
+
+## Cell requests interleave, which needs an input gate celld lacks
+
+Decided (ry): **one-fetch-at-a-time per cell is not a contract to keep.**
+It is not how Durable Objects work, and two requests to one cell must be
+able to overlap — one suspended on a timer while another completes.
+
+That guarantee exists today only by accident: each cell owns a thread
+running a blocking loop, so requests queue behind each other
+(`main.rs:621`, "a cell runs one fetch at a time"). Nobody wrote a lock;
+the thread is the lock. Deleting the thread deletes the guarantee, which
+is what we want — **there must be no per-cell mutex** replacing it.
+
+But it exposes something. workerd allows the same concurrency and makes
+it safe with an **input gate**: `io-gate.h` — "An InputGate blocks
+incoming events from being delivered to an actor while the lock is held"
+— held across anything that must not be interrupted. In workerd that is
+storage, because its async KV API can suspend on a cache miss
+(`actor-state.h:49`); its SQL API is synchronous (`sql.h:41`) and does
+not gate.
+
+**In celld storage never gates**, because every path is local SQLite
+underneath and completes inside the turn that started it — even the
+async-shaped one, whose `await Promise.resolve()` drains in the same
+microtask checkpoint. The gate's user here is **`blockConcurrencyWhile`**
+(`harness.js:1001`), which holds across arbitrary user code including real
+awaits. Today it is a JS promise chain serialising blocks against each
+other while the per-cell thread supplies the actual exclusion — so it is
+another guarantee the thread was providing by accident.
+
+**celld has an output gate and no input gate** (`main.rs:267`,
+`ltx_repl.rs:251` hold a response until its writes are durable; nothing
+gates delivery). Today that is fine because one-fetch-at-a-time makes it
+unreachable. Once cells interleave it is reachable, and celld's cell
+semantics become weaker than a Durable Object's.
+
+**Built ahead of the shell (ry: sooner rather than later).**
+`celld_logic::gate::InputGate` is the decision half: `may_deliver`,
+`acquire`, `release` (returning who to wake), `park`, and `forget` for an
+event that died holding it. Nesting is a depth count, because a handler
+can start several storage operations before any lands and opening on the
+first would admit an event while the rest are in flight. Waiters are FIFO
+so a cell whose requests all touch storage cannot starve one that has
+waited longest. 14 unit tests in `tests/dst/`.
+
+The shell owes it three things at step 5: an event id per deliverable
+thing (request turn, alarm, subrequest response, stream wakeup), a call to
+`acquire`/`release` around `blockConcurrencyWhile` (not around storage,
+which does not suspend), and `forget` on every path where a request ends — including cancellation, which is the one that
+would otherwise wedge a cell permanently.
+
+## Order of work
+
+Each step ends with a buildable tree. Tests may fail in the middle; the
+build must not.
+
+1. **Make `IoContext` `Send + Sync`** so a request can carry its own. No
+   behaviour change, still under the pump. Verify: full private suite
+   green. (Superseded the original "move it into the isolate" — see hazard
+   1. It landed much smaller than planned.)
+2. **Split `turn()` into `begin` and `deliver`**, still called by
+   `pump_stateless`. The pump becomes a thin loop over the new pair.
+   Verify: full private suite green. Nothing has moved yet.
+3. **Give `WorkerIsolate` a context per cell**, still one cell per
+   isolate. Another pure refactor: nothing shares yet, but the shape that
+   allows sharing is in place. Verify: full private suite green.
+4. **Route stateless requests through the pool**, replacing
+   `fetch_worker_pool`'s send-and-await with the per-request loop.
+
+   **This step is larger than the sentence above suggests, and the plan
+   under-scoped it.** The send-and-await *is* thin; what sits on the far end
+   of the channel is not. `fetch_and_reply_inner` runs `run_loop_then`, which
+   also owns the op region, a `CellJob` receiver for reentrant dispatch,
+   request-cancellation polling, alarm deadlines, socket regions, execution
+   termination, and a resolver purge on exit. The per-request loop has to
+   account for each of those or lose it silently. Two were found by running
+   the suite rather than by reading: the missing second microtask checkpoint
+   after a response is marshalled (a streaming body registers its pump ops
+   only then — `run_loop_then` does this at `published_this_turn`), and the
+   `PROMISES` thread-local of hazard 1b.
+
+   Still no flag: the old path goes in the same commit rather than being kept
+   beside it (ry).
+5. **Route cells through `pool.for_cell`**, replacing the per-cell thread
+   at `runtime.rs:579`. This is where the 1,000-1,200 threads per node
+   from the tenk run go away, and where cells begin sharing isolates.
+6. **Wire `blockConcurrencyWhile` to the input gate.** A JS-to-host seam
+   rather than a Rust change: `harness.js:1001` keeps its own promise
+   chain today, which must be replaced by ops that call
+   `InputGate::acquire`/`release`, with `forget` on the paths where an
+   event dies.
+7. **Delete `pump_stateless`, `WorkerPool` and the worker threads.**
+   Mostly deletions.
+
+Steps 1 to 3 are refactors under the existing pump and should stay green
+throughout — deliberately, so the two risky moves (`IoContext`, per-cell
+contexts) each happen alone and verifiably. Step 4 onward is where tests
+legitimately go red.
+
+**Steps 5 and 6 ideally land together**, because the moment the per-cell
+thread dies `blockConcurrencyWhile` stops blocking and nothing says so.
+The decision is to get the shape working first and close the gap after
+(ry), which is the right call for momentum — but between those two commits
+a cell can interleave through a block, so **neither is a place to stop**,
+and no fleet run in that window means anything about cell consistency.
+
+**Not in scope, deliberately.** Heap limits stay per-isolate at their
+current default. A node-level budget divided across live isolates is
+probably right eventually (a 32-core box could otherwise reach 64
+isolates times 128 MB of ceiling), but it is a separate change and not a
+prerequisite (ry).
+
+## The disabled tests cover exactly what this changes
+
+`runtime_modes.ts:95` sets `SKIP_FLAKY_UNDER_LOAD = true`, which disables a
+handful of tests whose stated reason is "high-concurrency reentrant dispatch
+and cross-cell response streaming/cancellation" — the fan-out being too slow
+under load, and a reader-cancellation race returning a wrong body. That is a
+precise description of the ground D1 moves.
+
+Two consequences worth stating. **The suite is quieter than it looks**: a
+green mode matrix does not currently cover reentrant dispatch under
+concurrency, which is the path that hid the output-gate bug. And the skips
+are worth revisiting *after* step 5 rather than before — if the flakiness
+came from hundreds of concurrent cold activations queueing behind
+one-fetch-at-a-time cells, sharing isolates may remove the cause rather than
+aggravate it. Neither guess should be trusted; flip the flag and measure.
+
+## What to verify, not assume
+
+- **A suspended request holds no isolate.** The toy4 measurement is the
+  template: with N isolates and a d-second handler delay, throughput above
+  `N/d` proves interleaving. Assert it, do not infer it from the code.
+- **`waitUntil` still binds to the right dispatch.** The conformance
+  corpus pins this against workerd and it is the thing hazard 3 breaks.
+- **Cell requests overlap.** Two requests for one cell must be able to be
+  in flight together, one suspended while the other runs — the property
+  the per-cell thread accidentally forbids today. And a cell suspended on
+  I/O must not block a different cell sharing its isolate.
+- **A cell cannot observe another cell's globals.** The correctness
+  requirement that per-cell contexts exist to satisfy, and the one worth a
+  direct test rather than trusting the context boundary.
+- **Counters return to zero.** `turns` and `requests` are the input to
+  every placement decision, so a leak silently corrupts placement forever.
+  `Turn` and `Affiliation` are RAII for this reason; a test should drive
+  errors and cancellations and assert the pool settles empty.

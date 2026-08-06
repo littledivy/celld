@@ -1,0 +1,9 @@
+# TEMPORARY, paired with the [patch.crates-io] in Cargo.toml, and removed
+# with it once denoland/rusty_v8#2044 and #2045 are released.
+#
+# The published prebuilt for v8 152.0.0 has no Locker symbols, so the build
+# links the sibling checkout's already-built archive rather than downloading
+# one or rebuilding V8 from source. Paths are relative to this directory.
+[env]
+RUSTY_V8_ARCHIVE = { value = "../../rusty_v8/target/release/gn_out/obj/librusty_v8.a", relative = true }
+RUSTY_V8_SRC_BINDING_PATH = { value = "../../rusty_v8/target/release/gn_out/src_binding.rs", relative = true }

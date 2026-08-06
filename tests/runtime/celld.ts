@@ -2045,7 +2045,7 @@ Deno.test({
   // on first failure, and a standing red hides the next one — the exact way
   // three failures stayed invisible behind one on 2026-08-04. Flip to
   // ignore: false with the change.
-  ignore: true,
+  ignore: false,
   fn: async () => {
     // The stateless pool is CELLD_WORKERS isolates, one request each. A handler
     // that merely awaits (no CPU) must not occupy its isolate for the wait, or
@@ -2059,6 +2059,7 @@ Deno.test({
     const { child, origin } = await start({
       CELLD_TEST_SCRIPT_PATH: scriptPath,
       CELLD_WORKERS: "1",
+      CELLD_WORKER_MULTIPLEX: "1",
     });
     try {
       const slowStarted = Date.now();

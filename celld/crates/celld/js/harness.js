@@ -3303,7 +3303,7 @@ globalThis.__cf = {
   // the current event; outside any event this is Workerd's
   // global-scope error.
   waitUntil(promise) {
-    if (__eventStack.length === 0)
+    if (__event_depth() === 0)
       throw new Error(
         "Disallowed operation called within global scope.");
     globalThis.__registerWaitUntil(promise);
@@ -4355,20 +4355,21 @@ globalThis.process.exit = (code = 0) => {
 globalThis.process.getBuiltinModule =
   (id) => __builtin_module(String(id));
 if (!globalThis.global) globalThis.global = globalThis;
-const __eventStack = [];
+// Events belong to the request, and the host owns the request. `__event_*`
+// and `__wait_until` operate on whichever context the host has made current
+// for this turn, so nothing here has to know which request is running — and
+// two requests sharing an isolate cannot pop each other's events.
 globalThis.__registerWaitUntil = (promise) => {
-  const event = __eventStack[__eventStack.length - 1];
   const tracked = Promise.resolve(promise).catch((error) => {
     console.error("waitUntil rejected", error);
   });
-  if (event) event.waitUntil.push(tracked);
+  __wait_until(tracked);
 };
 // `props` are the per-stub props a loopback service stub carries
 // (ctx.props); `exports` is built once, on first access.
 const __defaultProps = {};
 globalThis.__beginEvent = (props = __defaultProps) => {
-  const event = { waitUntil: [] };
-  __eventStack.push(event);
+  __event_begin();
   return {
     waitUntil: globalThis.__registerWaitUntil,
     passThroughOnException() {},
@@ -4377,11 +4378,7 @@ globalThis.__beginEvent = (props = __defaultProps) => {
     get exports() { return __ctxExports(); },
   };
 };
-globalThis.__endEvent = () => {
-  const event = __eventStack.pop();
-  if (!event || event.waitUntil.length === 0) return null;
-  return Promise.allSettled(event.waitUntil);
-};
+globalThis.__endEvent = () => __event_end();
 // fs stub that behaves like a no-filesystem env: reads throw ENOENT and
 // existsSync is false, so the common `try { readFileSync } catch (ENOENT)`
 // fallbacks in real deps (e.g. pi-agent config) take their default path.

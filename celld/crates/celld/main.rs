@@ -518,6 +518,7 @@ struct AppHandle {
     max_outbound_websockets: usize,
 }
 
+
 impl AppHandle {
     async fn request(&self, cell: String) -> Result<Routed, RequestError> {
         self.request_with_mode(cell, false).await
@@ -575,6 +576,11 @@ impl AppHandle {
             .runtime
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Worker runtime unavailable"))?;
+        // Admission happens in the runtime, against the pool that actually
+        // holds the requests. It used to be duplicated here against an empty
+        // `PoolLoad` — a snapshot with no isolates and no affiliations, which
+        // could only ever answer "yes" once pressure stopped refusing
+        // outright. A decision made against a fake reading is not a fast path.
         let js_request = celld::js::next_request_id();
         // The Worker entry is stateless — run it in the pool, always. Routing it
         // to a "landing cell" existed only to make an `env.NS.get(id)` call
@@ -837,6 +843,9 @@ impl Actor {
             Ownership::S3(s3) => Some(s3.live()),
             Ownership::Memory(_) => None,
         };
+        if let Some(live) = &live_load {
+            celld::ownership_store::set_node_load(live.clone());
+        }
         let process_generation = match &ownership {
             Ownership::S3(s3) => s3
                 .process_generation()
@@ -3865,10 +3874,20 @@ async fn handle_ingress(request: Request<Incoming>, app: AppHandle) -> HttpReply
     };
     match app.fetch_worker(url, method, body, headers).await {
         Ok(worker_response) => runtime_response(worker_response),
-        Err(error) => response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Worker failed: {error:#}"),
-        ),
+        Err(error) => match error.downcast_ref::<celld::pool::AdmitError>() {
+            // Saturation is not a failure of the request. Answering it now
+            // lets the caller retry or shed; holding the connection until its
+            // own deadline is what a node with no capacity used to do.
+            Some(refused @ celld::pool::AdmitError::Refused(_)) => response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Worker refused: {refused}"),
+            ),
+            // A build failure is a fault, not saturation.
+            Some(celld::pool::AdmitError::Build(_)) | None => response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Worker failed: {error:#}"),
+            ),
+        },
     }
 }
 

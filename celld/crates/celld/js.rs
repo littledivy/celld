@@ -607,29 +607,21 @@ pub fn ws_pull_unregister(id: u64) {
     ws_pull().lock().unwrap().remove(&id);
 }
 
-thread_local! {
-    /// Sockets opened by the region currently running on this thread, one
-    /// frame per nested region. `asyncrt` aborts a region's pending ops on
-    /// exit; these are the host-side resources that abort cannot reach, so
-    /// the region closes them itself.
-    static WS_PULL_REGION: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
-    /// Sockets opened before the region exists. A handler runs synchronously
-    /// up to its first await BEFORE its run loop is entered, so a socket
-    /// constructed at the top of a handler is created with no frame to belong
-    /// to. The loop adopts these when it starts.
-    static WS_PULL_PENDING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-}
-
 pub fn ws_region_enter() {
-    let adopted =
-        WS_PULL_PENDING.with(|pending| pending.borrow_mut().drain(..).collect::<Vec<_>>());
-    WS_PULL_REGION.with(|regions| regions.borrow_mut().push(adopted));
+    let context = current_context();
+    let adopted = context.pending_sockets.lock().unwrap().drain(..).collect();
+    context.sockets.lock().unwrap().push(adopted);
 }
 
 /// Close every isolate-polled socket the closing region opened. A Worker
 /// socket lives and dies with its request, exactly as it does on Cloudflare.
 pub fn ws_region_exit() {
-    let opened = WS_PULL_REGION.with(|regions| regions.borrow_mut().pop().unwrap_or_default());
+    let opened = current_context()
+        .sockets
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap_or_default();
     for id in opened {
         ws_emit(id, WsOut::Close(1001, "request ended".into()));
         ws_pull_unregister(id);
@@ -638,13 +630,15 @@ pub fn ws_region_exit() {
 }
 
 fn ws_region_track(id: u64) {
-    WS_PULL_REGION.with(|regions| {
-        if let Some(current) = regions.borrow_mut().last_mut() {
-            current.push(id);
-            return;
+    let context = current_context();
+    let mut regions = context.sockets.lock().unwrap();
+    match regions.last_mut() {
+        Some(current) => current.push(id),
+        None => {
+            drop(regions);
+            context.pending_sockets.lock().unwrap().push(id);
         }
-        WS_PULL_PENDING.with(|pending| pending.borrow_mut().push(id));
-    });
+    }
 }
 pub enum WsIn {
     Text(String),
@@ -766,6 +760,10 @@ pub fn ws_unregister(id: u64) {
         decrement_regular_ws(&meta.scope);
     }
 }
+// Deliberately NOT on `IoContext`: this is reached only from the cell
+// `webSocketMessage` path, and the DO contract serializes a cell's events, so
+// there is no second request to confuse it with. It moves when cells adopt
+// the multiplexing loop, which is its own design.
 thread_local! {
     // Output-gate capture. While a `webSocketMessage` runs, its outbound frames
     // are collected here instead of hitting the wire, so the shell can hold them
@@ -840,26 +838,48 @@ pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
 }
 
 thread_local! {
-    // JS promise resolvers awaiting an async op, keyed by the op's id.
-    static PROMISES: RefCell<HashMap<u64, v8::Global<v8::PromiseResolver>>> =
-        RefCell::new(HashMap::new());
     // One outbound HTTP client per JS thread — building it per fetch rebuilds
     // the TLS stack every call (async-op-hazards.md).
     static HTTP: reqwest::Client = reqwest::Client::new();
     static HTTP_MANUAL: reqwest::Client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none()).build().unwrap();
     static DO_ID_KEYS: RefCell<HashMap<String, [u8; 32]>> = RefCell::new(HashMap::new());
-    static CANCELLED_REQUESTS: RefCell<HashSet<RequestId>> = RefCell::new(HashSet::new());
 }
+
+/// JS promise resolvers awaiting an async op, keyed by the op's id.
+///
+/// **Process-wide, not per thread.** Under D1 a request's turns run on
+/// whichever tokio worker picks them up, so a resolver registered on one
+/// thread is resolved from another; a thread-local map loses it, and
+/// `resolve_res` fails to find the resolver and returns silently, leaving the
+/// handler awaiting a promise nothing will ever settle.
+///
+/// One map for every isolate is safe because op ids come from a single
+/// process-wide counter (`asyncrt::NEXT_ID`), so an id names exactly one
+/// resolver in exactly one isolate's heap, and only that isolate's holder
+/// ever looks it up.
+static PROMISES: OnceLock<Mutex<HashMap<u64, v8::Global<v8::PromiseResolver>>>> = OnceLock::new();
+
+fn promises() -> &'static Mutex<HashMap<u64, v8::Global<v8::PromiseResolver>>> {
+    PROMISES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Requests cancelled by a reentrant `AbortFetch`. Global for the same reason
+/// as [`promises`]: the turn that observes a cancellation need not be on the
+/// thread that recorded it.
+static CANCELLED_REQUESTS: OnceLock<Mutex<HashSet<RequestId>>> = OnceLock::new();
+
+fn cancelled_requests() -> &'static Mutex<HashSet<RequestId>> {
+    CANCELLED_REQUESTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
-    PROMISES.with(|p| {
-        p.borrow_mut().insert(id, r);
-    });
+    promises().lock().unwrap().insert(id, r);
 }
 
 /// Resolve or reject op `id`'s promise with its outcome.
 fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
-    let g = match PROMISES.with(|p| p.borrow_mut().remove(&id)) {
+    let g = match promises().lock().unwrap().remove(&id) {
         Some(g) => g,
         None => return,
     };
@@ -889,7 +909,7 @@ fn bytes_value<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Loca
     v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into()
 }
 
-fn handler_budget() -> Duration {
+pub fn handler_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         Duration::from_secs(
@@ -940,10 +960,9 @@ fn take_pending_abort(request_id: RequestId) -> bool {
     false
 }
 
-fn take_request_cancellation(request_id: Option<RequestId>) -> bool {
+pub fn take_request_cancellation(request_id: Option<RequestId>) -> bool {
     request_id.is_some_and(|request_id| {
-        CANCELLED_REQUESTS.with(|requests| requests.borrow_mut().remove(&request_id))
-            || take_pending_abort(request_id)
+        cancelled_requests().lock().unwrap().remove(&request_id) || take_pending_abort(request_id)
     })
 }
 
@@ -1210,15 +1229,14 @@ where
     };
     // region close: `region` drops here (aborts survivors); purge resolvers for
     // anything still pending or enqueued-but-unspawned so PROMISES can't leak.
-    for id in idmap.values() {
-        PROMISES.with(|p| {
-            p.borrow_mut().remove(id);
-        });
-    }
-    for (id, _) in asyncrt::drain_spawns() {
-        PROMISES.with(|p| {
-            p.borrow_mut().remove(&id);
-        });
+    {
+        let mut promises = promises().lock().unwrap();
+        for id in idmap.values() {
+            promises.remove(id);
+        }
+        for (id, _) in asyncrt::drain_spawns() {
+            promises.remove(&id);
+        }
     }
     result
 }
@@ -1453,9 +1471,7 @@ fn handle_reentrant_job(
         }
         CellJob::AbortFetch { request_id } => match abort_incoming_request(tc, request_id) {
             Ok(true) => {
-                CANCELLED_REQUESTS.with(|requests| {
-                    requests.borrow_mut().insert(request_id);
-                });
+                cancelled_requests().lock().unwrap().insert(request_id);
             }
             Ok(false) => {}
             Err(error) => {
@@ -1609,6 +1625,17 @@ fn call_dispatch_to(
         None => v8::null(tc).into(),
     };
     let recv = v8::undefined(tc).into();
+    // Sample the committed-write position across the handler, exactly as the
+    // non-reentrant dispatch (`dispatch_to_and_reply`) and `call_dispatch_ws`
+    // do. Without it this path answers with `write_position: None` and the
+    // output gate acknowledges a write it never proved durable.
+    //
+    // It was reachable before only when a cell called itself while one of its
+    // handlers was in flight. Once stateless requests run concurrently, a
+    // burst at one cell is serviced almost entirely here, so the gap stopped
+    // being a corner and became the common path — 18 of 20 acknowledged
+    // writes lost in `cold-restores every acknowledged write after a SIGKILL`.
+    let before = storage::write_position(scope);
     begin_event_context(tc)?;
     let Some(ret) = f.call(
         tc,
@@ -1623,7 +1650,12 @@ fn call_dispatch_to(
         return Err(anyhow!(error));
     }
     let ret = ret?;
-    read_response(tc, ret, Some(rx))
+    let mut response = read_response(tc, ret, Some(rx))?;
+    response.write_position = match (before, storage::write_position(scope)) {
+        (Some(before), Some(after)) if after > before => Some(after),
+        _ => None,
+    };
+    Ok(response)
 }
 
 /// An `RpcData` payload as the JS argument `__dispatchRpc` expects: a string
@@ -2011,11 +2043,76 @@ pub struct Worker {
 }
 
 pub struct WorkerIsolate {
-    isolate: v8::OwnedIsolate,
-    context: v8::Global<v8::Context>,
-    fetch: v8::Global<v8::Function>,
+    /// Shared rather than owned: under D1 an isolate belongs to no thread,
+    /// and a worker enters it by taking its `v8::Locker`
+    /// (wiki/designs/isolate-threading.md).
+    ///
+    /// Every `lock()` below blocks until the current holder releases. That is
+    /// only safe because the pool takes an async permit for this isolate
+    /// first, so the lock is uncontended by construction; a `lock()` reached
+    /// without that permit would be a blocking call on a tokio worker.
+    isolate: v8::SharedIsolate,
+    /// One realm per cell, plus the default one every entry path uses.
+    ///
+    /// A cell owns a realm, not an isolate: what is shared is the isolate,
+    /// its heap and the compiled script, and what is separate is the globals
+    /// and object graph the script builds. That separation is the whole
+    /// isolation requirement (`wiki/designs/isolate-threading.md`).
+    ///
+    /// Behind a `Mutex` rather than owned outright because `SharedIsolate::lock`
+    /// borrows the isolate shared, so a call site that wants to open a realm
+    /// while entered cannot also hold `&mut self`.
+    realms: Mutex<HashMap<String, Realm>>,
     original_heap_limit: usize,
     runtime_state: Arc<ActorRuntimeState>,
+}
+
+/// The key of the realm every non-cell path runs in: the stateless Worker
+/// entry, entrypoint RPC, and the Worker entry when it runs on a cell isolate.
+const DEFAULT_REALM: &str = "";
+
+/// One cell's slice of a shared isolate.
+///
+/// `fetch` lives here rather than beside the isolate because a function is a
+/// value in the realm that created it — one entry per context, not one per
+/// isolate.
+struct Realm {
+    context: v8::Global<v8::Context>,
+    fetch: v8::Global<v8::Function>,
+}
+
+impl WorkerIsolate {
+    /// Localise this cell's realm, falling back to the default one.
+    ///
+    /// **Taking the scope is the point.** Reaching a realm means touching
+    /// `Global` handles, which on a shared isolate is only legal while its
+    /// `Locker` is held — and there is no scope to pass until the isolate is
+    /// locked. So the requirement is structural rather than a comment asking
+    /// callers to remember it. It was a comment, and the one call site that
+    /// forgot cloned two `Global`s a line too early; the panic happened
+    /// inside a spawned request task, where tokio swallowed it and it
+    /// surfaced only as a poisoned mutex on every later request.
+    ///
+    /// Returning `Local`s also costs nothing: the map's lock is released
+    /// here rather than held across the turn, and no handle is cloned.
+    fn realm<'s>(&self, hs: &mut v8::PinScope<'s, '_, ()>, cell: &str) -> Entered<'s> {
+        let realms = self.realms.lock().unwrap();
+        let realm = realms
+            .get(cell)
+            .or_else(|| realms.get(DEFAULT_REALM))
+            .expect("worker isolate has no default realm");
+        Entered {
+            context: v8::Local::new(hs, &realm.context),
+            fetch: v8::Local::new(hs, &realm.fetch),
+        }
+    }
+}
+
+/// One realm, entered. Valid only for the scope that produced it, which is
+/// what ties it to the isolate being locked.
+struct Entered<'s> {
+    context: v8::Local<'s, v8::Context>,
+    fetch: v8::Local<'s, v8::Function>,
 }
 
 impl std::ops::Deref for Worker {
@@ -2122,8 +2219,9 @@ fn v8_heap_limit_bytes() -> usize {
 
 impl Drop for WorkerIsolate {
     fn drop(&mut self) {
-        self.isolate
-            .remove_near_heap_limit_callback(near_heap_limit, self.original_heap_limit);
+        let limit = self.original_heap_limit;
+        let mut locker = self.isolate.lock();
+        locker.remove_near_heap_limit_callback(near_heap_limit, limit);
     }
 }
 
@@ -2165,6 +2263,662 @@ impl std::error::Error for AlarmRunError {
     }
 }
 
+/// One in-flight request inside a shared isolate.
+///
+/// Owned by the request's own tokio task, which is why every field is
+/// `Send`: the task suspends between turns and can resume on any worker,
+/// then re-enters the isolate it is affiliated with.
+pub struct InFlight {
+    /// The handler's promise. A `Global` because it outlives the turn that
+    /// created it: Locals never cross a turn, exactly as workerd's
+    /// `Worker::Lock` never does.
+    promise: v8::Global<v8::Promise>,
+    context: Arc<IoContext>,
+    request_id: Option<RequestId>,
+    active_request_id: Option<RequestId>,
+    reply: Option<tokio::sync::oneshot::Sender<Result<HttpResponse>>>,
+    /// `waitUntil` work still running after the response was sent. The
+    /// request stays in flight until it settles, as the single-request loop
+    /// keeps driving it.
+    background: Option<v8::Global<v8::Promise>>,
+    /// Ops this request is waiting on, so a completion can be attributed to
+    /// the request whose context must be current while its continuation runs.
+    ops: std::collections::HashSet<u64>,
+    started: Instant,
+}
+
+impl InFlight {
+    fn answer(&mut self, result: Result<HttpResponse>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(result);
+        }
+    }
+
+    /// Done when the response has been sent and nothing is left running.
+    pub fn finished(&self) -> bool {
+        self.reply.is_none() && self.background.is_none() && self.ops.is_empty()
+    }
+
+    /// How long this handler may still run, or `None` once it has answered.
+    ///
+    /// The budget bounds the *response*, not the request: `waitUntil` work
+    /// continues after the client has been served and is not charged for the
+    /// time the handler already spent.
+    pub fn remaining(&self, budget: Duration) -> Option<Duration> {
+        self.reply
+            .is_some()
+            .then(|| budget.saturating_sub(self.started.elapsed()))
+    }
+
+    /// Give up on a handler that will not settle.
+    pub fn time_out(&mut self, budget: Duration) {
+        self.answer(Err(anyhow!(
+            "handler exceeded {}s budget",
+            budget.as_secs()
+        )));
+    }
+
+    /// Nothing this request awaits can move it, so it will never settle on
+    /// its own. Reachable when a handler awaits a promise only some *other*
+    /// request could resolve — which the pump concealed, because it settled
+    /// every entry on every turn whoever the turn belonged to.
+    pub fn stuck(&mut self) {
+        self.answer(Err(anyhow!("handler is waiting on nothing")));
+        self.background = None;
+    }
+
+    /// Has the client been answered? `waitUntil` work can still be running.
+    pub fn answered(&self) -> bool {
+        self.reply.is_none()
+    }
+
+    /// Whether a client can still disconnect from this request. A request
+    /// with no id is internal and has no client to hang up.
+    pub fn cancellable(&self) -> bool {
+        self.reply.is_some() && self.request_id.is_some()
+    }
+
+    pub fn request_id(&self) -> Option<RequestId> {
+        self.request_id
+    }
+
+    /// The request is over and its remaining ops are being dropped. Purge
+    /// their resolvers.
+    ///
+    /// `promises()` is process-wide and an op that never completes would
+    /// otherwise leave its `Global<PromiseResolver>` there for the life of
+    /// the process. `run_loop_then` does the same when its region closes;
+    /// a request that drives itself has to do it on its own way out.
+    pub fn abandon(&mut self) {
+        if self.ops.is_empty() {
+            return;
+        }
+        let mut promises = promises().lock().unwrap();
+        for id in self.ops.drain() {
+            promises.remove(&id);
+        }
+    }
+}
+
+impl Worker {
+    /// Serve many requests from one isolate, entering it one turn at a time.
+    ///
+    /// `run_loop_then` blocks inside its V8 scope until its own promise
+    /// settles, so an awaiting handler holds the isolate and the thread for
+    /// its whole wall-clock life — which is why stateless throughput
+    /// collapses at `CELLD_WORKERS` concurrent slow requests. Here the
+    /// isolate is entered per turn and left between turns, so a suspended
+    /// request holds only memory.
+    ///
+    /// Selected by `CELLD_WORKER_MULTIPLEX`; the single-request loop stays
+    /// the default until a fleet says otherwise.
+    pub fn pump_stateless(
+        &mut self,
+        jobs: &std::sync::Mutex<std::sync::mpsc::Receiver<crate::WorkerJob>>,
+        arrived: &tokio::sync::Notify,
+        max_in_flight: usize,
+    ) {
+        let mut region: JoinSet<(u64, Result<asyncrt::OpOut, String>)> = JoinSet::new();
+        let mut idmap: HashMap<tokio::task::Id, u64> = HashMap::new();
+        let mut inflight: Vec<InFlight> = Vec::new();
+        let budget = handler_budget();
+
+        loop {
+            // Take work when there is room. Block only when nothing is in
+            // flight; otherwise a parked request's op must be able to wake
+            // us, and that wait happens below.
+            let job = if inflight.is_empty() {
+                match jobs.lock().expect("stateless worker queue poisoned").recv() {
+                    Ok(job) => Some(job),
+                    Err(_) => return,
+                }
+            } else if inflight.len() < max_in_flight {
+                jobs.lock()
+                    .expect("stateless worker queue poisoned")
+                    .try_recv()
+                    .ok()
+            } else {
+                None
+            };
+
+            if job.is_some() && self.turn(job, None, &mut inflight, &mut region, &mut idmap) {
+                return;
+            }
+            if inflight.is_empty() {
+                continue;
+            }
+
+            // Wait OUTSIDE the isolate for whichever comes first: one of this
+            // isolate's ops finishing, or a new job arriving. No scope is
+            // held here, which is the whole point — a suspended request stops
+            // nothing. There is no polling tick: the only timeout is the
+            // earliest handler deadline, so an idle pump sleeps until real
+            // work arrives rather than waking to ask.
+            let deadline = inflight
+                .iter()
+                .filter(|entry| entry.reply.is_some())
+                .map(|entry| budget.saturating_sub(entry.started.elapsed()))
+                .min();
+            let joined = asyncrt::block_on(async {
+                let wait = async {
+                    tokio::select! {
+                        completed = region.join_next_with_id() => Some(completed),
+                        // A job arrived; go around and pick it up. Nothing to
+                        // resolve, so this yields no completion.
+                        _ = arrived.notified(), if inflight.len() < max_in_flight => None,
+                    }
+                };
+                match deadline {
+                    Some(deadline) => tokio::time::timeout(deadline, wait).await.unwrap_or(None),
+                    None => wait.await,
+                }
+            });
+            match joined {
+                Some(Some(Ok((task, (op, res))))) => {
+                    idmap.remove(&task);
+                    if self.turn(
+                        None,
+                        Some((op, res)),
+                        &mut inflight,
+                        &mut region,
+                        &mut idmap,
+                    ) {
+                        return;
+                    }
+                }
+                Some(Some(Err(join_error))) => {
+                    if let Some(op) = idmap.remove(&join_error.id()) {
+                        let res = Err("op aborted".to_string());
+                        if self.turn(
+                            None,
+                            Some((op, res)),
+                            &mut inflight,
+                            &mut region,
+                            &mut idmap,
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                // A job arrived, the region drained concurrently, or a
+                // deadline expired. All three mean: go around, having first
+                // swept the budgets below.
+                Some(None) | None => {}
+            }
+
+            // A handler that never settles must not hold its slot forever.
+            for entry in inflight.iter_mut() {
+                if entry.reply.is_some() && entry.started.elapsed() >= budget {
+                    entry.answer(Err(anyhow!(
+                        "handler exceeded {}s budget",
+                        budget.as_secs()
+                    )));
+                }
+            }
+            inflight.retain(|entry| !entry.finished());
+        }
+    }
+
+    /// One turn: enter the isolate, start a request and/or resolve an op, run
+    /// the microtasks that follow, and answer whatever settled. Returns true
+    /// when the isolate is gone and the pump should stop.
+    ///
+    /// This is scope setup and nothing else. The work is [`begin`],
+    /// [`deliver`], [`cancelled`] and [`settle`], all free functions over the
+    /// scope, so the per-request loop that replaces this pump enters the
+    /// isolate itself and calls the same four halves
+    /// (`wiki/designs/deleting-the-pump.md`).
+    fn turn(
+        &mut self,
+        job: Option<crate::WorkerJob>,
+        completed: Option<(u64, Result<asyncrt::OpOut, String>)>,
+        inflight: &mut Vec<InFlight>,
+        region: &mut JoinSet<(u64, Result<asyncrt::OpOut, String>)>,
+        idmap: &mut HashMap<tokio::task::Id, u64>,
+    ) -> bool {
+        let Some(inner) = self.inner.as_mut() else {
+            return true;
+        };
+        let mut locker = inner.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs, DEFAULT_REALM);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        if let Some((op, res)) = completed {
+            // Whose op is this? Its continuation is that request's JS, so
+            // that request's context has to be current while it runs. The
+            // search belongs to the pump alone: a request awaiting its own
+            // ops already knows the answer.
+            if let Some(index) = inflight.iter().position(|entry| entry.ops.contains(&op)) {
+                deliver(tc, &mut inflight[index], op, res);
+                adopt_spawns(region, idmap, &mut inflight[index]);
+            }
+        }
+
+        if let Some(job) = job {
+            match begin(tc, realm.fetch, job) {
+                Begun::Running(mut entry) => {
+                    adopt_spawns(region, idmap, &mut entry);
+                    inflight.push(*entry);
+                }
+                Begun::Threw(reply) => {
+                    let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
+                }
+                Begun::Nothing => {}
+            }
+        }
+
+        // A client that hung up must not leave its handler running. Checked
+        // every turn, per request: the pump has no per-request loop to fold
+        // it into, which is exactly why it has to be explicit here.
+        for entry in inflight.iter_mut() {
+            cancelled(tc, entry);
+        }
+
+        // Answer everything that settled this turn.
+        for entry in inflight.iter_mut() {
+            settle(tc, entry);
+        }
+        false
+    }
+}
+
+/// The isolate, entered for one turn. Everything a request does to a shared
+/// isolate goes through one of these, and none of them may be held across an
+/// await: the caller takes the pool's async permit first, runs a turn, and
+/// leaves. See `wiki/designs/isolate-threading.md`.
+impl Worker {
+    /// Run a request's first turn.
+    ///
+    /// Returns what is now in flight — `None` when nothing is, the reply
+    /// already carrying the error — and the ops the handler enqueued, which
+    /// the caller awaits with no isolate held.
+    pub fn turn_begin(&mut self, job: crate::WorkerJob) -> (Option<InFlight>, Vec<Op>) {
+        let Some(inner) = self.inner.as_mut() else {
+            return (None, Vec::new());
+        };
+        let mut locker = inner.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs, DEFAULT_REALM);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        match begin(tc, realm.fetch, job) {
+            Begun::Running(mut entry) => {
+                // A handler that returned an already-resolved promise is
+                // finished before it ever suspends, and must not wait for an
+                // op it will never start.
+                let ops = finish_turn(tc, &mut entry);
+                (Some(*entry), ops)
+            }
+            Begun::Threw(reply) => {
+                let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
+                (None, Vec::new())
+            }
+            Begun::Nothing => (None, Vec::new()),
+        }
+    }
+
+    /// Enter the isolate solely to end a request whose client has hung up.
+    ///
+    /// A suspended request notices the disconnect without any isolate — the
+    /// flag is host state — so this is reached only when it has actually
+    /// fired, rather than on a timer as the blocking run loop did.
+    pub fn turn_cancel(&mut self, entry: &mut InFlight) -> Vec<Op> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let mut locker = inner.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs, DEFAULT_REALM);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        cancel(tc, entry);
+        finish_turn(tc, entry)
+    }
+
+    /// Run a later turn: resolve one of this request's ops, drain the
+    /// microtasks that follow, and answer if the handler settled.
+    pub fn turn_deliver(
+        &mut self,
+        entry: &mut InFlight,
+        op: u64,
+        res: Result<asyncrt::OpOut, String>,
+    ) -> Vec<Op> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let mut locker = inner.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs, DEFAULT_REALM);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        deliver(tc, entry, op, res);
+        cancelled(tc, entry);
+        finish_turn(tc, entry)
+    }
+}
+
+/// Close a turn, whatever the turn did.
+///
+/// Every step earns its place and the order is the whole point:
+///
+/// 1. **settle** — the handler's promise may have resolved, so marshal the
+///    response and answer. Marshalling can start a JS-to-host body pump and
+///    register it with `waitUntil`.
+/// 2. **checkpoint** — that pump's native ops exist only once the microtasks
+///    which create them run.
+/// 3. **settle again** — the checkpoint may itself have settled the promise,
+///    or the `waitUntil` aggregate.
+/// 4. **adopt** — only now is the set of ops this request waits on complete.
+///
+/// Draining before step 2 is the bug that made a streaming handler answer
+/// with nothing outstanding and conclude it was waiting on nothing.
+/// `run_loop_then` does the same thing at `published_this_turn`.
+fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
+    settle(tc, entry);
+    tc.perform_microtask_checkpoint();
+    settle(tc, entry);
+    adopt(entry)
+}
+
+/// An op the JS enqueued, and the id whose promise it resolves.
+pub type Op = (u64, asyncrt::OpFuture);
+
+/// Take the ops this turn enqueued, recording them as the request's own.
+///
+/// Drained after `settle`, not before: ending an event runs JS, and anything
+/// that starts there belongs to this request too. The pump drained first and
+/// so could attribute those to whichever entry it settled next.
+fn adopt(entry: &mut InFlight) -> Vec<Op> {
+    let spawns = asyncrt::drain_spawns();
+    for (id, _) in &spawns {
+        entry.ops.insert(*id);
+    }
+    spawns
+}
+
+/// What starting a request produced.
+enum Begun {
+    /// In flight. Its ops must be adopted and its promise driven.
+    Running(Box<InFlight>),
+    /// The handler threw before it could suspend, so nothing is in flight.
+    /// The exception belongs to the caller's `TryCatch` — an unnameable type
+    /// no signature here can take — so the caller reads it and answers.
+    Threw(tokio::sync::oneshot::Sender<Result<HttpResponse>>),
+    /// Nothing started: the job was not a fetch, or the reply already
+    /// carries the error.
+    Nothing,
+}
+
+/// Start a request: build it, call the Worker's `fetch`, and hand back what
+/// is now in flight.
+///
+/// The half of a turn that runs *before* anything can suspend.
+fn begin<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    fetch: v8::Local<'s, v8::Function>,
+    job: crate::WorkerJob,
+) -> Begun {
+    let crate::WorkerJob::Fetch {
+        url,
+        method,
+        body,
+        headers,
+        request_id,
+        reply,
+        ..
+    } = job
+    else {
+        return Begun::Nothing;
+    };
+
+    let context = IoContext::new();
+    let guard = CurrentGuard::enter(context.clone());
+    let started = start_fetch(tc, fetch, &url, &method, &body, &headers, request_id);
+    let promise = match started {
+        Ok(Started::Running(ret, active)) => match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok((promise, active)),
+            Err(_) => resolved_promise(tc, ret).map(|promise| (promise, active)),
+        },
+        Ok(Started::Threw) => {
+            drop(guard);
+            return Begun::Threw(reply);
+        }
+        Err(error) => Err(error),
+    };
+    match promise {
+        Ok((promise, active_request_id)) => {
+            tc.perform_microtask_checkpoint();
+            let entry = InFlight {
+                promise: v8::Global::new(tc, promise),
+                context,
+                request_id,
+                active_request_id,
+                reply: Some(reply),
+                background: None,
+                ops: std::collections::HashSet::new(),
+                started: Instant::now(),
+            };
+            drop(guard);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            drop(guard);
+            let _ = reply.send(Err(error));
+            Begun::Nothing
+        }
+    }
+}
+
+/// Resolve one completed op and run the microtasks that follow, with the
+/// owning request's context current.
+///
+/// The half of a turn that resumes a suspended request. It knows nothing
+/// about any other request: the caller has already established that this op
+/// is `entry`'s.
+fn deliver(
+    tc: &mut v8::PinScope,
+    entry: &mut InFlight,
+    op: u64,
+    res: Result<asyncrt::OpOut, String>,
+) {
+    entry.ops.remove(&op);
+    let guard = CurrentGuard::enter(entry.context.clone());
+    resolve_res(tc, op, res);
+    tc.perform_microtask_checkpoint();
+    drop(guard);
+}
+
+/// End a request whose client has hung up, so its handler stops running.
+fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight) {
+    if entry.reply.is_none() || !take_request_cancellation(entry.request_id) {
+        return;
+    }
+    cancel(tc, entry);
+}
+
+/// End a request whose cancellation has already been taken.
+///
+/// Split from [`cancelled`] because a suspended request observes the
+/// cancellation *outside* the isolate — the flag is host state and costs no
+/// V8 — and only then enters to act on it.
+fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight) {
+    let guard = CurrentGuard::enter(entry.context.clone());
+    if let Some(id) = entry.active_request_id {
+        let _ = abort_incoming_request(tc, id);
+        finish_incoming_request(tc, id);
+    }
+    let background = end_event_context(tc).ok().flatten();
+    entry.background = background.map(|promise| v8::Global::new(tc, promise));
+    drop(guard);
+    entry.answer(Err(anyhow!("The client has disconnected")));
+}
+
+/// Move ops the JS just enqueued into the shared region, remembering which
+/// request they belong to so a completion can find its way back.
+fn adopt_spawns(
+    region: &mut JoinSet<(u64, Result<asyncrt::OpOut, String>)>,
+    idmap: &mut HashMap<tokio::task::Id, u64>,
+    owner: &mut InFlight,
+) {
+    for (id, fut) in asyncrt::drain_spawns() {
+        let handle = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
+        idmap.insert(handle.id(), id);
+        owner.ops.insert(id);
+    }
+}
+
+/// Answer a request whose handler promise has settled, and retire its
+/// `waitUntil` work once that settles too.
+fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
+    if entry.reply.is_some() {
+        let promise = v8::Local::new(tc, &entry.promise);
+        match promise.state() {
+            v8::PromiseState::Pending => {}
+            v8::PromiseState::Fulfilled => {
+                let guard = CurrentGuard::enter(entry.context.clone());
+                let value = promise.result(tc);
+                let answer = read_response(tc, value, None).and_then(|response| {
+                    // Ending the event yields this request's waitUntil
+                    // aggregate, which the pump keeps driving after the
+                    // response goes out.
+                    let background = end_event_context(tc)?;
+                    Ok((response, background))
+                });
+                match answer {
+                    Ok((response, background)) => {
+                        entry.background = background.map(|p| v8::Global::new(tc, p));
+                        entry.answer(Ok(response));
+                    }
+                    Err(error) => entry.answer(Err(error)),
+                }
+                if let Some(request_id) = entry.active_request_id {
+                    finish_incoming_request(tc, request_id);
+                }
+                drop(guard);
+            }
+            v8::PromiseState::Rejected => {
+                let guard = CurrentGuard::enter(entry.context.clone());
+                let reason = reject_reason(tc, promise);
+                let _ = end_event_context(tc);
+                if let Some(request_id) = entry.active_request_id {
+                    finish_incoming_request(tc, request_id);
+                }
+                drop(guard);
+                entry.answer(Err(anyhow!("rejected: {reason}")));
+            }
+        }
+    }
+    if let Some(background) = &entry.background {
+        let promise = v8::Local::new(tc, background);
+        if !matches!(promise.state(), v8::PromiseState::Pending) {
+            entry.background = None;
+        }
+    }
+}
+
+/// Begin a stateless request: build it, call the Worker's `fetch`, and hand
+/// back the promise it returned.
+///
+/// The half of a request that runs *before* it can suspend. Split out from
+/// driving it to completion so a caller can start several and drive them
+/// together; the single-request path starts one and drives it immediately,
+/// which is what it always did.
+///
+/// The caller owns the `IoContext` and must have it current: `__beginEvent`
+/// runs here, and the frame it pushes belongs to this request.
+fn start_fetch<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    fetch: v8::Local<'s, v8::Function>,
+    url: &str,
+    method: &str,
+    body: &[u8],
+    headers: &[(String, String)],
+    request_id: Option<RequestId>,
+) -> Result<Started<'s>> {
+    let req = match request_id {
+        Some(_) => make_incoming_request(tc, url, method, body, headers),
+        None => make_request(tc, url, method, body, headers),
+    }?;
+    let env = harness_env(tc)?;
+    let recv = v8::undefined(tc).into();
+    let f = fetch;
+    let execution_ctx = begin_event_context(tc)?;
+    let Some(ret) = f.call(tc, recv, &[req, env, execution_ctx]) else {
+        // The handler threw synchronously. Termination carries its own error;
+        // otherwise the pending exception is on the caller's TryCatch, which
+        // is the only scope that can read it, so it formats the message.
+        let error = take_execution_termination(tc);
+        let _ = end_event_context(tc);
+        return match error {
+            Some(error) => Err(error),
+            None => Ok(Started::Threw),
+        };
+    };
+    // A handler that suspends must be reachable by an abort: register it as an
+    // incoming request so a client disconnect can cancel it. One that already
+    // settled cannot be cancelled, so its registration is cleared instead.
+    let active_request_id = match request_id {
+        Some(request_id)
+            if ret
+                .try_cast::<v8::Promise>()
+                .is_ok_and(|promise| promise.state() == v8::PromiseState::Pending) =>
+        {
+            if let Err(error) = register_incoming_request(tc, request_id, req) {
+                clear_request_cancellation(request_id);
+                let _ = end_event_context(tc);
+                return Err(error);
+            }
+            Some(request_id)
+        }
+        Some(request_id) => {
+            clear_request_cancellation(request_id);
+            None
+        }
+        None => None,
+    };
+    Ok(Started::Running(ret, active_request_id))
+}
+
+/// What `start_fetch` produced: a running handler, or a synchronous throw
+/// whose exception only the caller's `TryCatch` can read.
+enum Started<'s> {
+    Running(v8::Local<'s, v8::Value>, Option<RequestId>),
+    Threw,
+}
+
 impl Worker {
     /// Compile the worker module, wire the DO harness, and extract the entry
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
@@ -2203,6 +2957,7 @@ impl Worker {
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
         isolate.set_slot(heap_limit_state);
         isolate.set_slot(runtime_state.clone());
+        isolate.set_slot(Arc::new(ModuleRegistry::default()));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap_limit_state_ptr);
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
@@ -2323,9 +3078,13 @@ impl Worker {
         };
         Ok(Worker {
             inner: Some(WorkerIsolate {
-                isolate,
-                context,
-                fetch,
+                // Every setup scope above has closed, so nothing is entered
+                // on top of this isolate and it can be handed over.
+                isolate: isolate.into_shared(),
+                realms: Mutex::new(HashMap::from([(
+                    DEFAULT_REALM.to_string(),
+                    Realm { context, fetch },
+                )])),
                 original_heap_limit,
                 runtime_state,
             }),
@@ -2355,9 +3114,10 @@ impl Worker {
     /// constructor runs. The host calls this on activation and before a named
     /// request is dispatched.
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, scope);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         register_actor_name(&mut tc.init(), scope, Some(name))
@@ -2376,9 +3136,10 @@ impl Worker {
                 "alarm handler started without a scheduled alarm",
             ))
         })?;
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, scope);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let result = call_fire_alarm(&mut tc.init(), scope, scheduled_time, retry, rx);
@@ -2398,9 +3159,10 @@ impl Worker {
         rx: &std::sync::mpsc::Receiver<CellJob>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, scope);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
@@ -2478,9 +3240,10 @@ impl Worker {
         args: RpcData,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<RpcOutcome> {
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, scope);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
@@ -2540,9 +3303,10 @@ impl Worker {
         method: &str,
         args: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, DEFAULT_REALM);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
@@ -2573,9 +3337,10 @@ impl Worker {
         protocol: &str,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<()> {
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, scope);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
@@ -2593,9 +3358,10 @@ impl Worker {
         data: WsIn,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<WsDispatch> {
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, scope);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
@@ -2611,9 +3377,10 @@ impl Worker {
         was_clean: bool,
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<()> {
-        let context_g = self.context.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, scope);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
@@ -2693,69 +3460,30 @@ impl Worker {
         request_id: Option<RequestId>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
-        let context_g = self.context.clone();
-        let fetch = self.fetch.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, DEFAULT_REALM);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
-        let built = match request_id {
-            Some(_) => make_incoming_request(tc, url, method, body, headers),
-            None => make_request(tc, url, method, body, headers),
-        };
-        let req = match built {
-            Ok(req) => req,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
-        // env comes from the harness (globalThis.__cell.env)
-        let env = match harness_env(tc) {
-            Ok(env) => env,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
-        let recv = v8::undefined(tc).into();
-        let f = v8::Local::new(tc, fetch);
-        let execution_ctx = match begin_event_context(tc) {
-            Ok(execution_ctx) => execution_ctx,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
-        let Some(ret) = f.call(tc, recv, &[req, env, execution_ctx]) else {
-            let error = take_execution_termination(tc)
-                .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
-            let _ = end_event_context(tc);
-            let _ = reply.send(Err(error));
-            return;
-        };
-        let active_request_id = match request_id {
-            Some(request_id)
-                if ret
-                    .try_cast::<v8::Promise>()
-                    .is_ok_and(|promise| promise.state() == v8::PromiseState::Pending) =>
-            {
-                if let Err(error) = register_incoming_request(tc, request_id, req) {
-                    clear_request_cancellation(request_id);
-                    let _ = end_event_context(tc);
+        // This request's context, current for as long as its JS runs. Held
+        // across the whole handler while a worker serves one request at a
+        // time; the multiplexing pump installs it per turn instead.
+        let _context = CurrentGuard::enter(IoContext::new());
+        let (ret, active_request_id) =
+            match start_fetch(tc, realm.fetch, url, method, body, headers, request_id) {
+                Ok(Started::Running(ret, active_request_id)) => (ret, active_request_id),
+                Ok(Started::Threw) => {
+                    let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
+                    return;
+                }
+                Err(error) => {
                     let _ = reply.send(Err(error));
                     return;
                 }
-                Some(request_id)
-            }
-            Some(request_id) => {
-                clear_request_cancellation(request_id);
-                None
-            }
-            None => None,
-        };
+            };
         complete_fetch_event(tc, ret, None, None, None, active_request_id, reply);
         if let Some(request_id) = active_request_id {
             finish_incoming_request(tc, request_id);
@@ -2782,10 +3510,10 @@ impl Worker {
         rx: &std::sync::mpsc::Receiver<CellJob>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     ) {
-        let context_g = self.context.clone();
-        let fetch = self.fetch.clone();
-        v8::scope!(let hs, &mut self.isolate);
-        let context = v8::Local::new(hs, context_g);
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, DEFAULT_REALM);
+        let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
@@ -2820,7 +3548,7 @@ impl Worker {
             }
         };
         let recv = v8::undefined(tc).into();
-        let f = v8::Local::new(tc, fetch);
+        let f = realm.fetch;
         let execution_ctx = match begin_event_context(tc) {
             Ok(execution_ctx) => execution_ctx,
             Err(error) => {
@@ -2970,6 +3698,10 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "$$aesDecrypt" => op_webcrypto_aes_decrypt,
         "$$pbkdf2" => op_node_pbkdf2,
         "$$hkdf" => op_node_hkdf,
+        "__event_begin" => op_event_begin,
+        "__event_end" => op_event_end,
+        "__wait_until" => op_wait_until,
+        "__event_depth" => op_event_depth,
         "__als_get" => op_als_get,
         "__als_set" => op_als_set,
         "__util_type_flags" => op_util_type_flags,
@@ -4917,11 +5649,19 @@ impl ZlibStream {
     }
 }
 
-thread_local! {
-    static ZLIB_STREAMS: std::cell::RefCell<
-        std::collections::HashMap<u64, ZlibStream>> = Default::default();
-    static ZLIB_STREAM_NEXT: std::cell::Cell<u64> =
-        const { std::cell::Cell::new(1) };
+/// Live compression streams, keyed by an id JS holds across awaits.
+///
+/// **Process-wide, not per thread.** A `CompressionStream` outlives the turn
+/// that created it, and under D1 the next turn of that request runs on
+/// whichever tokio worker takes it — a thread-local table loses the stream,
+/// and a per-thread counter is worse than that: two workers hand out the same
+/// id, so one request's stream answers another's push. The ids are what JS
+/// holds, so they have to be unique across the process.
+static ZLIB_STREAMS: OnceLock<Mutex<HashMap<u64, ZlibStream>>> = OnceLock::new();
+static ZLIB_STREAM_NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn zlib_streams() -> &'static Mutex<HashMap<u64, ZlibStream>> {
+    ZLIB_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn zlib_stream_return(
@@ -4949,12 +5689,8 @@ fn op_zlib_stream_new(
     let format = args.get(0).to_rust_string_lossy(scope);
     let decompress = args.get(1).boolean_value(scope);
     let stream = ZlibStream::new(&format, decompress).expect("JS validated the compression format");
-    let id = ZLIB_STREAM_NEXT.with(|next| {
-        let id = next.get();
-        next.set(id + 1);
-        id
-    });
-    ZLIB_STREAMS.with(|streams| streams.borrow_mut().insert(id, stream));
+    let id = ZLIB_STREAM_NEXT.fetch_add(1, Ordering::Relaxed);
+    zlib_streams().lock().unwrap().insert(id, stream);
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -4968,17 +5704,22 @@ fn op_zlib_stream_push(
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
-    let result = ZLIB_STREAMS.with(|streams| {
-        let mut streams = streams.borrow_mut();
+    let result = {
+        let mut streams = zlib_streams().lock().unwrap();
         let stream = streams
             .get_mut(&id)
-            .ok_or_else(|| anyhow!("zlib stream already closed"))?;
-        let out = stream.push(&bytes);
-        if out.is_err() {
-            streams.remove(&id);
+            .ok_or_else(|| anyhow!("zlib stream already closed"));
+        match stream {
+            Ok(stream) => {
+                let out = stream.push(&bytes);
+                if out.is_err() {
+                    streams.remove(&id);
+                }
+                out
+            }
+            Err(error) => Err(error),
         }
-        out
-    });
+    };
     zlib_stream_return(scope, rv, result);
 }
 
@@ -4989,12 +5730,11 @@ fn op_zlib_stream_end(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let result = ZLIB_STREAMS.with(|streams| {
-        streams
-            .borrow_mut()
-            .remove(&id)
-            .ok_or_else(|| anyhow!("zlib stream already closed"))
-    });
+    let result = zlib_streams()
+        .lock()
+        .unwrap()
+        .remove(&id)
+        .ok_or_else(|| anyhow!("zlib stream already closed"));
     zlib_stream_return(scope, rv, result.and_then(ZlibStream::finish));
 }
 
@@ -5005,7 +5745,7 @@ fn op_zlib_stream_drop(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    ZLIB_STREAMS.with(|streams| streams.borrow_mut().remove(&id));
+    zlib_streams().lock().unwrap().remove(&id);
 }
 
 fn op_ws_send(
@@ -6290,6 +7030,213 @@ fn op_atob(
 // isolate that never touches AsyncLocalStorage never sets the value, so
 // a bundle that does not import async_hooks pays nothing per promise.
 
+/// The per-request context: everything a request owns while it is in flight.
+///
+/// Modelled on workerd's `IoContext`. The host owns it, not JS: a request's
+/// event frames and the `waitUntil` promises inside them live here, and JS
+/// reaches them only through ops that ask for the *current* context. That
+/// inversion is the point. While an isolate serves one request at a time,
+/// JS-side per-request state is indistinguishable from isolate-side state,
+/// and the two silently diverge the moment requests interleave — one
+/// request's `__endEvent` popping another's event, its `waitUntil` work
+/// attributed to a request that never asked for it.
+///
+/// `current()` is a thread-local the host installs for the duration of a
+/// turn and restores on the way out, exactly as `threadLocalRequest` is set
+/// in `IoContext::runInContextScope` and restored by `SuppressIoContextScope`.
+/// An op that needs a context and finds none is a bug in the host, not in
+/// the script, so it says so rather than inventing one.
+///
+/// **It is `Send + Sync`, and that is load-bearing.** Under D1 a request is
+/// a tokio task that suspends between turns and can resume on any worker, so
+/// the context it carries has to cross threads with it. `Rc` and `RefCell`
+/// would forbid that, and the alternative — parking every live context in a
+/// map inside the isolate, keyed by request id — rebuilds the very
+/// demultiplexing table (`idmap`) that deleting the pump exists to remove.
+/// So the interiors are `Mutex` instead. The locks are uncontended by
+/// construction, because only the isolate's holder can reach a context, and
+/// they are taken about twice per request.
+pub struct IoContext {
+    /// Event frames, innermost last. A frame collects the `waitUntil`
+    /// promises registered while it is the innermost one.
+    ///
+    /// Nesting is per-request and strictly LIFO — a service-binding
+    /// dispatch, an RPC entry, or a DO construction pushes its own frame so
+    /// its `waitUntil` binds to that dispatch — and the conformance corpus
+    /// pins that against workerd.
+    events: Mutex<Vec<Vec<v8::Global<v8::Promise>>>>,
+    /// Isolate-polled sockets opened by each nested run loop of this
+    /// request, innermost last. `asyncrt` aborts a region's pending ops when
+    /// it exits; these are host-side resources abort cannot reach, so the
+    /// region closes them itself.
+    sockets: Mutex<Vec<Vec<u64>>>,
+    /// Sockets opened before any run loop exists. A handler runs
+    /// synchronously to its first await before its loop is entered, so a
+    /// socket built at the top of a handler has no frame yet; the loop
+    /// adopts these when it starts.
+    pending_sockets: Mutex<Vec<u64>>,
+}
+
+impl IoContext {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            sockets: Mutex::new(Vec::new()),
+            pending_sockets: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn begin_event(&self) {
+        self.events.lock().unwrap().push(Vec::new());
+    }
+
+    /// Pop the innermost frame and hand back what it collected. `None` when
+    /// there is no frame, which is a script calling `waitUntil` outside any
+    /// event; the harness turns that into workerd's global-scope error.
+    fn end_event(&self) -> Option<Vec<v8::Global<v8::Promise>>> {
+        self.events.lock().unwrap().pop()
+    }
+
+    fn register_wait_until(&self, promise: v8::Global<v8::Promise>) {
+        if let Some(frame) = self.events.lock().unwrap().last_mut() {
+            frame.push(promise);
+        }
+    }
+
+    fn depth(&self) -> usize {
+        self.events.lock().unwrap().len()
+    }
+}
+
+/// A request must be able to carry its own context across a suspension. A
+/// compile-time check, because losing it would surface as an unrelated
+/// `Send` error wherever the request task is spawned.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Arc<IoContext>>();
+};
+
+thread_local! {
+    /// The request whose turn is running on this thread, or none between
+    /// turns. Never set by JS.
+    static CURRENT: RefCell<Option<Arc<IoContext>>> =
+        const { RefCell::new(None) };
+}
+
+/// Install `context` for the duration of a turn, restoring whatever was
+/// current when the guard drops.
+///
+/// Restoring rather than clearing is what makes nested host dispatch safe: a
+/// service binding runs a second handler inside the first one's turn, and the
+/// outer request must still be current when it returns.
+pub struct CurrentGuard(Option<Arc<IoContext>>);
+
+impl CurrentGuard {
+    pub fn enter(context: Arc<IoContext>) -> Self {
+        CurrentGuard(CURRENT.with(|current| current.borrow_mut().replace(context)))
+    }
+}
+
+impl Drop for CurrentGuard {
+    fn drop(&mut self) {
+        CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+    }
+}
+
+/// The context this turn belongs to.
+///
+/// A thread that has not had one installed gets a default: every path that
+/// runs JS without an explicit request context — a cell isolate, which the
+/// DO contract already serializes, an RPC entry, a DO constructor — keeps
+/// exactly the semantics it had when the stack lived in JS, one per isolate.
+/// Isolation is a property of *installing* a context, so it arrives with the
+/// paths that need it rather than being retrofitted to every caller at once.
+fn current_context() -> Arc<IoContext> {
+    CURRENT.with(|current| {
+        let mut current = current.borrow_mut();
+        current.get_or_insert_with(IoContext::new).clone()
+    })
+}
+
+fn op_event_begin(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let _ = scope;
+    current_context().begin_event();
+}
+
+/// Pop the innermost event and return the aggregate of its `waitUntil`
+/// promises, or null when it collected none. The aggregate is built here
+/// rather than in JS because the promises live here: the host holds them for
+/// the request, and the request is what the frame belongs to.
+fn op_event_end<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(frame) = current_context().end_event() else {
+        rv.set_null();
+        return;
+    };
+    if frame.is_empty() {
+        rv.set_null();
+        return;
+    }
+    let promises: Vec<v8::Local<v8::Value>> = frame
+        .iter()
+        .map(|promise| v8::Local::new(scope, promise).into())
+        .collect();
+    let array = v8::Array::new_with_elements(scope, &promises);
+    match all_settled(scope, array.into()) {
+        Some(aggregate) => rv.set(aggregate),
+        None => rv.set_null(),
+    }
+}
+
+fn op_wait_until<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let value = args.get(0);
+    let promise = match value.try_cast::<v8::Promise>() {
+        Ok(promise) => promise,
+        Err(_) => match resolved_promise(scope, value) {
+            Ok(promise) => promise,
+            Err(_) => return,
+        },
+    };
+    current_context().register_wait_until(v8::Global::new(scope, promise));
+}
+
+/// How many events are open on the current request. The harness uses it for
+/// workerd's global-scope error, which fires when `waitUntil` is imported and
+/// called with no event in progress.
+fn op_event_depth(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let depth = current_context().depth();
+    rv.set(v8::Integer::new(scope, depth as i32).into());
+}
+
+/// `Promise.allSettled(values)`, from the context's own realm.
+fn all_settled<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    values: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "Promise").unwrap();
+    let promise_ctor: v8::Local<v8::Object> = global.get(scope, key.into())?.try_into().ok()?;
+    let key = v8::String::new(scope, "allSettled").unwrap();
+    let all_settled: v8::Local<v8::Function> =
+        promise_ctor.get(scope, key.into())?.try_into().ok()?;
+    all_settled.call(scope, promise_ctor.into(), &[values])
+}
+
 fn op_als_get(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
@@ -6480,12 +7427,17 @@ fn op_btoa(
 // mid-stream decoder is abandoned. Ids are never reused, so a late
 // finalizer free of an already-closed id is a no-op.
 
-thread_local! {
-    static TEXT_DECODERS: std::cell::RefCell<
-        std::collections::HashMap<u64, encoding_rs::Decoder>> =
-            Default::default();
-    static TEXT_DECODER_NEXT: std::cell::Cell<u64> =
-        const { std::cell::Cell::new(1) };
+/// Live streaming decoders, keyed by an id JS holds across awaits.
+///
+/// Process-wide for the same reason as [`zlib_streams`]: a `TextDecoder` in
+/// streaming mode outlives the turn that made it, and under D1 the next turn
+/// can run on a different tokio worker. A per-thread counter would also hand
+/// the same id to two requests.
+static TEXT_DECODERS: OnceLock<Mutex<HashMap<u64, encoding_rs::Decoder>>> = OnceLock::new();
+static TEXT_DECODER_NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn text_decoders() -> &'static Mutex<HashMap<u64, encoding_rs::Decoder>> {
+    TEXT_DECODERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// `$$textDecoderLabel(label)` -> canonical lowercase name, or undefined
@@ -6516,12 +7468,8 @@ fn op_text_decoder_new(
     } else {
         enc.new_decoder_with_bom_removal()
     };
-    let id = TEXT_DECODER_NEXT.with(|next| {
-        let id = next.get();
-        next.set(id + 1);
-        id
-    });
-    TEXT_DECODERS.with(|table| table.borrow_mut().insert(id, dec));
+    let id = TEXT_DECODER_NEXT.fetch_add(1, Ordering::Relaxed);
+    text_decoders().lock().unwrap().insert(id, dec);
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -6545,8 +7493,10 @@ fn op_text_decoder_decode(
         rv.set(v8::String::empty(scope).into());
         return;
     }
-    let mut dec = TEXT_DECODERS
-        .with(|table| table.borrow_mut().remove(&id))
+    let mut dec = text_decoders()
+        .lock()
+        .unwrap()
+        .remove(&id)
         .expect("JS holds the only live id");
     let mut out = String::new();
     let ok = if fatal {
@@ -6571,7 +7521,7 @@ fn op_text_decoder_decode(
         return;
     }
     if !last {
-        TEXT_DECODERS.with(|table| table.borrow_mut().insert(id, dec));
+        text_decoders().lock().unwrap().insert(id, dec);
     }
     rv.set(v8::String::new(scope, &out).unwrap().into());
 }
@@ -6584,7 +7534,7 @@ fn op_text_decoder_free(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    TEXT_DECODERS.with(|table| table.borrow_mut().remove(&id));
+    text_decoders().lock().unwrap().remove(&id);
 }
 
 // ---- the JS harness: Web API + the DO object model ----
@@ -7081,11 +8031,25 @@ fn compile_module<'s>(
     v8::script_compiler::compile_module(scope, &mut src)
 }
 
-thread_local! {
-    // specifier -> pre-compiled stub module, consulted by `resolve_external`
-    // while V8 statically links a real worker bundle's imports.
-    static MODREG: RefCell<HashMap<String, v8::Global<v8::Module>>> =
-        RefCell::new(HashMap::new());
+/// specifier -> pre-compiled stub module, consulted by `resolve_external`
+/// while V8 statically links a real worker bundle's imports, and by
+/// `dynamic_namespace` as its once-per-isolate cache.
+///
+/// **An isolate slot, not a thread-local.** These are `Global<Module>`
+/// handles into *one* isolate's heap. Under D1 several isolates are built and
+/// entered from the same tokio worker, so a thread-local made them share one
+/// table: `register_stubs` clearing it for a new isolate wiped a live one's
+/// stubs, and `dynamic_namespace` could localise a handle belonging to a
+/// different isolate — not a wrong answer but an invalid one. The registry
+/// belongs to the isolate because its contents do.
+#[derive(Default)]
+struct ModuleRegistry(Mutex<HashMap<String, v8::Global<v8::Module>>>);
+
+fn modreg(scope: &mut v8::PinScope) -> Arc<ModuleRegistry> {
+    scope
+        .get_slot::<Arc<ModuleRegistry>>()
+        .cloned()
+        .expect("isolate has no module registry")
 }
 
 /// Scan a bundle for its external (`cloudflare:*` / `node:*`) imports and the
@@ -7433,13 +8397,15 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
     out
 }
 
-/// Compile one stub module per external specifier into MODREG. Run before
+/// Compile one stub module per external specifier into the isolate's module
+/// registry. Run before
 /// instantiating a real bundle; `resolve_external` then serves them.
 fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]) {
-    MODREG.with(|r| r.borrow_mut().clear());
+    modreg(scope).0.lock().unwrap().clear();
     let reg = |spec: String, source: String, scope: &mut v8::PinScope| {
         if let Some(m) = compile_module(scope, &spec, &source) {
-            MODREG.with(|r| r.borrow_mut().insert(spec, v8::Global::new(scope, m)));
+            let g = v8::Global::new(scope, m);
+            modreg(scope).0.lock().unwrap().insert(spec, g);
         } else {
             tracing::warn!(%spec, "module stub failed to compile");
         }
@@ -7464,7 +8430,7 @@ fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]
         reg(spec.clone(), s, scope);
     }
     tracing::debug!(
-        mods = MODREG.with(|r| r.borrow().len()),
+        mods = modreg(scope).0.lock().unwrap().len(),
         "registered import stubs + text modules"
     );
 }
@@ -7478,7 +8444,7 @@ fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]
 fn register_loader_modules(scope: &mut v8::PinScope, modules: &[(String, String)]) {
     for (_name, source) in modules {
         for (spec, names) in scan_external_imports(source) {
-            if MODREG.with(|r| r.borrow().contains_key(&spec)) {
+            if modreg(scope).0.lock().unwrap().contains_key(&spec) {
                 continue;
             }
             let s = if names.contains("*") {
@@ -7488,7 +8454,8 @@ fn register_loader_modules(scope: &mut v8::PinScope, modules: &[(String, String)
                 stub_source(&spec, &names)
             };
             if let Some(m) = compile_module(scope, &spec, &s) {
-                MODREG.with(|r| r.borrow_mut().insert(spec, v8::Global::new(scope, m)));
+                let g = v8::Global::new(scope, m);
+                modreg(scope).0.lock().unwrap().insert(spec, g);
             }
         }
     }
@@ -7498,11 +8465,10 @@ fn register_loader_modules(scope: &mut v8::PinScope, modules: &[(String, String)
             continue;
         };
         let g = v8::Global::new(scope, m);
-        MODREG.with(|r| {
-            let mut reg = r.borrow_mut();
-            reg.insert(name.clone(), g.clone());
-            reg.insert(format!("./{name}"), g);
-        });
+        let registry = modreg(scope);
+        let mut reg = registry.0.lock().unwrap();
+        reg.insert(name.clone(), g.clone());
+        reg.insert(format!("./{name}"), g);
     }
 }
 
@@ -7516,7 +8482,13 @@ fn resolve_external<'s>(
 ) -> Option<v8::Local<'s, v8::Module>> {
     v8::callback_scope!(unsafe scope, context);
     let spec = specifier.to_rust_string_lossy(scope);
-    let m = MODREG.with(|r| r.borrow().get(&spec).map(|g| v8::Local::new(scope, g)));
+    let registry = modreg(scope);
+    let m = registry
+        .0
+        .lock()
+        .unwrap()
+        .get(&spec)
+        .map(|g| v8::Local::new(scope, g));
     if m.is_none() {
         tracing::warn!(%spec, "resolve: no stub for specifier");
     }
@@ -7602,14 +8574,21 @@ fn op_builtin_module(
 /// specifier. Unlike the static stubs, whose exports are the statically
 /// scanned import names, this re-exports every enumerable key of the
 /// backing object — a dynamic import's consumer can reach for any of them.
-/// Cached in MODREG under a `dyn:` key so later import() calls are a
+/// Cached in the isolate's module registry under a `dyn:` key so later
+/// import() calls are a
 /// table lookup.
 fn dynamic_namespace<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     spec: &str,
 ) -> Result<v8::Local<'s, v8::Value>> {
     let key = format!("dyn:{spec}");
-    let cached = MODREG.with(|r| r.borrow().get(&key).map(|g| v8::Local::new(scope, g)));
+    let registry = modreg(scope);
+    let cached = registry
+        .0
+        .lock()
+        .unwrap()
+        .get(&key)
+        .map(|g| v8::Local::new(scope, g));
     if let Some(module) = cached {
         return Ok(module.get_module_namespace());
     }
@@ -7626,7 +8605,8 @@ fn dynamic_namespace<'s>(
     if module.get_status() != v8::ModuleStatus::Evaluated {
         return Err(anyhow!("dynamic module for {spec} failed to evaluate"));
     }
-    MODREG.with(|r| r.borrow_mut().insert(key, v8::Global::new(scope, module)));
+    let g = v8::Global::new(scope, module);
+    modreg(scope).0.lock().unwrap().insert(key, g);
     Ok(module.get_module_namespace())
 }
 

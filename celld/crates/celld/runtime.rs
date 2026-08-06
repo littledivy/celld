@@ -15,6 +15,7 @@ use crate::replication::{ActivationOptions, StorageCredentials, SyncWait};
 use crate::storage;
 use crate::wake::WakeFlusher;
 use anyhow::{anyhow, Context};
+use futures_util::StreamExt as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -23,13 +24,71 @@ use std::time::{Duration, Instant};
 
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
 
+/// How often a suspended request re-reads its cancellation flag. Matches the
+/// blocking run loop's own cap, which exists for the same reason: a client
+/// disconnect is raised on another thread and has nothing to wake this one.
+const CANCELLATION_TICK: Duration = Duration::from_millis(10);
+
 fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
     aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
 }
 
+/// The isolate pool's limits, built from the environment here because the
+/// decision core never reads it (wiki/designs/isolate-threading.md).
+///
+/// `max_requests` stays `None` until the pool is wired: nothing yet reports
+/// affiliated requests, so a ceiling would be checked against a figure the
+/// shell cannot measure.
+pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    celld_logic::isolate::PoolLimits {
+        grow_at: env_usize("CELLD_ISOLATE_GROW_AT").unwrap_or(2),
+        shrink_under: env_usize("CELLD_ISOLATE_SHRINK_UNDER").unwrap_or(1),
+        max_stateless: env_usize("CELLD_MAX_STATELESS_ISOLATES").unwrap_or(cores),
+        max_cell: env_usize("CELLD_MAX_CELL_ISOLATES").unwrap_or(cores),
+        max_requests: env_usize("CELLD_MAX_REQUESTS"),
+    }
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|v| *v > 0)
+}
+
+/// In-flight requests one multiplexed isolate may hold, or `None` for the
+/// single-request loop. `CELLD_WORKER_MULTIPLEX=1` takes a default bound;
+/// a number sets it explicitly.
+///
+/// The bound is what keeps in-flight memory finite once the thread count
+/// stops being an accidental limit — the reason `celld_logic::isolate`
+/// carries an admission predicate at all.
+fn multiplex_limit() -> Option<usize> {
+    let value = std::env::var("CELLD_WORKER_MULTIPLEX").ok()?;
+    match value.trim() {
+        "" | "0" | "off" => None,
+        "1" | "on" => Some(DEFAULT_MULTIPLEX_IN_FLIGHT),
+        other => other.parse().ok().filter(|limit| *limit > 0),
+    }
+}
+
+const DEFAULT_MULTIPLEX_IN_FLIGHT: usize = 256;
+
 #[derive(Clone)]
 struct StatelessRuntime {
+    /// The worker threads and their job channel. Still here for RPC, which
+    /// has not been moved onto the isolate pool yet; fetch no longer uses it.
     pool: Arc<crate::WorkerPool>,
+    node: Arc<str>,
+    region: Arc<str>,
+    /// The isolates fetch runs on, entered one turn at a time from whichever
+    /// tokio worker is driving the request (wiki/designs/isolate-threading.md).
+    isolates: Arc<crate::pool::Pool>,
 }
 
 struct CellHandle {
@@ -952,6 +1011,204 @@ impl RuntimeManager {
     }
 }
 
+/// An op in flight, carrying the id of the promise it will resolve.
+type PendingOp = std::pin::Pin<
+    Box<dyn std::future::Future<Output = (u64, Result<asyncrt::OpOut, String>)> + Send>,
+>;
+
+/// The ops one request is waiting on. Per request, not per isolate: that is
+/// what deleting the pump means, and it is why no attribution table exists.
+type Ops = futures_util::stream::FuturesUnordered<PendingOp>;
+
+fn adopt(ops: &mut Ops, started: Vec<js::Op>) {
+    for (id, future) in started {
+        ops.push(Box::pin(async move { (id, future.await) }));
+    }
+}
+
+/// Drive one stateless request to completion, one turn at a time.
+///
+/// The loop the pump used to run, owned by the request instead. Between turns
+/// it holds no isolate — only its affiliation, which is memory rather than
+/// CPU — so a handler awaiting I/O stops nothing else in that isolate.
+async fn drive(
+    slot: Arc<crate::pool::Slot>,
+    job: crate::WorkerJob,
+    node: Arc<str>,
+    region: Arc<str>,
+) {
+    let mut timing = FetchTiming::start(&job, slot.id, node, region);
+    // Held for the request's whole life, suspended or running: its promise
+    // lives in this isolate's heap and every later turn must come back here.
+    let _affiliation = slot.affiliate();
+    let budget = js::handler_budget();
+    let mut ops = Ops::new();
+
+    let begun = {
+        let mut turn = slot.enter().await;
+        let (entry, started) = turn.turn_begin(job);
+        adopt(&mut ops, started);
+        entry
+    };
+    // Nothing is in flight; the reply already carries the error.
+    let Some(mut entry) = begun else {
+        return;
+    };
+    timing.answered(&entry);
+
+    while !entry.finished() {
+        let started = match wake(&mut ops, &entry, budget).await {
+            Wake::Op(op, result) => {
+                let mut turn = slot.enter().await;
+                turn.turn_deliver(&mut entry, op, result)
+            }
+            Wake::Cancelled => {
+                let mut turn = slot.enter().await;
+                turn.turn_cancel(&mut entry)
+            }
+            Wake::Expired => {
+                entry.time_out(budget);
+                break;
+            }
+            Wake::Idle => {
+                entry.stuck();
+                break;
+            }
+        };
+        adopt(&mut ops, started);
+        timing.answered(&entry);
+    }
+
+    // Dropping `ops` aborts whatever is still pending, which is what a region
+    // does on every exit path; their resolvers have to go with them.
+    entry.abandon();
+}
+
+/// What next moves a suspended request.
+enum Wake {
+    /// One of its own ops finished.
+    Op(u64, Result<asyncrt::OpOut, String>),
+    /// Its client hung up.
+    Cancelled,
+    /// It ran past the handler budget without answering.
+    Expired,
+    /// Nothing outstanding could ever move it.
+    Idle,
+}
+
+/// Wait for whichever comes first, holding no isolate.
+///
+/// This is the whole of what a request does between turns, and it is
+/// deliberately the only place that waits: everything else in `drive` either
+/// holds the isolate or is arithmetic.
+async fn wake(ops: &mut Ops, entry: &js::InFlight, budget: Duration) -> Wake {
+    loop {
+        if ops.is_empty() {
+            return Wake::Idle;
+        }
+        let Some(left) = entry.remaining(budget) else {
+            // Answered already, so this is `waitUntil` work: not charged the
+            // handler budget, and with no client left to hang up.
+            return match ops.next().await {
+                Some((op, result)) => Wake::Op(op, result),
+                None => Wake::Idle,
+            };
+        };
+        // A disconnect is raised on another thread with nothing to wake this
+        // one, so the wait is capped and the flag re-read — as the blocking
+        // run loop capped its own. The difference is that reading it costs no
+        // isolate, so a request enters V8 only once the client has really gone.
+        let capped = if entry.cancellable() {
+            left.min(CANCELLATION_TICK)
+        } else {
+            left
+        };
+        match tokio::time::timeout(capped, ops.next()).await {
+            Ok(Some((op, result))) => return Wake::Op(op, result),
+            Ok(None) => return Wake::Idle,
+            Err(_) if js::take_request_cancellation(entry.request_id()) => return Wake::Cancelled,
+            // The wait was the whole remaining budget, so it is spent.
+            Err(_) if capped == left => return Wake::Expired,
+            // Only a cancellation tick elapsed; keep waiting.
+            Err(_) => continue,
+        }
+    }
+}
+
+/// One stateless request's canonical timing event.
+///
+/// The phases still mean what they always did, but what they measure has
+/// moved: `queue_wait_us` was the wait for a free worker thread and is now
+/// the wait for admission and the isolate's async gate, and `execution_us`
+/// spans every turn the request took rather than one uninterrupted run.
+struct FetchTiming {
+    queued_at: Instant,
+    request_id: Option<js::RequestId>,
+    node: Arc<str>,
+    region: Arc<str>,
+    isolate: usize,
+    admitted: Instant,
+    emitted: bool,
+}
+
+impl FetchTiming {
+    fn start(job: &crate::WorkerJob, isolate: usize, node: Arc<str>, region: Arc<str>) -> Self {
+        let (queued_at, request_id) = match job {
+            crate::WorkerJob::Fetch {
+                queued_at,
+                request_id,
+                ..
+            } => (*queued_at, *request_id),
+            _ => (Instant::now(), None),
+        };
+        FetchTiming {
+            queued_at,
+            request_id,
+            node,
+            region,
+            isolate,
+            admitted: Instant::now(),
+            emitted: false,
+        }
+    }
+
+    /// Emit once, the first time the client has been answered. `waitUntil`
+    /// work continues afterwards and is not part of the response's timing.
+    fn answered(&mut self, entry: &js::InFlight) {
+        if self.emitted || !entry.answered() {
+            return;
+        }
+        self.emitted = true;
+        self.emit();
+    }
+
+    fn emit(&self) {
+        // An info!-per-request costs real throughput on the hot path, so the
+        // `enabled!` guard skips the elapsed math and the formatting when the
+        // target is off. The lab turns it on with RUST_LOG=info,timing=debug.
+        let Some(request_id) = self
+            .request_id
+            .filter(|_| tracing::enabled!(target: "timing", tracing::Level::DEBUG))
+        else {
+            return;
+        };
+        tracing::debug!(
+            target: "timing",
+            event = "worker_fetch_timing",
+            outcome = "completed",
+            request_id = %js::request_id_string(request_id),
+            node = %self.node,
+            region = %self.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            total_us = self.queued_at.elapsed().as_micros() as u64,
+            queue_wait_us = self.admitted.duration_since(self.queued_at).as_micros() as u64,
+            execution_us = self.admitted.elapsed().as_micros() as u64,
+            isolate = self.isolate,
+            "stateless Worker fetch completed"
+        );
+    }
+}
+
 impl StatelessRuntime {
     fn start(
         config: Arc<WorkerConfig>,
@@ -960,13 +1217,15 @@ impl StatelessRuntime {
         region: Arc<str>,
     ) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::channel::<crate::WorkerJob>();
-        let pool = Arc::new(crate::WorkerPool::new(tx));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let pool = Arc::new(crate::WorkerPool::new(tx, arrived.clone()));
         let rx = Arc::new(Mutex::new(rx));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
         for worker_index in 0..workers {
             let config = config.clone();
             let jobs = rx.clone();
+            let arrived = arrived.clone();
             let ready = ready_tx.clone();
             let node = node.clone();
             let region = region.clone();
@@ -984,6 +1243,14 @@ impl StatelessRuntime {
                             return;
                         }
                     };
+                    // Multiplexed: one isolate serves many requests, entered
+                    // one turn at a time, so an awaiting handler holds no
+                    // isolate. Opt-in until a fleet proves it; the loop below
+                    // is the single-request path it replaces.
+                    if let Some(max_in_flight) = multiplex_limit() {
+                        worker.pump_stateless(&jobs, &arrived, max_in_flight);
+                        return;
+                    }
                     loop {
                         let job = {
                             let receiver = jobs.lock().expect("stateless worker queue poisoned");
@@ -1071,9 +1338,31 @@ impl StatelessRuntime {
                 Err(error) => return Err(anyhow!("stateless Worker failed to load: {error}")),
             }
         }
-        Ok(Self { pool })
+        let build = {
+            let config = config.clone();
+            move |_kind| Worker::load_config(config.clone(), &[])
+        };
+        let isolates = Arc::new(crate::pool::Pool::new(pool_limits(), Box::new(build)));
+        // Eagerly, so a script that does not load fails here rather than on
+        // every request, and so the first request does not pay for compiling
+        // it. Growth past this one stays lazy.
+        isolates
+            .warm(celld_logic::isolate::IsolateType::Stateless)
+            .context("stateless Worker failed to load")?;
+        Ok(Self {
+            pool,
+            isolates,
+            node,
+            region,
+        })
     }
 
+    /// Serve one stateless request, entering an isolate once per turn.
+    ///
+    /// The request drives itself: it is admitted and placed, runs its first
+    /// turn, then awaits its *own* ops with no isolate held, re-entering for
+    /// each completion. Nothing multiplexes and nothing demultiplexes, which
+    /// is what deleting the pump buys (wiki/designs/deleting-the-pump.md).
     async fn fetch(
         &self,
         url: String,
@@ -1082,19 +1371,32 @@ impl StatelessRuntime {
         headers: Vec<(String, String)>,
         request_id: Option<js::RequestId>,
     ) -> anyhow::Result<HttpResponse> {
+        let shedding = crate::ownership_store::node_is_shedding();
+        let slot = self.isolates.admit(shedding)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
-        self.pool
-            .send(crate::WorkerJob::Fetch {
-                queued_at: Instant::now(),
-                url,
-                method,
-                body,
-                headers,
-                request_id,
-                reply,
-            })
-            .map_err(|_| anyhow!("stateless Worker pool stopped"))?;
-        receive.await.context("stateless Worker dropped response")?
+        let job = crate::WorkerJob::Fetch {
+            queued_at: Instant::now(),
+            url,
+            method,
+            body,
+            headers,
+            request_id,
+            reply,
+        };
+        // Spawned rather than awaited inline, because the response and the
+        // request are not the same event: `waitUntil` work outlives the
+        // answer, and the driver keeps turning until it settles.
+        let driving = tokio::spawn(drive(slot, job, self.node.clone(), self.region.clone()));
+        match receive.await {
+            Ok(response) => response,
+            // The driver dropped the reply without sending. Joining it here —
+            // and only here — turns a bare "channel closed" into the panic
+            // that actually caused it, at no cost on the path that works.
+            Err(_) => match driving.await {
+                Err(error) => Err(anyhow!("stateless request task died: {error}")),
+                Ok(()) => Err(anyhow!("stateless Worker dropped response")),
+            },
+        }
     }
 
     async fn rpc(

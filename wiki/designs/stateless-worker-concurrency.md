@@ -1,3 +1,7 @@
+> Superseded by [isolate-threading.md](isolate-threading.md), which
+> collapses these notes. Kept for the measurements and the reasoning that
+> produced the decision.
+
 # One isolate, many in-flight requests
 
 **Status: DESIGNED, NOT STARTED (2026-08-05).** The measured defect, how
@@ -469,6 +473,42 @@ concurrent slow requests. **Pass:** all complete in roughly their own sleep
 duration (not serialized), proving concurrency is no longer thread-bounded.
 **Fail:** total time approaches 200 x sleep.
 
+**V3b. Linear scaling across worker threads — the parallelism proof.** The
+property multiplexing does *not* give, and the one a 32-core box lives or
+dies by. On a fleet node, from generators on separate machines, sweep
+`CELLD_WORKERS` = 1, 2, 4, 8 against hello world at a concurrency high
+enough to keep every worker busy. **Pass:** throughput rises close to
+linearly until it meets the node's CPU or NIC ceiling — 2 threads near 2x
+one thread, 4 near 4x — and the knee is explainable by a saturated
+resource (`vmstat` showing CPU at its limit, or the NIC at line rate),
+not by an unexplained plateau. **Fail:** a flat or falling curve means
+something in the ingress serializes, and the fix is that, not more
+threads.
+
+Two conditions this experiment must satisfy, both learned the hard way on
+a laptop where the whole question was unanswerable:
+
+- **Load must come from other machines.** Local loopback capped at
+  ~160-170k with nothing saturated — 6.5 of 12 cores busy, 1.19 ms per
+  request — because wakeup latency between contending processes dominated.
+  A generator sharing cores with the server measures the harness.
+- **Report the saturated resource, not just the number.** A scaling curve
+  without a named ceiling is unfalsifiable: every plateau looks like
+  "that's just the limit". Per rung, record node CPU (`vmstat` us/sy/id),
+  network throughput, and the per-node CPU benchmark, since the fleet
+  spans 1.76x in raw CPU and a sweep that wanders across nodes measures
+  the hardware.
+
+**V3c. Per-thread accept on Linux.** `SO_REUSEPORT` does not load-balance
+on macOS, so the design's central claim is untested. On a fleet node, bind
+one listener per thread and compare against the shared listener at the same
+`CELLD_WORKERS`. **Pass:** per-thread accept scales at least as well as the
+shared runtime and removes the cross-thread handoff; the toy measured that
+handoff at 9%, so that is the floor of what there is to win. **Fail:** if
+it does not beat the shared runtime on Linux either, the idea is dead and
+the ingress cost is elsewhere — which the toy already suggests, since a
+minimal hyper server reaches 167k where celld reaches 92k.
+
 ### Regressions the change could cause
 
 **V4. Hot-path throughput.** Entering and leaving a V8 scope per turn is new
@@ -562,3 +602,54 @@ admission policy, which lands with or before the multiplexing change.
 Not in scope: admission control. It is worth having anyway as a backstop —
 a refusal is better than an unbounded queue — but it treats the symptom, and
 this document is the cure.
+
+## Implementation note: `__eventStack` is the real blocker (2026-08-05)
+
+Found while writing the pump, and it changes the shape of the work. The
+design named `WS_PULL_REGION` and the output-gate capture as the
+thread-stack state to move; both are real but neither is on every request.
+`__eventStack` is.
+
+`celld/crates/celld/js/harness.js:4352` holds one global stack per isolate:
+
+```js
+const __eventStack = [];
+globalThis.__beginEvent = (props) => {
+  const event = { waitUntil: [] };
+  __eventStack.push(event);
+  return { waitUntil: globalThis.__registerWaitUntil, ... };
+};
+globalThis.__endEvent = () => {
+  const event = __eventStack.pop();
+  if (!event || event.waitUntil.length === 0) return null;
+  return Promise.allSettled(event.waitUntil);
+};
+```
+
+Every request brackets its handler in `begin`/`end`, and
+`__registerWaitUntil` attaches to `__eventStack[length - 1]`. Interleave two
+requests and the stack discipline breaks: A begins, B begins, A completes
+and pops **B's** event. `ctx.waitUntil()` from A would attach to B, and A's
+`__endEvent` would return B's pending work as its own. `cloudflare:workers`
+`waitUntil` reads the same stack (harness.js:3306).
+
+So the stack is correct *within* a turn — the harness nests `begin`/`end`
+pairs synchronously in several places (service-binding dispatch at 1423,
+loopback stubs at 2396, DO construction at 3019) and those are balanced — and
+wrong *across* turns, which is exactly the boundary multiplexing introduces.
+
+This is workerd's `IoContext::current()` problem, and it takes workerd's
+answer: **the stack belongs to the request, and the host installs the right
+one when it enters a turn.** Concretely, `__eventStack` becomes a per-request
+stack the host selects at the turn boundary — the JS keeps its nesting
+semantics untouched, and only the host learns to swap. `IoContext::current()`
+is a thread-local set for the duration of a turn
+(`io/io-context.c++:26,1277`) for precisely this reason, and `IoOwn<T>`
+throwing on a wrong-context dereference is the same invariant enforced one
+level deeper.
+
+Consequences for the plan: the pump cannot land before the event context is
+per-request, so that becomes the first commit rather than a detail inside a
+later one. It is also independently testable — a unit that begins two events,
+ends the first, and asserts the second is still current fails today and
+passes after — which is the right shape for a change this load-bearing.

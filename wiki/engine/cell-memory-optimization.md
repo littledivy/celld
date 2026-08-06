@@ -94,6 +94,47 @@ does not move**, because a replication peak still lands at 3.55 MB after the
 prelude work. Density stays 1,000 cells/node in the cost model and the pricing
 does not change. This is headroom work, not a re-pricing.
 
+## What D1 changes, and the measurement it needs (2026-08-05)
+
+The ceiling above assumes each cell owns an isolate and a thread, which is
+true today (`js.rs:3`: "One isolate per cell"). D1
+([isolate-threading](../designs/isolate-threading.md)) ends both: cells
+share isolates and are separated by a `v8::Context` each, and the
+per-cell OS thread goes away with the pump
+([deleting-the-pump](../designs/deleting-the-pump.md)).
+
+That reaches two rows this page calls settled:
+
+- **"bare V8 isolate + context — 1,188 KB, MEASURED, immovable"** stops
+  being immovable. The *isolate* half becomes shared across every cell on
+  it; only the *context* half stays per-cell. What the page never did is
+  **separate those two numbers**, and that split is now the single most
+  valuable measurement here: it is the difference between a large win and
+  a small one, and nothing else about the ceiling can be recomputed
+  without it.
+- **"1,000 OS threads per node"**, listed below as untouched, is deleted
+  outright rather than optimised.
+
+Two cautions before anyone recomputes the table. The eager prelude and
+the harness JS are objects **in a context**, so they stay per-cell and
+are unaffected — the sharing is of the isolate and its compiled script,
+not of what a cell instantiates. And litestream, the largest row, is
+untouched by any of this.
+
+**The conclusion above — that this is headroom work and the nameplate
+does not move — should be re-derived once the isolate/context split is
+measured, not assumed to survive.** It was written when the isolate was
+per-cell and immovable, and that premise is going away.
+
+There is a second-order effect worth naming, because it changes what the
+number is *for*. Evicting a cell today tears down an isolate and a
+thread; under D1 it drops a context, and waking creates a context against
+an already-compiled script. The resident cost of a cell falls far enough
+that the interesting question stops being "how few bytes per resident
+cell" and becomes "how many cells can stay resident at all" — which is
+also why the node-level heap budget deferred out of the pump work will
+need this figure when it comes back.
+
 ## Bigger targets nobody has attacked
 
 - **litestream: 1.06 MB settled, 1.49 at peak — 29 % of the cell**, and the
@@ -104,7 +145,8 @@ does not change. This is headroom work, not a re-pricing.
   so this row's cost model no longer applies as measured.)
 - **1,000 OS threads per node.** Measured for memory (it is in the 3.7), never
   measured for CPU or scheduling. On 2 vCPU that plausibly binds before RAM
-  does; the spec sheet carries it as a prediction.
+  does; the spec sheet carries it as a prediction. (Superseded: D1 removes
+  the per-cell thread entirely — see the section above.)
 - **Density is bounded by application state, not runtime overhead** — the
   original framing from [p0/RESULTS](../history/p0/RESULTS.md), and still true. A cell
   holding 30 MB of customer data makes all of the above rounding error.

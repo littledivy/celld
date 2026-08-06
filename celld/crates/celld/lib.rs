@@ -6,6 +6,7 @@
 //! `celld_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+pub mod pool;
 pub mod assets;
 pub mod asyncrt;
 pub mod bucket;
@@ -85,17 +86,28 @@ pub enum WorkerJob {
 /// not move into this type.
 pub struct WorkerPool {
     tx: std::sync::mpsc::Sender<WorkerJob>,
+    /// Wakes a multiplexed worker that is parked on its in-flight ops. The
+    /// queue itself is a blocking channel, so a worker waiting for an op to
+    /// finish has nothing to select a new job against; this is that signal.
+    /// `notify_one` leaves a permit when nobody is waiting, so a job posted
+    /// between waits is not missed.
+    arrived: std::sync::Arc<tokio::sync::Notify>,
 }
 
 pub struct WorkerPoolStopped;
 
 impl WorkerPool {
-    pub(crate) fn new(tx: std::sync::mpsc::Sender<WorkerJob>) -> Self {
-        Self { tx }
+    pub(crate) fn new(
+        tx: std::sync::mpsc::Sender<WorkerJob>,
+        arrived: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self { tx, arrived }
     }
 
     pub fn send(&self, job: WorkerJob) -> Result<(), WorkerPoolStopped> {
-        self.tx.send(job).map_err(|_| WorkerPoolStopped)
+        self.tx.send(job).map_err(|_| WorkerPoolStopped)?;
+        self.arrived.notify_one();
+        Ok(())
     }
 }
 

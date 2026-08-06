@@ -1,3 +1,7 @@
+> Superseded by [isolate-threading.md](isolate-threading.md), which
+> collapses these notes. Kept for the measurements and the reasoning that
+> produced the decision.
+
 # Stateless Workers at scale
 
 **Status: PLANNED (2026-08-05).** Every published stateless number is
