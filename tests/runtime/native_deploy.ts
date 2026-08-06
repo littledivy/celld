@@ -212,6 +212,36 @@ assert.equal(missing.code, 1);
 assert.match(missing.output, /esbuild not found/);
 assert.equal(s3.objects.size, 0, "a failed build must not write objects");
 
+// `no_bundle` uploads the entry as written, so a broken esbuild path is not
+// reached at all -- the point of the flag for a Vite build that is already
+// bundled. denoland/celld#127.
+const noBundle = `${workspace}/no-bundle`;
+await Deno.mkdir(noBundle, { recursive: true });
+await Deno.writeTextFile(
+  `${noBundle}/index.js`,
+  'export default { fetch() { return new Response("no_bundle"); } };\n',
+);
+await Deno.writeTextFile(
+  `${noBundle}/wrangler.jsonc`,
+  `{
+    "name": "no-bundle",
+    "main": "index.js",
+    "compatibility_date": "2026-01-01",
+    "no_bundle": true
+  }`,
+);
+const unbundled = await deploy(noBundle, `${workspace}/absent-esbuild`, s3.origin());
+assert.equal(unbundled.code, 0, `no_bundle deploy failed:\n${unbundled.output}`);
+const unbundledVersion = unbundled.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];
+assert.ok(unbundledVersion, `no version in output:\n${unbundled.output}`);
+assert.match(
+  s3.text(`deploy/no-bundle/${unbundledVersion}/index.js`),
+  /return new Response\("no_bundle"\)/,
+  "the entry file should be uploaded verbatim",
+);
+for (const key of [...s3.objects.keys()]) s3.objects.delete(key);
+s3.preconditions.length = 0;
+
 const first = await deploy(project, esbuild, s3.origin());
 assert.equal(first.code, 0, `deploy failed:\n${first.output}`);
 const version = first.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];

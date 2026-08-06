@@ -37,6 +37,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "assets",
     "services",
     "vars",
+    "no_bundle",
 ];
 
 const MAX_ASSET_FILES: usize = 20_000;
@@ -112,6 +113,10 @@ pub fn options_from_arguments(
 /// What a config resolves to once the allowlist has been applied.
 struct Project {
     script_name: String,
+    /// `no_bundle: true` uploads the entry file as written instead of running
+    /// esbuild. A Vite build has already bundled the Worker, and bundling it
+    /// twice is what breaks that output.
+    no_bundle: bool,
     /// Entry relative to the project root. esbuild stamps this path into the
     /// bundle, so it must not depend on the working directory celld was
     /// invoked from — identical source would otherwise hash two ways.
@@ -272,7 +277,16 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
     let bundle = project
         .entry
         .as_deref()
-        .map(|entry| run_esbuild(&root, entry))
+        .map(|entry| {
+            if project.no_bundle {
+                // Already bundled by the caller's toolchain. Read it as it is;
+                // running esbuild over a Vite build is what corrupts it.
+                let path = root.join(entry);
+                std::fs::read(&path).with_context(|| format!("read entry point {}", path.display()))
+            } else {
+                run_esbuild(&root, entry)
+            }
+        })
         .transpose()?;
     let bundled_in = started.elapsed();
 
@@ -480,6 +494,14 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
             bail!("entry point {} is not a regular file", entry.display());
         }
     }
+    let no_bundle = match object.get("no_bundle") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => bail!("config `no_bundle` must be a boolean"),
+    };
+    if no_bundle && main.is_none() {
+        bail!("config sets `no_bundle` without `main`");
+    }
     let assets = object
         .get("assets")
         .map(|value| read_asset_project(value, root, object))
@@ -623,6 +645,7 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
 
     Ok(Project {
         script_name,
+        no_bundle,
         entry: main,
         assets,
         metadata: Value::Object(metadata),
