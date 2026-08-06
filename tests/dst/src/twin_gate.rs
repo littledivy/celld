@@ -16,7 +16,41 @@ use std::path::PathBuf;
 
 /// `&self` accessors the DST uses to inspect state. They decide nothing,
 /// so production has nothing to twin.
-const ALLOWED: &[&str] = &["is_fenced", "websocket_count", "activation_waiting"];
+///
+/// The production scan counts **call sites**, not mentions. It used to count
+/// any word-boundary occurrence, which meant `place` and `retire` passed
+/// without being wired at all: they are ordinary English words and appear in
+/// production prose. A gate that a comment can satisfy is not a gate.
+///
+/// `place_cell`, `shed_from` and `retire` are isolate-pool decisions landed
+/// ahead of the shell that calls them (wiki/designs/isolate-threading.md,
+/// D1). `crates/celld/pool.rs` calls all three, but the pool methods that do
+/// — `for_cell`, `shed_target`, `retire_target` — are themselves unreachable
+/// from the shell until step 5, so the chain is dead from the top. They come
+/// off this list when cells route through the pool.
+const ALLOWED: &[&str] =
+    &[
+    "is_fenced",
+    "websocket_count",
+    "activation_waiting",
+    // Caught the moment the scan started counting calls rather than
+    // mentions: production's only two "activating"s are prose ("without
+    // claiming or activating it"). An accessor like the three above.
+    "activating",
+    "place_cell",
+    "shed_from",
+    "retire",
+    // The input gate, landed ahead of the shell that will call it. Cells
+    // cannot interleave safely without it and D1 is what makes them
+    // interleave, so it exists before step 5 rather than after.
+    "may_deliver",
+    "park",
+    "acquire",
+    "release",
+    "forget",
+    "is_held",
+    "waiting",
+];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -99,7 +133,7 @@ fn every_logic_decision_the_dst_drives_is_production_code() {
         }
         let defs = mentions(&logic, &format!("fn {name}"), false);
         let internal = mentions(&logic, &name, true);
-        if mentions(&prod, &name, false) == 0
+        if mentions(&prod, &name, true) == 0
             && mentions(&dst, &name, false) > 0
             && internal <= defs
         {

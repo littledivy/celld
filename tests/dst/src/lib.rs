@@ -7,6 +7,10 @@ mod admission;
 #[cfg(test)]
 mod wake_liveness;
 #[cfg(test)]
+mod input_gate;
+#[cfg(test)]
+mod isolate_pool;
+#[cfg(test)]
 mod alarm_units;
 #[cfg(test)]
 mod cache_units;
