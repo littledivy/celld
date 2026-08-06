@@ -11,7 +11,7 @@
 
 use super::{
     clear_alarm_if_due, close, delete_alarm, delete_all_with_alarm, delete_many, due_alarm, get,
-    get_alarm, get_many, list, open, put, put_many, set_alarm, set_query_only_for_test, sql_exec,
+    get_alarm, get_many, list, open, put, put_many, set_alarm, set_query_only_for_test,
     transaction,
 };
 use std::path::PathBuf;
@@ -38,6 +38,20 @@ impl TestDatabase {
 
     fn scope(&self) -> &str {
         &self.scope
+    }
+
+    /// Run SQL the way the engine does, outside the application authorizer.
+    ///
+    /// `_cf_KV` is reserved against application SQL (denoland/celld#122), and
+    /// these ports install a trigger on it to force a mid-batch write failure.
+    /// workerd's originals reach the table through the raw SQLite handle for
+    /// the same reason, so a second connection to the same file is the
+    /// faithful port — not a hole in the reservation, which is exactly what
+    /// `workerd_sql_authorizer_protects_transaction_and_process_boundaries`
+    /// exists to pin.
+    fn exec_as_engine(&self, sql: &str) {
+        let connection = rusqlite::Connection::open(&self.path).expect("open engine connection");
+        connection.execute_batch(sql).expect("engine SQL");
     }
 
     fn reopen(&self) {
@@ -205,14 +219,11 @@ fn actor_cache_multi_put_is_atomic_on_storage_error() {
     let database = TestDatabase::new();
     let scope = database.scope();
 
-    sql_exec(
-        scope,
+    database.exec_as_engine(
         "CREATE TRIGGER reject_bad_actor_cache_key \
-         BEFORE INSERT ON kv WHEN NEW.k='bad' \
+         BEFORE INSERT ON _cf_KV WHEN NEW.k='bad' \
          BEGIN SELECT RAISE(ABORT, 'rejected test key'); END;",
-        &[],
-    )
-    .unwrap();
+    );
 
     let result = put_many(
         scope,
@@ -981,14 +992,11 @@ fn actor_cache_transaction_overlay_changes_precached() {
 fn actor_cache_transaction_multiple_put_batches_are_atomic() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    sql_exec(
-        scope,
+    database.exec_as_engine(
         "CREATE TRIGGER reject_bad_transaction_key \
-         BEFORE INSERT ON kv WHEN NEW.k='bad' \
+         BEFORE INSERT ON _cf_KV WHEN NEW.k='bad' \
          BEGIN SELECT RAISE(ABORT, 'rejected test key'); END;",
-        &[],
-    )
-    .unwrap();
+    );
 
     let result = transaction(scope, |transaction| {
         transaction.put_many(&strings(&[("foo", "123"), ("bar", "456"), ("baz", "789")]))?;
@@ -1080,14 +1088,11 @@ fn actor_cache_alarm_and_kv_transaction_roll_back_together() {
     let database = TestDatabase::new();
     let scope = database.scope();
     set_alarm(scope, 1).unwrap();
-    sql_exec(
-        scope,
+    database.exec_as_engine(
         "CREATE TRIGGER reject_bad_alarm_transaction \
-         BEFORE INSERT ON kv WHEN NEW.k='bad' \
+         BEFORE INSERT ON _cf_KV WHEN NEW.k='bad' \
          BEGIN SELECT RAISE(ABORT, 'rejected test key'); END;",
-        &[],
-    )
-    .unwrap();
+    );
 
     let result = transaction(scope, |transaction| {
         transaction.set_alarm(2)?;

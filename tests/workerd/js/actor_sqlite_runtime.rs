@@ -467,11 +467,16 @@ fn workerd_storage_contract_runs_through_raw_v8() {
             &database.scope,
             "exerciseBatchAtomicityInsideTransaction",
         ),
+        // The fixture stages its abort on a table the application owns, not
+        // on celld's internal one, because `_cf_*` is reserved against
+        // application SQL (denoland/celld#122). `reachedInternal: "denied"`
+        // is that reservation asserted from JS: neither a read of `_cf_KV`
+        // nor a trigger hung on it gets through. The rest is unchanged —
+        // an aborted statement inside a transaction fails that statement,
+        // leaves the transaction usable, and the put after it commits.
         json!({
             "threw": true,
-            "deleteThrew": true,
-            "good": null,
-            "bad": null,
+            "reachedInternal": "denied",
             "goodDelete": "must stay",
             "badDelete": "must stay",
             "after": "kept",

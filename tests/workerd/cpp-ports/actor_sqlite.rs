@@ -9,7 +9,7 @@
 use super::{
     begin_alarm_handler, close, delete_alarm, due_alarm, due_alarm_entry, finish_alarm_handler,
     finish_alarm_handler_with_retry_policy, get, get_alarm, get_many, open, put, put_many,
-    set_alarm, sql_exec, transaction,
+    set_alarm, transaction,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +35,20 @@ impl TestDatabase {
 
     fn scope(&self) -> &str {
         &self.scope
+    }
+
+    /// Run SQL the way the engine does, outside the application authorizer.
+    ///
+    /// `_cf_KV` is reserved against application SQL (denoland/celld#122), and
+    /// these ports install a trigger on it to force a mid-batch write failure.
+    /// workerd's originals reach the table through the raw SQLite handle for
+    /// the same reason, so a second connection to the same file is the
+    /// faithful port — not a hole in the reservation, which is exactly what
+    /// `workerd_sql_authorizer_protects_transaction_and_process_boundaries`
+    /// exists to pin.
+    fn exec_as_engine(&self, sql: &str) {
+        let connection = rusqlite::Connection::open(&self.path).expect("open engine connection");
+        connection.execute_batch(sql).expect("engine SQL");
     }
 }
 
@@ -93,14 +107,11 @@ fn put_multiple_is_atomic() {
 fn put_multiple_rolls_back_on_error() {
     let database = TestDatabase::new();
     let scope = database.scope();
-    sql_exec(
-        scope,
+    database.exec_as_engine(
         "CREATE TRIGGER reject_bad_actor_sqlite_key \
-         BEFORE INSERT ON kv WHEN NEW.k='bad' \
+         BEFORE INSERT ON _cf_KV WHEN NEW.k='bad' \
          BEGIN SELECT RAISE(ABORT, 'rejected test key'); END;",
-        &[],
-    )
-    .unwrap();
+    );
 
     let result = put_many(
         scope,
@@ -134,14 +145,11 @@ fn alarm_write_is_transactional_with_storage_ops() {
     assert_eq!(get_alarm(scope), Some(1));
     assert_eq!(get(scope, "foo").as_deref(), Some("bar"));
 
-    sql_exec(
-        scope,
+    database.exec_as_engine(
         "CREATE TRIGGER reject_bad_actor_sqlite_transaction \
-         BEFORE INSERT ON kv WHEN NEW.k='bad' \
+         BEFORE INSERT ON _cf_KV WHEN NEW.k='bad' \
          BEGIN SELECT RAISE(ABORT, 'rejected test key'); END;",
-        &[],
-    )
-    .unwrap();
+    );
     let result: anyhow::Result<()> = transaction(scope, |transaction| {
         transaction.set_alarm(2)?;
         transaction.put("good", "must roll back")?;
