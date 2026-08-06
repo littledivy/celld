@@ -671,12 +671,11 @@ fn workerd_form_data_suite_runs_through_raw_v8() {
     check_suite(&results, FORM_DATA_KNOWN_FAILURES);
 }
 
-/// See `form-data-cases.md`. `testFormDataSerializer` needs the write
-/// direction (serializing a FormData into a multipart request body), which is
-/// a separate feature from parsing. The other two need stricter
-/// Content-Disposition validation.
-const FORM_DATA_KNOWN_FAILURES: &[&str] =
-    &["invalidFormData", "testFormDataParser", "testFormDataSerializer"];
+/// See `form-data-cases.md`. Both remaining entries mean an application
+/// accepts a malformed multipart body that Cloudflare rejects — a name or
+/// filename ending in a backslash, and other Content-Disposition input that
+/// needs stricter validation. Nothing an application sends is affected.
+const FORM_DATA_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_navigator_suite_runs_through_raw_v8() {
@@ -1016,10 +1015,13 @@ fn workerd_node_util_suite_runs_through_raw_v8() {
     check_suite(&results, NODE_UTIL_KNOWN_FAILURES);
 }
 
-/// See `node-util-cases.md` for per-group diagnoses.
-const NODE_UTIL_KNOWN_FAILURES: &[&str] = &[
-    "getCallSitesTest",
-];
+/// `util.getCallSites()` works and returns the documented shape. The group
+/// fails on one assertion — `scriptName === "worker"`, which is Workerd's
+/// `.wd-test` module name, where celld's bundle module is `worker.js`. An
+/// application sees correct call sites; only the module's name differs, and
+/// renaming it to match would change every stack trace celld reports. See
+/// `node-util-cases.md`.
+const NODE_UTIL_KNOWN_FAILURES: &[&str] = &["getCallSitesTest"];
 
 #[test]
 fn workerd_node_buffer_suite_runs_through_raw_v8() {
@@ -1089,9 +1091,22 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// Secret-key surface is real; every failure below needs asymmetric key
-/// machinery (PEM/DER/JWK parse, key generation, WebCrypto asymmetric
-/// import) Cells does not implement. See `crypto-keys-cases.md`.
+/// What an application cannot do while these fail: parse a PEM, DER or JWK
+/// key, export a key as JWK, or generate an RSA, EC, Ed25519, X25519 or DH
+/// key pair. `createPublicKey`, `createPrivateKey` and `generateKeyPairSync`
+/// validate their arguments like Workerd and then throw
+/// `ERR_METHOD_NOT_IMPLEMENTED`, so the failure is loud. The secret-key
+/// surface beside them is real and passing.
+///
+/// This is `node:crypto` only. Web Crypto grew `spki` public-key import and
+/// RSASSA-PKCS1-v1_5 / ECDSA-P256 `verify` in `4e71ab71`, so verifying an
+/// RS256 or ES256 JWT works through that API — an earlier version of this
+/// comment claimed no asymmetric import existed anywhere, which is what let
+/// denoland/celld#124 sit unnoticed. Keep this split accurate; it is the
+/// sentence a user with a JWT actually needs.
+///
+/// The ~50 upstream PEM fixtures are deliberately not vendored, and land with
+/// asymmetric key support. See `crypto-keys-cases.md`.
 const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "asymmetric_key_equals_test",
     "create_private_key_test_generic",
@@ -1258,12 +1273,20 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
     check_suite(&results, JS_RPC_KNOWN_FAILURES);
 }
 
-/// 27/29 groups pass. Capability-grouped ledger with one line per failure
-/// in `js-rpc-cases.md`.
-const JS_RPC_KNOWN_FAILURES: &[&str] = &[
-    "connectBinding",
-    "namedServiceBinding",
-];
+/// 27/29 groups pass. What an application loses:
+///
+/// - `connectBinding` — it cannot open a `connect()` TCP socket through a
+///   service binding.
+/// - `namedServiceBinding` — the awaitable-property and pipelined-path
+///   surface all passes. It fails where Workerd *refuses* to serialize a
+///   non-RpcTarget class instance or a null-prototype object: V8 clones both
+///   as plain objects, so celld sends a degraded value where Cloudflare
+///   throws. That is the one entry here that fails quietly, and it is the
+///   reason to keep it visible. Hung-call detection for `neverReturn` sits
+///   behind those asserts, unreached.
+///
+/// See `js-rpc-cases.md` for the per-failure ledger.
+const JS_RPC_KNOWN_FAILURES: &[&str] = &["connectBinding", "namedServiceBinding"];
 
 #[test]
 fn workerd_stub_storage_suite_runs_through_raw_v8() {
@@ -1300,11 +1323,15 @@ fn workerd_stub_storage_suite_runs_through_raw_v8() {
     check_suite(&results, STUB_STORAGE_KNOWN_FAILURES);
 }
 
-/// Both groups fail at facet territory: `storeServiceBinding` stores a
-/// Greeter service stub and uses it (that half works, asserted below),
-/// then reaches `ctx.exports.MyFacet` / `ctx.facets`;
-/// `bindingsInProps` builds its props from `ctx.exports.MyFacet` on its
-/// first line. See `stub-storage-cases.md`.
+/// Both groups fail on facets, which celld does not implement: an
+/// application cannot create a facet, `ctx.facets` is undefined, and
+/// `ctx.exports` yields no stub for a Durable Object class the configuration
+/// does not declare. All three fail loudly, and `cloudflare-compat.md` says
+/// so under Facets. `storeServiceBinding` stores a Greeter service stub and
+/// uses it — that half works and is asserted by
+/// `stored_stubs_round_trip_through_do_kv` below — before reaching
+/// `ctx.exports.MyFacet`; `bindingsInProps` reaches it on its first line.
+/// See `stub-storage-cases.md`.
 const STUB_STORAGE_KNOWN_FAILURES: &[&str] =
     &["storeServiceBinding", "bindingsInProps"];
 
@@ -1486,12 +1513,22 @@ fn js_rpc_off_requires_the_durable_object_base_class() {
 /// markers. See `request-signal-cases.md`.
 const REQUEST_SIGNAL_KNOWN_FAILURES: &[&str] = &[];
 
-/// `urlConstructorTests` runs the whole WPT URL corpus and stops at the first
-/// mismatch: input `C|/` against base `file://host/dir/file` should keep the
-/// host (`file://host/C:/`) but the Rust `url` crate drops it to
-/// `file:///C:/`. That is parser-level, not the JS layer, and Windows drive
-/// letters are not meaningful to a server-side Workers runtime. See
-/// `url-cases.md`.
+/// `urlConstructorTests` runs the whole WPT URL constructor corpus as one
+/// group and stops at the first mismatch, so its status reports nothing about
+/// how much of the corpus passes. Measured by accumulating instead of
+/// throwing: **497 cases, 23 failing.**
+///
+/// All 23 are `file:` URLs — Windows drive letters (`C|/` against base
+/// `file://host/dir/file` should keep the host), backslash path separators,
+/// and `file://host//` normalization. They are parser-level, in the Rust `url`
+/// crate rather than the JS layer, and a server-side Workers runtime resolves
+/// no `file:` URLs, so an application cannot reach any of them. Nothing
+/// outside that scheme fails.
+///
+/// Re-measure before trusting this count: replace the group's `cases.forEach`
+/// assertion body with one that collects failures and throws a summary. That
+/// is how the `blob:` origin case was found — it was the only non-`file:`
+/// failure and is now fixed. See `url-cases.md`.
 const URL_KNOWN_FAILURES: &[&str] = &["urlConstructorTests"];
 
 /// All 19 groups pass since the WHATWG legacy decoders landed
@@ -1568,3 +1605,4 @@ fn worker_loader_perf_probe() {
          {cold_path:?}",
     );
 }
+

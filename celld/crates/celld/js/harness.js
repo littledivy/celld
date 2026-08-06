@@ -11,6 +11,74 @@ function __bodyBytes(body) {
     return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
   return new TextEncoder().encode(String(body));
 }
+// Bodies that carry their own Content-Type. A Blob's is its `type`, a
+// FormData serializes to multipart with a generated boundary, and a
+// URLSearchParams to urlencoded. Returns null for every other body so the
+// caller falls through to __bodyBytes. Blob, File, FormData and
+// URLSearchParams are all installed later in this file; this runs per
+// request, long after that.
+function __typedBody(body) {
+  if (body == null || typeof body !== "object") return null;
+  if (globalThis.Blob && body instanceof Blob)
+    return { bytes: body._bytes.slice(), type: body.type };
+  if (globalThis.FormData && body instanceof FormData)
+    return __multipartBody(body);
+  if (globalThis.URLSearchParams && body instanceof URLSearchParams)
+    return {
+      bytes: new TextEncoder().encode(String(body)),
+      type: "application/x-www-form-urlencoded;charset=UTF-8",
+    };
+  return null;
+}
+// The WHATWG escape for a multipart field name or filename. It is one-way:
+// a parser does not undo it, so a name containing a quote round-trips as
+// `%22` rather than the original character.
+function __mimeEscape(value) {
+  value = String(value);
+  // A trailing backslash would escape the closing quote of the parameter and
+  // run the header into the part body, so it is refused rather than encoded.
+  // Workerd refuses it with this exact message.
+  if (value.endsWith("\\"))
+    throw new TypeError("Name or filename can't end with backslash");
+  return value
+    .replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/"/g, "%22");
+}
+// Serialize a FormData into a multipart/form-data body. The boundary must
+// not occur in any part; 16 random bytes make that collision unreachable,
+// and the delimiter stays unquoted so a `boundary=` parameter needs no
+// quoting.
+function __multipartBody(form) {
+  const random = new Uint8Array(16);
+  if (globalThis.crypto && crypto.getRandomValues) crypto.getRandomValues(random);
+  else for (let i = 0; i < random.length; i++)
+    random[i] = Math.floor(Math.random() * 256);
+  const boundary = "----celldFormBoundary" +
+    Array.from(random, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const encoder = new TextEncoder();
+  const chunks = [];
+  for (const [name, value] of form) {
+    let header = `--${boundary}\r\nContent-Disposition: form-data; name="${
+      __mimeEscape(name)
+    }"`;
+    if (value instanceof Blob) {
+      header += `; filename="${__mimeEscape(value.name)}"`;
+      header += `\r\nContent-Type: ${value.type || "application/octet-stream"}`;
+    }
+    chunks.push(encoder.encode(`${header}\r\n\r\n`));
+    chunks.push(value instanceof Blob ? value._bytes : encoder.encode(value));
+    chunks.push(encoder.encode("\r\n"));
+  }
+  chunks.push(encoder.encode(`--${boundary}--\r\n`));
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, type: `multipart/form-data; boundary=${boundary}` };
+}
 function __chunkBytes(chunk) {
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
   if (ArrayBuffer.isView(chunk))
@@ -163,10 +231,10 @@ globalThis.Response = class Response {
     // Streaming/iterable detection runs only for object bodies, so
     // the common string path skips every instanceof below.
     let stream = null;
-    let blob = null;
+    let typed = null;
     if (body !== null && typeof body === "object") {
       if (body instanceof ReadableStream) stream = body;
-      else if (globalThis.Blob && body instanceof Blob) blob = body;
+      else if ((typed = __typedBody(body)) !== null) { /* bytes and type */ }
       else {
         const iterable = __iterableBody(body);
         if (iterable instanceof ReadableStream) stream = iterable;
@@ -175,7 +243,7 @@ globalThis.Response = class Response {
     }
     this._bodyBytes = stream !== null
       ? null
-      : blob ? blob._bytes.slice() : __bodyBytes(body);
+      : typed ? typed.bytes : __bodyBytes(body);
     this._body = stream !== null
       ? null
       : new TextDecoder().decode(this._bodyBytes);
@@ -191,8 +259,8 @@ globalThis.Response = class Response {
     this.status = init.status === undefined ? 200 : Number(init.status);
     this.statusText = init.statusText === undefined ? "" : String(init.statusText);
     this.headers = new Headers(init.headers);
-    if (blob && blob.type && !this.headers.has("content-type"))
-      this.headers.set("content-type", blob.type);
+    if (typed && typed.type && !this.headers.has("content-type"))
+      this.headers.set("content-type", typed.type);
     this.webSocket = init.webSocket;
     this._wsTarget = init.__wsTarget || init._wsTarget || null;
     this.ok = this.status >= 200 && this.status <= 299;
@@ -274,10 +342,10 @@ globalThis.Request = class Request {
       Object.prototype.hasOwnProperty.call(init, "body");
     let body = hasBody ? init.body : null;
     let stream = null;
-    let blob = null;
+    let typed = null;
     if (hasBody && body !== null && typeof body === "object") {
       if (body instanceof ReadableStream) stream = body;
-      else if (globalThis.Blob && body instanceof Blob) blob = body;
+      else if ((typed = __typedBody(body)) !== null) { /* bytes and type */ }
       else {
         const iterable = __iterableBody(body);
         if (iterable instanceof ReadableStream) stream = iterable;
@@ -293,14 +361,14 @@ globalThis.Request = class Request {
     this._bodyBytes = stream !== null
       ? null
       : hasBody
-        ? (blob ? blob._bytes.slice() : __bodyBytes(body))
+        ? (typed ? typed.bytes : __bodyBytes(body))
         : (prior ? prior._bodyBytes.slice() : new Uint8Array());
     this._body = this._bodyBytes === null
       ? null
       : new TextDecoder().decode(this._bodyBytes);
     this.headers = new Headers(init.headers === undefined && prior ? prior.headers : init.headers);
-    if (blob && blob.type && !this.headers.has("content-type"))
-      this.headers.set("content-type", blob.type);
+    if (typed && typed.type && !this.headers.has("content-type"))
+      this.headers.set("content-type", typed.type);
     this.bodyUsed = false;
     this.body = stream !== null
       ? stream
@@ -3757,6 +3825,13 @@ if (!globalThis.FormData) {
 globalThis.__parseFormData = (text, contentType) => {
   const ct = String(contentType || "");
   if (/^\s*application\/x-www-form-urlencoded/i.test(ct)) {
+    // The body has already been decoded as UTF-8, so a declared charset that
+    // is not UTF-8 cannot be honoured. Refuse rather than mis-decode.
+    const charset = /;\s*charset\s*=\s*"?([^";]+)/i.exec(ct);
+    if (charset && !/^utf-?8$/i.test(charset[1].trim()))
+      throw new TypeError(
+        `Unsupported charset "${charset[1].trim()}". FormData can only ` +
+        "parse UTF-8 encoded bodies.");
     const form = new FormData();
     for (const [key, value] of new URLSearchParams(text))
       form.append(key, value);
@@ -3775,20 +3850,41 @@ globalThis.__parseFormData = (text, contentType) => {
   const boundary = (found[1] !== undefined ? found[1] : found[2]).trim();
   const form = new FormData();
   const delimiter = "--" + boundary;
-  // Parts are delimited by the boundary; the preamble before the first
-  // delimiter and the epilogue after the closing one are ignored.
-  const chunks = text.split(delimiter);
-  for (let i = 1; i < chunks.length; i++) {
-    let chunk = chunks[i];
-    if (chunk.startsWith("--")) break; // closing delimiter
-    chunk = chunk.replace(/^\r?\n/, "");
+  // Walk the delimiters rather than splitting on them, so that a truncated or
+  // corrupt body is refused instead of silently yielding the parts that
+  // happened to parse. The preamble before the first delimiter and the
+  // epilogue after the closing one are ignored.
+  let cursor = text.indexOf(delimiter);
+  if (cursor < 0)
+    throw new TypeError(
+      "No boundary delimiter was found in the multipart/form-data body.");
+  cursor += delimiter.length;
+  for (;;) {
+    // What follows a delimiter decides everything: "--" closes the body, a
+    // line break opens another part, and anything else is malformed.
+    if (text.startsWith("--", cursor)) break;
+    const lineBreak = text.startsWith("\r\n", cursor)
+      ? 2
+      : text.startsWith("\n", cursor) ? 1 : 0;
+    if (lineBreak === 0)
+      throw new TypeError(
+        "A boundary delimiter must be followed by CRLF, LF, or \"--\".");
+    cursor += lineBreak;
+    const next = text.indexOf(delimiter, cursor);
+    if (next < 0)
+      throw new TypeError(
+        "The multipart/form-data body ended without a closing boundary " +
+        "delimiter.");
+    // The line break before a delimiter belongs to the delimiter, not to the
+    // part it terminates.
+    const chunk = text.slice(cursor, next).replace(/\r?\n$/, "");
+    cursor = next + delimiter.length;
     const split = /\r?\n\r?\n/.exec(chunk);
-    if (!split) continue;
+    if (!split)
+      throw new TypeError(
+        "A FormData part's headers must be terminated by a blank line.");
     const rawHeaders = chunk.slice(0, split.index);
-    // Trim the CRLF that belongs to the following delimiter.
-    const body = chunk
-      .slice(split.index + split[0].length)
-      .replace(/\r?\n$/, "");
+    const body = chunk.slice(split.index + split[0].length);
     let disposition = null;
     let type = "";
     for (const line of rawHeaders.split(/\r?\n/)) {

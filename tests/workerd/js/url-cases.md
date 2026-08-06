@@ -53,9 +53,27 @@ path carries none of the added work.
 ## Not implemented
 
 - [~] `urlConstructorTests` — runs the full WPT URL constructor corpus and
-  aborts at the first mismatch, so it gates on the *parser*, not the JS layer.
-  Current first mismatch: input `C|/` with base `file://host/dir/file` should
-  resolve to `file://host/C:/`, but the `url` crate drops the host and yields
-  `file:///C:/`. Windows drive-letter file URLs carry no meaning for a
-  server-side Workers runtime, so this is recorded rather than worked around
-  in the host op. Cases behind it are unknown until it is addressed.
+  aborts at the first mismatch, so its status says nothing about how much of
+  the corpus passes. "Cases behind it are unknown" was the honest reading for
+  as long as nobody measured; measuring it took ten minutes and should have
+  happened first.
+
+  **Measured: 497 cases, 23 failing.** Swap the group's `cases.forEach` body
+  for one that collects failures and throws a summary at the end, and the
+  whole corpus reports. Repeat that whenever this entry is revisited.
+
+  All 23 are `file:` URLs: Windows drive letters (`C|/` against base
+  `file://host/dir/file` should keep the host, but the `url` crate drops it to
+  `file:///C:/`), backslash path separators, and `file://host//`
+  normalization. They are parser-level, in the `url` crate rather than the JS
+  layer. A server-side Workers runtime resolves no `file:` URLs, so no
+  application can reach them — recorded rather than worked around in the host
+  op.
+
+- [x] **`blob:` URLs had no origin.** Found by that measurement: it was the
+  only non-`file:` failure in the corpus, invisible for as long as the group
+  stopped at case two. Per the WHATWG origin algorithm a `blob:` URL inherits
+  the origin of its path parsed as a URL, so
+  `new URL('blob:https://example.com:443/').origin` is `https://example.com`;
+  the getter returned the opaque `"null"` for every non-special scheme. The
+  common `blob:<uuid>` form still has no origin to inherit and stays `"null"`.

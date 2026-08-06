@@ -15884,3 +15884,79 @@ paths that are not teardown.
   started carrying `write_position`, and the same file still expected
   `{kind: "hibernation"}` from a fixture updated for structured-clone
   attachments (denoland/celld#126).
+
+- 2026-08-06 **The gate that would have caught the corpus breaks costs three
+  seconds.** Two agents independently found and fixed the same three things
+  today — the `_cf_` corpus rename, `ANALYZE` under the reserved-name check,
+  and the `CellJob::Rpc` reply type. That duplication is the symptom. The
+  cause is that `cargo test` inside `celld/` builds only the public tree, so
+  the private corpus had not compiled since `7f3a1cf4` and nothing said so
+  until someone ran `deno task test:private` by hand.
+
+  `ci.yml`'s engine job now runs two more steps. `cargo fmt --check`, which
+  was checked nowhere and had reddened `main` before. And a `cargo check
+  --all-targets` of the corpus under `--cfg celld_internal_tests`, which does
+  not *run* it — that needs the full harness and stays in the release gate —
+  but proves it still compiles against the engine it instruments. Verified by
+  mutation, not by assertion: reverting the RPC adapter reproduces `expected
+  Sender<Result<RpcOutcome>>, found Sender<Result<RpcData>>`. Three seconds
+  incremental, and it separates from the plain build cache because RUSTFLAGS
+  changes the fingerprint.
+
+  `tests/dst/` has never been `cargo fmt`ed and would need a whole-crate
+  reflow against the 80-column house style, so it is not in this step. That
+  is a decision to take on its own, not a side effect of this one.
+
+  The `ANALYZE` case is worth keeping visible because it was a **live
+  regression, not a stale test**: reserving `_cf_*` denied `ANALYZE`, `PRAGMA
+  optimize` and `PRAGMA quick_check`, all of which sweep every table. Workerd
+  hits this and exempts `SQLITE_ANALYZE` explicitly. A conformance case
+  covered it and could not run.
+
+- 2026-08-06 **Worked the workerd suite ledgers; `FORM_DATA_KNOWN_FAILURES`
+  is empty.** `check_suite` already fails when a ledgered entry starts
+  passing, so no entry was merely stale — clearing one means implementing it.
+
+  `cloudflare-compat.md` claimed `FormData` "**Yes**" while the ledger
+  recorded the entire *write* direction missing: `fetch(url, {method: "POST",
+  body: formData})` sent the string `"[object FormData]"`. That is the shape
+  that produced denoland/celld#124 — the page understating what the ledger
+  already knew. Both `Request` and `Response` now share `__typedBody`, which
+  serializes multipart with a random 16-byte boundary and sets the
+  Content-Type; `URLSearchParams` bodies went with it, having stringified
+  correctly by accident but carried no Content-Type. The parser separately
+  accepted **eight** kinds of malformed body — empty, boundary absent, no
+  closing delimiter, no blank line after headers — because it split on the
+  delimiter and `continue`d past what it could not read. It now walks
+  delimiters and refuses each, so a corrupt upload fails instead of yielding
+  the parts that happened to parse.
+
+  **`urlConstructorTests` is the entry worth learning from.** Its comment
+  blamed one Windows drive-letter bug and said "cases behind it are unknown".
+  Honest — but only until someone measured, and measuring took ten minutes:
+  replace the group's assertion body with one that collects failures instead
+  of throwing. **497 cases, 24 failing.** One was `blob:` URL origin, nothing
+  to do with `file:`, invisible for as long as the group aborted at case two.
+  Per WHATWG a `blob:` URL inherits the origin of its path parsed as a URL;
+  the getter returned opaque `"null"` for every non-special scheme. Fixed.
+  The remaining 23 are all `file:` scheme and unreachable from a server-side
+  Workers runtime, so the entry stays — now carrying the real numbers and the
+  method to re-measure. **A single ledger line can hide 473 passing cases and
+  a bug in an unrelated scheme.**
+
+  Every surviving entry now states what an application *cannot do* rather
+  than which mechanism is absent. `cloudflare-compat.md` also said `node:
+  crypto` "key objects" work, when every asymmetric one — `createPublicKey`,
+  `createPrivateKey`, `generateKeyPair` — validates its arguments and then
+  throws `ERR_METHOD_NOT_IMPLEMENTED`; corrected, with a pointer to Web
+  Crypto `spki` import for anyone verifying an RS256 or ES256 JWT.
+
+  Remaining: 28 crypto-keys (a project), 2 facets, 2 js-rpc, 1 node:util,
+  1 url. One of those is a decision rather than work: `namedServiceBinding`
+  fails because celld does not *refuse* to serialize a non-RpcTarget class
+  instance or a null-prototype object — V8 clones both as plain objects, so
+  celld sends a degraded value where Cloudflare throws. It is the only
+  ledgered entry that fails **quietly**, and code written against celld would
+  break on Cloudflare. Catching it needs a value walk on every RPC, which is
+  precisely what the plain-clone fast path exists to avoid. Not taken
+  unilaterally.

@@ -117,10 +117,16 @@ use the Wrangler-style unenv polyfills):
   `AsyncLocalStorage`), `node:buffer`, `node:events`, `node:path`,
   `node:stream` (+ `stream/web`, `stream/promises`, `stream/consumers`),
   `node:timers/promises`, `node:util`.
-- **Partial**: `node:crypto` (hashes, HMAC, HKDF, PBKDF2, key objects,
-  `webcrypto`; signatures, ciphers, and DH throw), `node:zlib` (only the
-  sync `gzip`/`deflate` family), `node:fs` (reads fail with `ENOENT`,
-  `existsSync` is `false`).
+- **Partial**: `node:crypto` (hashes, HMAC, HKDF, PBKDF2, `webcrypto`, and
+  secret key objects — `createSecretKey`, `generateKey`, `KeyObject.from`.
+  Signatures, ciphers, and DH throw. **Every asymmetric key operation
+  throws** `ERR_METHOD_NOT_IMPLEMENTED`: `createPublicKey`,
+  `createPrivateKey` and `generateKeyPair`/`generateKeyPairSync` validate
+  their arguments and then refuse, so an application cannot parse a PEM, DER
+  or JWK key, and cannot generate an RSA, EC, Ed25519 or X25519 key pair. To
+  verify an RS256 or ES256 JWT, use Web Crypto `importKey` with `spki`
+  instead), `node:zlib` (only the sync `gzip`/`deflate` family), `node:fs`
+  (reads fail with `ENOENT`, `existsSync` is `false`).
 - **Not implemented**: the rest — `node:http(s)`, `node:net`,
   `node:tls`, `node:dns`, `node:os`, `node:process` (the `process`
   global exists, the module does not), `node:worker_threads`, `node:vm`,
