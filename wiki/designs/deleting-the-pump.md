@@ -451,6 +451,42 @@ build must not.
      N cells per loop, a block held by cell A would wrongly hold off cell B.
      The check has to name the job's own cell as it comes off the channel —
      more correct than what step 6 landed.
+
+   ### Teardown is the hard half, not startup
+
+   Startup is straightforward: place the cell, open its SQLite and watch its
+   alarm on the caller, send `CellJob::Adopt`, register the handle against
+   the isolate's channel. Nothing there is subtle.
+
+   Stopping a cell is. Today `CellJob::Shutdown` ends the cell's thread and
+   `handle.stopped` awaits that exit, and the exit is a **real barrier**: the
+   loop cannot break mid-handler, so by the time `stopped` fires every
+   handler that could touch this cell's storage has finished. `storage::close`
+   is safe because of it.
+
+   A shared isolate cannot be shut down for one cell, so the obvious
+   replacement is `Adopt { owned: false }` and then `storage::close`. **That
+   is not equivalent, and the difference is a use-after-close.** Reentrant
+   dispatch means `service_reentrant` can take the `Adopt` off the channel
+   and run it *while a handler for that same cell is suspended* inside
+   another job's run loop. The reply arrives, the caller closes the SQLite,
+   and the suspended handler resumes against a closed database.
+
+   So the barrier has to be rebuilt, not assumed. Two candidates:
+
+   - **A second channel for lifecycle jobs**, read only by the outer loop.
+     `service_reentrant` never sees an `Adopt`, so its reply means the loop
+     was between jobs — the same guarantee the thread exit gave. Costs a
+     channel and a `try_recv` in the loop.
+   - **Defer it.** Let `service_reentrant` take the job and hand it back to
+     the outer loop rather than running it. Fewer moving parts, but it
+     threads a deferred queue through `run_loop_then`, which is the function
+     this design is trying to stop growing.
+
+   The first is cleaner and is the one to build. Either way the invariant to
+   hold is: **a cell's storage closes only when no handler for that cell can
+   run again**, and today that is bought by a thread exit that is about to
+   stop existing.
 6. **Wire `blockConcurrencyWhile` to the input gate.** **Done, ahead of
    step 5** — cells already interleave, so this was a live defect on
    `origin/main` and not a D1 prerequisite. Concurrent blocks wedged a
