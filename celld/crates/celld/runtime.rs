@@ -282,12 +282,6 @@ impl Replication {
             .await
     }
 
-    /// True when the replicator actively refused to prove durability (as opposed
-    /// to a cell it does not track). Drives the consumed-alarm reconciliation.
-    pub async fn sync_refused(&self, cell: &str, epoch: u64) -> bool {
-        matches!(self.sync_wait(cell, epoch).await, SyncWait::Failed)
-    }
-
     pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         self.ltx.process_status()
     }
@@ -636,16 +630,6 @@ impl RuntimeManager {
         match &self.replication {
             Some(replication) => replication.process_status(),
             None => Ok(None),
-        }
-    }
-
-    /// Did the replicator refuse to prove this commit durable? Distinct from
-    /// `ensure_durable`: an absent control socket is not a refusal here, it is
-    /// the historical ungated behaviour.
-    pub async fn sync_refused(&self, cell: &str, epoch: u64) -> bool {
-        match &self.replication {
-            Some(replication) => replication.sync_refused(cell, epoch).await,
-            None => false,
         }
     }
 

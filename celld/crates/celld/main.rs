@@ -1497,7 +1497,7 @@ impl Actor {
                 cell,
                 next_alarm_ms,
             } => {
-                if let Some(runtime) = self.runtime.clone() {
+                if self.runtime.is_some() {
                     // An ARMED alarm must always be reconcilable, tracked or
                     // not: belief can be lost while the alarm stands (a
                     // failed arm-time PUT, an entry retired under a racing
@@ -1507,17 +1507,19 @@ impl Actor {
                     // what keeps alarm-less cells op-quiescent: untracked
                     // with no alarm, there is nothing to delete.
                     if next_alarm_ms >= 0 || celld::js::wake_entry_tracked(&cell) {
-                        let epoch = runtime.published_epoch(&cell).unwrap_or(1);
                         tokio::spawn(async move {
-                            // Only a consumed alarm needs the replication
-                            // gate; an armed one is just re-stating its entry.
-                            // Removing the hint while the commit that consumed
-                            // the alarm is still local would lose both the
-                            // alarm and the record that could revive it.
-                            let consume_durable =
-                                next_alarm_ms >= 0 || !runtime.sync_refused(&cell, epoch).await;
-                            celld::js::reconcile_wake_entry(&cell, next_alarm_ms, consume_durable)
-                                .await;
+                            // A consume-delete only ever follows a firing, and
+                            // the FireAlarm path now proves the consuming
+                            // commit durable (and this node still the owner)
+                            // before the core settles the alarm — so by the
+                            // time the core orders this delete, the proof
+                            // already happened. The old sync_refused probe
+                            // asked the same question a second way and was
+                            // wrong more often: it refused for any database
+                            // the replicator never registered, leaving the
+                            // entry to outlive its alarm forever
+                            // (wiki/designs/wake-entry-consume.md).
+                            celld::js::reconcile_wake_entry(&cell, next_alarm_ms, true).await;
                         });
                     }
                 }
@@ -1748,20 +1750,58 @@ impl Actor {
             Effect::FireAlarm {
                 op,
                 cell,
+                epoch,
                 scheduled_ms,
-                ..
             } => {
                 let started_at = self.started_at;
                 if let Some(runtime) = self.runtime.clone() {
+                    let ownership = self.ownership.clone();
+                    let node = self.state.node().to_string();
                     in_flight.push(Box::pin(async move {
-                        let result =
-                            runtime
-                                .fire_alarm(cell, scheduled_ms)
-                                .await
-                                .map_err(|error| {
-                                    eprintln!("celld alarm dispatch failed: {error:#}");
-                                    Failure::Definite
-                                });
+                        let before = celld::storage::write_position(&cell);
+                        let mut result = runtime
+                            .fire_alarm(cell.clone(), scheduled_ms)
+                            .await
+                            .map_err(|error| {
+                                eprintln!("celld alarm dispatch failed: {error:#}");
+                                Failure::Definite
+                            });
+                        // An alarm handler's write is gated like a request's:
+                        // prove the consuming commit durable — and this node
+                        // still the owner — before the core learns the alarm
+                        // settled. The consume-side wake-entry delete the core
+                        // then orders always follows a proven commit, which is
+                        // what lets the shell drop the old sync_refused probe
+                        // (wiki/designs/wake-entry-consume.md). On failure the
+                        // core re-arms the alarm: at-least-once holds and the
+                        // entry stays discoverable.
+                        if result.is_ok() {
+                            let after = celld::storage::write_position(&cell);
+                            if let (Some(before), Some(after)) = (before, after) {
+                                if after > before {
+                                    let proven =
+                                        match runtime.await_durable(&cell, epoch, after).await {
+                                            Ok(_) => match ownership.read_owner(&cell).await {
+                                                Ok(Some(record)) => {
+                                                    record.node.as_deref() == Some(node.as_str())
+                                                        && record.epoch == epoch
+                                                }
+                                                _ => false,
+                                            },
+                                            Err(error) => {
+                                                eprintln!(
+                                                    "celld alarm durability proof failed for \
+                                                 {cell} epoch {epoch}: {error:#}"
+                                                );
+                                                false
+                                            }
+                                        };
+                                    if !proven {
+                                        result = Err(Failure::Ambiguous);
+                                    }
+                                }
+                            }
+                        }
                         CompletedEffect::plain(Event::AlarmFinished {
                             op,
                             now_ms: now_ms(),

@@ -1,6 +1,18 @@
 # Deleting a wake entry once its alarm is consumed
 
-Status: problem understood 2026-08-04, fix not yet built. Extends
+Status: fixed 2026-08-06 — steps 1 and 2 below are built (the FireAlarm
+path proves the consuming commit durable, and the owner unchanged,
+before the core settles the alarm; the `sync_refused` probe is
+deleted), step 3's `take_delete` re-check is retained. One departure
+from the shape below: the proof is shell-side ordering in the
+`Effect::FireAlarm` handler, not a core-owned `DurableReached` — the
+core still cannot drive it in DST, the same limitation C1 carries,
+and both should migrate into the core together (item 8's write-fencing
+revision). The remaining orphan classes (entries from arms whose
+commit never replicated, and failed consume DELETEs, which are never
+retried) are tracked in
+[`coordination-hardening.md`](coordination-hardening.md) item 10.
+Extends
 [`arm-time-wake.md`](arm-time-wake.md), which covers writing the entry;
 this covers taking it away again.
 
