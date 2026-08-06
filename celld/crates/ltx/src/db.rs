@@ -187,7 +187,12 @@ impl Db {
         let conn = Connection::open(&path).map_err(sql_err)?;
 
         // DSN pragmas: busy_timeout + wal_autocheckpoint(0) (db.go:818).
-        // autocheckpoint MUST be 0 — litestream owns checkpointing (footgun F-10).
+        // autocheckpoint MUST be 0 — litestream owns checkpointing (footgun
+        // F-10). Per-connection, not per-file: the cell's own writer
+        // connection keeps SQLite's default 1000-page autocheckpoint, which
+        // is safe because this connection's long-running read transaction
+        // pins a WAL read mark, so a PASSIVE checkpoint elsewhere can
+        // backfill but never reset or truncate the WAL under the reader.
         conn.busy_timeout(Self::DEFAULT_BUSY_TIMEOUT)
             .map_err(sql_err)?;
         conn.pragma_update(None, "wal_autocheckpoint", 0)

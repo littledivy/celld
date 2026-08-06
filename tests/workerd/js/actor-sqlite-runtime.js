@@ -2243,6 +2243,20 @@ export class RuntimeStorageDO {
     const pageSizeWrite = attempt("PRAGMA page_size = 8192");
     const invalidBoolean = attempt("PRAGMA defer_foreign_keys = abcd");
     const attach = attempt("ATTACH ':memory:' AS other", "DETACH other");
+    // The replication-critical pragmas: each would perturb state celld-ltx
+    // depends on (autocheckpoint ownership, WAL mode, the pinned durability
+    // level, the second connection's ability to open the file, unreplicated
+    // WAL truncation). All must stay behind the default-deny arm.
+    const walAutocheckpoint = attempt("PRAGMA wal_autocheckpoint = 1000");
+    const walCheckpoint = attempt("PRAGMA wal_checkpoint(TRUNCATE)");
+    const journalMode = attempt("PRAGMA journal_mode = DELETE");
+    const synchronous = attempt("PRAGMA synchronous = OFF");
+    const lockingMode = attempt("PRAGMA locking_mode = EXCLUSIVE");
+    // VACUUM has no authorizer action code of its own; the ATTACH deny is
+    // what blocks it (SQLite implements VACUUM via an internal ATTACH).
+    // VACUUM INTO would additionally be an arbitrary file write.
+    const vacuum = attempt("VACUUM");
+    const vacuumInto = attempt("VACUUM INTO '/tmp/vacuum-escape.db'");
     const tempTable = attempt(
       "CREATE TEMP TABLE user_temp(value INTEGER)",
       "DROP TABLE user_temp",
@@ -2276,6 +2290,13 @@ export class RuntimeStorageDO {
         pageSizeWrite,
         invalidBoolean,
         attach,
+        walAutocheckpoint,
+        walCheckpoint,
+        journalMode,
+        synchronous,
+        lockingMode,
+        vacuum,
+        vacuumInto,
         tempTable,
         invalidVtable,
         sqliteVersion,
@@ -2287,6 +2308,13 @@ export class RuntimeStorageDO {
         pageSizeWrite,
         invalidBoolean,
         attach,
+        walAutocheckpoint,
+        walCheckpoint,
+        journalMode,
+        synchronous,
+        lockingMode,
+        vacuum,
+        vacuumInto,
         tempTable,
         invalidVtable,
         sqliteVersion,

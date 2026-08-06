@@ -1800,13 +1800,26 @@ fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
     let result = rpc(&mut worker, &database.scope, "exerciseSqlAuthorization");
     assert_eq!(
         result["denied"],
-        json!([true, true, true, true, true, true, true, true, true]),
+        json!([
+            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+            true, true
+        ]),
     );
-    assert!(result["denialMessages"]
-        .as_array()
-        .is_some_and(|messages| messages.iter().all(|message| message
-            .as_str()
-            .is_some_and(|message| message.to_ascii_lowercase().contains("not authorized")))));
+    // VACUUM and VACUUM INTO prepare cleanly (SQLite has no authorizer
+    // action for VACUUM) and die at step, when their internal ATTACH hits
+    // the authorizer — so those two report "authorization denied" instead
+    // of prepare-time "not authorized". Both are the authorizer speaking.
+    assert!(
+        result["denialMessages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().all(|message| message
+                .as_str()
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|message| message.contains("not authorized")
+                    || message.contains("authorization denied")))),
+        "{:?}",
+        result["denialMessages"]
+    );
     assert_eq!(result["dataVersionIsNumber"], true);
     assert_eq!(result["tableInfoName"], "value");
     assert_eq!(result["quickCheck"], "ok");
