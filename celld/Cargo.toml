@@ -85,6 +85,9 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 # DSA, for reading legacy keys. Signing with DSA is not offered; the suite
 # only parses these. Version follows deno's ext/node_crypto.
 dsa = "0.6"
+# CRC32/CRC32C/CRC64-NVME for DigestStream. Cloudflare accepts these
+# alongside the real digests because S3 and the AWS SDKs checksum with them.
+crc = "3"
 percent-encoding = "2"
 proptest = "1"
 rand = "0.8"

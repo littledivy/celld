@@ -1210,6 +1210,41 @@ const FIXTURE_SOURCES: &[(&str, &str)] = &[
     ("x448_public.pem", include_str!("fixtures/x448_public.pem")),
 ];
 
+/// The last two WebCrypto sources `PORT-CHECKLIST.md:642` named and nobody
+/// ported. Neither `.wd-test` binds anything, so both run as vendored.
+#[test]
+fn workerd_crypto_extras_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("crypto-extras-test.js"));
+    check_suite(&results, CRYPTO_EXTRAS_KNOWN_FAILURES);
+}
+
+/// 5 of 9 groups pass. All four remaining entries are Web Crypto surface
+/// celld has not implemented, not defects in what it has:
+///
+/// - `cryptoZeroLength` and `aesCounterOverflowTest` — AES-CBC and AES-CTR.
+///   celld implements AES-GCM only.
+/// - `cryptoGcmIvZeroLength` — a zero-length AES-GCM IV, which the `aes-gcm`
+///   crate refuses outright. Cloudflare allows it, and it is a bad idea in
+///   both: a zero IV makes GCM catastrophically insecure on key reuse.
+/// - `deriveBitsNullLength` — ECDH `deriveBits` on P-384. celld generates
+///   P-256 only and has no key derivation at all.
+///
+/// See `crypto-extras-cases.md`.
+const CRYPTO_EXTRAS_KNOWN_FAILURES: &[&str] = &[
+    "aesCounterOverflowTest",
+    "cryptoGcmIvZeroLength",
+    "cryptoZeroLength",
+    "deriveBitsNullLength",
+];
+
+#[test]
+fn workerd_crypto_streams_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("crypto-streams-test.js"));
+    check_suite(&results, CRYPTO_STREAMS_KNOWN_FAILURES);
+}
+
+const CRYPTO_STREAMS_KNOWN_FAILURES: &[&str] = &[];
+
 /// Named in `PORT-CHECKLIST.md:642` as a WebCrypto source and never ported,
 /// which is why the asymmetric gap it covers stayed invisible for so long.
 /// Vendored once celld had asymmetric keys to test.
@@ -1750,4 +1785,5 @@ fn node_crypto_asymmetric_keys_import_and_export() {
     );
     check_suite(&results, &[]);
 }
+
 

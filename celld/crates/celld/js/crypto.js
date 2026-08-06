@@ -11,8 +11,11 @@
   const _aesEncrypt = $$aesEncrypt;
   const _aesDecrypt = $$aesDecrypt;
 
+  // MD5 is not in the Web Crypto spec; Cloudflare accepts it for `digest`
+  // and DigestStream, and the host op has always implemented it.
+  const _CRC_ALGS = new Set(["CRC32", "CRC32C", "CRC64NVME"]);
   const _DIGEST_ALGS = new Set([
-    "SHA-1", "SHA-256", "SHA-384", "SHA-512",
+    "SHA-1", "SHA-256", "SHA-384", "SHA-512", "MD5",
   ]);
   const _SECRET_KEY_ALGS = new Set(["HMAC", "AES-GCM", "AES-CBC"]);
   // Algorithms whose keys are asymmetric, whatever celld can then *do* with
@@ -166,7 +169,41 @@
         }
         return structuredClone(key.__celldMaterial.jwk);
       }
+      // Asymmetric keys export from their normalized DER: spki and pkcs8 as
+      // they are stored, jwk through the host.
+      const material = key?.__celldMaterial;
+      if (material?.keyType !== undefined) {
+        if (!key.extractable) {
+          throw new DOMException("key is not extractable", "InvalidAccessError");
+        }
+        const visibility = key.type;
+        if (format === "jwk") {
+          return _extra("asym-key-export", {
+            der: Array.from(material.bytes),
+            visibility,
+          }).jwk;
+        }
+        if ((format === "spki" && visibility === "public") ||
+            (format === "pkcs8" && visibility === "private")) {
+          const der = material.bytes;
+          return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
+        }
+      }
       throw _notSupported("unsupported key export");
+    }
+
+    // Cloudflare's extension, not Web Crypto: a constant-time compare for
+    // signatures and MACs, where `===` on a decoded string leaks by timing.
+    // Equal lengths are required, so this cannot be used to probe length.
+    timingSafeEqual(a, b) {
+      const left = _toBuf(a), right = _toBuf(b);
+      if (left.byteLength !== right.byteLength) {
+        throw new TypeError(
+          "Input buffers must have the same byte length");
+      }
+      let diff = 0;
+      for (let i = 0; i < left.byteLength; i++) diff |= left[i] ^ right[i];
+      return diff === 0;
     }
 
     async generateKey(algorithm, extractable, usages) {
@@ -422,6 +459,82 @@
     get [Symbol.toStringTag]() { return "Crypto"; },
   };
 
+  // Cloudflare's DigestStream: a WritableStream that hashes what is written
+  // to it and resolves `digest` when the stream closes. Not Web Crypto, and
+  // the reason a Worker can hash a body it never has to hold whole -- though
+  // celld buffers here, as its Hash already does.
+  class DigestStream extends WritableStream {
+    constructor(algorithm) {
+      const name = _algorithmName(algorithm);
+      // DigestStream takes the CRC checksums too; `subtle.digest` does not.
+      if (!_DIGEST_ALGS.has(name) && !_CRC_ALGS.has(name)) {
+        throw _notSupported("unsupported digest algorithm: " + name);
+      }
+      const state = { chunks: [], written: 0, resolve: null, reject: null };
+      const digest = new Promise((resolve, reject) => {
+        state.resolve = resolve;
+        state.reject = reject;
+      });
+      super({
+        write(chunk) {
+          // A string is written as its UTF-8 bytes, as workerd does; every
+          // other chunk must already be binary.
+          if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk) &&
+              !(chunk instanceof ArrayBuffer)) {
+            throw new TypeError(
+              "DigestStream is a byte stream but received an object of " +
+              "non-ArrayBuffer/ArrayBufferView/string type on its " +
+              "writable side.");
+          }
+          const bytes = typeof chunk === "string"
+            ? new TextEncoder().encode(chunk)
+            : _toBuf(chunk);
+          state.chunks.push(bytes);
+          state.written += bytes.byteLength;
+        },
+        close() {
+          const joined = new Uint8Array(state.written);
+          let offset = 0;
+          for (const chunk of state.chunks) {
+            joined.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          state.chunks.length = 0;
+          const out = _digest(name, joined);
+          state.resolve(
+            out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength));
+        },
+        abort(reason) {
+          state.chunks.length = 0;
+          state.reject(reason);
+        },
+      });
+      // A stream that is written to and never closed is legal, and so is one
+      // that is disposed. Neither should raise an unhandled rejection just
+      // because nobody awaited `digest`.
+      digest.catch(() => {});
+      Object.defineProperties(this, {
+        digest: { value: digest, enumerable: true },
+        bytesWritten: { get: () => BigInt(state.written), enumerable: true },
+      });
+      this.__celldDigestState = state;
+    }
+    get [Symbol.toStringTag]() { return "DigestStream"; }
+    [Symbol.dispose]() {
+      const state = this.__celldDigestState;
+      if (state.disposed) return; // disposing twice is a no-op
+      state.disposed = true;
+      state.chunks.length = 0;
+      const error = new Error("The DigestStream was disposed.");
+      state.reject(error);
+      // Error the stream itself, so a later write() rejects with the same
+      // reason rather than succeeding into a digest nobody will resolve.
+      this.abort(error).catch(() => {});
+    }
+  }
+
+  crypto.DigestStream = DigestStream;
+  globalThis.DigestStream = DigestStream;
   globalThis.CryptoKey = CryptoKey;
   globalThis.SubtleCrypto = SubtleCrypto;
   globalThis.crypto = crypto;

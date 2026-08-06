@@ -43,6 +43,7 @@ p256.workspace = true
 p384.workspace = true
 p521.workspace = true
 pkcs8.workspace = true
+crc.workspace = true
 dsa.workspace = true
 x25519-dalek.workspace = true
 rand.workspace = true

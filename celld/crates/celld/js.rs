@@ -5908,6 +5908,21 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                         let d = jwk_bytes(jwk, "EC", "d")?;
                         let key = $c::SecretKey::from_slice(&d)
                             .map_err(|_| anyhow!("invalid {} JWK private scalar", crv))?;
+                        // x and y are not decoration: a JWK whose public
+                        // point does not match its scalar describes two
+                        // different keys, and signing with it would produce
+                        // signatures nobody can verify against the x/y the
+                        // caller believes they imported.
+                        use $c::elliptic_curve::sec1::ToEncodedPoint;
+                        let point = key.public_key().to_encoded_point(false);
+                        if point.x().map(|v| v.as_slice()) != Some(x.as_slice())
+                            || point.y().map(|v| v.as_slice()) != Some(y.as_slice())
+                        {
+                            return Err(anyhow!(
+                                "{} JWK private key is inconsistent with its public point",
+                                crv
+                            ));
+                        }
                         $c::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?
                             .as_bytes()
                             .to_vec()
@@ -6651,6 +6666,21 @@ fn op_webcrypto_digest(
     };
     let digest = match algorithm.as_str() {
         "MD5" => md5::Md5::digest(&bytes).to_vec(),
+        // Not digests, but DigestStream accepts them: the AWS SDKs and S3
+        // checksum with these, so a Worker computing an upload checksum
+        // needs them. Big-endian, as the checksum headers carry them.
+        "CRC32" => crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC)
+            .checksum(&bytes)
+            .to_be_bytes()
+            .to_vec(),
+        "CRC32C" => crc::Crc::<u32>::new(&crc::CRC_32_ISCSI)
+            .checksum(&bytes)
+            .to_be_bytes()
+            .to_vec(),
+        "CRC64NVME" => crc::Crc::<u64>::new(&crc::CRC_64_NVME)
+            .checksum(&bytes)
+            .to_be_bytes()
+            .to_vec(),
         "SHA-1" => sha1::Sha1::digest(&bytes).to_vec(),
         "SHA-224" => sha2::Sha224::digest(&bytes).to_vec(),
         "SHA-256" => sha2::Sha256::digest(&bytes).to_vec(),
