@@ -518,7 +518,6 @@ struct AppHandle {
     max_outbound_websockets: usize,
 }
 
-
 impl AppHandle {
     async fn request(&self, cell: String) -> Result<Routed, RequestError> {
         self.request_with_mode(cell, false).await
