@@ -329,8 +329,14 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
         | AuthAction::Delete { table_name }
         | AuthAction::DropTable { table_name }
         | AuthAction::DropTempTable { table_name }
-        | AuthAction::Insert { table_name }
-        | AuthAction::Analyze { table_name } => is_reserved_sql_name(table_name),
+        | AuthAction::Insert { table_name } => is_reserved_sql_name(table_name),
+        // ANALYZE is allowed on every table, reserved ones included, which is
+        // what workerd does (`sqlite.c++:1104`) and for its reason: a bare
+        // `ANALYZE` analyzes all tables, and `PRAGMA optimize` issues one, so
+        // name-checking it denies both outright. What ANALYZE writes is
+        // `sqlite_stat1` — index names and row counts, not rows — so a
+        // reserved table leaks metadata here and no data.
+        AuthAction::Analyze { .. } => false,
         AuthAction::CreateView { view_name }
         | AuthAction::CreateTempView { view_name }
         | AuthAction::DropView { view_name }
