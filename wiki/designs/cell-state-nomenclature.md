@@ -175,9 +175,10 @@ surviving-socket case.
 **Step 0 — unblock the word.** Rename the node-lease "inactive" vocabulary.
 Non-breaking, private enum.
 
-**Step 1 — definitions first.** Append a dated terminology note to `log.md`
-(the precedent is the 2026-08-01 dead-node-reconciliation note) and fix
-`wiki/index.md`, since everything else cites them.
+**Step 1 — definitions first.** Record a dated terminology note in the landing
+commit's message (the precedent is the 2026-08-01 dead-node-reconciliation
+note, now in `history/log.md`) and fix `wiki/index.md`, since everything else
+cites them.
 
 **Step 2 — the load-bearing pages**, whose numbers are quoted elsewhere:
 `market/cost.md`, `commercial/economics.md`, `release/spec-sheet.md`,
@@ -259,7 +260,7 @@ Everything else is internal or prose.
 ## Not touched
 
 `wiki/history/` keeps its original wording — it is a dated archive, and
-`wiki/index.md` already carries that rule. `log.md` is append-only; it
-receives the terminology note, not edits. `tests/workerd/**` uses the upstream
+`wiki/index.md` already carries that rule. `history/log.md` is frozen; the
+terminology note lands in the commit message. `tests/workerd/**` uses the upstream
 Cloudflare sense throughout. `tests/p0/` filenames stay, because the dated
 reports in `history/p0/` link them.

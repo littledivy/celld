@@ -159,8 +159,8 @@ are the dated audits ([`audit-2026-07-25.md`](history/audit-2026-07-25.md),
 [`dst-production-audit-2026-08-02.md`](history/dst-production-audit-2026-08-02.md),
 [`cellarium-review-2026-08-06.md`](history/cellarium-review-2026-08-06.md)),
 the setup-friction logs, and superseded records. These pages are preserved as
-of their date. Do not modernize them: correct the current page and append to
-[`log.md`](log.md).
+of their date. Do not modernize them: correct the current page and record the
+correction in that commit's message.
 
 The house test rule is simple: **a test earns its place by failing when the
 mechanism is removed or broken**. Runtime bugs should receive the cheapest

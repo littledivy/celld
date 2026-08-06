@@ -517,7 +517,7 @@ build must not.
    The correction the earlier attempt needed was not the parking model but
    the *acquire*: it has to be synchronous, so there is no window between a
    block starting and the gate shutting. See the section above for what
-   that deleted, and `log.md` (2026-08-06) for the measured before/after.
+   that deleted, and `history/log.md` (2026-08-06) for the measured before/after.
 7. **Delete `pump_stateless`, `WorkerPool` and the worker threads.**
    Mostly deletions.
 

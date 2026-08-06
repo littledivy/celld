@@ -549,7 +549,7 @@ const SPEC = {
   rps: 94000,
   p50ms: 0.2,
   p99ms: 0.3,
-  // MEASURED components, local M-series (wiki/log.md 2026-08-03 bytecode-cache
+  // MEASURED components, local M-series (wiki/history/log.md 2026-08-03 bytecode-cache
   // entry): cached bootstrap 1.2–1.5 ms + SQLite open ~1.3 ms + hibernation-
   // snapshot restore ~1 ms, zero bucket ops. Whole-path wake, not the old bare
   // isolate 1.28 ms. Fleet vCPUs are slower: activation p50 35.9 ms on vc2.
@@ -568,7 +568,7 @@ const SPEC = {
   // gzipped download install.sh fetches is 21.4 MB.
   binaryMB: 58, //      single static celld binary
   casMs: 6,
-  // MEASURED (wiki/log.md 2026-08-04 ewr fleet): SIGKILL one of three nodes
+  // MEASURED (wiki/history/log.md 2026-08-04 ewr fleet): SIGKILL one of three nodes
   // under load, survivors re-acquired its cells from the bucket, full recovery
   // by ~20 s with all 40 rooms verified identical — zero acked loss. The
   // ten-node halt-two run saw ~11 s at the tail.
@@ -1097,7 +1097,7 @@ const perCellMoUSD = boxCost(SPEC.residentCellsPerNode) /
 // Ordered by what explains the product: durability (why it's trustworthy),
 // speed, then density & cost (why it's cheap), then the compatibility promise.
 // Each value carries its provenance where SPEC defines it — "MEASURED" means a
-// wiki/log.md or p0 entry names the run. Durability rows: P0C-FENCING.md
+// wiki/history/log.md or p0 entry names the run. Durability rows: P0C-FENCING.md
 // (one-writer holds at 500-way) and the 2026-08-04 ewr fleet (SIGKILL, zero
 // acked loss). Density: RSS MEASURED 3.7–4.2 MB/cell, model capped at 1,000
 // residents per 8 GB node so the extrapolated remainder stays headroom, not

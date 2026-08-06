@@ -57,5 +57,5 @@ whether fetch-stalled workers reproduce W2's collapse from the other side.
 After the kill-under-peak drill: W1 + W2 (need a quiet fleet, ~45 min
 together), then the real-regime RSS shedding leg and the saturation
 timeline from the shedding ladder, W5 inside the overnight soak, W3/W4/W6
-after. Results land in `wiki/log.md` per run with bundles under the lab
+after. Results land in each run's commit message with bundles under the lab
 state results directory.

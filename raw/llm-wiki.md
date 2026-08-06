@@ -32,21 +32,27 @@ There are three layers:
 
 **The schema** — a document (e.g. CLAUDE.md for Claude Code or AGENTS.md for Codex) that tells the LLM how the wiki is structured, what the conventions are, and what workflows to follow when ingesting sources, answering questions, or maintaining the wiki. This is the key configuration file — it's what makes the LLM a disciplined wiki maintainer rather than a generic chatbot. You and the LLM co-evolve this over time as you figure out what works for your domain.
 
+One structural requirement: **the wiki lives in a git repository.** This is not an optional nicety — the pattern depends on it. The commit history is the wiki's chronological log (see below), and version control is what makes aggressive maintenance — rewriting, merging, deleting pages — safe to do.
+
 ## Operations
 
-**Ingest.** You drop a new source into the raw collection and tell the LLM to process it. An example flow: the LLM reads the source, discusses key takeaways with you, writes a summary page in the wiki, updates the index, updates relevant entity and concept pages across the wiki, and appends an entry to the log. A single source might touch 10-15 wiki pages. Personally I prefer to ingest sources one at a time and stay involved — I read the summaries, check the updates, and guide the LLM on what to emphasize. But you could also batch-ingest many sources at once with less supervision. It's up to you to develop the workflow that fits your style and document it in the schema for future sessions.
+**Ingest.** You drop a new source into the raw collection and tell the LLM to process it. An example flow: the LLM reads the source, discusses key takeaways with you, writes a summary page in the wiki, updates the index, updates relevant entity and concept pages across the wiki, and commits the whole change with a message that records what was ingested and what it touched. A single source might touch 10-15 wiki pages. Personally I prefer to ingest sources one at a time and stay involved — I read the summaries, check the updates, and guide the LLM on what to emphasize. But you could also batch-ingest many sources at once with less supervision. It's up to you to develop the workflow that fits your style and document it in the schema for future sessions.
 
 **Query.** You ask questions against the wiki. The LLM searches for relevant pages, reads them, and synthesizes an answer with citations. Answers can take different forms depending on the question — a markdown page, a comparison table, a slide deck (Marp), a chart (matplotlib), a canvas. The important insight: **good answers can be filed back into the wiki as new pages.** A comparison you asked for, an analysis, a connection you discovered — these are valuable and shouldn't disappear into chat history. This way your explorations compound in the knowledge base just like ingested sources do.
 
 **Lint.** Periodically, ask the LLM to health-check the wiki. Look for: contradictions between pages, stale claims that newer sources have superseded, orphan pages with no inbound links, important concepts mentioned but lacking their own page, missing cross-references, data gaps that could be filled with a web search. The LLM is good at suggesting new questions to investigate and new sources to look for. This keeps the wiki healthy as it grows.
 
-## Indexing and logging
+**Compact.** Wikis accumulate debt the way codebases do. Pages grow by accretion until they carry stale claims, near-duplicates of other pages, and detail that no longer earns its place. Periodically have the LLM pay the debt down: rewrite pages that have decayed, merge pages that turned out to be one subject, delete pages that stopped mattering, and promote clusters of related pages into subdirectories (see below). Version control is what makes this safe — nothing is truly lost. Where lint detects, compaction repairs. Importantly, the LLM should *suggest* compaction when it notices the mess, because you often aren't looking at the wiki at all — it's the LLM's memory more than your reading material.
 
-Two special files help the LLM (and you) navigate the wiki as it grows. They serve different purposes:
+## Indexing, structure, and the log
 
-**index.md** is content-oriented. It's a catalog of everything in the wiki — each page listed with a link, a one-line summary, and optionally metadata like date or source count. Organized by category (entities, concepts, sources, etc.). The LLM updates it on every ingest. When answering a query, the LLM reads the index first to find relevant pages, then drills into them. This works surprisingly well at moderate scale (~100 sources, ~hundreds of pages) and avoids the need for embedding-based RAG infrastructure.
+Three navigation concerns grow with the wiki: finding pages, keeping the directory tree scannable, and knowing what happened recently.
 
-**log.md** is chronological. It's an append-only record of what happened and when — ingests, queries, lint passes. A useful tip: if each entry starts with a consistent prefix (e.g. `## [2026-04-02] ingest | Article Title`), the log becomes parseable with simple unix tools — `grep "^## \[" log.md | tail -5` gives you the last 5 entries. The log gives you a timeline of the wiki's evolution and helps the LLM understand what's been done recently.
+**README.md** is the index: a catalog of everything in the wiki — each page listed with a link, a one-line summary, and optionally metadata like date or source count. Organized by category (entities, concepts, sources, etc.). The LLM updates it on every ingest. When answering a query, the LLM reads the index first to find relevant pages, then drills into them. This works surprisingly well at moderate scale (~100 sources, ~hundreds of pages) and avoids the need for embedding-based RAG infrastructure. Use `README.md` rather than `index.md` for this: GitHub and most other forges render `README.md` automatically when you browse a directory, so the index doubles as the wiki's landing page.
+
+**Subdirectories.** Start flat. A flat directory is right for the first several dozen pages, the same way a flat `src/` is right for a young codebase. But wikis, like codebases, eventually need modules: when a cluster of pages forms around one topic, move the cluster into a subdirectory and give it its own `README.md` index. The root `README.md` then links to the subdirectory's index rather than to every page inside it. This promotion is a compaction move — the LLM should propose it when the root index gets hard to scan.
+
+**The log is the commit history.** Do not keep a chronological log file. An append-only `log.md` sounds attractive and fails in practice: concurrent agents fight over merge conflicts at the tail, entries land out of order, and the file grows into an unreadable scroll. Git already maintains an ordered, append-only, conflict-free record, so use it. Every wiki change is one commit, and the commit message is the log entry — a conventional title plus a body that says what happened and why. The entry always rides in the same commit as the change it describes; a separate log-only commit is pollution. `git log --oneline -- wiki/` gives the timeline, and `git log --follow -p page.md` gives the full story of any page.
 
 ## Optional: CLI tools
 
@@ -59,7 +65,6 @@ At some point you may want to build small tools that help the LLM operate on the
 - **Obsidian's graph view** is the best way to see the shape of your wiki — what's connected to what, which pages are hubs, which are orphans.
 - **Marp** is a markdown-based slide deck format. Obsidian has a plugin for it. Useful for generating presentations directly from wiki content.
 - **Dataview** is an Obsidian plugin that runs queries over page frontmatter. If your LLM adds YAML frontmatter to wiki pages (tags, dates, source counts), Dataview can generate dynamic tables and lists.
-- The wiki is just a git repo of markdown files. You get version history, branching, and collaboration for free.
 
 ## Why this works
 

@@ -91,11 +91,11 @@ function requiresDebugBuild(name: string): boolean {
 // its deadline, and the reader-cancellation race returns a wrong body — which
 // crashes the whole deno run as an uncaught rejection and makes the deep gate
 // unusable. Disabled until the load-sensitivity is fixed (de-stress the fan-out;
-// the cross-cell stream-cancellation race). Tracked in wiki/log.md. Flip to run.
+// the cross-cell stream-cancellation race). Tracked in wiki/history/log.md. Flip to run.
 const SKIP_FLAKY_UNDER_LOAD = true;
 function skipFlakyUnderLoad(name: string): boolean {
   if (SKIP_FLAKY_UNDER_LOAD) {
-    console.log(`skip ${name}: flaky under load on constrained CI (see wiki/log.md)`);
+    console.log(`skip ${name}: flaky under load on constrained CI (see wiki/history/log.md)`);
     return true;
   }
   return false;

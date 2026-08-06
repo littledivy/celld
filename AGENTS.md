@@ -11,8 +11,8 @@ This repo is the single working repo (raw/cells-monorepo-design.md):
   Workers.
 - `tests/` — the private Workerd-derived conformance corpus, deterministic ownership simulator, and
   black-box harnesses. They drive `celld/`.
-- `wiki/` — design, research, P0 reports, and project memory (`wiki/log.md`). `raw/` holds immutable
-  source material.
+- `wiki/` — design, research, P0 reports, and project memory (the git log of `wiki/` is the project
+  log). `raw/` holds immutable source material.
 - `landing/` — the public marketing page.
 
 **Tests for `celld` live in `tests/` and never move. Do not add test coverage under `celld/` without
@@ -23,8 +23,9 @@ Commands: `deno task check`, `deno task test`, and `deno task test:private` afte
 (builds and tests `celld/` via `tests/run.ts`; set `CELLD_REPO` only to test an out-of-tree engine
 checkout). Engine-only: `cargo test --locked` inside `celld/`.
 
-Use conventional commit titles. Read `wiki/dev-environment.md` and the latest `wiki/log.md` entries
-before broad changes.
+Use conventional commit titles; the commit message is the project log, so give wiki-touching commits
+a body that says what happened and why — never a separate log-only commit. Read
+`wiki/release/dev-environment.md` and recent `git log --oneline -- wiki/` before broad changes.
 
 Write all public documentation (`celld/docs/`, `celld/README.md`) in ASD-STE100-style Simplified
 Technical English: short sentences (~20-25 words), one claim each, active voice, present tense,

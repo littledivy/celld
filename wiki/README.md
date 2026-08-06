@@ -24,13 +24,14 @@ on the serving path.
    is held to.
 4. [`release/dev-environment.md`](release/dev-environment.md) — build, test,
    and release-lab loops.
-5. The latest entries in [`log.md`](log.md) — append-only project memory.
+5. Recent `git log --oneline -- wiki/` — the commit history is the project
+   log.
 
 ## Layout
 
 | directory | holds |
 | --- | --- |
-| (root) | the four pages above, plus `log.md` |
+| (root) | the four pages above |
 | [`engine/`](engine/) | how the shipped runtime works, one page per subject |
 | [`designs/`](designs/) | design records for shipped work and live proposals |
 | [`release/`](release/) | build, CI, release machinery, lab method, measured values |
@@ -53,8 +54,10 @@ not missing housekeeping.
 
 - Current pages state the modern contract. Dated reports in `history/` preserve
   what was believed and measured at the time; do not silently modernize them.
-  Link the current conclusion instead, and append corrections to `log.md`.
-- `log.md` is append-only and is never compacted. Corrections are appended.
+  Link the current conclusion instead.
+- The commit history is the chronological log. A wiki change and its log entry
+  are one commit; the message body records what happened and why. The retired
+  append-only log is frozen at [`history/log.md`](history/log.md).
 - Predictions and measurements are labeled, and every number carries the
   conditions of its measurement. Surprising results are recorded rather than
   normalized away.

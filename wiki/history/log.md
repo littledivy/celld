@@ -1,4 +1,9 @@
-# Log
+# Log (frozen 2026-08-06)
+
+This append-only log is retired. The project log is now the git commit
+history: a wiki change and its log entry are one commit, and
+`git log --oneline -- wiki/` gives the timeline. The entries below are a
+dated record; do not modernize or append to them.
 
 Terminology note (2026-08-01): current documentation and operator events call
 the background process that examines expired node sessions **dead-node

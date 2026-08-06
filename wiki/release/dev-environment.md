@@ -4,8 +4,8 @@ The source of truth is this monorepo. The public engine is the independently
 buildable tree at `celld/`; private tests, deterministic models, release-lab
 automation, research, and the Managed Control Plane remain outside it.
 
-Read [`index.md`](../index.md), the relevant design page, and the latest entries in
-[`log.md`](../log.md) before a broad runtime change. Old `road-crib.exe.xyz` and
+Read [`index.md`](../index.md), the relevant design page, and recent
+`git log --oneline -- wiki/` before a broad runtime change. Old `road-crib.exe.xyz` and
 manual MinIO instructions are historical; local builds, Docker candidates, and
 the executable harnesses are the current loop.
 
@@ -133,9 +133,10 @@ or tests.
 
 ## Landing changes
 
-Record exact commits and measured results in `log.md`. Keep chronological run
-detail there or in collected lab evidence; update canonical pages with only the
-surviving contract, known-green envelope, and honest frontier. The `log.md`
-entry belongs in the same commit as the change it describes — do not split it
-into a separate `docs(wiki)` commit. Rebase on the latest `origin/main` before
-landing because other agents regularly contribute to the monorepo.
+Record exact commits and measured results in the landing commit's message.
+Keep chronological run detail there or in collected lab evidence; update
+canonical pages with only the surviving contract, known-green envelope, and
+honest frontier. The log entry is the commit message — never a separate
+`docs(wiki)` commit. Run history through 2026-08-06 is frozen in
+[`../history/log.md`](../history/log.md). Rebase on the latest `origin/main`
+before landing because other agents regularly contribute to the monorepo.
