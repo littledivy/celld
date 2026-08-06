@@ -446,6 +446,14 @@ pub struct HttpResponse {
 /// Jobs accepted by one resident cell isolate. While a handler awaits an
 /// outbound operation, the isolate may service another event, matching the
 /// Durable Objects event-loop semantics and allowing RPC call-backs (A→B→A).
+/// Hand an event back to the shell to run somewhere else.
+///
+/// Used by the one case that cannot run where it arrived: a top-level
+/// Worker fetch reaching a cell isolate that is already running an actor
+/// event. `celld_logic::schedule::route_worker_fetch` decides; this
+/// performs.
+pub type Reschedule = Arc<dyn Fn(crate::WorkerJob) + Send + Sync>;
+
 pub enum CellJob {
     /// Take a cell into this isolate, or give it back.
     ///
@@ -501,7 +509,11 @@ pub enum CellJob {
         /// landing isolate, run it on the ordinary stateless Worker pool. A
         /// Worker fetch cannot be nested in the same V8 isolate, but its DO
         /// calls may safely re-enter this cell through the normal host path.
-        fallback_workers: Arc<crate::WorkerPool>,
+        /// Where to send this event instead, because it cannot run here.
+        /// A closure rather than a queue: the cell isolate does not know
+        /// what a pool is, and the thing on the other end changed once
+        /// already (worker threads to the isolate pool).
+        reschedule: Reschedule,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     },
     Rpc {
@@ -1691,7 +1703,7 @@ fn handle_reentrant_job(
             body,
             headers,
             inline_activity: _inline_activity,
-            fallback_workers,
+            reschedule,
             reply,
         } => {
             // The reentrant pump implies this isolate is running an actor event,
@@ -1701,7 +1713,7 @@ fn handle_reentrant_job(
                 celld_logic::schedule::route_worker_fetch(true),
                 celld_logic::schedule::Route::RescheduleToPool,
             );
-            let _ = fallback_workers.send(crate::WorkerJob::Fetch {
+            reschedule(crate::WorkerJob::Fetch {
                 queued_at: Instant::now(),
                 url,
                 method,
@@ -2831,189 +2843,7 @@ impl InFlight {
 }
 
 impl Worker {
-    /// Serve many requests from one isolate, entering it one turn at a time.
-    ///
-    /// `run_loop_then` blocks inside its V8 scope until its own promise
-    /// settles, so an awaiting handler holds the isolate and the thread for
-    /// its whole wall-clock life — which is why stateless throughput
-    /// collapses at `CELLD_WORKERS` concurrent slow requests. Here the
-    /// isolate is entered per turn and left between turns, so a suspended
-    /// request holds only memory.
-    ///
-    /// Selected by `CELLD_WORKER_MULTIPLEX`; the single-request loop stays
-    /// the default until a fleet says otherwise.
-    pub fn pump_stateless(
-        &mut self,
-        jobs: &std::sync::Mutex<std::sync::mpsc::Receiver<crate::WorkerJob>>,
-        arrived: &tokio::sync::Notify,
-        max_in_flight: usize,
-    ) {
-        let mut region: JoinSet<(u64, Result<asyncrt::OpOut, String>)> = JoinSet::new();
-        let mut idmap: HashMap<tokio::task::Id, u64> = HashMap::new();
-        let mut inflight: Vec<InFlight> = Vec::new();
-        let budget = handler_budget();
 
-        loop {
-            // Take work when there is room. Block only when nothing is in
-            // flight; otherwise a parked request's op must be able to wake
-            // us, and that wait happens below.
-            let job = if inflight.is_empty() {
-                match jobs.lock().expect("stateless worker queue poisoned").recv() {
-                    Ok(job) => Some(job),
-                    Err(_) => return,
-                }
-            } else if inflight.len() < max_in_flight {
-                jobs.lock()
-                    .expect("stateless worker queue poisoned")
-                    .try_recv()
-                    .ok()
-            } else {
-                None
-            };
-
-            if job.is_some() && self.turn(job, None, &mut inflight, &mut region, &mut idmap) {
-                return;
-            }
-            if inflight.is_empty() {
-                continue;
-            }
-
-            // Wait OUTSIDE the isolate for whichever comes first: one of this
-            // isolate's ops finishing, or a new job arriving. No scope is
-            // held here, which is the whole point — a suspended request stops
-            // nothing. There is no polling tick: the only timeout is the
-            // earliest handler deadline, so an idle pump sleeps until real
-            // work arrives rather than waking to ask.
-            let deadline = inflight
-                .iter()
-                .filter(|entry| entry.reply.is_some())
-                .map(|entry| budget.saturating_sub(entry.started.elapsed()))
-                .min();
-            let joined = asyncrt::block_on(async {
-                let wait = async {
-                    tokio::select! {
-                        completed = region.join_next_with_id() => Some(completed),
-                        // A job arrived; go around and pick it up. Nothing to
-                        // resolve, so this yields no completion.
-                        _ = arrived.notified(), if inflight.len() < max_in_flight => None,
-                    }
-                };
-                match deadline {
-                    Some(deadline) => tokio::time::timeout(deadline, wait).await.unwrap_or(None),
-                    None => wait.await,
-                }
-            });
-            match joined {
-                Some(Some(Ok((task, (op, res))))) => {
-                    idmap.remove(&task);
-                    if self.turn(
-                        None,
-                        Some((op, res)),
-                        &mut inflight,
-                        &mut region,
-                        &mut idmap,
-                    ) {
-                        return;
-                    }
-                }
-                Some(Some(Err(join_error))) => {
-                    if let Some(op) = idmap.remove(&join_error.id()) {
-                        let res = Err("op aborted".to_string());
-                        if self.turn(
-                            None,
-                            Some((op, res)),
-                            &mut inflight,
-                            &mut region,
-                            &mut idmap,
-                        ) {
-                            return;
-                        }
-                    }
-                }
-                // A job arrived, the region drained concurrently, or a
-                // deadline expired. All three mean: go around, having first
-                // swept the budgets below.
-                Some(None) | None => {}
-            }
-
-            // A handler that never settles must not hold its slot forever.
-            for entry in inflight.iter_mut() {
-                if entry.reply.is_some() && entry.started.elapsed() >= budget {
-                    entry.answer(Err(anyhow!(
-                        "handler exceeded {}s budget",
-                        budget.as_secs()
-                    )));
-                }
-            }
-            inflight.retain(|entry| !entry.finished());
-        }
-    }
-
-    /// One turn: enter the isolate, start a request and/or resolve an op, run
-    /// the microtasks that follow, and answer whatever settled. Returns true
-    /// when the isolate is gone and the pump should stop.
-    ///
-    /// This is scope setup and nothing else. The work is [`begin`],
-    /// [`deliver`], [`cancelled`] and [`settle`], all free functions over the
-    /// scope, so the per-request loop that replaces this pump enters the
-    /// isolate itself and calls the same four halves
-    /// (`wiki/designs/deleting-the-pump.md`).
-    fn turn(
-        &mut self,
-        job: Option<crate::WorkerJob>,
-        completed: Option<(u64, Result<asyncrt::OpOut, String>)>,
-        inflight: &mut Vec<InFlight>,
-        region: &mut JoinSet<(u64, Result<asyncrt::OpOut, String>)>,
-        idmap: &mut HashMap<tokio::task::Id, u64>,
-    ) -> bool {
-        let Some(inner) = self.inner.as_mut() else {
-            return true;
-        };
-        let mut locker = inner.isolate.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = inner.realm(hs, DEFAULT_REALM);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-
-        if let Some((op, res)) = completed {
-            // Whose op is this? Its continuation is that request's JS, so
-            // that request's context has to be current while it runs. The
-            // search belongs to the pump alone: a request awaiting its own
-            // ops already knows the answer.
-            if let Some(index) = inflight.iter().position(|entry| entry.ops.contains(&op)) {
-                deliver(tc, &mut inflight[index], op, res);
-                adopt_spawns(region, idmap, &mut inflight[index]);
-            }
-        }
-
-        if let Some(job) = job {
-            match begin(tc, realm.fetch, job) {
-                Begun::Running(mut entry) => {
-                    adopt_spawns(region, idmap, &mut entry);
-                    inflight.push(*entry);
-                }
-                Begun::Threw(reply) => {
-                    let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
-                }
-                Begun::Nothing => {}
-            }
-        }
-
-        // A client that hung up must not leave its handler running. Checked
-        // every turn, per request: the pump has no per-request loop to fold
-        // it into, which is exactly why it has to be explicit here.
-        for entry in inflight.iter_mut() {
-            cancelled(tc, entry);
-        }
-
-        // Answer everything that settled this turn.
-        for entry in inflight.iter_mut() {
-            settle(tc, entry);
-        }
-        false
-    }
 }
 
 /// The isolate, entered for one turn. Everything a request does to a shared
@@ -3325,20 +3155,6 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight) {
     entry.background = background.map(|promise| v8::Global::new(tc, promise));
     drop(guard);
     entry.fail(anyhow!("The client has disconnected"));
-}
-
-/// Move ops the JS just enqueued into the shared region, remembering which
-/// request they belong to so a completion can find its way back.
-fn adopt_spawns(
-    region: &mut JoinSet<(u64, Result<asyncrt::OpOut, String>)>,
-    idmap: &mut HashMap<tokio::task::Id, u64>,
-    owner: &mut InFlight,
-) {
-    for (id, fut) in asyncrt::drain_spawns() {
-        let handle = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
-        idmap.insert(handle.id(), id);
-        owner.ops.insert(id);
-    }
 }
 
 /// Answer a request whose handler promise has settled, and retire its

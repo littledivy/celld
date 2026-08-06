@@ -68,29 +68,9 @@ fn env_usize(name: &str) -> Option<usize> {
         .filter(|v| *v > 0)
 }
 
-/// In-flight requests one multiplexed isolate may hold, or `None` for the
-/// single-request loop. `CELLD_WORKER_MULTIPLEX=1` takes a default bound;
-/// a number sets it explicitly.
-///
-/// The bound is what keeps in-flight memory finite once the thread count
-/// stops being an accidental limit — the reason `celld_logic::isolate`
-/// carries an admission predicate at all.
-fn multiplex_limit() -> Option<usize> {
-    let value = std::env::var("CELLD_WORKER_MULTIPLEX").ok()?;
-    match value.trim() {
-        "" | "0" | "off" => None,
-        "1" | "on" => Some(DEFAULT_MULTIPLEX_IN_FLIGHT),
-        other => other.parse().ok().filter(|limit| *limit > 0),
-    }
-}
-
-const DEFAULT_MULTIPLEX_IN_FLIGHT: usize = 256;
 
 #[derive(Clone)]
 struct StatelessRuntime {
-    /// The worker threads and their job channel. Still here for RPC, which
-    /// has not been moved onto the isolate pool yet; fetch no longer uses it.
-    pool: Arc<crate::WorkerPool>,
     node: Arc<str>,
     region: Arc<str>,
     /// The isolates fetch runs on, entered one turn at a time from whichever
@@ -426,7 +406,7 @@ impl RuntimeManager {
                 .with_loader(loader_binding),
         );
         let stateless =
-            StatelessRuntime::start(config.clone(), workers, node.clone(), region.clone())?;
+            StatelessRuntime::start(config.clone(), node.clone(), region.clone())?;
         let mut service_pools = HashMap::from([(primary_script, stateless.clone())]);
         let mut cell_configs = HashMap::new();
         for class in primary_classes {
@@ -442,12 +422,8 @@ impl RuntimeManager {
                     .with_services(target.services)
                     .with_asset_binding(target.asset_binding),
             );
-            let pool = StatelessRuntime::start(
-                config.clone(),
-                target.workers,
-                node.clone(),
-                region.clone(),
-            )?;
+            let pool =
+                StatelessRuntime::start(config.clone(), node.clone(), region.clone())?;
             if service_pools.insert(script.clone(), pool).is_some() {
                 return Err(anyhow!("duplicate co-hosted Worker script {script}"));
             }
@@ -555,7 +531,7 @@ impl RuntimeManager {
             body,
             headers,
             inline_activity,
-            fallback_workers: self.stateless.pool.clone(),
+            reschedule: self.stateless.reschedule(),
             reply,
         })
         .map_err(|_| anyhow!("cell isolate stopped"))?;
@@ -1319,132 +1295,9 @@ impl FetchTiming {
 impl StatelessRuntime {
     fn start(
         config: Arc<WorkerConfig>,
-        workers: usize,
         node: Arc<str>,
         region: Arc<str>,
     ) -> anyhow::Result<Self> {
-        let (tx, rx) = mpsc::channel::<crate::WorkerJob>();
-        let arrived = Arc::new(tokio::sync::Notify::new());
-        let pool = Arc::new(crate::WorkerPool::new(tx, arrived.clone()));
-        let rx = Arc::new(Mutex::new(rx));
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-
-        for worker_index in 0..workers {
-            let config = config.clone();
-            let jobs = rx.clone();
-            let arrived = arrived.clone();
-            let ready = ready_tx.clone();
-            let node = node.clone();
-            let region = region.clone();
-            std::thread::Builder::new()
-                .name(format!("celld-worker-{worker_index}"))
-                .spawn(move || {
-                    asyncrt::init();
-                    let mut worker = match Worker::load_config(config, &[]) {
-                        Ok(worker) => {
-                            let _ = ready.send(Ok(()));
-                            worker
-                        }
-                        Err(error) => {
-                            let _ = ready.send(Err(format!("{error:#}")));
-                            return;
-                        }
-                    };
-                    // Multiplexed: one isolate serves many requests, entered
-                    // one turn at a time, so an awaiting handler holds no
-                    // isolate. Opt-in until a fleet proves it; the loop below
-                    // is the single-request path it replaces.
-                    if let Some(max_in_flight) = multiplex_limit() {
-                        worker.pump_stateless(&jobs, &arrived, max_in_flight);
-                        return;
-                    }
-                    loop {
-                        let job = {
-                            let receiver = jobs.lock().expect("stateless worker queue poisoned");
-                            receiver.recv()
-                        };
-                        let Ok(job) = job else {
-                            break;
-                        };
-                        match job {
-                            crate::WorkerJob::Fetch {
-                                queued_at,
-                                url,
-                                method,
-                                body,
-                                headers,
-                                request_id,
-                                reply,
-                            } => {
-                                let execution_started = Instant::now();
-                                let result = worker.fetch_and_reply_id(
-                                    &url,
-                                    &method,
-                                    &body,
-                                    &headers,
-                                    request_id,
-                                    reply,
-                                );
-                                // Per-request timing rides the off-by-default
-                                // `timing` target: an info!-per-request costs real
-                                // throughput on the hot path, and the `enabled!`
-                                // guard skips the elapsed math and formatting when
-                                // the target is off. The lab turns it on with
-                                // RUST_LOG=info,timing=debug.
-                                if let Some(request_id) = request_id.filter(|_| {
-                                    tracing::enabled!(target: "timing", tracing::Level::DEBUG)
-                                }) {
-                                    let queue_wait_us = queued_at.elapsed().as_micros() as u64;
-                                    let execution_us =
-                                        execution_started.elapsed().as_micros() as u64;
-                                    tracing::debug!(
-                                        target: "timing",
-                                        event = "worker_fetch_timing",
-                                        outcome = if result.is_ok() {
-                                            "completed"
-                                        } else {
-                                            "reload_error"
-                                        },
-                                        request_id = %js::request_id_string(request_id),
-                                        node = %node,
-                                        region = %region,
-                                        runtime_version = env!("CARGO_PKG_VERSION"),
-                                        total_us = queued_at.elapsed().as_micros() as u64,
-                                        queue_wait_us,
-                                        execution_us,
-                                        worker_index,
-                                        "stateless Worker fetch completed"
-                                    );
-                                }
-                                if let Err(error) = result {
-                                    tracing::warn!(%error, worker_index, "stateless Worker reload failed");
-                                }
-                            }
-                            crate::WorkerJob::Rpc {
-                                entrypoint,
-                                method,
-                                args,
-                                reply,
-                            } => {
-                                let _ = reply.send(
-                                    worker.dispatch_entrypoint_rpc(&entrypoint, &method, args),
-                                );
-                            }
-                        }
-                    }
-                })
-                .with_context(|| format!("spawn stateless worker {worker_index}"))?;
-        }
-        drop(ready_tx);
-        for _ in 0..workers {
-            match ready_rx
-                .recv()
-                .context("stateless Worker exited during startup")?
-            {
-                Ok(()) => {}
-                Err(error) => return Err(anyhow!("stateless Worker failed to load: {error}")),
-            }
-        }
         let build = {
             let config = config.clone();
             move || Worker::load_config(config.clone(), &[])
@@ -1471,7 +1324,6 @@ impl StatelessRuntime {
             });
         }
         Ok(Self {
-            pool,
             isolates,
             node,
             region,
@@ -1518,6 +1370,35 @@ impl StatelessRuntime {
                 Ok(()) => Err(anyhow!("stateless Worker dropped response")),
             },
         }
+    }
+
+    /// A closure that runs a job on this pool from outside async context.
+    ///
+    /// The cell isolates call it from a V8 callback on their own thread,
+    /// which is not a tokio worker, so the handle is captured here rather
+    /// than reached for at the call site.
+    fn reschedule(&self) -> js::Reschedule {
+        let stateless = self.clone();
+        let handle = tokio::runtime::Handle::current();
+        Arc::new(move |job| {
+            let crate::WorkerJob::Fetch {
+                url,
+                method,
+                body,
+                headers,
+                request_id,
+                reply,
+                ..
+            } = job
+            else {
+                return;
+            };
+            let stateless = stateless.clone();
+            handle.spawn(async move {
+                let result = stateless.fetch(url, method, body, headers, request_id).await;
+                let _ = reply.send(result);
+            });
+        })
     }
 
     /// An entrypoint RPC, on the isolate pool like fetch.
@@ -1669,7 +1550,7 @@ fn run_cell_isolate(
                 body,
                 headers,
                 inline_activity: _inline_activity,
-                fallback_workers: _fallback_workers,
+                reschedule: _reschedule,
                 reply,
             } => {
                 if let Err(error) = worker.worker_fetch_and_reply(
