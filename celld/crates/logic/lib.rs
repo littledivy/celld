@@ -1068,10 +1068,7 @@ pub struct State {
 
 impl State {
     pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
-        assert!(
-            config.max_evictions > 0,
-            "max_evictions must be positive"
-        );
+        assert!(config.max_evictions > 0, "max_evictions must be positive");
         assert!(
             config.max_activations > 0,
             "max_activations must be positive"
@@ -2117,7 +2114,6 @@ impl State {
             });
         }
     }
-
 
     /// An activation effect outlived its deadline.
     ///
@@ -3356,8 +3352,7 @@ impl State {
         // Only a cell still sitting where the eviction left it may be
         // forgotten. Anything else means it was wanted again while the write
         // was in flight, and that claim outranks a release decided earlier.
-        if matches!(result, Ok(CasOutcome::Applied))
-            && matches!(cell.phase, Phase::Dormant { .. })
+        if matches!(result, Ok(CasOutcome::Applied)) && matches!(cell.phase, Phase::Dormant { .. })
         {
             cell.phase = Phase::Inactive;
         }
@@ -3628,8 +3623,7 @@ impl State {
         // never be admitted. A
         // sample that moves either way re-arms the walk down.
         if let Some(cut_rss) = self.shed_cut_rss {
-            let cut_landed =
-                self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
+            let cut_landed = self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
             let flat = load.rss_bytes.abs_diff(cut_rss) <= cut_rss / 20;
             if cut_landed && flat {
                 return;
@@ -3667,10 +3661,7 @@ impl State {
         // the mistake celld's eviction budget documents: spend the cut on
         // commit, never on nomination.
         while self.eviction_permits.len() < self.config.max_evictions
-            && self
-                .occupied()
-                .saturating_sub(self.eviction_permits.len())
-                > self.shed_floor
+            && self.occupied().saturating_sub(self.eviction_permits.len()) > self.shed_floor
         {
             let Some(victim) = self.shed_candidate() else {
                 return;
