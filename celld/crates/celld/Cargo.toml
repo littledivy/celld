@@ -40,6 +40,8 @@ md-5.workspace = true
 object_store = { workspace = true, features = ["aws"] }
 percent-encoding.workspace = true
 p256.workspace = true
+p384.workspace = true
+p521.workspace = true
 pkcs8.workspace = true
 dsa.workspace = true
 x25519-dalek.workspace = true

@@ -258,3 +258,47 @@ export const dsaAndX25519 = {
     );
   },
 };
+
+export const nistCurvesAndJwkShape = {
+  test(_, env) {
+    // P-384 and P-521 parse and export through the same macro-generated
+    // paths as P-256; the fixtures are what prove the dispatch right.
+    for (const [file, named, crv] of [
+      ["ec_p256_public.pem", "prime256v1", "P-256"],
+      ["ec_p384_public.pem", "secp384r1", "P-384"],
+      ["ec_p521_public.pem", "secp521r1", "P-521"],
+    ]) {
+      const key = createPublicKey(env[file]);
+      strictEqual(key.asymmetricKeyDetails.namedCurve, named);
+      const jwk = key.export({ format: "jwk" });
+      strictEqual(jwk.crv, crv);
+      strictEqual(jwk.kty, "EC");
+      // Every curve must survive the JWK round trip, not merely export.
+      strictEqual(
+        createPublicKey({ key: jwk, format: "jwk" })
+          .asymmetricKeyDetails.namedCurve,
+        named,
+      );
+    }
+
+    // An RSA private JWK carries the CRT parameters; omitting dp/dq/qi
+    // produces a JWK other implementations reject.
+    const rsa = createPrivateKey(RSA).export({ format: "jwk" });
+    deepStrictEqual(
+      Object.keys(rsa).sort(),
+      ["d", "dp", "dq", "e", "kty", "n", "p", "q", "qi"],
+    );
+
+    // Ed25519 names its algorithm; X25519 is key agreement and carries none.
+    strictEqual(createPrivateKey(ED).export({ format: "jwk" }).alg, "EdDSA");
+    strictEqual(
+      createPrivateKey(env["x25519_private.pem"]).export({ format: "jwk" }).alg,
+      undefined,
+    );
+
+    // An unrecognized JWK is refused in Node's words, not celld's.
+    throws(() => createPublicKey({ key: {}, format: "jwk" }), {
+      message: "JWK public key import is not implemented for this key type",
+    });
+  },
+};

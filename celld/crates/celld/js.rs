@@ -5535,6 +5535,32 @@ const EC_PUBLIC_KEY_OID: rsa::pkcs8::ObjectIdentifier =
     rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const SECP256R1_OID: rsa::pkcs8::ObjectIdentifier =
     rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const SECP384R1_OID: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const SECP521R1_OID: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.3.132.0.35");
+
+/// The NIST curves celld reads, as (OID, Node's `namedCurve`, JWK `crv`).
+/// Signing stays on P-256; these three are for parsing and JWK.
+const EC_CURVES: &[(rsa::pkcs8::ObjectIdentifier, &str, &str)] = &[
+    (SECP256R1_OID, "prime256v1", "P-256"),
+    (SECP384R1_OID, "secp384r1", "P-384"),
+    (SECP521R1_OID, "secp521r1", "P-521"),
+];
+
+/// Run `$body!(crate)` against whichever curve crate `$crv` names. The three
+/// crates share an API, so this is the alternative to writing every EC arm
+/// out three times.
+macro_rules! ec_curve {
+    ($crv:expr, $body:ident) => {
+        match $crv {
+            "P-256" => $body!(p256),
+            "P-384" => $body!(p384),
+            "P-521" => $body!(p521),
+            other => return Err(anyhow!("unsupported EC curve {other}")),
+        }
+    };
+}
 const ED25519_OID: rsa::pkcs8::ObjectIdentifier =
     rsa::pkcs8::ObjectIdentifier::new_unwrap("1.3.101.112");
 const X25519_OID: rsa::pkcs8::ObjectIdentifier =
@@ -5573,6 +5599,19 @@ fn x25519_spki(point: &[u8; 32]) -> Vec<u8> {
     ];
     der.extend_from_slice(point);
     der
+}
+
+/// The JWK `crv` for a parsed EC key, from the `namedCurve` its details
+/// already carry.
+fn ec_jwk_crv(parsed: &ParsedKey) -> Result<&'static str> {
+    let named = parsed.details["namedCurve"]
+        .as_str()
+        .ok_or_else(|| anyhow!("EC key has no named curve"))?;
+    EC_CURVES
+        .iter()
+        .find(|(_, node, _)| *node == named)
+        .map(|(.., crv)| *crv)
+        .ok_or_else(|| anyhow!("unsupported EC curve {named}"))
 }
 
 /// PEM armour: 64-character base64 lines between the labelled delimiters.
@@ -5648,17 +5687,17 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
             // celld carries P-256 only, matching its Web Crypto surface. A
             // P-384 key parses far enough to be named, then is refused here
             // rather than silently treated as something else.
-            match curve {
-                Some(SECP256R1_OID) => Ok(ParsedKey {
-                    kind: "ec",
-                    der: der.to_vec(),
-                    details: serde_json::json!({ "namedCurve": "prime256v1" }),
-                }),
-                Some(other) => Err(anyhow!(
-                    "unsupported EC curve {other}; celld implements P-256 (prime256v1)"
-                )),
-                None => Err(anyhow!("EC key has no named curve")),
-            }
+            let curve = curve.ok_or_else(|| anyhow!("EC key has no named curve"))?;
+            let named = EC_CURVES
+                .iter()
+                .find(|(oid, ..)| *oid == curve)
+                .ok_or_else(|| anyhow!("unsupported EC curve {curve}"))?
+                .1;
+            Ok(ParsedKey {
+                kind: "ec",
+                der: der.to_vec(),
+                details: serde_json::json!({ "namedCurve": named }),
+            })
         }
         ED25519_OID => Ok(ParsedKey {
             kind: "ed25519",
@@ -5823,7 +5862,7 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
     let kty = jwk
         .get("kty")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow!("JWK missing kty"))?;
+        .unwrap_or("");
     let curve = jwk.get("crv").and_then(serde_json::Value::as_str);
     // A curve-bearing kty with no `crv` is a malformed JWK, not an
     // unsupported one, and Node distinguishes the two by message.
@@ -5848,27 +5887,34 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                 Ok(key.to_public_key_der()?.as_bytes().to_vec())
             }
         }
-        ("EC", Some("P-256")) => {
+        ("EC", Some(crv)) => {
             // x and y are checked even for a private key, and before d,
             // because that is the order Node reports missing parameters in.
             let x = jwk_bytes(jwk, "EC", "x")?;
             let y = jwk_bytes(jwk, "EC", "y")?;
-            if want_private {
-                let d = jwk_bytes(jwk, "EC", "d")?;
-                let key = p256::SecretKey::from_slice(&d)
-                    .map_err(|_| anyhow!("invalid P-256 JWK private scalar"))?;
-                Ok(p256::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?
-                    .as_bytes()
-                    .to_vec())
-            } else {
-                let mut sec1 = Vec::with_capacity(65);
-                sec1.push(0x04); // uncompressed point
-                sec1.extend_from_slice(&x);
-                sec1.extend_from_slice(&y);
-                let key = p256::PublicKey::from_sec1_bytes(&sec1)
-                    .map_err(|_| anyhow!("invalid P-256 JWK public point"))?;
-                Ok(key.to_public_key_der()?.as_bytes().to_vec())
+            macro_rules! import {
+                ($c:ident) => {{
+                    if want_private {
+                        let d = jwk_bytes(jwk, "EC", "d")?;
+                        let key = $c::SecretKey::from_slice(&d)
+                            .map_err(|_| anyhow!("invalid {} JWK private scalar", crv))?;
+                        $c::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?
+                            .as_bytes()
+                            .to_vec()
+                    } else {
+                        let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
+                        sec1.push(0x04); // uncompressed point
+                        sec1.extend_from_slice(&x);
+                        sec1.extend_from_slice(&y);
+                        let key = $c::PublicKey::from_sec1_bytes(&sec1)
+                            .map_err(|_| anyhow!("invalid {} JWK public point", crv))?;
+                        $c::pkcs8::EncodePublicKey::to_public_key_der(&key)?
+                            .as_bytes()
+                            .to_vec()
+                    }
+                }};
             }
+            Ok(ec_curve!(crv, import))
         }
         ("OKP", Some("X25519")) => {
             // x25519-dalek has no DER codec, so the 32 raw bytes are wrapped
@@ -5915,9 +5961,9 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                 Ok(key.to_public_key_der()?.as_bytes().to_vec())
             }
         }
-        (kty, curve) => Err(anyhow!(
-            "unsupported JWK kty {kty}{}; celld implements RSA, EC P-256 and OKP Ed25519",
-            curve.map(|c| format!(" crv {c}")).unwrap_or_default()
+        _ => Err(anyhow!(
+            "JWK {} key import is not implemented for this key type",
+            if want_private { "private" } else { "public" }
         )),
     }
 }
@@ -6341,6 +6387,9 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     use rsa::pkcs8::DecodePrivateKey;
                     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
                     let key = rsa::RsaPrivateKey::from_pkcs8_der(&der)?;
+                    // The CRT parameters are part of the JWK, not an
+                    // optimization detail: Node emits all of dp, dq and qi.
+                    let missing = || anyhow!("RSA key has no CRT parameters");
                     serde_json::json!({
                         "kty": "RSA",
                         "n": rsa_jwk_encode(key.n()),
@@ -6348,32 +6397,47 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         "d": rsa_jwk_encode(key.d()),
                         "p": rsa_jwk_encode(&key.primes()[0]),
                         "q": rsa_jwk_encode(&key.primes()[1]),
+                        "dp": rsa_jwk_encode(key.dp().ok_or_else(missing)?),
+                        "dq": rsa_jwk_encode(key.dq().ok_or_else(missing)?),
+                        "qi": rsa_jwk_encode(&key.crt_coefficient().ok_or_else(missing)?),
                     })
                 }
                 ("ec", false) => {
-                    use p256::elliptic_curve::sec1::ToEncodedPoint;
-                    use p256::pkcs8::DecodePublicKey;
-                    let key = p256::PublicKey::from_public_key_der(&der)?;
-                    let point = key.to_encoded_point(false);
-                    serde_json::json!({
-                        "kty": "EC",
-                        "crv": "P-256",
-                        "x": base64url(point.x().ok_or_else(|| anyhow!("no x"))?),
-                        "y": base64url(point.y().ok_or_else(|| anyhow!("no y"))?),
-                    })
+                    let crv = ec_jwk_crv(&parsed)?;
+                    macro_rules! export {
+                        ($c:ident) => {{
+                            use $c::elliptic_curve::sec1::ToEncodedPoint;
+                            use $c::pkcs8::DecodePublicKey;
+                            let key = $c::PublicKey::from_public_key_der(&der)?;
+                            let point = key.to_encoded_point(false);
+                            serde_json::json!({
+                                "kty": "EC",
+                                "crv": crv,
+                                "x": base64url(point.x().ok_or_else(|| anyhow!("no x"))?),
+                                "y": base64url(point.y().ok_or_else(|| anyhow!("no y"))?),
+                            })
+                        }};
+                    }
+                    ec_curve!(crv, export)
                 }
                 ("ec", true) => {
-                    use p256::elliptic_curve::sec1::ToEncodedPoint;
-                    use p256::pkcs8::DecodePrivateKey;
-                    let key = p256::SecretKey::from_pkcs8_der(&der)?;
-                    let point = key.public_key().to_encoded_point(false);
-                    serde_json::json!({
-                        "kty": "EC",
-                        "crv": "P-256",
-                        "x": base64url(point.x().ok_or_else(|| anyhow!("no x"))?),
-                        "y": base64url(point.y().ok_or_else(|| anyhow!("no y"))?),
-                        "d": base64url(&key.to_bytes()),
-                    })
+                    let crv = ec_jwk_crv(&parsed)?;
+                    macro_rules! export {
+                        ($c:ident) => {{
+                            use $c::elliptic_curve::sec1::ToEncodedPoint;
+                            use $c::pkcs8::DecodePrivateKey;
+                            let key = $c::SecretKey::from_pkcs8_der(&der)?;
+                            let point = key.public_key().to_encoded_point(false);
+                            serde_json::json!({
+                                "kty": "EC",
+                                "crv": crv,
+                                "x": base64url(point.x().ok_or_else(|| anyhow!("no x"))?),
+                                "y": base64url(point.y().ok_or_else(|| anyhow!("no y"))?),
+                                "d": base64url(&key.to_bytes()),
+                            })
+                        }};
+                    }
+                    ec_curve!(crv, export)
                 }
                 ("x25519", _) => {
                     let raw = &der[der.len() - 32..];
@@ -6395,7 +6459,10 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     let key = ed25519_dalek::VerifyingKey::from_public_key_der(&der)
                         .map_err(|_| anyhow!("invalid Ed25519 public key"))?;
                     serde_json::json!({
-                        "kty": "OKP", "crv": "Ed25519", "x": base64url(key.as_bytes()),
+                        "alg": "EdDSA",
+                        "kty": "OKP",
+                        "crv": "Ed25519",
+                        "x": base64url(key.as_bytes()),
                     })
                 }
                 ("ed25519", true) => {
@@ -6403,6 +6470,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     let key = ed25519_dalek::SigningKey::from_pkcs8_der(&der)
                         .map_err(|_| anyhow!("invalid Ed25519 private key"))?;
                     serde_json::json!({
+                        "alg": "EdDSA",
                         "kty": "OKP",
                         "crv": "Ed25519",
                         "x": base64url(key.verifying_key().as_bytes()),

@@ -31,7 +31,7 @@ eager `_SECRET_KEY_ALGS` for it), `secret_key_test`,
 `generate_key_pair_arg_validation` (validation-only, no generation needed),
 `regression_create_secret_key_dataview`.
 
-## Status: 23 of 33 groups pass, up from 6
+## Status: 25 of 33 groups pass, up from 6
 
 **Key import works.** `createPublicKey` and `createPrivateKey` read PEM, DER
 and JWK for RSA, EC P-256 and Ed25519, report `asymmetricKeyType` and

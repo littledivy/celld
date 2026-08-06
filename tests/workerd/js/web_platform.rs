@@ -1218,14 +1218,11 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// 23 of 33 groups pass, up from 6. The 10 that remain, and why:
+/// 25 of 33 groups pass, up from 6. The 8 that remain:
 ///
 /// - **Diffie-Hellman, 4 entries** — `create_public_key`,
 ///   `create_private_key_test_generic`, both `generate_dh_*`. celld carries no
 ///   DH implementation; deno writes its own over `num-bigint`.
-/// - **Curves beyond P-256, 2 entries** — `export_public_key_jwk` and
-///   `private_key_jwk_export` reach secp384r1. Adding `p384` (and `p521`,
-///   `k256`) would clear them.
 /// - **`toCryptoKey()` divergence, 2 entries** — `private_key_tocryptokey`
 ///   and `public_key_tocryptokey` assert it *throws*, which workerd still
 ///   does; its own TODO says the conversion "currently does not work". celld
@@ -1245,11 +1242,9 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
 const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "asymmetric_key_equals_test",
     "create_private_key_test_generic",
-    "private_key_jwk_export",
     "private_key_tocryptokey",
     "create_public_key",
     "public_key_tocryptokey",
-    "export_public_key_jwk",
     "ed_public_key_jwk_import",
     "generate_dh_key_pair_prime_size_cap",
     "generate_dh_key_pair_by_length",
