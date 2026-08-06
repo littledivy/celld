@@ -16132,3 +16132,35 @@ paths that are not teardown.
   delete→recreate, attempt-unique wake tokens, Tier-2 degradation
   rules for the planned fast-durability tier, and the
   `wal_autocheckpoint`/`VACUUM`-vs-authorizer SQLite hazards.
+
+- 2026-08-06 **Heyang Zhou model-checked the shipped protocol and sent
+  fixes; his findings and Cellarium's converge.** Patch at
+  `raw/2026-08-06-heyang-lease-patch.eml`; specs on losfair/celld branch
+  `tla-lease-safety-final` (pinned `a5443ef8`, docs snapshotted in
+  `raw/`). TLC on a two-node model with perfect shared clocks found four
+  shipped bugs: the fence deadline anchored to the lease CAS's
+  *completion* while `expires_ms` was sampled before the round trip (an
+  unbounded serve-past-expiry window, plus an off-by-one), renewal of an
+  already-expired lease (the renewal CAS guards an ETag no peer
+  contends, so it cannot retract an entitled takeover), an initial
+  acquisition slower than the TTL installing a lease already dead to
+  every peer, and a continuous node whose first acquisition failed
+  serving nothing forever. His `CelldPersistence.tla` also proves the
+  split-brain consequence our Cellarium review inferred: the gate proves
+  durability in the writer's *prefix*, not the live *lineage*, so under
+  split brain (deterministic at 11s skew against the 10s TTL) a
+  confirmed commit is lost. His fixes: the lease-timing corrections,
+  an ownership GET after each durability proof before any ack (C1),
+  egress gating on every outbound channel (C2), and reset-on-failed-
+  proof (C3) — C1/C3 are Cellarium's head-GET certificate and
+  kill-and-rebuild rules arrived at independently by model checking.
+
+  All of this is now tracked in
+  [`designs/coordination-hardening.md`](designs/coordination-hardening.md),
+  which maps the three-way overlap and holds the work items. The honest
+  DST assessment is on that page: DST executes the real core across the
+  whole surface but did not find these — they live in timing
+  interleavings only exhaustive enumeration of the small lease machine
+  hits. Division of labor per Cellarium §10.5: TLC for the small
+  hostile subspace, DST for composition; adopt his specs and port every
+  counterexample trace to a DST scenario.

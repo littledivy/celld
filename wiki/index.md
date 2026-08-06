@@ -95,7 +95,9 @@ Shipped and recorded: [`celld.md`](designs/celld.md) (the deterministic core),
 [`deploy-without-cmcp.md`](designs/deploy-without-cmcp.md),
 [`placement-sheds-at-the-watermark.md`](designs/placement-sheds-at-the-watermark.md).
 
-Open: [`wake-entry-consume.md`](designs/wake-entry-consume.md),
+Open: [`coordination-hardening.md`](designs/coordination-hardening.md) (the
+tracker for the Cellarium and TLA+ review findings),
+[`wake-entry-consume.md`](designs/wake-entry-consume.md),
 [`github-pr-previews.md`](designs/github-pr-previews.md).
 
 Rejected, with the reasons worth not re-litigating:
