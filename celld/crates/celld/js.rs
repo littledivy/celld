@@ -481,7 +481,7 @@ pub enum CellJob {
         name: Option<String>,
         method: String,
         args: RpcData,
-        reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
+        reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
     },
     WsOpen {
         scope: String,
@@ -1281,13 +1281,10 @@ fn complete_fetch_event<'s>(
                 // Gate on durability only if this handler advanced the cell's
                 // committed-write position past where it was before the handler
                 // ran -- a per-request write, not celld's activation writes.
-                response.write_position = match (
+                response.write_position = write_delta(
                     writes_before,
                     critical_scope.and_then(storage::write_position),
-                ) {
-                    (Some(before), Some(after)) if after > before => Some(after),
-                    _ => None,
-                };
+                );
                 let wait_until = end_event_context(tc)?;
                 if let Some(reply) = reply.take() {
                     let _ = reply.send(Ok(response));
@@ -1650,7 +1647,7 @@ fn call_dispatch_rpc(
     method: &str,
     args: RpcData,
     rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<RpcData> {
+) -> Result<RpcOutcome> {
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__dispatchRpc").unwrap();
@@ -1663,6 +1660,11 @@ fn call_dispatch_rpc(
     let method = v8::String::new(tc, method).unwrap();
     let args = rpc_data_value(tc, args);
     let recv = v8::undefined(tc).into();
+    // Sample the committed-write position around the method, exactly as the
+    // fetch and WebSocket paths do. Without this an RPC method that writes
+    // returns no position, the output gate has nothing to hold the reply
+    // behind, and the write is acknowledged before it is durable.
+    let before = storage::write_position(scope);
     begin_event_context(tc)?;
     let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args]) else {
         let _ = end_event_context(tc);
@@ -1673,7 +1675,26 @@ fn call_dispatch_rpc(
         return Err(anyhow!(error));
     }
     let ret = ret?;
-    Ok(rpc_data_ret(tc, ret))
+    Ok(RpcOutcome {
+        data: rpc_data_ret(tc, ret),
+        write_position: write_delta(before, storage::write_position(scope)),
+    })
+}
+
+/// A committed-write position only counts when the handler advanced it; celld's
+/// own activation writes are already below `before`.
+pub(crate) fn write_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    match (before, after) {
+        (Some(before), Some(after)) if after > before => Some(after),
+        _ => None,
+    }
+}
+
+/// What a Durable Object RPC method returned, plus the position its writes
+/// reached, so the caller can hold the reply behind durability.
+pub struct RpcOutcome {
+    pub data: RpcData,
+    pub write_position: Option<u64>,
 }
 
 fn call_dispatch_ws(
@@ -1715,10 +1736,7 @@ fn call_dispatch_ws(
         return Err(anyhow!(error));
     }
     result?;
-    let write_position = match (before, storage::write_position(scope)) {
-        (Some(before), Some(after)) if after > before => Some(after),
-        _ => None,
-    };
+    let write_position = write_delta(before, storage::write_position(scope));
     // A handler that did not write has nothing to hold its frames behind, so
     // send them here rather than shipping them to the actor and back. That
     // detour is not free: it races the socket's own teardown, and a frame that
@@ -2457,7 +2475,7 @@ impl Worker {
         method: &str,
         args: RpcData,
         rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> Result<RpcData> {
+    ) -> Result<RpcOutcome> {
         let context_g = self.context.clone();
         v8::scope!(let hs, &mut self.isolate);
         let context = v8::Local::new(hs, context_g);
@@ -2475,6 +2493,9 @@ impl Worker {
         let method = v8::String::new(tc, method).unwrap();
         let args = rpc_data_value(tc, args);
         let recv = v8::undefined(tc).into();
+        // Same sampling as `call_dispatch_rpc`; these two are parallel
+        // implementations of one dispatch and must not drift again.
+        let before = storage::write_position(scope);
         begin_event_context(tc)?;
         let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args]) else {
             let _ = end_event_context(tc);
@@ -2485,7 +2506,10 @@ impl Worker {
             return Err(anyhow!(error));
         }
         let ret = ret?;
-        Ok(rpc_data_ret(tc, ret))
+        Ok(RpcOutcome {
+            data: rpc_data_ret(tc, ret),
+            write_position: write_delta(before, storage::write_position(scope)),
+        })
     }
 
     /// JSON-flavored `dispatch_rpc_data`, the test harness's entry point.
@@ -2498,7 +2522,7 @@ impl Worker {
         rx: &std::sync::mpsc::Receiver<CellJob>,
     ) -> Result<String> {
         let args = RpcData::Json(args.into());
-        match self.dispatch_rpc_data(scope, method, args, rx)? {
+        match self.dispatch_rpc_data(scope, method, args, rx)?.data {
             RpcData::Json(json) => Ok(json),
             RpcData::V8(_) => Err(anyhow!("JSON RPC answered bytes")),
         }

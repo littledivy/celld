@@ -12,6 +12,8 @@ Durable Object surface supported by `celld`:
 - `wsecho/` — WebSocket echo with hibernation
 - `wsclient/` — outbound WebSocket client from a Durable Object
 - `alarm/` — a Durable Object alarm handler
+- `rpc/` — JS RPC: Durable Object methods, a named entrypoint, callbacks,
+  `RpcTarget`, and promise pipelining
 
 Deploy an example from its directory to the same bucket the nodes use:
 

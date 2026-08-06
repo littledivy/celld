@@ -2461,12 +2461,23 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
             let (node, addr, epoch, peer_protocol) = match route {
                 Route::Local => {
                     let _activity = app.activity(request, scope.clone());
-                    return app
+                    let outcome = app
                         .runtime
                         .as_ref()
                         .context("no cell runtime")?
                         .rpc(scope, name, method, args)
-                        .await;
+                        .await?;
+                    // Output gate (RPO=0): an RPC method that advanced the
+                    // cell's write position has its reply held until the core
+                    // proves the cell durable, exactly as fetch does. The
+                    // activity guard is still alive, so the cell stays pinned
+                    // across the wait.
+                    if let Some(position) = outcome.write_position.filter(|_| app.output_gate) {
+                        app.gate_write(request, position)
+                            .await
+                            .map_err(|error| anyhow::Error::new(RoutedRequestError(error)))?;
+                    }
+                    return Ok(outcome.data);
                 }
                 Route::Remote {
                     node,
@@ -2943,7 +2954,23 @@ async fn internal_rpc(request: Request<Incoming>, app: AppHandle, scope: String)
             let Some(runtime) = &app.runtime else {
                 return peer_response(response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"));
             };
-            runtime.rpc(scope, name, rpc_method, args).await
+            // Output gate on the owner side, so a proxied RPC write is durable
+            // before the calling node sees the reply -- the same rule the peer
+            // fetch path follows.
+            match runtime.rpc(scope, name, rpc_method, args).await {
+                Ok(outcome) => {
+                    if let Some(position) = outcome.write_position.filter(|_| app.output_gate) {
+                        if let Err(error) = app.gate_write(request, position).await {
+                            return peer_response(response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("durability unproven: {error:?}"),
+                            ));
+                        }
+                    }
+                    Ok(outcome.data)
+                }
+                Err(error) => Err(error),
+            }
         }
         Ok(Routed {
             route: Route::Remote { .. },
@@ -5226,7 +5253,11 @@ fn resident_memory_bytes() -> u64 {
             size,
         )
     };
-    if got == size { info.pti_resident_size } else { 0 }
+    if got == size {
+        info.pti_resident_size
+    } else {
+        0
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -5344,7 +5375,9 @@ fn pressure_config_from_environment() -> anyhow::Result<celld_logic::pressure::P
             Ok(0) => None,
             Ok(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
             Err(error) => {
-                return Err(anyhow::anyhow!("CELLD_MAX_RSS_MB must be a number: {error}"));
+                return Err(anyhow::anyhow!(
+                    "CELLD_MAX_RSS_MB must be a number: {error}"
+                ));
             }
         },
     };

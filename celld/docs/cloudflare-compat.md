@@ -83,6 +83,15 @@ entrypoint can do single method calls, but not `fetch()`, awaitable
 properties, or pipelined paths; a same-isolate binding has the full
 surface.
 
+A stub cannot cross an isolate boundary yet, and a Durable Object is its
+own isolate. A Durable Object method therefore takes and returns
+structured-cloneable values. If you pass a function to one, or return an
+`RpcTarget` from one, the call throws `RPC stubs cannot cross isolate
+boundaries yet`. Callbacks, `RpcTarget` instances and promise pipelining
+all work through `ctx.exports`, which shares the isolate. The
+[`rpc` example](https://github.com/denoland/celld/tree/main/examples/rpc)
+shows each of these.
+
 ## Dynamic Worker loading (Code Mode)
 
 Set `CELLD_WORKER_LOADER=LOADER`. Workers then get `env.LOADER`. This is

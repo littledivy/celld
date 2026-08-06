@@ -2937,6 +2937,95 @@ Deno.test("celld fires an alarm the caller was promised even if the node is kill
   }
 });
 
+Deno.test("celld cold-restores acknowledged writes made by an RPC method", async () => {
+  // The sibling of the fetch test below, for the path Cloudflare's docs
+  // recommend over fetch. It is not redundant: until 2026-08-05 an RPC
+  // method's writes were never replicated at all -- the reply was
+  // acknowledged, the cell's bucket prefix held only own.json, and a SIGKILL
+  // lost every acked write. The fetch test could not see it, because
+  // call_dispatch_rpc never sampled the committed-write position, so the
+  // output gate had nothing to hold the reply behind.
+  //
+  // Delete the sampling in call_dispatch_rpc and this test answers count=1
+  // on the cold restore instead of WRITES + 1.
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(
+    new URL("../lab/rpc-durability", import.meta.url).pathname,
+  );
+  const firstData = await Deno.makeTempDir({ prefix: "celld-rpc-durable-a-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-rpc-durable-b-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  // CELLD_MAX_COHOSTED=0 forces the Durable Object into its own isolate, so
+  // the call takes the cross-isolate RPC path. Co-hosted, it would take the
+  // same-isolate fast path, which was already gated -- and the test would
+  // pass with the fix removed.
+  const first = await start({
+    ...credentials,
+    CELLD_NODE: "rpc-durable-a",
+    CELLD_TEST_DATA_DIR: firstData,
+    CELLD_MAX_COHOSTED: "0",
+  }, args);
+  const WRITES = 10;
+  const counts = await Promise.all(
+    Array.from({ length: WRITES }, async () => {
+      const response = await fetch(`${first.origin}/rpc-durable`);
+      assertEquals(response.status, 200);
+      return ((await response.json()) as { count: number }).count;
+    }),
+  );
+  assertEquals(
+    [...counts].sort((a, b) => a - b),
+    Array.from({ length: WRITES }, (_, i) => i + 1),
+  );
+
+  // Nothing evicted, nothing flushed: only the gate can have made these
+  // durable.
+  first.child.kill("SIGKILL");
+  await first.child.status;
+
+  const lease = s3.read("nodes/rpc-durable-a.json");
+  s3.seed("nodes/rpc-durable-a.json", { ...lease, expires_ms: Date.now() - 1 });
+
+  const second = await start({
+    ...credentials,
+    CELLD_NODE: "rpc-durable-b",
+    CELLD_TEST_DATA_DIR: secondData,
+    CELLD_MAX_COHOSTED: "0",
+  }, args);
+  try {
+    const response = await fetch(`${second.origin}/rpc-durable`);
+    assertEquals(response.status, 200);
+    const body = (await response.json()) as { count: number };
+    assertEquals(
+      body.count,
+      WRITES + 1,
+      `cold restore answered count=${body.count}: ` +
+        `${WRITES + 1 - body.count} acknowledged RPC write(s) never reached ` +
+        "the bucket",
+    );
+  } finally {
+    await stop(second.child, second.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
 Deno.test("celld cold-restores every acknowledged write after a SIGKILL", async () => {
   // The output gate's whole claim is that a write response is withheld until
   // the write is recoverable from the bucket, so a 200 carrying `count: N` is

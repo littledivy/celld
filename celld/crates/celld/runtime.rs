@@ -857,7 +857,7 @@ impl RuntimeManager {
         name: Option<String>,
         method: String,
         args: js::RpcData,
-    ) -> anyhow::Result<js::RpcData> {
+    ) -> anyhow::Result<js::RpcOutcome> {
         let tx = self.cell_sender(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         tx.send(CellJob::Rpc {

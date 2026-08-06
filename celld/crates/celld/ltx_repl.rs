@@ -196,10 +196,7 @@ impl LtxRepl {
             }
         };
         let local_snapshot = (!fresh)
-            .then(|| {
-                first_present(same_epoch.clone())
-                    .or_else(|| previous.and_then(first_present))
-            })
+            .then(|| first_present(same_epoch.clone()).or_else(|| previous.and_then(first_present)))
             .flatten();
 
         let mut restored = false;
