@@ -2618,6 +2618,118 @@ ${CONCURRENCY} x 30ms`,
   }
 }
 
+/// Frames within one socket are delivered in order, and two sockets on the
+/// same cell overlap.
+///
+/// The order is produced by the per-socket read loop in `websocket_task`,
+/// which awaits each dispatch before it reads the next frame — the shape
+/// workerd's `readLoop` has. It is not produced by the cell's job channel,
+/// which is what `designs/deleting-the-pump.md` step 8 removes. Each handler
+/// sleeps longer the earlier the frame is, so anything that dispatches frames
+/// concurrently answers them backwards.
+async function socketFramesStayOrderedPerSocket(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      async fetch(request) {
+        const pair = new WebSocketPair();
+        this.state.acceptWebSocket(pair[0], ["ordered"]);
+        return new Response(null, { status: 101, webSocket: pair[1] });
+      }
+      async webSocketMessage(socket, message) {
+        const seq = Number(message);
+        await new Promise((resolve) => setTimeout(resolve, (8 - seq) * 25));
+        socket.send(message);
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") return new Response("ready");
+        return env.OBJECT.getByName("one").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "celld-ws-order-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_NODE: "ws-order",
+      CELLD_WORKERS: "4",
+      CELLD_ACTIVATIONS: "4",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "60",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  const FRAMES = 8;
+  // One socket's replies, in the order they arrived.
+  const echoes = (): Promise<string[]> =>
+    new Promise((resolve, reject) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, ["ordered"]);
+      const seen: string[] = [];
+      const timer = setTimeout(
+        () => reject(new Error(`only ${seen.length} of ${FRAMES} echoed`)),
+        30_000,
+      );
+      socket.onerror = () => reject(new Error("socket failed"));
+      socket.onopen = () => {
+        for (let seq = 0; seq < FRAMES; seq++) socket.send(String(seq));
+      };
+      socket.onmessage = (event) => {
+        seen.push(String(event.data));
+        if (seen.length < FRAMES) return;
+        clearTimeout(timer);
+        socket.close();
+        resolve(seen);
+      };
+    });
+  try {
+    await waitForBody(port, "ready", "/health");
+    const started = Date.now();
+    const [first, second] = await Promise.all([echoes(), echoes()]);
+    const elapsed = Date.now() - started;
+    const expected = Array.from({ length: FRAMES }, (_, seq) => String(seq));
+    assert.deepEqual(first, expected, "socket 1 must echo in send order");
+    assert.deepEqual(second, expected, "socket 2 must echo in send order");
+    // One socket costs sum((8-seq)*25) = 900ms. Two sockets that did not
+    // overlap would cost 1800ms, so 1400ms fails only on serialisation.
+    assert.ok(
+      elapsed < 1400,
+      `two sockets on one cell must overlap: ${elapsed}ms`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function actorFetchCyclesRemainReentrant(): Promise<void> {
   if (skipFlakyUnderLoad("actorFetchCyclesRemainReentrant")) return;
   const source = `
@@ -8820,6 +8932,7 @@ if (selectedSuite === "pressure-sticky") {
   await actorFetchCyclesRemainReentrant();
   await concurrentBlockConcurrencyWhileStaysAtomic();
   await cellsOfOneClassShareModuleScope();
+  await socketFramesStayOrderedPerSocket();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
 } else if (selectedSuite === "activation-startup") {
@@ -8926,6 +9039,7 @@ if (selectedSuite === "all") {
   await actorFetchCyclesRemainReentrant();
   await concurrentBlockConcurrencyWhileStaysAtomic();
   await cellsOfOneClassShareModuleScope();
+  await socketFramesStayOrderedPerSocket();
   await concurrentCapacityHandoffsReserveBeforeActivation();
   await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
