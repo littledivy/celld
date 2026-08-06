@@ -16070,3 +16070,39 @@ paths that are not teardown.
 
   The 21 that remain are honest: 12 want `generateKeyPairSync`, 8 want DSA,
   DH or X25519 — a dependency decision — and 1 wants encrypted PKCS#8.
+
+- 2026-08-06 **generateKeyPairSync for RSA, EC P-256 and Ed25519. 18 of 33
+  crypto-keys groups pass, up from 6 this morning.** Six more entries off the
+  ledger: all four `generate_*` for the supported types, plus
+  `generate_rsa_key_pair_enc` and `generate_rsa_key_pair_modulus_cap`.
+
+  The argument validation was already Workerd's, untouched; only the
+  generation was missing. Two new ops: `asym-key-generate`, answering in the
+  same normalized PKCS#8/SPKI the import path produces, and
+  `asym-key-reencode`, its inverse — PKCS#1, SEC1 and PEM — which
+  `publicKeyEncoding`/`privateKeyEncoding` need, since with an encoding Node
+  returns the encoded key rather than a KeyObject.
+
+  **Measured before building it, not after.** RSA-2048 keygen costs 5.3 s in
+  a debug build, so the worry was that three RSA-generating groups would
+  triple the suite. Actual cost: the corpus binary went 10.1 s to 13.1 s —
+  the modulus-cap group's 16385-bit case throws before any prime search, and
+  the rest generate two keys, not four. Worth the 3 s; noise against the
+  nightly.
+
+  Two deliberate refusals rather than silent wrong answers: `publicExponent`
+  other than 65537 throws, because the `rsa` crate fixes it at 65537 and
+  would otherwise ignore the request; and an EC curve outside P-256 throws
+  rather than falling back.
+
+  X25519 and DH still throw after validation — they need crates celld does
+  not carry. The 15 remaining entries: 8 want DSA, DH or X25519, 3 want
+  encrypted PKCS#8, 1 wants Ed25519 JWK export, and the rest are the
+  `toCryptoKey` divergence noted above.
+
+  **On verifying this.** Three detached nightly runs were killed at ~10
+  minutes by the environment, not by any failure — the first was read as a
+  hang. Running the stages in the foreground instead: conformance 208, DST
+  209, `celld.ts` 55/55, assets, runtime-mode matrix and native deploy all
+  green. A truncated run is not a green run, and exit 143 says so plainly if
+  anyone reads it.

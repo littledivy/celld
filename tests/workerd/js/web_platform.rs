@@ -1218,31 +1218,31 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// 12 of 33 groups pass, up from 6, once the upstream PEM fixtures were
-/// vendored and asymmetric key import landed. What each of the 21 remaining
-/// entries waits on:
+/// 18 of 33 groups pass, up from 6. Vendoring the upstream PEM fixtures,
+/// then asymmetric key import, then key generation each took a bite. What the
+/// 15 remaining entries wait on:
 ///
-/// - **`generateKeyPairSync`, 12 entries** — every `generate_*`, plus
-///   `ed_public_key_jwk_import` and both `export_encrypted_*`, which generate
-///   before they do anything else. Key generation is not implemented for any
-///   type.
 /// - **An algorithm celld carries no crate for, 8 entries.** DSA:
 ///   `export_public_key_jwk`, `private_key_hmac_fails`,
 ///   `private_key_jwk_export`, `private_key_tocryptokey` and
 ///   `public_key_tocryptokey`. DH: `create_public_key`,
-///   `create_private_key_test_generic`. X25519: `ed_private_key_jwk_import`.
-///   Adding `dsa`, a DH implementation or `x25519-dalek` is a dependency
-///   decision, not an oversight.
-/// - **Encrypted PKCS#8, 1 entry** — `asymmetric_key_equals_test` needs Web
-///   Crypto to import a key celld refuses.
+///   `create_private_key_test_generic`, and both `generate_dh_*`. X25519:
+///   `ed_private_key_jwk_import`, `generate_x25519_key_pair`. Adding `dsa`, a
+///   DH implementation or `x25519-dalek` is a dependency decision.
+/// - **Encrypted PKCS#8, 3 entries** — `asymmetric_key_equals_test` and both
+///   `export_encrypted_*`. celld can generate the key but cannot wrap it.
+/// - **Ed25519 JWK export, 1 entry** — `ed_public_key_jwk_import`.
+///
+/// Generation covers RSA, EC P-256 and Ed25519. X25519 and DH still throw
+/// after Workerd's argument validation. RSA generation costs about 3s of
+/// debug-build prime search here, which is why this suite runs ~13s rather
+/// than ~10s.
 ///
 /// An earlier version of this comment claimed every group failed only because
 /// the fixtures were missing. That was wrong, and vendoring them is what
 /// proved it: the failures moved from "fixture undefined" to real algorithm
-/// errors, and exposed three bugs in the import path — a string where Node
-/// reports a BigInt exponent, a DER type hint trusted where Node sniffs, and
-/// the host's `crypto: ` prefix leaking into messages the suite matches
-/// exactly. **A ledger entry is a claim about code nobody ran.**
+/// errors, and exposed five bugs in code written the same day. **A ledger
+/// entry is a claim about code nobody ran.**
 ///
 /// `private_key_tocryptokey` will not clear by implementing anything: it
 /// asserts `toCryptoKey()` *throws*, which workerd still does (its own TODO).
@@ -1259,15 +1259,9 @@ const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "public_key_tocryptokey",
     "export_public_key_jwk",
     "ed_public_key_jwk_import",
-    "generate_rsa_key_pair_modulus_cap",
     "generate_dh_key_pair_prime_size_cap",
-    "generate_rsa_key_pair",
-    "generate_rsa_key_pair_enc",
-    "generate_ec_key_pair",
-    "generate_ed25519_key_pair",
     "generate_x25519_key_pair",
     "generate_dh_key_pair_by_length",
-    "generate_ed_keypair_promisified",
     "export_encrypted_private_key",
     "export_encrypted_ec_private_key",
 ];
@@ -1755,3 +1749,4 @@ fn node_crypto_asymmetric_keys_import_and_export() {
     let results = run_suite(include_str!("node-crypto-keys.js"));
     check_suite(&results, &[]);
 }
+

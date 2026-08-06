@@ -5679,6 +5679,126 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 "details": parsed.details,
             }))
         }
+        // `generateKeyPairSync`. Answers in the same normalized encodings as
+        // import — PKCS#8 and SPKI — so the two paths share everything
+        // downstream.
+        "asym-key-generate" => {
+            use ed25519_dalek::pkcs8::EncodePublicKey as _;
+            use p256::pkcs8::EncodePrivateKey as _;
+            use rsa::pkcs8::EncodePrivateKey as _;
+            use rsa::pkcs8::EncodePublicKey as _;
+            let kind = args
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("missing key type"))?;
+            let mut rng = rand::rngs::OsRng;
+            let (private, public) = match kind {
+                "rsa" => {
+                    let bits = args
+                        .get("modulusLength")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| anyhow!("missing modulusLength"))?
+                        as usize;
+                    let mut key = rsa::RsaPrivateKey::new(&mut rng, bits)?;
+                    key.precompute()?;
+                    let public = rsa::RsaPublicKey::from(&key);
+                    (
+                        key.to_pkcs8_der()?.as_bytes().to_vec(),
+                        public.to_public_key_der()?.as_bytes().to_vec(),
+                    )
+                }
+                "ec" => {
+                    // Only P-256 is generated; the JS layer maps Node's curve
+                    // aliases and refuses the rest before reaching here.
+                    let key = p256::SecretKey::random(&mut rng);
+                    (
+                        key.to_pkcs8_der()?.as_bytes().to_vec(),
+                        p256::pkcs8::EncodePublicKey::to_public_key_der(&key.public_key())?
+                            .as_bytes()
+                            .to_vec(),
+                    )
+                }
+                "ed25519" => {
+                    use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+                    // No `generate` on this build of ed25519-dalek (its
+                    // `rand_core` feature is off); the seed is 32 random
+                    // bytes either way.
+                    let mut seed = [0u8; 32];
+                    rand::RngCore::fill_bytes(&mut rng, &mut seed);
+                    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                    (
+                        key.to_pkcs8_der()?.as_bytes().to_vec(),
+                        key.verifying_key().to_public_key_der()?.as_bytes().to_vec(),
+                    )
+                }
+                other => return Err(anyhow!("cannot generate a {other} key pair")),
+            };
+            let described = describe_key(&private, true)?;
+            Ok(serde_json::json!({
+                "keyType": described.kind,
+                "privateDer": private,
+                "publicDer": public,
+                "details": described.details,
+            }))
+        }
+        // Re-encode a normalized key into one of Node's export structures.
+        // Import converts every structure *to* PKCS#8/SPKI; this is the
+        // inverse, and `generateKeyPairSync`'s encoding options need it.
+        "asym-key-reencode" => {
+            use rsa::pkcs1::EncodeRsaPrivateKey as _;
+            use rsa::pkcs1::EncodeRsaPublicKey as _;
+            let der = crypto_bytes(args, "der")?;
+            let private = args
+                .get("visibility")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|visibility| visibility == "private");
+            let structure = args
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(if private { "pkcs8" } else { "spki" });
+            let described = describe_key(&der, private)?;
+            let (label, bytes) = match (structure, described.kind) {
+                ("pkcs8", _) => ("PRIVATE KEY", der.clone()),
+                ("spki", _) => ("PUBLIC KEY", der.clone()),
+                ("pkcs1", "rsa") if private => {
+                    use rsa::pkcs8::DecodePrivateKey;
+                    let key = rsa::RsaPrivateKey::from_pkcs8_der(&der)?;
+                    ("RSA PRIVATE KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
+                }
+                ("pkcs1", "rsa") => {
+                    use rsa::pkcs8::DecodePublicKey;
+                    let key = rsa::RsaPublicKey::from_public_key_der(&der)?;
+                    ("RSA PUBLIC KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
+                }
+                ("sec1", "ec") if private => {
+                    use p256::elliptic_curve::sec1::ToEncodedPoint;
+                    use p256::pkcs8::DecodePrivateKey;
+                    let key = p256::SecretKey::from_pkcs8_der(&der)?;
+                    let _ = key.public_key().to_encoded_point(false);
+                    ("EC PRIVATE KEY", key.to_sec1_der()?.to_vec())
+                }
+                (structure, kind) => {
+                    return Err(anyhow!("cannot export a {kind} key as {structure}"))
+                }
+            };
+            let pem = args
+                .get("format")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|format| format == "pem");
+            if pem {
+                use base64::Engine;
+                let body = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let mut out = format!("-----BEGIN {label}-----\n");
+                for line in body.as_bytes().chunks(64) {
+                    out.push_str(std::str::from_utf8(line).unwrap());
+                    out.push('\n');
+                }
+                out.push_str(&format!("-----END {label}-----\n"));
+                Ok(serde_json::json!({ "pem": out }))
+            } else {
+                Ok(serde_json::json!({ "der": bytes }))
+            }
+        }
         // Export a normalized key back out. `jwk` is the shape `toCryptoKey`
         // and Node's `export({format:"jwk"})` both want.
         "asym-key-export" => {

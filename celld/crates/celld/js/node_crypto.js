@@ -596,6 +596,13 @@
   };
   const asymmetricMaterial = (key) => key.__celldMaterial ?? {};
   // Node names the Web Crypto algorithm, not the key type, on the CryptoKey.
+  // Node accepts several spellings of the same curve; celld generates P-256
+  // only, so the table doubles as the supported-curve check.
+  const EC_CURVE_ALIASES = {
+    "prime256v1": "P-256",
+    "secp256r1": "P-256",
+    "P-256": "P-256",
+  };
   const WEB_CRYPTO_ALGORITHM = {
     rsa: "RSASSA-PKCS1-v1_5",
     ec: "ECDSA",
@@ -857,7 +864,46 @@
         break;
       }
     }
-    throw ERR_METHOD_NOT_IMPLEMENTED(`generateKeyPairSync ${type}`);
+    // Everything above is Workerd's argument validation, unchanged. Below is
+    // the generation itself, for the algorithms celld carries a crate for.
+    if (type === "x25519" || type === "dh")
+      throw ERR_METHOD_NOT_IMPLEMENTED(`generateKeyPairSync ${type}`);
+    if (type === "rsa") {
+      // Node's ceiling. Beyond it the prime search is effectively unbounded,
+      // so it is refused rather than left to run.
+      if (modulusLength > 16384)
+        throw new RangeError(`Invalid modulusLength: ${modulusLength}`);
+      // The rsa crate fixes the exponent at 65537; anything else would be
+      // silently ignored, so it is refused instead.
+      if (publicExponent !== 0x10001) {
+        throw ERR_METHOD_NOT_IMPLEMENTED(
+          `generateKeyPairSync rsa with publicExponent ${publicExponent}`);
+      }
+    }
+    if (type === "ec" && EC_CURVE_ALIASES[namedCurve] === undefined) {
+      throw ERR_METHOD_NOT_IMPLEMENTED(
+        `generateKeyPairSync ec ${namedCurve}`);
+    }
+    const pair = keyOp("asym-key-generate", { type, modulusLength });
+    const half = (der, visibility, encoding) => {
+      if (encoding === undefined) {
+        return asymmetricKeyObject(
+          { keyType: pair.keyType, der, details: pair.details }, visibility);
+      }
+      // With an encoding, Node returns the encoded key itself rather than a
+      // KeyObject: a string for pem, a Buffer for der.
+      const out = keyOp("asym-key-reencode", {
+        der,
+        visibility,
+        format: encoding.format,
+        type: encoding.type,
+      });
+      return out.pem !== undefined ? out.pem : Buffer.from(out.der);
+    };
+    return {
+      publicKey: half(pair.publicDer, "public", publicKeyEncoding),
+      privateKey: half(pair.privateDer, "private", privateKeyEncoding),
+    };
   }
 
   // ---- pbkdf2 --------------------------------------------------------------
