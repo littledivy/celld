@@ -11,7 +11,11 @@
 //
 // Run by `node_crypto_asymmetric_keys_import_and_export` in web_platform.rs.
 
-import { createPrivateKey, createPublicKey } from "node:crypto";
+import {
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+} from "node:crypto";
 import { strictEqual, deepStrictEqual, throws } from "node:assert";
 const RSA = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDE5dOv04NiRVRL\nObJyVgIv7M3F50qyif+1uBPGjup4MYSemtjqilAgsgoU1ULPz1a3Rv+ving9FejK\n8jgD6Tziquo26S8NMJNbZ+CQb4t9Xhp5PWlANScS4cxphA9Kwdpl8ihH1ziXcB/X\nmF0nMDypLG8/DRC7eFFI81icUCAOaKliwBri3NJhpoFPZ7wQ3AmHIuE9dnrsb16U\nO7yIUOCO4Kn/AO+aRUwD/CYba+UV7UhdRxSOd8bFyIfJUr3GR6Zrv5a2B8x92UnJ\nVp6TdZ2s1NaQEo2S8PsymT3/HLgF9L9mllBSYyzMjU+vK/jQT4R7OijTm0GSxZ2w\nqVMfxskZAgMBAAECggEAA1Zu7eIThq9iyaRFgaTQNZnqydAtHki8kWOMWGw62Aep\n7sR+bg3UUKhWad9ggXqGbj5yoKZe3FVMvkyQ0eZOZl7FyLAyTME+z3KeQUXCyAW3\n4cfIQRyvZGpkrW5xpcM57tR3QMuUZYpQQlQYPuqVVUW53GqsvhbyCJA7I9ZDj+wq\nplOmgeIY9j00GPKFoei9SAzLrZTXYl4pMhASxS/r5Jppc7EdTFQXPKoY+YTbBOfH\n6VmXWy6Ruvn9hp7TBwTLRdCqSHYkedkb74p3F16MVeyYRtbZx5bcLBHkzFVYqfz/\nLgl3ssGxSpVq6103udkd8r4NsFpXTJ7AYukViVoWqQKBgQDgsy87dceyyTd/QkQk\nPvcLgjFIqjyeSVmsu5jrbAWpx6GqWB6Lc5mblaCT1knEZxfh3c4oLM1vnjvbeEFo\nHnKT6MGPmTUSp4bbTbneDDoDdVLLKZiKRyQu5neLVWUFgY/KFJULxxVaF3xY1XX5\nCsOIw0B6ras20lrlDBY7duTZlwKBgQDgUzb8kaLX+bYwdXlKAmnpYas3GeU6Tn6O\ncuo8/AzaVwppEAv2DwXooEAbszdGY2Jh8pf+dhFLxc0mstW/8R4bhJoZ2vYalpqO\nPXF2C8PgqGLM4wIl+SfJrB7x/8MYhkfUv+9Imt22WlKYJ6N9c73gPXzcNpfhuYcH\nP02uMgbozwKBgEnKTk6GhUgvUCxYhKwqiVKcNLcaQMHycKKLENLvLITu7CZWveEp\n213+qzchfiQjfvJLtvH2lJh9LEcMnN4mcZYlL7uKoqU3os/OHKXQ+hQ8qS3SwSdX\n6YgFY2i8aGqAe8nvLGsru9VUNR+vKgjZAhGdnUUsVzevqO3jJEHu74SNAoGBANQp\n4DfBBmN+qfHrKWv2HHW/ClBzDXq4Arp3tVM4kG9xI0d7BdUTIGOELR4FwqGwHbzF\n1Tu2L2WbDw0q1z9SrUcZgyYxEdLT3hnpwwYC2qAAonFlwwJnRFpZkGsRm1P2rLlr\nTsU8s7Vkd/mwg9CDR3JutUkR2VSERFF2beHzLtXBAoGBAI1ZLPNKR/5SOk7yBJ5h\nVgVVB/HIgOvec0s9gt2sZdNA5J0PPAr27rSG4jk6/Rraf22RA1vfK0cqJ5giwm2l\nu2u5UKQg8Gj79ZNail5f/uoKwgj8wxzpGmWaiuR8MNMo+hsYj3EJXj+adUEDQEju\n2HGY/sQeHVh3owyYr97tojqC\n-----END PRIVATE KEY-----\n";
 const RSA_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxOXTr9ODYkVUSzmyclYC\nL+zNxedKson/tbgTxo7qeDGEnprY6opQILIKFNVCz89Wt0b/r4p4PRXoyvI4A+k8\n4qrqNukvDTCTW2fgkG+LfV4aeT1pQDUnEuHMaYQPSsHaZfIoR9c4l3Af15hdJzA8\nqSxvPw0Qu3hRSPNYnFAgDmipYsAa4tzSYaaBT2e8ENwJhyLhPXZ67G9elDu8iFDg\njuCp/wDvmkVMA/wmG2vlFe1IXUcUjnfGxciHyVK9xkema7+WtgfMfdlJyVaek3Wd\nrNTWkBKNkvD7Mpk9/xy4BfS/ZpZQUmMszI1Pryv40E+Eezoo05tBksWdsKlTH8bJ\nGQIDAQAB\n-----END PUBLIC KEY-----\n";
@@ -93,3 +97,83 @@ export const toCryptoKeySurface = { test() {
 export const wrongVisibilityThrows = { test() {
   throws(() => createPrivateKey(RSA_PUB));
 } };
+
+export const exportEncodings = {
+  test() {
+    const priv = createPrivateKey(RSA);
+    const pub = createPublicKey(RSA_PUB);
+
+    // A pem export is a string, a der export a Buffer. Returning a Buffer for
+    // pem is what made the upstream encrypted-export groups fail on
+    // `encryptedPem.startsWith is not a function`.
+    const pem = priv.export({ format: "pem", type: "pkcs8" });
+    strictEqual(typeof pem, "string");
+    strictEqual(pem.startsWith("-----BEGIN PRIVATE KEY-----"), true);
+    strictEqual(pem.endsWith("-----END PRIVATE KEY-----\n"), true);
+
+    const spki = pub.export({ format: "pem", type: "spki" });
+    strictEqual(spki.startsWith("-----BEGIN PUBLIC KEY-----"), true);
+
+    // PKCS#1 and SEC1 are re-encoded from the normalized form, not stored.
+    const pkcs1 = priv.export({ format: "pem", type: "pkcs1" });
+    strictEqual(pkcs1.startsWith("-----BEGIN RSA PRIVATE KEY-----"), true);
+    const ecSec1 = createPrivateKey(EC).export({ format: "pem", type: "sec1" });
+    strictEqual(ecSec1.startsWith("-----BEGIN EC PRIVATE KEY-----"), true);
+
+    const der = priv.export({ format: "der", type: "pkcs1" });
+    strictEqual(Buffer.isBuffer(der), true);
+
+    // Every exported encoding must import back to the same key.
+    for (const encoded of [pem, pkcs1, der]) {
+      const back = createPrivateKey(
+        typeof encoded === "string"
+          ? encoded
+          : { key: encoded, format: "der", type: "pkcs1" },
+      );
+      strictEqual(back.asymmetricKeyType, "rsa");
+      strictEqual(back.asymmetricKeyDetails.modulusLength, 2048);
+    }
+    strictEqual(createPrivateKey(ecSec1).asymmetricKeyType, "ec");
+  },
+};
+
+export const generatedKeyPairs = {
+  test() {
+    for (const [type, options, expected] of [
+      ["rsa", { modulusLength: 2048 }, "rsa"],
+      ["ec", { namedCurve: "prime256v1" }, "ec"],
+      ["ed25519", {}, "ed25519"],
+    ]) {
+      const { publicKey, privateKey } = generateKeyPairSync(type, options);
+      strictEqual(privateKey.asymmetricKeyType, expected);
+      strictEqual(publicKey.type, "public");
+      // The generated pair must actually be a pair.
+      deepStrictEqual(
+        Array.from(createPublicKey(privateKey).export({
+          format: "der",
+          type: "spki",
+        })),
+        Array.from(publicKey.export({ format: "der", type: "spki" })),
+      );
+    }
+
+    // An encoding option returns the encoded key itself, not a KeyObject.
+    const encoded = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { format: "der", type: "spki" },
+      privateKeyEncoding: { format: "pem", type: "pkcs8" },
+    });
+    strictEqual(Buffer.isBuffer(encoded.publicKey), true);
+    strictEqual(typeof encoded.privateKey, "string");
+
+    // Refused rather than silently ignored: the rsa crate fixes the exponent
+    // at 65537, and celld generates P-256 only.
+    throws(() => generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicExponent: 3,
+    }));
+    throws(() => generateKeyPairSync("ec", { namedCurve: "secp384r1" }));
+    throws(() => generateKeyPairSync("rsa", { modulusLength: 16385 }), {
+      name: "RangeError",
+    });
+  },
+};

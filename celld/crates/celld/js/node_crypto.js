@@ -552,14 +552,16 @@
           visibility: this.type,
         }).jwk;
       }
-      // Otherwise the normalized DER: PKCS#8 for private, SPKI for public.
-      // PKCS#1 and SEC1 export are not converted back yet, so an explicit
-      // request for one is refused rather than answered with the wrong
-      // structure.
-      if (this.type !== "secret" && options.type !== undefined &&
-          options.type !== (this.type === "private" ? "pkcs8" : "spki")) {
-        throw ERR_METHOD_NOT_IMPLEMENTED(
-          `export({ type: "${options.type}" })`);
+      // Asymmetric: the host re-encodes into the requested structure. Node's
+      // shapes -- a pem export is a string, a der export a Buffer.
+      if (this.type !== "secret") {
+        const out = keyOp("asym-key-reencode", {
+          der: Array.from(bytes),
+          visibility: this.type,
+          format: options.format,
+          type: options.type,
+        });
+        return out.pem !== undefined ? out.pem : Buffer.from(out.der);
       }
       return Buffer.from(bytes);
     }

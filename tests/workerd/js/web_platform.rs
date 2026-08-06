@@ -1230,8 +1230,12 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
 ///   `ed_private_key_jwk_import`, `generate_x25519_key_pair`. Adding `dsa`, a
 ///   DH implementation or `x25519-dalek` is a dependency decision.
 /// - **Encrypted PKCS#8, 3 entries** — `asymmetric_key_equals_test` and both
-///   `export_encrypted_*`. celld can generate the key but cannot wrap it.
-/// - **Ed25519 JWK export, 1 entry** — `ed_public_key_jwk_import`.
+///   `export_encrypted_*`. celld generates the key and exports the plain PEM;
+///   it cannot wrap it. `pkcs8`'s `encryption` feature would pull in pbkdf2,
+///   scrypt, aes and cbc, so this too is a dependency decision.
+/// - **`node:crypto` one-shot `sign()`, 1 entry** — `ed_public_key_jwk_import`
+///   imports fine and then signs with the key. Earlier notes filed this under
+///   JWK export, which was wrong; it moved once generation landed.
 ///
 /// Generation covers RSA, EC P-256 and Ed25519. X25519 and DH still throw
 /// after Workerd's argument validation. RSA generation costs about 3s of

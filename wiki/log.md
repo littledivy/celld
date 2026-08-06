@@ -16164,3 +16164,46 @@ paths that are not teardown.
   hits. Division of labor per Cellarium §10.5: TLC for the small
   hostile subspace, DST for composition; adopt his specs and port every
   counterexample trace to a DST scenario.
+- 2026-08-06 **`KeyObject.export({ format: "pem" })` returned a Buffer.** A
+  real bug, not a conformance nicety: Node returns a string there, so any
+  application doing `pem.startsWith(...)`, writing it to a config, or
+  concatenating it got `[object Object]` or a TypeError. Found because the
+  upstream `export_encrypted_*` groups failed on exactly
+  `encryptedPem.startsWith is not a function` once key generation let them
+  reach that line — the third time today that implementing one thing exposed
+  a bug in another.
+
+  `export()` now routes asymmetric keys through `asym-key-reencode`, so pem
+  gives a string, der a Buffer, and PKCS#1/SEC1/SPKI/PKCS#8 are all reachable
+  rather than refused. Covered by two new groups in `node-crypto-keys.js`:
+  every exported encoding is imported back and checked, and the generated
+  pair is proved to be a pair by deriving the public key from the private one
+  and comparing SPKI bytes.
+
+  The two encrypted-export groups stay ledgered — they need PKCS#8
+  encryption, and `pkcs8`'s `encryption` feature pulls in pbkdf2, scrypt, aes
+  and cbc. Along with DSA, DH and X25519, that is now the whole remaining
+  crypto-keys ledger: **dependency decisions, not missing work.** 18 of 33
+  pass; of the 15 that do not, 11 wait on a crate celld does not carry, 3 on
+  encrypted PKCS#8, and 1 on `node:crypto`'s one-shot `sign()`.
+
+  Also corrected a mis-filing of my own: `ed_public_key_jwk_import` was
+  listed under "Ed25519 JWK export". It imports the key fine and then signs
+  with it. It moved when generation landed, and I had not re-read it.
+
+- 2026-08-06 **Flake seen once, recorded not diagnosed:**
+  `twoBareManagedNodesProxyAndFailOver` in `tests/runtime/runtime_modes.ts`
+  answered `peer authentication failed` where it expects `3`. It did not
+  reproduce across two further runs of the same binary. The change in flight
+  touched `node:crypto` only, and peer auth is Rust-side HMAC with clock
+  bounds and replay protection, so it is almost certainly not that — but
+  "almost certainly" is the reason to write it down rather than shrug.
+
+  A *peer authentication* failure under load is a different class of flake
+  from a timing-sensitive assertion: if the clock-skew bound or the replay
+  window can be tripped by ordinary scheduling delay, that is a real fault on
+  a real fleet, not a test artefact. Worth a deliberate look with the
+  failure injected rather than waited for.
+
+  Note also that this suite runs close to the 8-minute mark on this machine;
+  a 480 s budget killed it mid-run once and looked like a hang. It is not one.
