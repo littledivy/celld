@@ -26,7 +26,9 @@ export const rsaImport = { test() {
   strictEqual(k.type, "private");
   strictEqual(k.asymmetricKeyType, "rsa");
   strictEqual(k.asymmetricKeyDetails.modulusLength, 2048);
-  strictEqual(k.asymmetricKeyDetails.publicExponent, "65537");
+  // A BigInt, as Node reports it -- JSON cannot carry one, so the host
+  // sends a decimal string and node:crypto widens it back.
+  strictEqual(k.asymmetricKeyDetails.publicExponent, 65537n);
   const p = createPublicKey(RSA_PUB);
   strictEqual(p.type, "public");
   strictEqual(p.asymmetricKeyType, "rsa");

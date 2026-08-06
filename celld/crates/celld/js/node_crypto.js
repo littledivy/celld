@@ -583,8 +583,17 @@
   // The host normalizes every accepted input to one DER — PKCS#8 for
   // private keys, SPKI for public — and reports the type and details beside
   // it. Everything below reads that one shape.
-  const keyOp = (operation, input) =>
-    JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
+  const keyOp = (operation, input) => {
+    try {
+      return JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
+    } catch (error) {
+      // The host namespaces every throw with "crypto: ". node:crypto callers
+      // match on Node's own message text — `throws(fn, { message })` compares
+      // it exactly — so the namespace is stripped at this boundary.
+      throw new Error(
+        String(error?.message ?? error).replace(/^crypto: /, ""));
+    }
+  };
   const asymmetricMaterial = (key) => key.__celldMaterial ?? {};
   // Node names the Web Crypto algorithm, not the key type, on the CryptoKey.
   const WEB_CRYPTO_ALGORITHM = {
@@ -611,7 +620,12 @@
 
   class AsymmetricKeyObject extends KeyObject {
     get asymmetricKeyDetails() {
-      return { ...asymmetricMaterial(this[kHandle]).details };
+      const details = { ...asymmetricMaterial(this[kHandle]).details };
+      // Node reports the exponent as a BigInt. JSON cannot carry one, so the
+      // host sends a decimal string and it is widened back here.
+      if (details.publicExponent !== undefined)
+        details.publicExponent = BigInt(details.publicExponent);
+      return details;
     }
     get asymmetricKeyType() {
       return asymmetricMaterial(this[kHandle]).keyType;

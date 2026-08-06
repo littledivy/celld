@@ -16000,3 +16000,47 @@ paths that are not teardown.
   Still throwing: key generation, encrypted PKCS#8, `export()` back to PKCS#1
   or SEC1, and DSA, DH, X25519 and the P-384/P-521/secp256k1 curves — celld
   carries no crate for those, and adding them is a dependency decision.
+
+- 2026-08-06 **Vendored the crypto-keys fixtures, and they disproved the entry
+  I had just written.** The previous entry claimed all 28 ledgered groups
+  failed only because the upstream `.wd-test` binds ~50 PEM fixtures onto
+  `env` that were never vendored. That was a guess dressed as a finding.
+  Vendoring the 45 of them the suite binds moved the failures from "fixture
+  undefined" to real algorithm errors — and surfaced **three genuine bugs in
+  the import code I had shipped an hour earlier**:
+
+  - `asymmetricKeyDetails.publicExponent` was a string; Node reports a BigInt.
+    JSON cannot carry one, so the host sends a decimal string and
+    `node:crypto` widens it back.
+  - DER import trusted the caller's `type`. Node sniffs: the suite requires
+    one PKCS#1 blob to import as `pkcs1`, `pkcs8` *and* `sec1` ("All three of
+    these variations should work, despite the type being different"). But not
+    universally — a SEC1 EC key declared `pkcs8` must still fail, so `pkcs8`
+    is the one hint that never falls back to `sec1`.
+  - The host prefixes every throw with `crypto: `, which leaked into messages
+    that `throws(fn, { message })` compares exactly. Stripped at the
+    `node:crypto` boundary rather than globally — the namespace is useful
+    everywhere else.
+
+  **6 passing groups became 10.** `private_key_import_type`,
+  `rsa_private_key_jwk_import`, `rsa_public_key_jwk_import` and
+  `ec_public_key_jwk_import` are off the ledger.
+
+  Each surviving entry now names what it waits on rather than a blanket
+  cause: 9 need `generateKeyPairSync`, 8 need an algorithm celld carries no
+  crate for (DSA, DH, X25519 — a dependency decision), 1 needs encrypted
+  PKCS#8, and 2 are real gaps in the import path.
+
+  One will never clear by implementing anything: `private_key_tocryptokey`
+  asserts `toCryptoKey()` **throws**, which workerd still does — its own TODO
+  says the conversion "currently does not work". celld implements it. Being
+  *more* capable than Cloudflare is its own compatibility problem, the same
+  shape as `namedServiceBinding`: code written against celld would not run
+  there. Worth a decision rather than a shrug.
+
+  The lesson is the one `designs/wpt-harness.md` already states, now with a
+  second instance: **a ledger entry is a claim about code nobody ran.** I
+  wrote a confident wrong explanation, and the only thing that corrected it
+  was executing the suite. The gate caught my own stale test too — the
+  BigInt fix broke an assertion in `node-crypto-keys.js` I had written the
+  same day.

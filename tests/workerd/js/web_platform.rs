@@ -1085,39 +1085,174 @@ fn workerd_crypto_hkdf_suite_runs_through_raw_v8() {
 /// See `crypto-hkdf-cases.md`.
 const CRYPTO_HKDF_KNOWN_FAILURES: &[&str] = &[];
 
+/// The PEM fixtures the upstream `crypto_keys-test.wd-test` binds onto `env`,
+/// vendored from workerd alongside the suite. Every group in the suite reads
+/// at least one, so without these the whole file failed before reaching any
+/// celld code -- which is what made its 28-entry ledger read as a much larger
+/// gap than it was. Throwaway test keys, Apache-2.0 with the suite.
+const CRYPTO_KEY_FIXTURES: &[&str] = &[
+    "agent1-cert.pem",
+    "dh_private.pem",
+    "dh_public.pem",
+    "dsa_private.pem",
+    "dsa_private_1025.pem",
+    "dsa_private_encrypted.pem",
+    "dsa_private_encrypted_1025.pem",
+    "dsa_private_pkcs8.pem",
+    "dsa_public.pem",
+    "dsa_public_1025.pem",
+    "ec_p256_private.pem",
+    "ec_p256_public.pem",
+    "ec_p384_private.pem",
+    "ec_p384_public.pem",
+    "ec_p521_private.pem",
+    "ec_p521_public.pem",
+    "ec_secp256k1_private.pem",
+    "ec_secp256k1_public.pem",
+    "ed25519_private.pem",
+    "ed25519_public.pem",
+    "ed448_private.pem",
+    "ed448_public.pem",
+    "rsa_private.pem",
+    "rsa_private_2048.pem",
+    "rsa_private_4096.pem",
+    "rsa_private_b.pem",
+    "rsa_private_encrypted.pem",
+    "rsa_private_pkcs8.pem",
+    "rsa_private_pkcs8_bad.pem",
+    "rsa_pss_private_2048.pem",
+    "rsa_pss_private_2048_sha1_sha1_20.pem",
+    "rsa_pss_private_2048_sha256_sha256_16.pem",
+    "rsa_pss_private_2048_sha512_sha256_20.pem",
+    "rsa_pss_public_2048.pem",
+    "rsa_pss_public_2048_sha1_sha1_20.pem",
+    "rsa_pss_public_2048_sha256_sha256_16.pem",
+    "rsa_pss_public_2048_sha512_sha256_20.pem",
+    "rsa_public.pem",
+    "rsa_public_2048.pem",
+    "rsa_public_4096.pem",
+    "rsa_public_b.pem",
+    "x25519_private.pem",
+    "x25519_public.pem",
+    "x448_private.pem",
+    "x448_public.pem",
+];
+
+/// Bind each fixture under its own name, the way the `.wd-test` does. The
+/// value is a JSON string literal, which `env_json` injects verbatim.
+fn crypto_key_fixture_bindings() -> Vec<(String, String)> {
+    let files: std::collections::HashMap<&str, &str> = FIXTURE_SOURCES.iter().copied().collect();
+    CRYPTO_KEY_FIXTURES
+        .iter()
+        .map(|name| {
+            let body = files
+                .get(name)
+                .unwrap_or_else(|| panic!("fixture {name} is not vendored"));
+            (
+                (*name).to_string(),
+                serde_json::to_string(body).expect("fixture is valid UTF-8"),
+            )
+        })
+        .collect()
+}
+
+/// `include_str!` needs a literal path, so the table is written out rather
+/// than built from `CRYPTO_KEY_FIXTURES`.
+const FIXTURE_SOURCES: &[(&str, &str)] = &[
+    ("agent1-cert.pem", include_str!("fixtures/agent1-cert.pem")),
+    ("dh_private.pem", include_str!("fixtures/dh_private.pem")),
+    ("dh_public.pem", include_str!("fixtures/dh_public.pem")),
+    ("dsa_private.pem", include_str!("fixtures/dsa_private.pem")),
+    ("dsa_private_1025.pem", include_str!("fixtures/dsa_private_1025.pem")),
+    ("dsa_private_encrypted.pem", include_str!("fixtures/dsa_private_encrypted.pem")),
+    ("dsa_private_encrypted_1025.pem", include_str!("fixtures/dsa_private_encrypted_1025.pem")),
+    ("dsa_private_pkcs8.pem", include_str!("fixtures/dsa_private_pkcs8.pem")),
+    ("dsa_public.pem", include_str!("fixtures/dsa_public.pem")),
+    ("dsa_public_1025.pem", include_str!("fixtures/dsa_public_1025.pem")),
+    ("ec_p256_private.pem", include_str!("fixtures/ec_p256_private.pem")),
+    ("ec_p256_public.pem", include_str!("fixtures/ec_p256_public.pem")),
+    ("ec_p384_private.pem", include_str!("fixtures/ec_p384_private.pem")),
+    ("ec_p384_public.pem", include_str!("fixtures/ec_p384_public.pem")),
+    ("ec_p521_private.pem", include_str!("fixtures/ec_p521_private.pem")),
+    ("ec_p521_public.pem", include_str!("fixtures/ec_p521_public.pem")),
+    ("ec_secp256k1_private.pem", include_str!("fixtures/ec_secp256k1_private.pem")),
+    ("ec_secp256k1_public.pem", include_str!("fixtures/ec_secp256k1_public.pem")),
+    ("ed25519_private.pem", include_str!("fixtures/ed25519_private.pem")),
+    ("ed25519_public.pem", include_str!("fixtures/ed25519_public.pem")),
+    ("ed448_private.pem", include_str!("fixtures/ed448_private.pem")),
+    ("ed448_public.pem", include_str!("fixtures/ed448_public.pem")),
+    ("rsa_private.pem", include_str!("fixtures/rsa_private.pem")),
+    ("rsa_private_2048.pem", include_str!("fixtures/rsa_private_2048.pem")),
+    ("rsa_private_4096.pem", include_str!("fixtures/rsa_private_4096.pem")),
+    ("rsa_private_b.pem", include_str!("fixtures/rsa_private_b.pem")),
+    ("rsa_private_encrypted.pem", include_str!("fixtures/rsa_private_encrypted.pem")),
+    ("rsa_private_pkcs8.pem", include_str!("fixtures/rsa_private_pkcs8.pem")),
+    ("rsa_private_pkcs8_bad.pem", include_str!("fixtures/rsa_private_pkcs8_bad.pem")),
+    ("rsa_pss_private_2048.pem", include_str!("fixtures/rsa_pss_private_2048.pem")),
+    ("rsa_pss_private_2048_sha1_sha1_20.pem", include_str!("fixtures/rsa_pss_private_2048_sha1_sha1_20.pem")),
+    ("rsa_pss_private_2048_sha256_sha256_16.pem", include_str!("fixtures/rsa_pss_private_2048_sha256_sha256_16.pem")),
+    ("rsa_pss_private_2048_sha512_sha256_20.pem", include_str!("fixtures/rsa_pss_private_2048_sha512_sha256_20.pem")),
+    ("rsa_pss_public_2048.pem", include_str!("fixtures/rsa_pss_public_2048.pem")),
+    ("rsa_pss_public_2048_sha1_sha1_20.pem", include_str!("fixtures/rsa_pss_public_2048_sha1_sha1_20.pem")),
+    ("rsa_pss_public_2048_sha256_sha256_16.pem", include_str!("fixtures/rsa_pss_public_2048_sha256_sha256_16.pem")),
+    ("rsa_pss_public_2048_sha512_sha256_20.pem", include_str!("fixtures/rsa_pss_public_2048_sha512_sha256_20.pem")),
+    ("rsa_public.pem", include_str!("fixtures/rsa_public.pem")),
+    ("rsa_public_2048.pem", include_str!("fixtures/rsa_public_2048.pem")),
+    ("rsa_public_4096.pem", include_str!("fixtures/rsa_public_4096.pem")),
+    ("rsa_public_b.pem", include_str!("fixtures/rsa_public_b.pem")),
+    ("x25519_private.pem", include_str!("fixtures/x25519_private.pem")),
+    ("x25519_public.pem", include_str!("fixtures/x25519_public.pem")),
+    ("x448_private.pem", include_str!("fixtures/x448_private.pem")),
+    ("x448_public.pem", include_str!("fixtures/x448_public.pem")),
+];
+
 #[test]
 fn workerd_crypto_keys_suite_runs_through_raw_v8() {
-    let results = run_suite(include_str!("crypto-keys-test.js"));
+    let results = run_suite_with(
+        include_str!("crypto-keys-test.js"),
+        SuiteBindings {
+            env_json: crypto_key_fixture_bindings(),
+            ..Default::default()
+        },
+    );
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// **These do not all mean what they look like.** Key *import* now works —
-/// `createPublicKey`/`createPrivateKey` read PEM, DER and JWK for RSA, EC
-/// P-256 and Ed25519 — and is covered by
-/// `node_crypto_asymmetric_keys_import_and_export` below. Every group here
-/// still fails because each one reads a PEM fixture bound onto `env` by an
-/// upstream `.wd-test` that is not vendored, so they fail before reaching the
-/// code under test. Vendor the ~50 fixtures and most of this list should
-/// clear at once.
+/// 10 of 33 groups pass, up from 6 once the upstream PEM fixtures were
+/// vendored and key import landed. What each remaining entry is waiting on:
 ///
-/// What genuinely remains: key **generation** (`generateKeyPairSync` for
-/// every type), encrypted PKCS#8 import and export, `export()` back to PKCS#1
-/// or SEC1, and the algorithms celld carries no crate for — DSA, DH, X25519,
-/// and the P-384/P-521/secp256k1 curves.
+/// - **`generateKeyPairSync`** (9 entries: every `generate_*`, plus the two
+///   `export_encrypted_*` which generate before they export). Key generation
+///   is not implemented for any type.
+/// - **An algorithm celld carries no crate for** (8 entries). DSA —
+///   `private_key_hmac_fails`, `private_key_jwk_export`,
+///   `private_key_tocryptokey` and `export_public_key_jwk` all read
+///   `dsa_private.pem`; DH — `create_public_key`,
+///   `create_private_key_test_generic`; X25519 —
+///   `ed_private_key_jwk_import`; and `public_key_tocryptokey` reads a DSA
+///   SPKI. Adding `dsa`, `dh` or `x25519-dalek` is a dependency decision.
+/// - **Encrypted PKCS#8** — `asymmetric_key_equals_test` needs Web Crypto to
+///   import a key celld refuses.
+/// - **Two genuine gaps in the import path**: `private_key_import_rsa_der`
+///   wants a SEC1 blob declared `pkcs8` to fail in a case the sniffing rule
+///   still admits, and `ec_private_key_jwk_import` needs an EC JWK error path
+///   celld words differently.
 ///
-/// Signing and verifying stay on Web Crypto, which grew `spki` import and
-/// RSASSA-PKCS1-v1_5 / ECDSA-P256 `verify` in `4e71ab71`. An earlier version
-/// of this comment said no asymmetric import existed anywhere, which is what
-/// let denoland/celld#124 sit unnoticed — keep the split accurate.
+/// An earlier version of this comment claimed every group here failed only
+/// because the fixtures were missing. That was wrong, and vendoring them is
+/// what proved it: the failures moved from "fixture undefined" to real
+/// algorithm errors, and four groups turned green. Do not guess at what a
+/// ledger is hiding — run it.
 ///
-/// See `crypto-keys-cases.md`.
+/// Note also that `private_key_tocryptokey` expects `toCryptoKey()` to
+/// *throw*, which workerd still does (its own TODO). celld implements it, so
+/// this group would need adjusting even with DSA support. See
+/// `crypto-keys-cases.md`.
 const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "asymmetric_key_equals_test",
     "create_private_key_test_generic",
-    "private_key_import_type",
     "private_key_import_rsa_der",
     "private_key_jwk_export",
-    "rsa_private_key_jwk_import",
     "ec_private_key_jwk_import",
     "ed_private_key_jwk_import",
     "private_key_hmac_fails",
@@ -1125,8 +1260,6 @@ const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
     "create_public_key",
     "public_key_tocryptokey",
     "export_public_key_jwk",
-    "rsa_public_key_jwk_import",
-    "ec_public_key_jwk_import",
     "ed_public_key_jwk_import",
     "generate_rsa_key_pair_modulus_cap",
     "generate_dh_key_pair_prime_size_cap",

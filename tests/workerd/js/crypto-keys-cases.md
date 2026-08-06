@@ -31,28 +31,52 @@ eager `_SECRET_KEY_ALGS` for it), `secret_key_test`,
 `generate_key_pair_arg_validation` (validation-only, no generation needed),
 `regression_create_secret_key_dataview`.
 
-## Why every group below still fails, and what that no longer means
+## Status: 10 of 33 groups pass, up from 6
 
-**Key import works now.** `createPublicKey` and `createPrivateKey` read PEM,
-DER and JWK for RSA, EC P-256 and Ed25519, report `asymmetricKeyType` and
+**Key import works.** `createPublicKey` and `createPrivateKey` read PEM, DER
+and JWK for RSA, EC P-256 and Ed25519, report `asymmetricKeyType` and
 `asymmetricKeyDetails`, derive a public key from a private one, and export to
-DER or JWK. That is covered by `node-crypto-keys.js`, a celld-authored suite
-carrying its own throwaway keys.
+DER or JWK. The 45 upstream PEM fixtures the `.wd-test` binds onto `env` are
+now vendored under `fixtures/`, so the groups reach the code they name.
 
-These groups still fail for a reason that has nothing to do with the code
-under test: each reads a PEM fixture bound onto `env` by the upstream
-`.wd-test`, and those ~50 fixtures are not vendored, so the groups die before
-they call anything. **Vendoring the fixtures is now the work**, and most of
-this list should clear when they land. Until then the ledger overstates the
-gap, which is exactly the failure mode `wiki/designs/wpt-harness.md` warns
-about — recorded here rather than left for the next reader to rediscover.
+**Vendoring the fixtures is what corrected the record.** Before it, this
+ledger said every group failed for want of asymmetric machinery, and a later
+edit of mine claimed they all failed merely because the fixtures were absent.
+Both were guesses. Running it with the fixtures bound moved the failures from
+"fixture undefined" to real algorithm errors and turned four groups green:
+`private_key_import_type`, `rsa_private_key_jwk_import`,
+`rsa_public_key_jwk_import`, `ec_public_key_jwk_import`.
 
-What genuinely remains unimplemented: key **generation**
-(`generateKeyPairSync`, every type), encrypted PKCS#8 import and export,
-`export()` back to PKCS#1 or SEC1, and the algorithms celld carries no crate
-for — DSA, DH, X25519, and the P-384/P-521/secp256k1 curves. Those throw
-`ERR_METHOD_NOT_IMPLEMENTED` after Workerd's argument validation, so they fail
-loudly.
+Three real bugs surfaced only once the fixtures were there, all now fixed:
+`asymmetricKeyDetails.publicExponent` was a string where Node reports a
+BigInt; DER import trusted the caller's `type` where Node sniffs (the suite
+requires the same PKCS#1 blob to import as `pkcs1`, `pkcs8` *and* `sec1`);
+and the host's `crypto: ` error prefix leaked into messages that
+`throws(fn, { message })` compares exactly.
+
+## What each remaining failure waits on
+
+- **`generateKeyPairSync`** — 9 entries: every `generate_*`, plus
+  `export_encrypted_private_key` and `export_encrypted_ec_private_key`, which
+  generate before they export. Not implemented for any type.
+- **An algorithm celld carries no crate for** — 8 entries. DSA:
+  `private_key_hmac_fails`, `private_key_jwk_export`,
+  `private_key_tocryptokey` and `export_public_key_jwk` all read
+  `dsa_private.pem`, and `public_key_tocryptokey` reads a DSA SPKI. DH:
+  `create_public_key`, `create_private_key_test_generic`. X25519:
+  `ed_private_key_jwk_import`. Adding `dsa`, a DH implementation or
+  `x25519-dalek` is a dependency decision, not an oversight.
+- **Encrypted PKCS#8** — `asymmetric_key_equals_test`.
+- **Two genuine gaps in the import path** — `private_key_import_rsa_der`
+  wants a SEC1 blob declared `pkcs8` to fail in a case the sniffing rule still
+  admits; `ec_private_key_jwk_import` needs an EC JWK error path celld words
+  differently.
+
+One entry will not clear by implementing anything: `private_key_tocryptokey`
+asserts that `toCryptoKey()` **throws**, which workerd still does — its own
+TODO says the conversion "currently does not work". celld implements it. Being
+more capable than Cloudflare is its own compatibility question, the same shape
+as `namedServiceBinding`: code written against celld would not run there.
 
 - [~] `asymmetric_key_equals_test` — spki + EC-JWK WebCrypto import.
 - [~] `create_private_key_test_generic`, `private_key_import_type`,

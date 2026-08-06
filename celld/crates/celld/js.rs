@@ -5162,7 +5162,7 @@ fn rsa_jwk_uint(value: &serde_json::Value, name: &str) -> Result<rsa::BigUint> {
     let encoded = value
         .get(name)
         .and_then(|value| value.as_str())
-        .ok_or_else(|| anyhow!("RSA JWK missing {name}"))?;
+        .ok_or_else(|| anyhow!("RSA JWK missing {name} parameter"))?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| anyhow!("invalid RSA JWK {name}"))?;
@@ -5199,12 +5199,12 @@ fn base64url(value: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value)
 }
 
-fn jwk_bytes(value: &serde_json::Value, name: &str) -> Result<Vec<u8>> {
+fn jwk_bytes(value: &serde_json::Value, kty: &str, name: &str) -> Result<Vec<u8>> {
     use base64::Engine;
     let encoded = value
         .get(name)
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow!("JWK missing {name}"))?;
+        .ok_or_else(|| anyhow!("{kty} JWK missing {name} parameter"))?;
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| anyhow!("invalid JWK {name}"))
@@ -5330,6 +5330,44 @@ fn normalize_key(der: &[u8], structure: &str) -> Result<(Vec<u8>, bool)> {
     }
 }
 
+/// Node does not trust the caller's `type` for DER input — it sniffs, so the
+/// same PKCS#1 blob imports whether the caller says `pkcs1`, `pkcs8` or
+/// `sec1`. `crypto-keys-test.js` asserts exactly that ("All three of these
+/// variations should work, despite the type being different"), so the stated
+/// structure is only a hint about which decoder to try first.
+fn normalize_key_sniffing(der: &[u8], stated: Option<&str>, want_private: bool) -> Result<Vec<u8>> {
+    // `pkcs8` is the one hint that is not merely advisory: the suite requires
+    // a SEC1 EC key declared as `pkcs8` to fail, while the same key declared
+    // `pkcs1` succeeds. So pkcs8 never falls back to sec1; everything else
+    // tries all three.
+    let candidates: &[&str] = match (want_private, stated) {
+        (true, Some("pkcs8")) => &["pkcs8", "pkcs1"],
+        (true, _) => &["pkcs8", "pkcs1", "sec1"],
+        (false, _) => &["spki", "pkcs1-public"],
+    };
+    let mut order: Vec<&str> = stated
+        .into_iter()
+        .filter(|s| candidates.contains(s))
+        .collect();
+    order.extend(candidates.iter().filter(|s| Some(**s) != stated));
+
+    let mut last = None;
+    for structure in order {
+        // A structure that decodes but yields the wrong visibility is not a
+        // match either, so validate all the way through identification.
+        if let Ok((der, is_private)) = normalize_key(der, structure) {
+            if is_private == want_private && describe_key(&der, is_private).is_ok() {
+                return Ok(der);
+            }
+        }
+        last = Some(structure);
+    }
+    Err(anyhow!(
+        "could not read the DER key as {}",
+        last.unwrap_or("any known structure")
+    ))
+}
+
 /// A JWK becomes the same normalized DER, so JWK input costs nothing extra
 /// downstream.
 fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> {
@@ -5340,6 +5378,11 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow!("JWK missing kty"))?;
     let curve = jwk.get("crv").and_then(serde_json::Value::as_str);
+    // A curve-bearing kty with no `crv` is a malformed JWK, not an
+    // unsupported one, and Node distinguishes the two by message.
+    if matches!(kty, "EC" | "OKP") && curve.is_none() {
+        return Err(anyhow!("{kty} JWK missing crv parameter"));
+    }
     match (kty, curve) {
         ("RSA", _) => {
             let n = rsa_jwk_uint(jwk, "n")?;
@@ -5360,15 +5403,15 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
         }
         ("EC", Some("P-256")) => {
             if want_private {
-                let d = jwk_bytes(jwk, "d")?;
+                let d = jwk_bytes(jwk, "EC", "d")?;
                 let key = p256::SecretKey::from_slice(&d)
                     .map_err(|_| anyhow!("invalid P-256 JWK private scalar"))?;
                 Ok(p256::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?
                     .as_bytes()
                     .to_vec())
             } else {
-                let x = jwk_bytes(jwk, "x")?;
-                let y = jwk_bytes(jwk, "y")?;
+                let x = jwk_bytes(jwk, "EC", "x")?;
+                let y = jwk_bytes(jwk, "EC", "y")?;
                 let mut sec1 = Vec::with_capacity(65);
                 sec1.push(0x04); // uncompressed point
                 sec1.extend_from_slice(&x);
@@ -5380,7 +5423,7 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
         }
         ("OKP", Some("Ed25519")) => {
             if want_private {
-                let d = jwk_bytes(jwk, "d")?;
+                let d = jwk_bytes(jwk, "OKP", "d")?;
                 let seed: [u8; 32] = d
                     .as_slice()
                     .try_into()
@@ -5389,7 +5432,7 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                 use ed25519_dalek::pkcs8::EncodePrivateKey;
                 Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
             } else {
-                let x = jwk_bytes(jwk, "x")?;
+                let x = jwk_bytes(jwk, "OKP", "x")?;
                 let point: [u8; 32] = x
                     .as_slice()
                     .try_into()
@@ -5575,11 +5618,10 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     let _ = rsa::pkcs8::PrivateKeyInfo::PEM_LABEL;
                     normalize_key(document.as_bytes(), pem_structure(label)?)?
                 } else {
-                    // Bare DER is self-describing only for PKCS#8 and SPKI;
-                    // PKCS#1 and SEC1 need the caller's `type`, which Node's
-                    // own argument validation has already constrained.
-                    let structure = stated.unwrap_or(if want_private { "pkcs8" } else { "spki" });
-                    normalize_key(&key, structure)?
+                    (
+                        normalize_key_sniffing(&key, stated, want_private)?,
+                        want_private,
+                    )
                 }
             };
 
