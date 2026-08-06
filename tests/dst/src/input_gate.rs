@@ -11,9 +11,10 @@
 //! storage path is local SQLite and completes inside its own turn, so it
 //! never yields to another event and has no window to close.
 //!
-//! These tests are written against the failure modes gates actually have:
-//! a lost wakeup, a starved waiter, a gate held forever by an event that
-//! died.
+//! The gate has no waiting list. An event it refuses stays on the cell's job
+//! channel, which is a queue the shell already owns; the earlier version
+//! mirrored that queue here and the two could disagree. So the tests below
+//! are about one thing — who holds, and when it opens.
 
 #[cfg(test)]
 mod tests {
@@ -23,38 +24,35 @@ mod tests {
     /// fetch holds nothing, so another request to the same cell runs.
     #[test]
     fn an_ordinary_await_does_not_gate() {
-        let gate = InputGate::new();
-        assert_eq!(gate.may_deliver(1), Admission::Deliver);
-        assert_eq!(gate.may_deliver(2), Admission::Deliver);
-        assert!(!gate.is_held());
+        assert!(InputGate::new().is_open());
     }
 
     #[test]
     fn a_hold_shuts_the_gate_against_everyone_else() {
         let mut gate = InputGate::new();
         gate.acquire(1);
-        assert_eq!(gate.may_deliver(2), Admission::Wait);
-        assert_eq!(gate.may_deliver(3), Admission::Wait);
-    }
-
-    /// The holder must keep running: it is the event doing the storage, and
-    /// gating it would deadlock the gate it holds itself.
-    #[test]
-    fn the_holder_is_never_blocked_by_its_own_gate() {
-        let mut gate = InputGate::new();
-        gate.acquire(1);
-        assert_eq!(gate.may_deliver(1), Admission::Deliver);
+        assert!(!gate.is_open());
     }
 
     #[test]
-    fn releasing_wakes_the_parked_events() {
+    fn releasing_opens_the_gate() {
         let mut gate = InputGate::new();
         gate.acquire(1);
-        gate.park(2);
-        gate.park(3);
-        assert_eq!(gate.release(1), vec![2, 3]);
-        assert!(!gate.is_held());
-        assert_eq!(gate.may_deliver(2), Admission::Deliver);
+        gate.release(1);
+        assert!(gate.is_open());
+    }
+
+    /// The gate is reusable: whoever runs next may hold it in turn. A gate
+    /// that opened once and stayed open would be worse than none at all.
+    #[test]
+    fn a_later_event_may_hold_the_gate_in_turn() {
+        let mut gate = InputGate::new();
+        gate.acquire(1);
+        gate.release(1);
+        gate.acquire(2);
+        assert!(!gate.is_open());
+        gate.release(2);
+        assert!(gate.is_open());
     }
 
     /// Nested `blockConcurrencyWhile`: several holds for one event. The gate
@@ -66,82 +64,48 @@ mod tests {
         gate.acquire(1);
         gate.acquire(1);
         gate.acquire(1);
-        gate.park(2);
 
-        assert_eq!(gate.release(1), Vec::<EventId>::new());
-        assert_eq!(gate.may_deliver(2), Admission::Wait);
-        assert_eq!(gate.release(1), Vec::<EventId>::new());
-        assert_eq!(gate.may_deliver(2), Admission::Wait);
-        assert_eq!(gate.release(1), vec![2]);
-        assert_eq!(gate.may_deliver(2), Admission::Deliver);
+        gate.release(1);
+        assert!(!gate.is_open());
+        gate.release(1);
+        assert!(!gate.is_open());
+        gate.release(1);
+        assert!(gate.is_open());
     }
 
-    /// Waiters keep arrival order. A cell whose requests each take a hold
-    /// would otherwise let a newcomer overtake an event that has been parked
-    /// since before any of them started.
-    #[test]
-    fn waiters_are_woken_in_arrival_order() {
-        let mut gate = InputGate::new();
-        gate.acquire(9);
-        for event in [4, 5, 6] {
-            gate.park(event);
-        }
-        assert_eq!(gate.release(9), vec![4, 5, 6]);
-    }
-
-    /// A shell may consult the gate more than once for the same event
-    /// without having been told to run it; that must not queue it twice and
-    /// wake it twice.
-    #[test]
-    fn parking_the_same_event_twice_queues_it_once() {
-        let mut gate = InputGate::new();
-        gate.acquire(1);
-        gate.park(2);
-        gate.park(2);
-        assert_eq!(gate.waiting(), 1);
-        assert_eq!(gate.release(1), vec![2]);
-    }
-
-    /// The failure that would wedge a cell permanently: a request cancelled
-    /// or failed inside `blockConcurrencyWhile`. Nothing will ever release it, so the
-    /// shell must be able to say the event is gone.
+    /// The failure that would wedge a cell permanently: a request killed
+    /// inside `blockConcurrencyWhile` by a timeout or a cancellation. Its
+    /// JS `finally` never runs, so nothing will ever release the gate and
+    /// the shell must be able to say the holder is gone.
     #[test]
     fn an_event_that_dies_holding_the_gate_does_not_wedge_the_cell() {
         let mut gate = InputGate::new();
         gate.acquire(1);
         gate.acquire(1);
-        gate.park(2);
-        gate.park(3);
 
-        assert_eq!(gate.forget(1), vec![2, 3]);
-        assert!(!gate.is_held());
-        assert_eq!(gate.may_deliver(2), Admission::Deliver);
+        gate.abandon();
+        assert!(gate.is_open());
+        gate.acquire(2);
+        gate.release(2);
+        assert!(gate.is_open());
     }
 
-    /// A parked event can also die, and must not be woken afterwards — the
-    /// shell would have nothing to deliver it to.
+    /// Abandoning drops every outstanding hold at once, not one. A count
+    /// left behind would shut the gate against the next event to acquire.
     #[test]
-    fn a_parked_event_that_dies_is_not_woken() {
+    fn abandoning_an_open_gate_is_harmless() {
         let mut gate = InputGate::new();
+        gate.abandon();
+        assert!(gate.is_open());
         gate.acquire(1);
-        gate.park(2);
-        gate.park(3);
-
-        assert_eq!(gate.forget(2), Vec::<EventId>::new());
-        assert_eq!(gate.release(1), vec![3]);
+        gate.release(1);
+        assert!(gate.is_open());
     }
 
-    /// Forgetting an event with no involvement changes nothing, so the shell
-    /// can call it unconditionally when a request ends.
-    #[test]
-    fn forgetting_an_unrelated_event_is_harmless() {
-        let mut gate = InputGate::new();
-        gate.acquire(1);
-        gate.park(2);
-        assert_eq!(gate.forget(77), Vec::<EventId>::new());
-        assert_eq!(gate.release(1), vec![2]);
-    }
-
+    /// Acquiring cannot fail in production: a block runs inside an event,
+    /// and an event only runs because a delivery point found the gate open.
+    /// If this ever fires, a delivery point stopped asking — which is the
+    /// bug that wedged cells before, and it must not be silent.
     #[test]
     #[should_panic(expected = "input gate held by event 1")]
     fn acquiring_a_gate_another_event_holds_is_a_shell_bug() {
@@ -155,35 +119,34 @@ mod tests {
     fn releasing_a_gate_another_event_holds_is_a_shell_bug() {
         let mut gate = InputGate::new();
         gate.acquire(1);
-        let _ = gate.release(2);
+        gate.release(2);
     }
 
     #[test]
     #[should_panic(expected = "while open")]
     fn releasing_an_open_gate_is_a_shell_bug() {
         let mut gate = InputGate::new();
-        let _ = gate.release(1);
+        gate.release(1);
     }
 
     /// The sequence a cell actually runs: two overlapping requests, one of
     /// which enters `blockConcurrencyWhile`. The second runs while the first
-    /// merely awaits a fetch, and waits once the first takes a hold.
+    /// merely awaits a fetch, and is held off once the first takes a hold.
     #[test]
     fn two_requests_overlap_except_across_a_hold() {
         let mut gate = InputGate::new();
 
-        // Request 1 starts and awaits a fetch. Nothing is held.
-        assert_eq!(gate.may_deliver(1), Admission::Deliver);
-        // Request 2 arrives and runs alongside it.
-        assert_eq!(gate.may_deliver(2), Admission::Deliver);
+        // Request 1 starts and awaits a fetch. Nothing is held, so request
+        // 2 arrives and runs alongside it.
+        assert!(gate.is_open());
 
-        // Request 1 enters blockConcurrencyWhile. Now the gate shuts.
+        // Request 1 enters blockConcurrencyWhile. The cell now delivers
+        // nothing, and request 2 stays on the job channel.
         gate.acquire(1);
-        assert_eq!(gate.may_deliver(2), Admission::Wait);
-        gate.park(2);
+        assert!(!gate.is_open());
 
-        // The block ends; request 2 resumes and the cell is consistent.
-        assert_eq!(gate.release(1), vec![2]);
-        assert_eq!(gate.may_deliver(2), Admission::Deliver);
+        // The block ends; request 2 is delivered and the cell is consistent.
+        gate.release(1);
+        assert!(gate.is_open());
     }
 }

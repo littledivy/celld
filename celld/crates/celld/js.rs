@@ -846,6 +846,53 @@ thread_local! {
     static DO_ID_KEYS: RefCell<HashMap<String, [u8; 32]>> = RefCell::new(HashMap::new());
 }
 
+/// One `celld_logic::gate::InputGate` per cell.
+///
+/// The logic decides; this is only the map and the ids. It replaces the
+/// promise chain that used to live in `harness.js`, which serialised blocks
+/// against each other but did nothing about *delivery* — so a second event
+/// could arrive mid-block, and under real concurrency that wedged the cell.
+///
+/// Keyed by cell scope rather than held on the isolate, because a gate
+/// belongs to a cell and cells share isolates.
+static CELL_GATES: OnceLock<Mutex<HashMap<String, celld_logic::gate::InputGate>>> = OnceLock::new();
+static NEXT_GATE_EVENT: AtomicU64 = AtomicU64::new(1);
+
+fn cell_gates() -> &'static Mutex<HashMap<String, celld_logic::gate::InputGate>> {
+    CELL_GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// May another event be delivered to this cell right now?
+///
+/// The one question the delivery points ask. A cell with no gate — the
+/// common case, since only `blockConcurrencyWhile` takes one — is open.
+fn cell_gate_is_open(scope: &str) -> bool {
+    cell_gates()
+        .lock()
+        .unwrap()
+        .get(scope)
+        .is_none_or(|gate| gate.is_open())
+}
+
+/// May this cell take another event now?
+///
+/// Every delivery point asks exactly this, and a non-cell event — a
+/// stateless request, an internal fetch — has no gate and is never refused.
+fn may_deliver(actor_scope: Option<&str>) -> bool {
+    actor_scope.is_none_or(cell_gate_is_open)
+}
+
+/// The event holding this cell's gate died without releasing it.
+///
+/// Only execution termination reaches here: every other exit from a block
+/// runs the `finally` in `harness.js`. Without it a cell whose blocking
+/// request was killed would refuse every later event forever.
+fn cell_gate_abandon(scope: &str) {
+    if let Some(gate) = cell_gates().lock().unwrap().get_mut(scope) {
+        gate.abandon();
+    }
+}
+
 /// JS promise resolvers awaiting an async op, keyed by the op's id.
 ///
 /// **Process-wide, not per thread.** Under D1 a request's turns run on
@@ -1057,7 +1104,7 @@ where
         // a pending job would otherwise stall until the handler budget.
         if let Some(rx) = cell_rx {
             let mut serviced_event = false;
-            while service_reentrant(tc, rx)? {
+            while service_reentrant(tc, actor_scope, rx)? {
                 serviced_event = true;
                 // Adopt ops the job just enqueued (an AbortFetch's abort
                 // listener registering waitUntil work, say) BEFORE the next
@@ -1137,7 +1184,9 @@ where
                 break Ok(RunLoopOutcome::Complete(output.take().unwrap()));
             }
         }
-        if !request_cancelled && output.is_none() {
+        // An alarm is an incoming event like any other, so a held gate stops
+        // it too. It stays due and fires after the block releases.
+        if !request_cancelled && output.is_none() && may_deliver(actor_scope) {
             if let Some(scope) = actor_scope {
                 let alarm_at = *next_alarm_at.get_or_insert_with(|| storage::get_alarm(scope));
                 if alarm_at.is_some_and(|alarm_at| alarm_at <= unix_now_ms()) {
@@ -1152,7 +1201,11 @@ where
                 tracing::warn!("request-cancellation waitUntil stalled with no pending op");
                 break Ok(RunLoopOutcome::RequestCancelled);
             }
-            if output.is_none() {
+            // The third delivery point: an event with nothing left to await
+            // but an alarm ahead of it blocks on the channel. Gated like the
+            // other two — a holder that reaches here is genuinely stalled,
+            // and falls through to say so rather than eat the budget.
+            if output.is_none() && may_deliver(actor_scope) {
                 if let (Some(rx), Some(Some(alarm_at))) = (cell_rx, next_alarm_at) {
                     let elapsed = started.elapsed();
                     if elapsed >= budget {
@@ -1512,10 +1565,24 @@ fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Resul
     Ok(result.boolean_value(tc))
 }
 
+/// Take one queued event for this cell and run it, if the gate allows.
+///
+/// **The delivery point the input gate governs**, and the one that matters:
+/// while a `blockConcurrencyWhile` is held the job is left in the channel
+/// rather than taken, and arrives when the block releases. Leaving it queued
+/// is what makes the gate cheap — no parking structure, no reordering, and a
+/// cell that is not blocking pays one uncontended lock.
+///
+/// Without this the block serialised only against other blocks, and any
+/// other event walked straight into the critical section.
 fn service_reentrant(
     tc: &mut v8::PinScope,
+    scope: Option<&str>,
     rx: &std::sync::mpsc::Receiver<CellJob>,
 ) -> Result<bool> {
+    if !may_deliver(scope) {
+        return Ok(false);
+    }
     let job = match rx.try_recv() {
         Ok(job) => job,
         Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
@@ -2165,6 +2232,10 @@ struct ExecutionTermination {
 }
 
 fn finish_terminated_actor_event(scope: &mut v8::PinScope, actor_scope: &str) {
+    // The one exit from a block that runs no JS, so the `finally` in
+    // harness.js never releases. Leave it and the cell refuses everything
+    // from here on.
+    cell_gate_abandon(actor_scope);
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "__endTerminatedActorEvent").unwrap();
     let Some(value) = global.get(scope, key.into()) else {
@@ -3703,6 +3774,8 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
         "__timer_alloc" => op_timer_alloc,
+        "__gate_acquire" => op_gate_acquire,
+        "__gate_release" => op_gate_release,
         "__timer_cancel" => op_timer_cancel,
         "__crypto_operation" => op_crypto_operation,
         "$$randomValues" => op_webcrypto_random,
@@ -4814,6 +4887,49 @@ fn op_timer(
     });
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+/// `__gate_acquire(scope)` -> this block's event id. **Synchronous.**
+///
+/// Not a promise, and that is the entire point. An asynchronous acquire
+/// leaves a window between a block starting and the gate shutting, and a
+/// cell that delivers an event in that window deadlocks: the new event waits
+/// on a gate held by an event suspended beneath it on the stack, which
+/// nothing can release. Shutting the gate in the same JS call that asks
+/// removes the window.
+///
+/// It cannot fail. A block runs inside an event, an event runs because a
+/// delivery point found the gate open, so no second event is running to
+/// acquire second. `celld_logic::gate::InputGate::acquire` panics if that is
+/// ever untrue.
+fn op_gate_acquire(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
+    cell_gates()
+        .lock()
+        .unwrap()
+        .entry(cell)
+        .or_default()
+        .acquire(event);
+    rv.set(v8::Number::new(scope, event as f64).into());
+}
+
+/// `__gate_release(scope, event)` — the block is over. The next delivery
+/// point to run takes whatever queued behind it.
+fn op_gate_release(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let event = args.get(1).number_value(scope).unwrap_or_default() as celld_logic::gate::EventId;
+    if let Some(gate) = cell_gates().lock().unwrap().get_mut(&cell) {
+        gate.release(event);
+    }
 }
 
 fn op_timer_alloc(

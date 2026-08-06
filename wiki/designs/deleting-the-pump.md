@@ -329,20 +329,50 @@ gates delivery). Today that is fine because one-fetch-at-a-time makes it
 unreachable. Once cells interleave it is reachable, and celld's cell
 semantics become weaker than a Durable Object's.
 
-**Built ahead of the shell (ry: sooner rather than later).**
-`celld_logic::gate::InputGate` is the decision half: `may_deliver`,
-`acquire`, `release` (returning who to wake), `park`, and `forget` for an
-event that died holding it. Nesting is a depth count, because a handler
-can start several storage operations before any lands and opening on the
-first would admit an event while the rest are in flight. Waiters are FIFO
-so a cell whose requests all touch storage cannot starve one that has
-waited longest. 14 unit tests in `tests/dst/`.
+### Done, and smaller than the plan
 
-The shell owes it three things at step 5: an event id per deliverable
-thing (request turn, alarm, subrequest response, stream wakeup), a call to
-`acquire`/`release` around `blockConcurrencyWhile` (not around storage,
-which does not suspend), and `forget` on every path where a request ends — including cancellation, which is the one that
-would otherwise wedge a cell permanently.
+`celld_logic::gate::InputGate` is the decision half and it is now four
+methods: `is_open`, `acquire`, `release`, `abandon`. All four are called
+from production.
+
+The plan above asked for `may_deliver`, `park`, FIFO waiters and a
+`release` returning who to wake. All of that is gone, and deleting it is
+what made the thing work. Two corrections:
+
+**The queue was a twin.** An event the gate refuses stays on the cell's
+job channel in arrival order until a later delivery attempt takes it.
+That channel is a queue the shell already owns, so the `VecDeque` here was
+a second copy of it, and the two could disagree. Parking is now "do not
+take the job", which needs no structure at all.
+
+**Acquiring must be synchronous.** The first wiring made
+`__gate_acquire` return a promise. That leaves a window between a block
+starting and the gate shutting, and a cell that delivers an event in that
+window deadlocks: reentrant delivery runs an event *nested inside* the
+current one, so the new event waits on a gate held by an event suspended
+beneath it on the stack. Nothing can release it. Shutting the gate in the
+same JS call that asks removes the window — and makes acquiring
+infallible, because a block runs inside an event and an event runs only
+because a delivery point found the gate open. `acquire` panics if that is
+ever untrue.
+
+So the shell owes the gate two things, not three. **Ask at every delivery
+point** — three in `run_loop_then`: `service_reentrant`, the due-alarm
+check, and the alarm-bounded `recv_timeout`. And **`abandon` when a
+holder dies without running JS**, from `finish_terminated_actor_event`;
+every other exit from a block reaches the `finally` in `harness.js`. No
+per-event id from the shell is needed: the id identifies the block, and
+`_blockDepth` already collapses concurrent blocks within one event.
+
+`harness.js` keeps `_gate` for one narrower job. `_ready()` awaits it so
+an event whose constructor takes a block does not proceed past it — the
+host gate stops *other* events, and a constructor block runs inside the
+very event being delivered.
+
+Verified end to end, not by unit test: see `concurrentBlockConcurrencyWhileStaysAtomic`
+in `tests/runtime/runtime_modes.ts`, and the 2026-08-06 log entry for the
+measured before/after. The gate's own unit suite passed while the feature
+deadlocked, so it is the black-box test that holds this down.
 
 ## Order of work
 

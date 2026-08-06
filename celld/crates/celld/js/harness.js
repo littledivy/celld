@@ -1006,7 +1006,27 @@ class DurableObjectState {
         "blockConcurrencyWhile() calls are nested too deeply.",
       );
     if (this._blockDepth > 0) return this._runConcurrencyBlock(f);
-    const next = this._gate.then(() => this._runConcurrencyBlock(f));
+    // The host owns the gate (celld_logic::gate::InputGate). It replaces a
+    // promise chain that could only order blocks against each other; the
+    // gate sits at the delivery points, so nothing else is delivered to this
+    // cell at all while the block runs.
+    //
+    // The acquire is synchronous and must stay so. Yielding first — even one
+    // microtask — reopens the window in which this cell delivers an event
+    // that then waits on a gate nothing can release.
+    const event = __gate_acquire(this._scope);
+    const next = (async () => {
+      try {
+        return await this._runConcurrencyBlock(f);
+      } finally {
+        __gate_release(this._scope, event);
+      }
+    })();
+    // `_ready()` awaits this. The host gate stops *other* events, but a
+    // block taken in the constructor runs inside the very event that is
+    // being delivered, so nothing external can hold that event back — the
+    // promise does. Concurrent blocks within one event go through
+    // `_blockDepth` above and never reach here.
     this._gate = next;
     return next;
   }

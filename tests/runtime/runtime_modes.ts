@@ -2344,6 +2344,143 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
   }
 }
 
+/// Concurrent `blockConcurrencyWhile` on one cell.
+///
+/// The check the input gate exists for, and the one no unit test can make:
+/// the gate's own suite passed while this deadlocked. Every request does a
+/// read-modify-write across a real await inside a block, so a cell that
+/// delivers a second event mid-block loses increments, and a cell that lets
+/// a started event wait for the gate stops answering at all.
+///
+/// Two assertions, and both matter. Every request must answer 200 — before
+/// the gate all but one returned 500 and the cell stayed dead. And the
+/// counter must equal the request count exactly: a gate that merely made
+/// them not crash, while still interleaving, would drop writes here.
+///
+/// `/plain` is the control. It awaits just as long and holds nothing, so it
+/// must NOT serialise — a gate that shut on everything would pass the two
+/// assertions above and destroy the concurrency the cell contract promises.
+async function concurrentBlockConcurrencyWhileStaysAtomic(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; this.storage = state.storage; }
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/read") {
+          return new Response(String((await this.storage.get("n")) ?? 0));
+        }
+        if (path === "/plain") {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          return new Response("plain");
+        }
+        const out = await this.state.blockConcurrencyWhile(async () => {
+          const before = (await this.storage.get("n")) ?? 0;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          await this.storage.put("n", before + 1);
+          return before + 1;
+        });
+        return new Response(String(out));
+      }
+    }
+    export default {
+      fetch(request, env) {
+        if (new URL(request.url).pathname === "/health") {
+          return new Response("ready");
+        }
+        return env.OBJECT.getByName("one").fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "celld-input-gate-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_NODE: "input-gate",
+      CELLD_WORKERS: "4",
+      CELLD_ACTIVATIONS: "4",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "60",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  const CONCURRENCY = 24;
+  try {
+    await waitForBody(port, "ready", "/health");
+    const blocked = await Promise.all(
+      Array.from({ length: CONCURRENCY }, () =>
+        fetch(`http://127.0.0.1:${port}/rmw`, {
+          signal: AbortSignal.timeout(30_000),
+        })),
+    );
+    for (const [index, response] of blocked.entries()) {
+      const text = await response.text();
+      assert.equal(
+        response.status,
+        200,
+        `blockConcurrencyWhile ${index} must answer: ${text}`,
+      );
+    }
+    const counter = await fetch(`http://127.0.0.1:${port}/read`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(
+      await counter.text(),
+      String(CONCURRENCY),
+      "every block must see the previous block's write",
+    );
+
+    const started = Date.now();
+    const plain = await Promise.all(
+      Array.from({ length: CONCURRENCY }, () =>
+        fetch(`http://127.0.0.1:${port}/plain`, {
+          signal: AbortSignal.timeout(30_000),
+        })),
+    );
+    const elapsed = Date.now() - started;
+    for (const response of plain) {
+      assert.equal(response.status, 200, "an ungated handler must answer");
+      await response.text();
+    }
+    // Serialised they would take CONCURRENCY * 30ms. Half of that is a wide
+    // margin over the true concurrent cost and still far under the serial
+    // one, so this fails on a gate that shuts against everything.
+    assert.ok(
+      elapsed < CONCURRENCY * 15,
+      `handlers holding nothing must still overlap: ${elapsed}ms for \
+${CONCURRENCY} x 30ms`,
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function actorFetchCyclesRemainReentrant(): Promise<void> {
   if (skipFlakyUnderLoad("actorFetchCyclesRemainReentrant")) return;
   const source = `
@@ -8528,6 +8665,7 @@ if (selectedSuite === "pressure-sticky") {
   await liveOwnerRoutingDoesNotCauseTakeover();
 } else if (selectedSuite === "reentrant") {
   await actorFetchCyclesRemainReentrant();
+  await concurrentBlockConcurrencyWhileStaysAtomic();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
 } else if (selectedSuite === "activation-startup") {
@@ -8632,6 +8770,7 @@ if (selectedSuite === "all") {
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
   await actorFetchCyclesRemainReentrant();
+  await concurrentBlockConcurrencyWhileStaysAtomic();
   await concurrentCapacityHandoffsReserveBeforeActivation();
   await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();

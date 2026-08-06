@@ -22,32 +22,25 @@ use std::path::PathBuf;
 /// without being wired at all: they are ordinary English words and appear in
 /// production prose. A gate that a comment can satisfy is not a gate.
 ///
-/// `place_cell` and `shed_from` are isolate-pool decisions landed ahead of the
-/// shell that calls them (wiki/designs/isolate-threading.md, D1).
-/// `crates/celld/pool.rs` calls both, but the pool methods that do —
-/// `for_cell` and `shed_target` — are themselves unreachable, so the chain is
-/// dead from the top. Both need cells to share isolates before they mean
-/// anything. `retire` came off this list when `Pool::reap` started running
-/// on a timer: until then it was dead code hiding a pool that only grew.
+/// `retire` came off this list when `Pool::reap` started running on a timer:
+/// until then it was dead code hiding a pool that only grew. The whole input
+/// gate came off it when `blockConcurrencyWhile` started calling the gate
+/// instead of a JS promise chain — and shrank while doing so, because half of
+/// what was listed here (`park`, `waiting`, `may_deliver`) turned out to be a
+/// second copy of the cell job channel.
 const ALLOWED: &[&str] =
     &[
     "is_fenced",
     "websocket_count",
     "activation_waiting",
+    // The capacity-waiter list, next to `activation_waiting` above and the
+    // same kind of thing. It shared the input gate's entry until the gate
+    // grew a `waiting` of its own and then lost it again.
+    "waiting",
     // Caught the moment the scan started counting calls rather than
     // mentions: production's only two "activating"s are prose ("without
     // claiming or activating it"). An accessor like the three above.
     "activating",
-    // The input gate, landed ahead of the shell that will call it. Cells
-    // cannot interleave safely without it and D1 is what makes them
-    // interleave, so it exists before step 5 rather than after.
-    "may_deliver",
-    "park",
-    "acquire",
-    "release",
-    "forget",
-    "is_held",
-    "waiting",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

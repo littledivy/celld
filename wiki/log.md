@@ -15814,3 +15814,73 @@ dies without running its JS `finally` leaves the gate held. An attempt to
 paper over that by dropping the whole gate on `storage::close` was reverted:
 it drained the waiter map for *every* cell, and `storage::close` fires on
 paths that are not teardown.
+- 2026-08-06 **`blockConcurrencyWhile` works under concurrency.** The
+  correction to the entry above: the gate was right, the *acquire* was
+  asynchronous. `op_gate_acquire` enqueued a future and returned a promise,
+  so between a block starting and the gate shutting there was a window in
+  which the cell could still deliver an event. Reentrant delivery runs an
+  event nested inside the current one, so that event then had to wait for a
+  gate held by an event suspended beneath it on the stack — which nothing
+  could ever release. That is the hang, and the stack hypothesis in the
+  previous entry was right about the shape while wrong about the fix.
+
+  The fix is one word: **synchronous**. `__gate_acquire(scope)` returns the
+  event id from the JS call itself instead of a promise, so there is no
+  window. It cannot fail, and that is a property rather than a hope: a block
+  runs inside an event, an event runs because a delivery point found the
+  gate open, so no second event is running to acquire second.
+  `InputGate::acquire` panics if that is ever untrue.
+
+  Making acquire synchronous deleted more than it added. `park`, `waiting`,
+  `may_deliver` and `Admission` are gone from `celld_logic::gate`, along
+  with the `VecDeque` and the shell's waiter map: an event the gate refuses
+  simply stays on the cell's job channel, which is a queue the shell already
+  owns and which was being modelled twice. `release` and `forget` no longer
+  return a wake list. What is left is `is_open`, `acquire`, `release` and
+  `abandon` — 40 lines of state, all four called from production. The gate
+  is consulted at three delivery points in `run_loop_then`
+  (`service_reentrant`, the due-alarm check, the alarm-bounded `recv_timeout`),
+  and `abandon` runs from `finish_terminated_actor_event`, which is the one
+  exit from a block that runs no JS and so never reaches the `finally`.
+
+  `harness.js` keeps `_gate` as a promise, for a narrower job than before:
+  `_ready()` awaits it so that an event whose constructor takes a block does
+  not proceed past it. The host gate stops *other* events; a constructor
+  block runs inside the very event being delivered, so only a promise can
+  hold that one back. Concurrent blocks within one event still go through
+  `_blockDepth` and never acquire twice.
+
+  Measured, debug build, one cell, read-modify-write across a 30 ms await:
+
+  | | on `main` | with the gate |
+  |---|---|---|
+  | 2 concurrent | 1x200, 1x500, cell dead | 2x200, counter 2 |
+  | 40 concurrent | 1x200, 39x500, cell dead | 40x200, counter 40 |
+  | 40 concurrent, no block | — | 0 s, still overlaps |
+
+  The third row is the control and it is not decoration: a gate that shut
+  against everything would pass the first two rows and quietly destroy the
+  concurrency the cell contract promises. 40 blocked requests take 2 s
+  (serialised, as they must be); 40 unblocked ones take under a second.
+
+  **On not repeating the last entry's mistake.** Every number above was
+  taken from a binary built after the last edit, with no instrumentation in
+  the tree, and the failing side was measured by stashing the change and
+  rebuilding rather than by recalling what `main` used to do.
+
+  This now has a black-box test —
+  `concurrentBlockConcurrencyWhileStaysAtomic` in `tests/runtime/
+  runtime_modes.ts` — asserting all three rows. That is the coverage that
+  matters: the gate's own unit suite passed while the feature deadlocked,
+  and so did `twin_gate`, which counts `name(` occurrences in production
+  source and can be satisfied by changing `is_none_or(InputGate::is_open)`
+  to `is_none_or(|g| g.is_open())`. `twin_gate` detects *dead* logic and
+  nothing else; it is not evidence of correctness and this entry is the
+  second time that has needed saying.
+
+  Two unrelated breaks on `main` fixed on the way, both in the private
+  corpus rather than the engine: `actor_sqlite_runtime.rs` forwarded a
+  `CellJob::Rpc` reply channel whose type changed when the output gate
+  started carrying `write_position`, and the same file still expected
+  `{kind: "hibernation"}` from a fixture updated for structured-clone
+  attachments (denoland/celld#126).
