@@ -15,6 +15,13 @@
     "SHA-1", "SHA-256", "SHA-384", "SHA-512",
   ]);
   const _SECRET_KEY_ALGS = new Set(["HMAC", "AES-GCM", "AES-CBC"]);
+  // Algorithms whose keys are asymmetric, whatever celld can then *do* with
+  // them: import validates the key, and an unsupported operation throws
+  // later at sign/verify/encrypt rather than here.
+  const _ASYM_ALGS = new Set([
+    "RSASSA-PKCS1-V1_5", "RSA-OAEP", "RSA-PSS", "ECDSA", "ECDH",
+    "ED25519", "X25519",
+  ]);
 
   function _toBuf(data) {
     if (data instanceof ArrayBuffer) return new Uint8Array(data);
@@ -88,23 +95,35 @@
           "secret", normalized, extractable, usages, { bytes: raw },
         );
       }
-      if (format === "pkcs8" && (name === "ED25519" || name === "ECDSA")) {
-        return _makeKey(
-          "private", algorithm, extractable, usages,
-          { bytes: _toBuf(keyData).slice() },
-        );
-      }
-      // SPKI public keys: what `verify` needs for RS256/ES256 JWTs
-      // (denoland/celld#124).
+      // Asymmetric keys go through the same host import node:crypto uses, so
+      // the CryptoKey carries the key type and details beside its bytes.
+      // KeyObject.from() then sees a real asymmetric key rather than opaque
+      // material, and the key is validated at import instead of at first use.
       if (
-        format === "spki" &&
-        (name === "RSASSA-PKCS1-V1_5" || name === "ECDSA")
+        (format === "spki" || format === "pkcs8" ||
+          (format === "jwk" && name !== "RSA-OAEP")) &&
+        _ASYM_ALGS.has(name)
       ) {
-        return _makeKey(
-          "public", algorithm, extractable, usages,
-          { bytes: _toBuf(keyData).slice() },
-        );
+        const jwk = format === "jwk";
+        const visibility =
+          format === "pkcs8" || (jwk && keyData?.d !== undefined)
+            ? "private"
+            : "public";
+        const imported = _extra("asym-key-import", {
+          key: jwk ? keyData : Array.from(_toBuf(keyData)),
+          format: jwk ? "jwk" : "der",
+          type: jwk ? null : format,
+          visibility,
+          passphrase: null,
+        });
+        return _makeKey(visibility, algorithm, extractable, usages, {
+          bytes: Uint8Array.from(imported.der),
+          keyType: imported.keyType,
+          details: imported.details,
+        });
       }
+      // An RSA-OAEP JWK keeps its JWK form: `rsa-oaep-decrypt` reads the
+      // components directly rather than re-deriving them from DER.
       if (format === "jwk" && name === "RSA-OAEP") {
         return _makeKey(
           keyData?.d ? "private" : "public",

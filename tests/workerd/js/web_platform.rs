@@ -1218,11 +1218,12 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_KEYS_KNOWN_FAILURES);
 }
 
-/// 26 of 33 groups pass, up from 6. The 7 that remain:
+/// 27 of 33 groups pass, up from 6. The 6 that remain:
 ///
 /// - **Diffie-Hellman, 4 entries** — `create_public_key`,
 ///   `create_private_key_test_generic`, both `generate_dh_*`. celld carries no
-///   DH implementation; deno writes its own over `num-bigint`.
+///   DH implementation; deno writes its own over `num-bigint`, so this is
+///   real work rather than a dependency.
 /// - **`toCryptoKey()` divergence, 2 entries** — `private_key_tocryptokey`
 ///   and `public_key_tocryptokey` assert it *throws*, which workerd still
 ///   does; its own TODO says the conversion "currently does not work". celld
@@ -1230,15 +1231,12 @@ fn workerd_crypto_keys_suite_runs_through_raw_v8() {
 ///   fails loudly on Cloudflare rather than silently, and Cloudflare intends
 ///   to implement it. Removing working code to match a TODO is the worse
 ///   trade.
-/// - **Web Crypto `importKey` for a pkcs8 asymmetric key, 1 entry** —
-///   `asymmetric_key_equals_test`.
 ///
 /// An earlier version of this comment claimed every group failed only because
 /// the upstream PEM fixtures were missing. That was wrong, and vendoring them
 /// is what proved it. **A ledger entry is a claim about code nobody ran.**
 /// See `crypto-keys-cases.md`.
 const CRYPTO_KEYS_KNOWN_FAILURES: &[&str] = &[
-    "asymmetric_key_equals_test",
     "create_private_key_test_generic",
     "private_key_tocryptokey",
     "create_public_key",

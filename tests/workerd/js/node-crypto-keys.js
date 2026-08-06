@@ -15,6 +15,7 @@ import {
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
+  KeyObject,
   sign,
   verify,
 } from "node:crypto";
@@ -344,5 +345,57 @@ export const oneShotSignVerify = {
 
     // A public key cannot sign.
     throws(() => sign(null, data, createPublicKey(ed)));
+  },
+};
+
+export const webCryptoBridge = {
+  async test() {
+    // A Web Crypto key crosses into node:crypto as a real asymmetric key,
+    // not opaque bytes: KeyObject.from() must see its type and details.
+    const spki = createPublicKey(RSA_PUB).export({ format: "der", type: "spki" });
+    const imported = await crypto.subtle.importKey(
+      "spki",
+      spki,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      true,
+      ["verify"],
+    );
+    const object = KeyObject.from(imported);
+    strictEqual(object.type, "public");
+    strictEqual(object.asymmetricKeyType, "rsa");
+    strictEqual(object.asymmetricKeyDetails.modulusLength, 2048);
+    strictEqual(object.asymmetricKeyDetails.publicExponent, 65537n);
+
+    // And back the other way: a node:crypto key hands Web Crypto something
+    // it can verify with, so a signature made on one side checks on the other.
+    const data = Buffer.from("bridge");
+    const signature = sign("sha256", data, createPrivateKey(RSA));
+    strictEqual(
+      await crypto.subtle.verify(
+        { name: "RSASSA-PKCS1-v1_5" }, imported, signature, data),
+      true,
+    );
+
+    // An unextractable key must not compare equal to anything, itself
+    // included -- equality reads the material it is not allowed to expose.
+    const sealed = await crypto.subtle.importKey(
+      "spki",
+      spki,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    strictEqual(KeyObject.from(sealed).equals(object), false);
+
+    // Import now validates: a malformed SPKI fails here, not at first use.
+    await (async () => {
+      let threw = false;
+      try {
+        await crypto.subtle.importKey(
+          "spki", new Uint8Array([1, 2, 3]),
+          { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, true, ["verify"]);
+      } catch { threw = true; }
+      strictEqual(threw, true);
+    })();
   },
 };
