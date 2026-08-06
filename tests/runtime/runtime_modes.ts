@@ -2360,6 +2360,129 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
 /// `/plain` is the control. It awaits just as long and holds nothing, so it
 /// must NOT serialise — a gate that shut on everything would pass the two
 /// assertions above and destroy the concurrency the cell contract promises.
+/// Cells of one class share module scope, because Durable Objects do.
+///
+/// Cloudflare states it and gives this exact example
+/// (durable-objects/reference/in-memory-state/): "A given instance of a
+/// Durable Object may share global memory with other instances defined in
+/// the same Worker code... Two different instances of Counter will each have
+/// their own separate memory for this.value, but might share memory for the
+/// global variable value." Confirmed against workerd through wrangler: three
+/// distinct object ids reported one module instantiation and one counter.
+///
+/// The reason it is `may` in the docs and asserted here: Cloudflare is
+/// describing what it does not guarantee, and celld is deciding what it
+/// does. A runtime that isolates where Cloudflare shares lets code pass
+/// locally and fail in production, which is the wrong direction for a
+/// compatibility target — the surprise belongs on the developer's machine.
+///
+/// Under one cell per isolate this cannot hold, so it pins the property that
+/// makes cells share isolates at all. `this` state must stay separate; that
+/// half is what makes the shared half safe to have.
+async function cellsOfOneClassShareModuleScope(): Promise<void> {
+  const source = `
+    let shared = 0;
+    const moduleId = Math.random().toString(36).slice(2, 10);
+    export class TestObject {
+      constructor(state) { this.state = state; this.own = 0; }
+      async fetch() {
+        shared++;
+        this.own++;
+        return Response.json({ shared, own: this.own, moduleId });
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const input = new URL(request.url);
+        if (input.pathname === "/health") return new Response("ready");
+        const name = input.searchParams.get("name");
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "celld-shared-scope-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_NODE: "shared-scope",
+      CELLD_WORKERS: "4",
+      CELLD_ACTIVATIONS: "4",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "60",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  try {
+    await waitForBody(port, "ready", "/health");
+    const call = async (name: string) => {
+      const response = await fetch(
+        `http://127.0.0.1:${port}/?name=${name}`,
+        { signal: AbortSignal.timeout(10_000) },
+      );
+      assert.equal(response.status, 200, `${name} must answer`);
+      return await response.json() as {
+        shared: number;
+        own: number;
+        moduleId: string;
+      };
+    };
+
+    // Sequential, so `shared` is a count and not a race.
+    const seen = [
+      await call("alpha"),
+      await call("alpha"),
+      await call("beta"),
+      await call("gamma"),
+      await call("alpha"),
+    ];
+
+    assert.deepEqual(
+      seen.map((result) => result.shared),
+      [1, 2, 3, 4, 5],
+      "module scope must be shared across cells of one class",
+    );
+    assert.deepEqual(
+      seen.map((result) => result.own),
+      [1, 2, 1, 1, 3],
+      "`this` state must stay private to each cell",
+    );
+    assert.equal(
+      new Set(seen.map((result) => result.moduleId)).size,
+      1,
+      "one module instantiation serves every cell of the class",
+    );
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function concurrentBlockConcurrencyWhileStaysAtomic(): Promise<void> {
   const source = `
     export class TestObject {
@@ -8666,6 +8789,7 @@ if (selectedSuite === "pressure-sticky") {
 } else if (selectedSuite === "reentrant") {
   await actorFetchCyclesRemainReentrant();
   await concurrentBlockConcurrencyWhileStaysAtomic();
+  await cellsOfOneClassShareModuleScope();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
 } else if (selectedSuite === "activation-startup") {
@@ -8771,6 +8895,7 @@ if (selectedSuite === "all") {
   await liveOwnerRoutingDoesNotCauseTakeover();
   await actorFetchCyclesRemainReentrant();
   await concurrentBlockConcurrencyWhileStaysAtomic();
+  await cellsOfOneClassShareModuleScope();
   await concurrentCapacityHandoffsReserveBeforeActivation();
   await transientCapacityWaitsForPressureShedding();
   await capacitySamplingOutrunsSlowMaintenanceSweep();

@@ -409,6 +409,48 @@ build must not.
 5. **Route cells through the pool**, replacing the per-cell thread
    at `runtime.rs:579`. This is where the 1,000-1,200 threads per node
    from the tenk run go away, and where cells begin sharing isolates.
+
+   **Thread-per-isolate, not the turn model.** The plan assumed cells had
+   to be ported to `begin`/`deliver` first. They do not. Every `CellJob`
+   already carries its own `scope` and `handle_reentrant_job` dispatches on
+   it, so nothing binds a run loop to one cell: one blocking loop can serve
+   N cells, interleaving them through `service_reentrant` exactly as it
+   already interleaves concurrent requests to one cell. That reaches both of
+   this step's goals — the threads go away, cells share isolates — and
+   leaves the pump for step 7, which is where it was always going to die.
+
+   Cells get their own set of isolates rather than joining the stateless
+   pool, because the two are *entered* differently: a stateless turn takes
+   an isolate and gives it back, a cell's blocking run loop holds it. Step 7
+   merges them. `celld_logic::isolate::place_cell` decides for both.
+
+   **Cells of one class then share module scope**, which is the observable
+   change and the reason it is pinned by a test before the thread goes.
+   Cloudflare: "A given instance of a Durable Object may share global memory
+   with other instances defined in the same Worker code... Two different
+   instances of Counter will each have their own separate memory for
+   this.value, but might share memory for the global variable value"
+   (durable-objects/reference/in-memory-state/). Confirmed against workerd
+   through wrangler: three distinct object ids reported one module
+   instantiation and one shared counter, while `this` state stayed separate.
+
+   celld is *stricter* than Cloudflare today, and that is the wrong
+   direction — code that passes locally would fail in production. The
+   surprise belongs on the developer's machine.
+
+   Two things this forces:
+
+   - **`__cell.owned` has to move with placement.** It is baked in at load
+     today, when an isolate served one cell for its whole life. The failure
+     is asymmetric: a missing cell still works (the dispatch goes out to the
+     host, which routes it back, costing a round trip), a wrongly-present
+     one does not. So the shell sets it when it takes a residency and clears
+     it when the residency ends.
+   - **The input gate becomes per-job.** `service_reentrant` checks the
+     *running* event's scope, which was the only scope an isolate had. With
+     N cells per loop, a block held by cell A would wrongly hold off cell B.
+     The check has to name the job's own cell as it comes off the channel —
+     more correct than what step 6 landed.
 6. **Wire `blockConcurrencyWhile` to the input gate.** **Done, ahead of
    step 5** — cells already interleave, so this was a live defect on
    `origin/main` and not a D1 prerequisite. Concurrent blocks wedged a

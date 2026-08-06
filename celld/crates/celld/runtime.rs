@@ -51,6 +51,7 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
         shrink_under: env_usize("CELLD_ISOLATE_SHRINK_UNDER").unwrap_or(1),
         max_stateless: env_usize("CELLD_MAX_STATELESS_ISOLATES").unwrap_or(cores),
         max_requests: env_usize("CELLD_MAX_REQUESTS"),
+        max_cells: env_usize("CELLD_MAX_CELLS_PER_ISOLATE").unwrap_or(32),
     }
 }
 
@@ -1660,6 +1661,14 @@ fn run_cell(
                 let result =
                     worker.dispatch_ws_closed(&scope, ws_id, code, &reason, was_clean, &rx);
                 let _ = reply.send(result);
+            }
+            CellJob::Adopt {
+                scope,
+                name,
+                owned,
+                reply,
+            } => {
+                let _ = reply.send(worker.own_cell(&scope, name.as_deref(), owned));
             }
             CellJob::Shutdown => break,
         }

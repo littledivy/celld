@@ -30,10 +30,7 @@
 pub type IsolateId = usize;
 
 /// What the shell observes about one isolate.
-///
-/// No `Default`: an isolate is built for one purpose or the other, and a
-/// default kind would let a caller forget to say which.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IsolateLoad {
     /// Turns in flight: waiting for this isolate plus the one running in it.
     /// Released across an await, so this is CPU demand rather than total
@@ -43,6 +40,13 @@ pub struct IsolateLoad {
     /// Requests whose JS state lives here, running or awaiting. Each one
     /// pins a promise and its closures in this isolate's heap.
     pub requests: usize,
+    /// Cells hosted here: realms this isolate holds, one per cell.
+    ///
+    /// The third quantity, and unlike the other two it does not come back on
+    /// its own. A request ends; a cell stays until it is evicted or handed
+    /// to another node. So this measures what the isolate is *committed* to,
+    /// and it is what cell placement balances.
+    pub cells: usize,
     /// The shell has stopped affiliating new work and is draining this
     /// isolate.
     pub retiring: bool,
@@ -71,6 +75,17 @@ pub struct PoolLimits {
     /// buffers wherever it landed, and spreading the same requests over more
     /// isolates does not make them cheaper.
     pub max_requests: Option<usize>,
+    /// Cells one isolate may host. Past it, cell placement builds another
+    /// isolate rather than adding a realm.
+    ///
+    /// A per-isolate figure where `max_requests` is node-wide, and the
+    /// difference is not an inconsistency. A suspended request costs the
+    /// same wherever it landed, so spreading requests buys nothing and the
+    /// node-wide total is the real bound. Cells are not like that: they
+    /// share one V8 heap, and a heap that holds too many of them is a
+    /// single OOM taking every cell in it down together. Spreading is the
+    /// whole point, so the bound has to be per-isolate.
+    pub max_cells: usize,
 }
 
 /// The pool as the shell sees it. Indexed by [`IsolateId`].
@@ -208,6 +223,45 @@ pub fn place(load: &PoolLoad) -> Placement {
     }
 }
 
+/// Where a cell's realm goes, for the whole life of that cell on this node.
+///
+/// **Not the same decision as [`place`], and the difference is permanence.**
+/// A stateless request picks an isolate for its first turn and is done: the
+/// next request picks again, so a bad choice costs one request. A cell's
+/// realm holds its JS state, so every event it ever receives comes back
+/// here. The shell records the assignment and never asks again — this is
+/// consulted once per cell, not once per event.
+///
+/// That makes the balance different too. `place` balances `turns`, because
+/// an awaiting request occupies nothing and CPU is what a new turn contends
+/// for. Here the cost is a realm that stays, so this balances `cells` and
+/// leaves turns alone: an isolate running hot right now may still be the
+/// right home for a cell that will outlive the burst.
+///
+/// Growth happens at `max_cells` rather than at a busy-ness threshold, and
+/// the ceiling is per-isolate for the reason in [`PoolLimits::max_cells`] —
+/// too many cells in one heap is one OOM that takes all of them.
+///
+/// There is no refusal here. Whether this node should host the cell at all
+/// is ownership's question, answered before the shell gets this far; by the
+/// time a cell needs a realm the node has already agreed to serve it.
+pub fn place_cell(load: &PoolLoad) -> Placement {
+    match load.live().min_by_key(|(_, l)| l.cells) {
+        // No isolate, or every one of them is draining.
+        None => Placement::Grow,
+        Some((id, l)) => {
+            if l.cells >= load.limits.max_cells && load.live_count() < load.limits.max_stateless {
+                Placement::Grow
+            } else {
+                // At the pool ceiling the emptiest isolate takes it anyway.
+                // A cell the node has agreed to own must run somewhere, and
+                // refusing here would strand it after ownership was granted.
+                Placement::Existing(id)
+            }
+        }
+    }
+}
+
 /// Which isolate to retire, if any.
 ///
 /// Worth starting only when the rest of the pool can absorb the current turns
@@ -221,6 +275,13 @@ pub fn place(load: &PoolLoad) -> Placement {
 /// This returns a candidate, not a command. The shell still stops affiliating
 /// new work and lets outstanding requests finish before the isolate goes
 /// away — `Pool::reap`.
+///
+/// **An isolate hosting a cell is never a candidate.** Retiring rests on the
+/// victim emptying itself, and requests do that because they answer. A cell
+/// does not: it stays until it is evicted or handed to another node, neither
+/// of which retirement can cause. Choosing one would mark it retiring
+/// forever — refused new work, never drained, never freed — which is a
+/// smaller pool and a leak at the same time.
 pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
     let live = load.live().count();
     if live == 0 {
@@ -234,6 +295,7 @@ pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
     }
 
     load.live()
+        .filter(|(_, l)| l.cells == 0)
         .min_by_key(|(id, l)| (l.requests, std::cmp::Reverse(*id)))
         .map(|(id, _)| id)
 }

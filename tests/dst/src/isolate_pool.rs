@@ -18,6 +18,7 @@ mod tests {
             shrink_under: 4,
             max_stateless: 4,
             max_requests: None,
+            max_cells: 4,
         }
     }
 
@@ -27,7 +28,7 @@ mod tests {
 
     /// An isolate carrying `turns` in flight.
     fn with(turns: usize, _unused: usize) -> IsolateLoad {
-        IsolateLoad { turns, requests: turns, retiring: false }
+        IsolateLoad { turns, requests: turns, ..IsolateLoad::default() }
     }
 
     fn draining(turns: usize, cells: usize) -> IsolateLoad {
@@ -35,7 +36,12 @@ mod tests {
     }
 
     fn stateless(turns: usize, requests: usize) -> IsolateLoad {
-        IsolateLoad { turns, requests, retiring: false }
+        IsolateLoad { turns, requests, ..IsolateLoad::default() }
+    }
+
+    /// An isolate hosting `cells` realms, otherwise idle.
+    fn hosting(cells: usize) -> IsolateLoad {
+        IsolateLoad { cells, ..IsolateLoad::default() }
     }
 
     // -- placing a request ---------------------------------------------------
@@ -104,6 +110,54 @@ mod tests {
 
 
 
+
+    // -- placing a cell ------------------------------------------------------
+
+    /// The difference from `place`, and the reason this is its own function:
+    /// a cell's realm is a permanent assignment, so it balances what stays
+    /// (cells) rather than what passes through (turns).
+    #[test]
+    fn a_cell_goes_to_the_isolate_hosting_fewest_cells() {
+        let load = pool(&[hosting(3), hosting(1), hosting(2)]);
+        assert_eq!(place_cell(&load), Placement::Existing(1));
+    }
+
+    /// A busy isolate is still the right home for a cell if it holds fewest
+    /// of them. Turns are a burst; the realm outlives it.
+    #[test]
+    fn cell_placement_ignores_how_busy_an_isolate_is() {
+        let mut hot = hosting(0);
+        hot.turns = 64;
+        let load = pool(&[hot, hosting(2)]);
+        assert_eq!(place_cell(&load), Placement::Existing(0));
+    }
+
+    #[test]
+    fn an_idle_node_grows_for_its_first_cell() {
+        assert_eq!(place_cell(&pool(&[])), Placement::Grow);
+    }
+
+    /// Per-isolate rather than node-wide: too many cells in one V8 heap is
+    /// one OOM taking all of them, so the pool spreads them.
+    #[test]
+    fn a_full_isolate_grows_rather_than_adding_another_realm() {
+        assert_eq!(place_cell(&pool(&[hosting(4)])), Placement::Grow);
+    }
+
+    /// At the pool ceiling there is nowhere left to grow, and the cell must
+    /// still run: the node already took ownership of it, so refusing here
+    /// would strand it.
+    #[test]
+    fn at_the_pool_ceiling_a_full_isolate_takes_the_cell_anyway() {
+        let load = pool(&[hosting(9), hosting(4), hosting(7), hosting(6)]);
+        assert_eq!(place_cell(&load), Placement::Existing(1));
+    }
+
+    #[test]
+    fn a_draining_isolate_never_receives_a_cell() {
+        let load = pool(&[draining(0, 0), hosting(3)]);
+        assert_eq!(place_cell(&load), Placement::Existing(1));
+    }
 
     // -- retiring an isolate -------------------------------------------------
 
@@ -302,5 +356,22 @@ mod tests {
             assert!(retirements <= 4, "retirement must terminate");
         }
         assert!(isolates.is_empty(), "an idle node should hold no isolates");
+    }
+
+    /// The leak retirement would otherwise cause. A retiring isolate is
+    /// expected to empty itself, and requests do that by answering. A cell
+    /// does not — it stays until evicted or handed to another node — so a
+    /// chosen isolate hosting one would be marked retiring forever: refused
+    /// new work, never drained, never freed.
+    #[test]
+    fn an_isolate_hosting_a_cell_is_never_retired() {
+        let load = pool(&[hosting(1), stateless(0, 5)]);
+        assert_eq!(retire(&load), Some(1));
+    }
+
+    #[test]
+    fn a_pool_of_nothing_but_cell_hosts_retires_none_of_them() {
+        let load = pool(&[hosting(1), hosting(2)]);
+        assert_eq!(retire(&load), None);
     }
 }

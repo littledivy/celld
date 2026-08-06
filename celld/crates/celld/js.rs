@@ -447,6 +447,23 @@ pub struct HttpResponse {
 /// outbound operation, the isolate may service another event, matching the
 /// Durable Objects event-loop semantics and allowing RPC call-backs (A→B→A).
 pub enum CellJob {
+    /// Take a cell into this isolate, or give it back.
+    ///
+    /// The per-cell half of startup that needs V8: marking the cell local so
+    /// the harness dispatches to it in-isolate, and restoring its persisted
+    /// id name. Everything else a cell needs at startup — opening its
+    /// SQLite, watching its alarm — touches no isolate and stays on the
+    /// caller.
+    ///
+    /// A job rather than a direct call because the isolate belongs to a
+    /// thread that may be mid-handler, and `SharedIsolate::lock` blocks. A
+    /// tokio worker parked on V8 is the one thing this runtime refuses.
+    Adopt {
+        scope: String,
+        name: Option<String>,
+        owned: bool,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     Fetch {
         request_id: Option<RequestId>,
         scope: String,
@@ -1543,6 +1560,14 @@ fn handle_reentrant_job(
                 service_due_alarm(tc, &scope, rx).map(|()| storage::get_alarm(&scope))
             };
             let _ = reply.send(result);
+        }
+        CellJob::Adopt {
+            scope,
+            name,
+            owned,
+            reply,
+        } => {
+            let _ = reply.send(adopt_cell(tc, &scope, name.as_deref(), owned));
         }
         CellJob::Shutdown => return Ok(false),
     }
@@ -3199,6 +3224,30 @@ impl Worker {
     /// Restore an idFromName() actor's human-readable identity before its
     /// constructor runs. The host calls this on activation and before a named
     /// request is dispatched.
+    /// Record whether this isolate hosts `cell`, so the harness can dispatch
+    /// to it in-isolate instead of going back out through the host.
+    ///
+    /// Baked in at load time until cells shared isolates, when an isolate
+    /// served exactly one cell for its whole life and the list could not
+    /// change. Now a cell arrives at an isolate that already exists, so the
+    /// list has to move with placement.
+    ///
+    /// Getting this wrong is not symmetric. A cell missing from the list
+    /// still works: the dispatch goes out to the host, which routes it
+    /// straight back here, costing a round trip. A cell wrongly *in* the
+    /// list is a cell this isolate would try to serve without hosting it, so
+    /// the shell sets it when it takes a residency and clears it when the
+    /// residency ends.
+    pub fn own_cell(&mut self, cell: &str, name: Option<&str>, owned: bool) -> Result<()> {
+        let mut locker = self.isolate.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs, DEFAULT_REALM);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        adopt_cell(&mut tc.init(), cell, name, owned)
+    }
+
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
         let mut locker = self.isolate.lock();
         v8::scope!(let hs, &mut *locker);
@@ -8734,6 +8783,26 @@ fn inject_routing(scope: &mut v8::PinScope, owned: &[String], node: &str) -> Res
     let code = v8::String::new(scope, &src).unwrap();
     let s = v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("routing compile"))?;
     s.run(scope).ok_or_else(|| anyhow!("routing run"))?;
+    Ok(())
+}
+
+/// Amend `inject_routing` for one cell, and restore its id name.
+///
+/// The isolate-side half of taking a cell in or giving it back. Kept beside
+/// `inject_routing` because it edits the table that function builds.
+fn adopt_cell(
+    tc: &mut v8::PinScope,
+    cell: &str,
+    name: Option<&str>,
+    owned: bool,
+) -> Result<()> {
+    let source = format!("(() => {{ __cell.owned[{cell:?}] = {owned}; }})();");
+    let code = v8::String::new(tc, &source).unwrap();
+    let script = v8::Script::compile(tc, code, None).ok_or_else(|| anyhow!("adopt compile"))?;
+    script.run(tc).ok_or_else(|| anyhow!("adopt run"))?;
+    if owned {
+        register_actor_name(tc, cell, name)?;
+    }
     Ok(())
 }
 
