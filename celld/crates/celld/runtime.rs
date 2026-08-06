@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
 
+/// How often the isolate pool gives back what it no longer needs.
+const REAP_INTERVAL: Duration = Duration::from_secs(30);
+
 /// How often a suspended request re-reads its cancellation flag. Matches the
 /// blocking run loop's own cap, which exists for the same reason: a client
 /// disconnect is raised on another thread and has nothing to wake this one.
@@ -1349,6 +1352,22 @@ impl StatelessRuntime {
         isolates
             .warm(celld_logic::isolate::IsolateType::Stateless)
             .context("stateless Worker failed to load")?;
+        // Give isolates back when the burst that grew them is over. Without
+        // this the pool only grows, and every heap a burst created is held
+        // for the life of the process. Long relative to a request, because
+        // retiring is not urgent and a short period would thrash a pool that
+        // is about to be busy again.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let reaping = isolates.clone();
+            handle.spawn(async move {
+                let mut tick = tokio::time::interval(REAP_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    reaping.reap();
+                }
+            });
+        }
         Ok(Self {
             pool,
             isolates,

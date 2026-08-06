@@ -22,12 +22,13 @@ use std::path::PathBuf;
 /// without being wired at all: they are ordinary English words and appear in
 /// production prose. A gate that a comment can satisfy is not a gate.
 ///
-/// `place_cell`, `shed_from` and `retire` are isolate-pool decisions landed
-/// ahead of the shell that calls them (wiki/designs/isolate-threading.md,
-/// D1). `crates/celld/pool.rs` calls all three, but the pool methods that do
-/// — `for_cell`, `shed_target`, `retire_target` — are themselves unreachable
-/// from the shell until step 5, so the chain is dead from the top. They come
-/// off this list when cells route through the pool.
+/// `place_cell` and `shed_from` are isolate-pool decisions landed ahead of the
+/// shell that calls them (wiki/designs/isolate-threading.md, D1).
+/// `crates/celld/pool.rs` calls both, but the pool methods that do —
+/// `for_cell` and `shed_target` — are themselves unreachable, so the chain is
+/// dead from the top. Both need cells to share isolates before they mean
+/// anything. `retire` came off this list when `Pool::reap` started running
+/// on a timer: until then it was dead code hiding a pool that only grew.
 const ALLOWED: &[&str] =
     &[
     "is_fenced",
@@ -39,7 +40,6 @@ const ALLOWED: &[&str] =
     "activating",
     "place_cell",
     "shed_from",
-    "retire",
     // The input gate, landed ahead of the shell that will call it. Cells
     // cannot interleave safely without it and D1 is what makes them
     // interleave, so it exists before step 5 rather than after.

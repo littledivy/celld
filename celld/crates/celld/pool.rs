@@ -41,7 +41,12 @@ pub struct Slot {
     pub kind: IsolateType,
     /// The async gate, holding the isolate it guards. Locking this is what
     /// makes the V8 `Locker` beneath it uncontended.
-    worker: tokio::sync::Mutex<js::Worker>,
+    ///
+    /// `None` once the isolate has been retired and freed. Retirement only
+    /// frees a slot that is drained — no turns, no affiliations — and a
+    /// retiring slot is filtered out of every placement decision, so nothing
+    /// can arrive afterwards. Entering one would be a bug in this module.
+    worker: tokio::sync::Mutex<Option<js::Worker>>,
     turns: AtomicUsize,
     requests: AtomicUsize,
     cells: AtomicUsize,
@@ -65,6 +70,7 @@ impl Slot {
     pub async fn enter(&self) -> Turn<'_> {
         self.turns.fetch_add(1, Ordering::Relaxed);
         let worker = self.worker.lock().await;
+        assert!(worker.is_some(), "entered isolate {} after it was freed", self.id);
         Turn { slot: self, worker }
     }
 
@@ -85,20 +91,20 @@ impl Slot {
 /// count, so an early return cannot strand either.
 pub struct Turn<'a> {
     slot: &'a Slot,
-    worker: tokio::sync::MutexGuard<'a, js::Worker>,
+    worker: tokio::sync::MutexGuard<'a, Option<js::Worker>>,
 }
 
 impl std::ops::Deref for Turn<'_> {
     type Target = js::Worker;
 
     fn deref(&self) -> &js::Worker {
-        &self.worker
+        self.worker.as_ref().expect("turn on a freed isolate")
     }
 }
 
 impl std::ops::DerefMut for Turn<'_> {
     fn deref_mut(&mut self) -> &mut js::Worker {
-        &mut self.worker
+        self.worker.as_mut().expect("turn on a freed isolate")
     }
 }
 
@@ -176,7 +182,7 @@ impl Pool {
         let slot = Arc::new(Slot {
             id,
             kind,
-            worker: tokio::sync::Mutex::new(worker),
+            worker: tokio::sync::Mutex::new(Some(worker)),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             cells: AtomicUsize::new(0),
@@ -253,14 +259,49 @@ impl Pool {
         celld_logic::isolate::shed_from(&self.load()).map(|id| self.get(id))
     }
 
-    /// Which isolate to give back, when the pool is over-provisioned. Marks
-    /// it retiring so it stops taking work; the caller drains it.
-    pub fn retire_target(&self) -> Option<Arc<Slot>> {
-        let id = celld_logic::isolate::retire(&self.load())?;
-        let slot = self.get(id);
-        slot.retiring.store(true, Ordering::Relaxed);
-        tracing::info!(isolate = id, kind = ?slot.kind, "isolate retiring");
-        Some(slot)
+    /// One maintenance pass: give back an isolate the pool no longer needs,
+    /// and free whatever has finished draining.
+    ///
+    /// Without this the pool only grows. A burst takes it to `max_stateless`
+    /// and every one of those V8 heaps is held for the life of the process,
+    /// which is the whole reason `celld_logic::isolate::retire` exists —
+    /// and, until this existed, the reason it was dead code hiding a leak.
+    ///
+    /// At most one retirement per pass, because the decision is made against
+    /// one snapshot: retiring two would judge the second against a pool that
+    /// still contained the first.
+    pub fn reap(&self) {
+        if let Some(id) = celld_logic::isolate::retire(&self.load()) {
+            let slot = self.get(id);
+            if !slot.retiring.swap(true, Ordering::Relaxed) {
+                tracing::info!(isolate = id, kind = ?slot.kind, "isolate retiring");
+            }
+        }
+        // A retiring isolate takes no new work, so once its counters reach
+        // zero nothing can enter it again and its heap can go. `try_lock`
+        // rather than blocking: if a turn holds it, it is not drained and
+        // this pass has nothing to do.
+        for slot in self.slots.read().expect("pool poisoned").iter() {
+            if !slot.is_retiring() || slot.observe().turns > 0 || slot.observe().requests > 0 {
+                continue;
+            }
+            let Ok(mut worker) = slot.worker.try_lock() else {
+                continue;
+            };
+            if worker.take().is_some() {
+                tracing::info!(isolate = slot.id, "isolate freed");
+            }
+        }
+    }
+
+    /// Live isolates, for tests and diagnostics.
+    pub fn live(&self) -> usize {
+        self.slots
+            .read()
+            .expect("pool poisoned")
+            .iter()
+            .filter(|slot| !slot.is_retiring())
+            .count()
     }
 }
 
