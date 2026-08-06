@@ -384,6 +384,27 @@ build must not.
    chain today, which must be replaced by ops that call
    `InputGate::acquire`/`release`, with `forget` on the paths where an
    event dies.
+
+   **Attempted and not landed** (see `log.md`, 2026-08-06). The registry,
+   the two ops, the harness change and the delivery check are written and
+   hang at two concurrent blocks. The delivery half — `service_reentrant`
+   refusing to drain while the gate is held — appears right. The parking
+   half does not: `op_gate_acquire` parks a future only a release can wake,
+   and only the cell thread can deliver the releasing event, but that thread
+   is inside `run_loop_then` driving the region the parked op lives in.
+   Reentrant delivery is *nested*, so an event that has already started
+   cannot wait for another to finish.
+
+   The likely correction: **the gate must stop an event from starting and
+   never make a started one wait.** That is a smaller mechanism than
+   `park`/`release` — it needs `may_deliver` at the delivery point and
+   nothing else — and it fits what celld actually is, where the only
+   non-reentrant delivery is the cell thread's own receive loop. Confirm
+   with a stack sample of the hung process before rewriting.
+
+   Also unresolved: **cells already interleave today**, so this is a live
+   defect on `origin/main` rather than a D1 prerequisite. Concurrent blocks
+   wedge a Durable Object permanently, 39 of 40 requests answering 500.
 7. **Delete `pump_stateless`, `WorkerPool` and the worker threads.**
    Mostly deletions.
 

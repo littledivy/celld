@@ -15731,3 +15731,86 @@ errors.
 
 Cell writes for reference: one cell sustains **26.3k rps** of durable
 increments at c=32 on a node with no bucket configured.
+
+## 2026-08-06 — wiring blockConcurrencyWhile to the input gate: not landed
+
+**Status: the gate wiring is written, does not work, and is uncommitted.**
+Everything below it in this entry is committed and green. Picking this up
+means starting from the failure, not from the wiring.
+
+### What is committed
+
+Two commits, local only, on top of a `origin/main` that has since moved:
+
+- `fb47d10c fix(celld): the isolate pool gives isolates back` — `Pool::reap`
+  on a 30s timer. `celld_logic::isolate::retire` had no caller, so the pool
+  only ever grew and every heap a burst created was held for the life of the
+  process. Measured: a burst takes it 2 -> 8 isolates, then four retire and
+  free while the node keeps serving.
+- `597f9504 refactor: delete the cell half of the isolate pool` —
+  `place_cell`, `shed_from`, `Pool::for_cell`, `release_cell`,
+  `shed_target`, `IsolateType`, `max_cell` and twelve DST tests. All
+  unreachable from production. ry: **either celld-logic is used in
+  production or it goes.** Worth re-reading that decision when step 5
+  arrives — ry also noted the logic *should* have something to say about
+  Cell vs Stateless placement, and will once there is placement to do.
+
+### The wiring, and why it is wrong
+
+Uncommitted in `js.rs`, `js/harness.js`, `pool.rs`, `runtime.rs`,
+`twin_gate.rs`. The shape:
+
+- a `CellGates` registry, one `celld_logic::gate::InputGate` per cell scope;
+- ops `__gate_acquire(scope)` -> promise of an event id, and
+  `__gate_release(scope, event)`;
+- `harness.js:1001` drops its `this._gate` promise chain and awaits the host
+  gate instead;
+- `service_reentrant` refuses to drain the cell's channel while the gate is
+  held — leaving the job queued rather than parking it, so a cell that is
+  not blocking pays one uncontended lock.
+
+**It hangs at two concurrent blocks.** One block works; two produce no
+response and leave the cell dead.
+
+**The 40-of-40 success recorded earlier in this session was an artefact and
+should not be believed.** It passed only because the tracing added to debug
+it — a file open and write per gate operation — was serialising the race the
+gate is meant to handle. Removing the tracing and rebuilding brings the hang
+back on the same code. The traced run is still useful for one thing: it
+showed `acquire 1 -> closed -> release 1 -> acquire 2 -> closed -> release 2`,
+so `InputGate` itself and the delivery check behave exactly as designed. The
+defect is in the mechanism around them.
+
+**Leading hypothesis, unconfirmed.** `op_gate_acquire` parks a future that
+only a release can wake, and only the cell thread can deliver the event that
+would release — but that thread is inside `run_loop_then` driving the region
+the parked op lives in. Reentrant delivery runs an event *nested inside* the
+current one, so "wait for the other event to finish" is structurally
+unavailable there: the outer event cannot complete until the nested one
+does. If that is right, the gate must stop a second event from *starting*
+and must never make a started one wait — which is a different shape from the
+`park`/`release` model the plan assumed, and would explain why gating
+`service_reentrant` (start) works while parking in `acquire` (wait) does not.
+
+Worth confirming with a stack sample of the hung process rather than another
+guess.
+
+### Repro, 30 seconds
+
+`tests/lab`-shaped worker with a `blockConcurrencyWhile` doing
+read-modify-write across a 15 ms await; two concurrent requests to one cell.
+Before the wiring: 39 of 40 answer 500 and the cell is permanently wedged —
+**this is live on `origin/main` and predates D1**. After the wiring: hangs at
+two.
+
+### What the twin gate says now
+
+`retire`, `place_cell` and `shed_from` are off the allowlist — the first by
+being wired, the other two by being deleted. If the gate wiring lands, five
+more go (`may_deliver`, `park`, `acquire`, `release`, `is_held`), leaving
+`waiting` (an accessor) and `forget`. `forget` needs the host-assigned event
+id per delivered event that is step 6's other half; until then a holder that
+dies without running its JS `finally` leaves the gate held. An attempt to
+paper over that by dropping the whole gate on `storage::close` was reverted:
+it drained the waiter map for *every* cell, and `storage::close` fires on
+paths that are not teardown.
