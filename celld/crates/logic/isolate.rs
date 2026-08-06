@@ -300,6 +300,11 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
 /// of which retirement can cause. Choosing one would mark it retiring
 /// forever — refused new work, never drained, never freed — which is a
 /// smaller pool and a leak at the same time.
+///
+/// That filter is **unreachable today** and deliberately kept: the only
+/// caller is the stateless pool, whose slots host no cells, because cells
+/// have their own isolates until step 7 merges the two. It is here so the
+/// merge cannot silently reintroduce the leak, and the DST covers it.
 pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
     let live = load.live().count();
     if live == 0 {

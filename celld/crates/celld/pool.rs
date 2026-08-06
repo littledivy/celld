@@ -46,10 +46,6 @@ pub struct Slot {
     worker: tokio::sync::Mutex<Option<js::Worker>>,
     turns: AtomicUsize,
     requests: AtomicUsize,
-    /// Cells whose realm lives in this isolate. Unlike `turns` and
-    /// `requests` this does not fall back to zero on its own: a cell stays
-    /// until it is evicted or handed to another node.
-    cells: AtomicUsize,
     retiring: AtomicBool,
 }
 
@@ -58,7 +54,10 @@ impl Slot {
         IsolateLoad {
             turns: self.turns.load(Ordering::Relaxed),
             requests: self.requests.load(Ordering::Relaxed),
-            cells: self.cells.load(Ordering::Relaxed),
+            // This pool serves stateless requests only; cells have their own
+            // isolates (`runtime::CellIsolates`) because the two are entered
+            // differently. Step 7 merges them.
+            cells: 0,
             retiring: self.retiring.load(Ordering::Relaxed),
         }
     }
@@ -83,14 +82,6 @@ impl Slot {
     pub fn affiliate(self: &Arc<Self>) -> Affiliation {
         self.requests.fetch_add(1, Ordering::Relaxed);
         Affiliation(self.clone())
-    }
-
-    /// Host a cell's realm here. Held for as long as the cell lives on this
-    /// node, which is what separates it from [`affiliate`](Self::affiliate):
-    /// a request gives its isolate back when it answers, a cell does not.
-    pub fn host(self: &Arc<Self>) -> Residency {
-        self.cells.fetch_add(1, Ordering::Relaxed);
-        Residency(self.clone())
     }
 
     pub fn is_retiring(&self) -> bool {
@@ -137,21 +128,6 @@ impl Affiliation {
 impl Drop for Affiliation {
     fn drop(&mut self) {
         self.0.requests.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// A cell's claim on the isolate holding its realm.
-pub struct Residency(Arc<Slot>);
-
-impl Residency {
-    pub fn slot(&self) -> &Arc<Slot> {
-        &self.0
-    }
-}
-
-impl Drop for Residency {
-    fn drop(&mut self) {
-        self.0.cells.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -206,7 +182,6 @@ impl Pool {
             worker: tokio::sync::Mutex::new(Some(worker)),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
-            cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
         });
         slots.push(slot.clone());
@@ -232,20 +207,6 @@ impl Pool {
     pub fn warm(&self) -> Result<()> {
         self.grow()?;
         Ok(())
-    }
-
-    /// Choose the isolate that will hold a cell's realm, and build one if the
-    /// pool needs it.
-    ///
-    /// Called once per cell, not once per event: the returned residency is
-    /// the assignment, and every later event for that cell enters the same
-    /// slot. There is no refusal — by the time a cell needs a realm the node
-    /// has already taken ownership of it, and stranding it here would be a
-    /// cell nobody serves.
-    pub fn place_cell(&self) -> Result<Residency> {
-        Ok(self
-            .resolve(celld_logic::isolate::place_cell(&self.load()))?
-            .host())
     }
 
     /// Take a stateless request, or refuse it.
@@ -281,7 +242,7 @@ impl Pool {
         // this pass has nothing to do.
         for slot in self.slots.read().expect("pool poisoned").iter() {
             let load = slot.observe();
-            if !slot.is_retiring() || load.turns > 0 || load.requests > 0 || load.cells > 0 {
+            if !slot.is_retiring() || load.turns > 0 || load.requests > 0 {
                 continue;
             }
             let Ok(mut worker) = slot.worker.try_lock() else {
