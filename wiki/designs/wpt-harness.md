@@ -1,86 +1,97 @@
-# Running WPT directly
+# Outgrow the workerd suites before adopting WPT
 
-**Status: PROPOSED (2026-08-06).** ry: we should be running WPT, and
-`tests/wpt/` is a reasonable home, leveraging what Deno does.
+**Status: PROPOSED (2026-08-06).** ry: `tests/wpt/` is eventually where we go,
+but first work through what workerd has already given us and make sure those
+tests are running.
 
-## What exists today, so we do not rebuild it
+## The correction that set the order
 
-There is a web-platform harness already: `tests/workerd/js/web_platform.rs`,
-1,570 lines, running 26 suites — URL, ENCODING, STREAMS, BLOB, FORM_DATA,
-COMPRESSION_STREAMS, CRYPTO_HASH/HMAC/RANDOM/HKDF/KEYS, HTTP, EVENTS,
-TRANSFORM_STREAMS, JS_RPC, and the rest — each with a `*_KNOWN_FAILURES`
-ledger naming what fails and why.
+An earlier draft argued that WPT would have caught denoland/celld#124,
+`crypto.subtle.verify` accepting HMAC only. That is not what happened, and the
+truth points the other way.
 
-Some of those already *are* WPT, arriving second-hand: workerd vendors the
-WPT URL and encoding corpora, so `urlConstructorTests` is the real WPT URL
-corpus. Its one known failure is recorded honestly — `C|/` against
-`file://host/dir/file` keeps the host in WPT and drops it in the Rust `url`
-crate, judged parser-level and irrelevant to a server-side runtime.
+The harness did catch it. `tests/workerd/js/web_platform.rs` runs 26 suites
+from vendored workerd tests, and `CRYPTO_KEYS_KNOWN_FAILURES` holds 29 named
+entries that are exactly this gap — `create_public_key`,
+`public_key_tocryptokey`, `rsa_public_key_jwk_import`,
+`ec_public_key_jwk_import` — above a comment saying so:
 
-So this is not a greenfield harness. It is a second source of truth for the
-same surface, and the reason to add it is that workerd's vendored subset is
-chosen for workerd's needs, not ours, and lags upstream.
+> Secret-key surface is real; every failure below needs asymmetric key
+> machinery (PEM/DER/JWK parse, key generation, WebCrypto asymmetric import)
+> Cells does not implement.
 
-## Why it is worth it
+Those entries are **ours**, not workerd's. `crypto-keys-test.js` is vendored
+verbatim, Cloudflare copyright intact; the ledger lives in our `.rs` and was
+written in `a9fa62a4` (2026-07-25) in the same commit that imported the suite.
+Twenty-nine failures were declared acceptable on day one, before anyone had
+used the feature.
 
-Two of the four issues fixed on 2026-08-06 were Web Platform conformance
-gaps, and WPT covers both directly. `crypto.subtle.verify` accepted HMAC only
-(denoland/celld#124) — WebCrypto's WPT suite exercises RSASSA-PKCS1-v1_5 and
-ECDSA verification thoroughly, and would have failed loudly on a surface we
-shipped and documented as partial without knowing how partial.
-`serializeAttachment` losing Date and Map (denoland/celld#126) is structured
-clone, which WPT also covers.
+The comment names the mechanism and never the consequence: no asymmetric key
+machinery means **nobody can verify a JWT**. A user found that in ten days.
 
-Both were found by a user, not by us. That is the argument.
+So the lesson is not "we lack WPT". It is that a known-failure list is a claim
+the gap is understood and accepted, and ours recorded the first half only.
+Importing WPT now reproduces that moment at a far larger scale — a first run
+with hundreds of failures and an expectations file written in the same commit.
+We would get a bigger, better-organised version of what already went wrong.
 
-## What to take from Deno
+## What we already have, unfinished
 
-`~/src/deno/tests/wpt/` is the model:
+- **26 suites run** — URL, ENCODING, STREAMS, BLOB, FORM_DATA,
+  COMPRESSION_STREAMS, five CRYPTO suites, HTTP, EVENTS, JS_RPC, STUB_STORAGE
+  and the rest — through `CELLD_CONFORMANCE_WEB_PLATFORM_TESTS`, gated behind
+  `celld_internal_tests` and executed by `deno task test:private`. They are in
+  the nightly full tier, not the fast one.
+- **Some are already WPT**, second-hand: workerd vendors the WPT URL and
+  encoding corpora, so `urlConstructorTests` is the real thing.
+- **Suites named in the checklist were never ported.**
+  `tests/workerd/PORT-CHECKLIST.md:642` lists WebCrypto's sources as
+  `crypto-extras-test.js`, `crypto-impl-asymmetric-test.js`,
+  `crypto-streams-test.js` *and WPT `WebCryptoAPI`*. None of those three is in
+  `tests/workerd/js/`. The file whose name is literally the missing feature
+  was in scope and never imported.
 
-- The WPT suite is a git submodule at `tests/wpt/suite`, pinned.
-- `wpt.ts` is the entry point: `setup`, `run`, and an update flow.
-- `runner/` holds `runner.ts`, `utils.ts`, `manifest.json`,
-  `testharnessreport.js`, and an `expectations` file.
-- Setup needs Python 3.11 for the WPT server and `/etc/hosts` entries.
+## Do these first
 
-The expectations file is the part to copy without modification in spirit: it
-records per-test pass/fail so a regression is a diff, not a judgement. That is
-the same discipline `*_KNOWN_FAILURES` already applies here, which makes the
-two harnesses compatible in philosophy.
+1. **Audit every `*_KNOWN_FAILURES` entry** for the shape that failed us: an
+   entry describing a *capability gap* rather than a genuine won't-fix. Cross
+   it against `celld/docs/cloudflare-compat.md`. If the compat page does not
+   name the gap, either the page is wrong or the entry is. The 29 crypto
+   entries said "no asymmetric keys" while the page said only "verify other
+   than HMAC" — an understatement that hid the JWT consequence.
+2. **Port the checklist rows that were never ported**, starting with
+   `crypto-impl-asymmetric-test.js`, and re-run. Some of what it covers now
+   passes, since RSASSA-PKCS1-v1_5 and ECDSA verify landed in `4e71ab71`.
+3. **Write the consequence, not the mechanism.** A ledger entry should say
+   what an application cannot do. "No asymmetric key import" is a mechanism;
+   "an application cannot verify an RS256 or ES256 JWT" is the thing that
+   would have been read and acted on.
+4. **Decide where the suites run.** Full tier only means a gap can sit unseen
+   between nightlies. That may be right for cost; it should be a decision.
 
-## What not to take
+## Then, and only then, `tests/wpt/`
 
-Deno runs WPT as a browser-shaped runtime with a live WPT server and hosts
-entries. celld is a Workers runtime: most of WPT — DOM, HTML, CSS, workers-as-
-browser-workers — is not our surface and never will be. Importing the whole
-runner drags in a server and a hosts requirement for tests that cannot apply.
+The shape, from `~/src/deno/tests/wpt/`: the suite as a pinned submodule,
+`wpt.ts` with `setup`/`run`, a `runner/` holding the manifest and
+`testharnessreport.js`, and an `expectations` file that turns a regression
+into a diff.
 
-The relevant subset is the surface `celld/docs/cloudflare-compat.md` claims:
-`url`, `encoding`, `streams`, `fetch`, `WebCryptoAPI`, `html/webappapis/
-structured-clone`, `FileAPI`, `console`. That is a small fraction, and it maps
-onto the suites `web_platform.rs` already names.
+What not to take: Deno runs WPT as a browser-shaped runtime with a live server
+and `/etc/hosts` entries, for DOM and HTML tests that are not a Workers
+runtime's surface. The relevant subset is what `cloudflare-compat.md` claims —
+`url`, `encoding`, `streams`, `fetch`, `WebCryptoAPI`, structured clone,
+`FileAPI`, `console` — which is a small fraction, and maps onto suites
+`web_platform.rs` already names.
 
-## Shape
-
-1. `tests/wpt/suite` — the upstream suite as a pinned submodule.
-2. `tests/wpt/run.ts` — loads a directory of WPT tests, serves the
-   `testharness.js` shim, executes each inside a celld Worker, and reports.
-   The existing `web_platform.rs` already solves the hard half of this:
-   loading a suite script into a cell and collecting results.
-3. `tests/wpt/expectations.json` — per-test status, checked in. A newly
-   passing test is as much a diff as a newly failing one.
-4. `deno task test:wpt`, and the full tier in CI, not the fast one.
-
-The first slice should be `WebCryptoAPI`, because it is the one where we
-already know we were wrong and cannot presently say how wrong.
+The rule for that import, learned here: **a first-run expectations file is a
+work list with owners, not a baseline.** If it is allowed to be a baseline, do
+not import it.
 
 ## Open questions
 
-- Does the WPT server requirement disappear for the subset we care about? Many
-  `url` and `encoding` tests are pure and need no server; `fetch` is not.
-  Scope the first slice to the pure ones and find out.
-- Does `web_platform.rs` get retired, absorbed, or kept alongside? Keeping two
-  harnesses for one surface is the thing to avoid, but its suites cover
-  Workers-specific behaviour (JS_RPC, STUB_STORAGE) that WPT does not.
-- The submodule is large. Sparse checkout of the subset is worth trying before
-  accepting a full clone in the private repo.
+- Does the WPT server requirement disappear for the pure subset? Many `url`
+  and `encoding` tests need no server; `fetch` does.
+- Is `web_platform.rs` absorbed or kept? It covers Workers-specific behaviour
+  (JS_RPC, STUB_STORAGE) that WPT does not, so probably kept — but two
+  harnesses for one surface is the thing to avoid.
+- Sparse checkout of the subset, before accepting a full suite clone.
