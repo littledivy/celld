@@ -1721,6 +1721,12 @@ impl Actor {
             } => {
                 self.stops += 1;
                 let evicting = matches!(cause, StopCause::Evict { .. });
+                if matches!(cause, StopCause::Fence) {
+                    // A fenced cell's wake entry belongs to whoever takes the
+                    // cell over; a retained local belief would collide with
+                    // the new owner's arm/consume traffic on the same key.
+                    celld::js::forget_wake_entry(&cell);
+                }
                 // Handing the cell away makes the local snapshot dead weight;
                 // keeping it is the whole point of an idle eviction. A
                 // reset must keep nothing: the local database is precisely
@@ -1816,6 +1822,11 @@ impl Actor {
                     match &result {
                         Ok(Route::Remote { node, epoch, .. }) => {
                             self.finish_route(&cell, "remote_owner", "", Some((node, *epoch)));
+                            // The cell lives elsewhere: its wake entry is no
+                            // longer this node's to track, and a stale local
+                            // belief would collide with the owner's own
+                            // arm/consume traffic on the same key.
+                            celld::js::forget_wake_entry(&cell);
                         }
                         Ok(Route::Local) => {
                             self.finish_route(&cell, "resident_after_wait", "", None);

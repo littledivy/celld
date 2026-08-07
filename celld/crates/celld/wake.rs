@@ -20,6 +20,7 @@ use celld_logic::wake::Op;
 use celld_logic::wake::Step;
 use celld_logic::wake::WakeCore;
 use std::sync::Mutex;
+use std::time::Duration;
 use tracing::warn;
 
 /// Stay-resident threshold: alarms due sooner than this keep their cell
@@ -190,11 +191,22 @@ impl WakeFlusher {
                     }
                 }
                 Step::Delete { key } => {
-                    // A failed delete still drops the state: a stale entry is
+                    // A transient store error must not orphan the entry — a
+                    // dropped delete was one of the immortal-orphan producers
+                    // (the item-6 audit) — so retry briefly. A delete that
+                    // still fails drops the state anyway: a stale entry is
                     // one spurious wake, and keeping it would block the arm
                     // that replaces it.
-                    if let Err(e) = bucket.delete(&key).await {
-                        warn!(%cell, %key, error = %e, "wake entry delete failed");
+                    for attempt in 0..3u32 {
+                        match bucket.delete(&key).await {
+                            Ok(()) => break,
+                            Err(e) if attempt == 2 => {
+                                warn!(%cell, %key, error = %e, "wake entry delete failed");
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                            }
+                        }
                     }
                     plan.delete_done(&mut self.core.lock().unwrap(), &key);
                     self.quiesce.notify_waiters();

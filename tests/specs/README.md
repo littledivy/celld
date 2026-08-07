@@ -39,7 +39,7 @@ these are the exhaustive-small-config complement.
   tooth that had already fallen out. `BrokenPreviousEpochReuse` now **passes**, demonstrating
   upstream's analysis that the `took_over` snapshot guard is belt and braces, not load-bearing.
 
-`check.sh` pins every config's expected verdict (18 fast configs in ~15 s; `--full` adds two
+`check.sh` pins every config's expected verdict (20 fast configs in ~15 s; `--full` adds two
 exhaustive ones, minutes to much longer) and fails on any drift from the table. Heyang's original
 README follows.
 

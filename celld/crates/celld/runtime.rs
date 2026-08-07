@@ -611,12 +611,34 @@ impl RuntimeManager {
         cell: &str,
         path: &std::path::Path,
     ) -> Option<celld_logic::RestoredAlarm> {
-        let (at_ms, ..) = crate::storage::persisted_alarm(&path.to_string_lossy(), cell)?;
+        let persisted = crate::storage::persisted_alarm(&path.to_string_lossy(), cell);
+        let at_ms = match persisted {
+            Some((at_ms, ..)) => at_ms,
+            None => -1,
+        };
+        if at_ms < 0 {
+            // The durable truth this activation just restored has NO alarm —
+            // but a wake entry may still be tracked (the due scan adopts the
+            // entry that woke the cell). That entry disagrees with durable
+            // truth: an arm whose commit never replicated, or a consume whose
+            // delete was lost. Left alone it is immortal — one spurious
+            // activation per waker tick, forever (the item-6 audit's cost
+            // leak). Reconciling against the empty truth deletes it;
+            // `take_delete` re-checks at execution time, so an arm racing
+            // this activation cancels the delete.
+            if crate::js::wake_entry_tracked(cell) {
+                let cell_ = cell.to_string();
+                crate::asyncrt::op_handle().spawn(async move {
+                    crate::js::reconcile_wake_entry(&cell_, -1, true).await;
+                });
+            }
+            return None;
+        }
         // The entry this alarm already has in the bucket was written by
-        // whoever armed it, which is not this process once the cell has
+        // whoever armed it, which is not this process once the cell went
         // inactive. Claim it now, while the alarm is in hand.
         crate::js::adopt_wake_entry(cell, at_ms);
-        (at_ms >= 0).then(|| celld_logic::RestoredAlarm {
+        Some(celld_logic::RestoredAlarm {
             at_ms,
             covered: self.alarm_covered(cell, Some(at_ms)),
         })

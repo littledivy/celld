@@ -200,6 +200,29 @@ mod tests {
     // is consume/arm coordination — `decide` marks the entry delete-pending,
     // an arm in the window CANCELS that delete, and the executor re-checks
     // via `take_delete` immediately before performing it.
+    // The immortal-orphan reclaim (item-6 audit): the due scan adopts the
+    // entry that woke a cell, and when the restored durable truth has NO
+    // alarm, the shell reconciles against the empty truth — restored_alarm
+    // spawns reconcile(cell, -1, true). This pins the core half of that
+    // trigger: an adopted entry with no alarm behind it decides into a
+    // delete, and after retire the cell is untracked, so the next scan tick
+    // finds nothing and the wake never repeats. Without the trigger the
+    // entry was re-adopted and re-woke the cell every tick, forever.
+    #[test]
+    fn a_scan_adopted_entry_with_no_restored_alarm_is_reclaimed() {
+        let mut core = WakeCore::new();
+        let scanned_minute = 60_000;
+        core.adopt("c", scanned_minute);
+        let key = entry_key(scanned_minute, "c");
+        assert!(matches!(
+            core.decide("c", -1, true).as_slice(),
+            [Op::Delete { key: k }] if *k == key
+        ));
+        assert!(core.take_delete("c", &key));
+        core.retire("c", &key);
+        assert!(!core.tracks("c"), "reclaimed: nothing left to re-wake on");
+    }
+
     #[test]
     fn arm_during_a_consume_delete_never_leaves_an_alarm_entryless() {
         use std::collections::HashSet;

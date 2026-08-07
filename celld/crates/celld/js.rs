@@ -143,6 +143,16 @@ pub fn wake_entry_tracked(cell: &str) -> bool {
     ARM_GATE.get().is_some_and(|gate| gate.flusher.tracks(cell))
 }
 
+/// Drop this node's belief about `cell`'s wake entry — the cell fenced or
+/// resolved to a remote owner, so the entry is no longer ours to manage.
+/// Defined since the wake audit and now actually called (it was dead code,
+/// which meant a node that lost a cell kept believing in its entry).
+pub fn forget_wake_entry(cell: &str) {
+    if let Some(gate) = ARM_GATE.get() {
+        gate.flusher.forget(cell);
+    }
+}
+
 /// Adopt the wake entry a restored alarm implies, so consuming that alarm
 /// deletes it rather than orphaning it.
 pub fn adopt_wake_entry(cell: &str, at_ms: i64) {
