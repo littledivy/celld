@@ -27,6 +27,12 @@
   // standard ones.
   const _curveName = (curve) =>
     curve === "NODE-ED25519" ? "Ed25519" : String(curve ?? "");
+  // The curves celld carries, under every spelling Web Crypto and Node use.
+  const _EC_CURVES = {
+    "P-256": "P-256", "prime256v1": "P-256", "secp256r1": "P-256",
+    "P-384": "P-384", "secp384r1": "P-384",
+    "P-521": "P-521", "secp521r1": "P-521",
+  };
   const _ASYM_ALGS = new Set([
     "RSASSA-PKCS1-V1_5", "RSA-OAEP", "RSA-PSS", "ECDSA", "ECDH",
     "ED25519", "X25519",
@@ -229,6 +235,41 @@
       return diff === 0;
     }
 
+    // ECDH. `length` may be null or undefined, a recent spec change: the
+    // shared secret is the curve's field size, so there is a right answer
+    // without being told one. A shorter length truncates, as the spec says.
+    async deriveBits(algorithm, baseKey, length) {
+      const name = _algorithmName(algorithm);
+      if (name !== "ECDH") {
+        throw _notSupported("unsupported derive algorithm: " + name);
+      }
+      const publicKey = algorithm?.public;
+      if (!publicKey || publicKey.type !== "public") {
+        throw new TypeError("ECDH requires a public key in algorithm.public");
+      }
+      const shared = Uint8Array.from(_extra("ecdh-derive", {
+        private: Array.from(_toBuf(baseKey.__celldMaterial.bytes)),
+        public: Array.from(_toBuf(publicKey.__celldMaterial.bytes)),
+      }).bytes);
+      if (length === null || length === undefined) return shared.buffer;
+      const bytes = Number(length) / 8;
+      if (!Number.isInteger(bytes) || bytes < 0 || bytes > shared.byteLength) {
+        throw _operationError("requested length exceeds the derived secret");
+      }
+      return shared.slice(0, bytes).buffer;
+    }
+
+    async deriveKey(algorithm, baseKey, derived, extractable, usages) {
+      const name = _algorithmName(derived);
+      const length = derived?.length ??
+        (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR"
+          ? 256
+          : null);
+      const bits = await this.deriveBits(algorithm, baseKey, length);
+      return this.importKey(
+        "raw", bits, derived, extractable, usages);
+    }
+
     async generateKey(algorithm, extractable, usages) {
       const name = _algorithmName(algorithm);
       if (_SECRET_KEY_ALGS.has(name)) {
@@ -318,8 +359,12 @@
           }
           options.modulusLength = Number(algorithm?.modulusLength ?? 2048);
         }
-        if (kind === "ec" && _curveName(algorithm?.namedCurve) !== "P-256")
-          throw _notSupported("unsupported curve: " + algorithm?.namedCurve);
+        if (kind === "ec") {
+          const curve = _EC_CURVES[_curveName(algorithm?.namedCurve)];
+          if (curve === undefined)
+            throw _notSupported("unsupported curve: " + algorithm?.namedCurve);
+          options.namedCurve = curve;
+        }
         const pair = _extra("asym-key-generate", options);
         // The algorithm is echoed back with the exponent as a Uint8Array,
         // which is what `crypto_preserve_public_exponent` fixed upstream --

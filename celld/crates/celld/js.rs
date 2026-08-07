@@ -6123,6 +6123,35 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             }
             Ok(serde_json::json!({ "bytes": data }))
         }
+        // ECDH. Web Crypto's deriveBits returns the raw shared secret -- the
+        // x coordinate of the shared point -- with no KDF applied. Its length
+        // is the curve's field size, which is why a null `length` is
+        // answerable at all.
+        "ecdh-derive" => {
+            let private = crypto_bytes(args, "private")?;
+            let public = crypto_bytes(args, "public")?;
+            let crv = ec_jwk_crv(&describe_key(&private, true)?)?;
+            if crv != ec_jwk_crv(&describe_key(&public, false)?)? {
+                return Err(anyhow!("ECDH keys are on different curves"));
+            }
+            macro_rules! derive {
+                ($c:ident) => {{
+                    use $c::pkcs8::DecodePrivateKey;
+                    use $c::pkcs8::DecodePublicKey;
+                    let secret = $c::SecretKey::from_pkcs8_der(&private)
+                        .map_err(|_| anyhow!("invalid ECDH private key"))?;
+                    let point = $c::PublicKey::from_public_key_der(&public)
+                        .map_err(|_| anyhow!("invalid ECDH public key"))?;
+                    $c::elliptic_curve::ecdh::diffie_hellman(
+                        secret.to_nonzero_scalar(),
+                        point.as_affine(),
+                    )
+                    .raw_secret_bytes()
+                    .to_vec()
+                }};
+            }
+            Ok(serde_json::json!({ "bytes": ec_curve!(crv, derive) }))
+        }
         "ed25519-sign" => {
             use ed25519_dalek::pkcs8::DecodePrivateKey;
             use ed25519_dalek::Signer;
@@ -6430,15 +6459,26 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     )
                 }
                 "ec" => {
-                    // Only P-256 is generated; the JS layer maps Node's curve
-                    // aliases and refuses the rest before reaching here.
-                    let key = p256::SecretKey::random(&mut rng);
-                    (
-                        key.to_pkcs8_der()?.as_bytes().to_vec(),
-                        p256::pkcs8::EncodePublicKey::to_public_key_der(&key.public_key())?
-                            .as_bytes()
-                            .to_vec(),
-                    )
+                    // The JS layer maps Node's curve aliases and rejects
+                    // anything not in EC_CURVES before reaching here.
+                    let crv = args
+                        .get("namedCurve")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("P-256");
+                    macro_rules! generate {
+                        ($c:ident) => {{
+                            let key = $c::SecretKey::random(&mut rng);
+                            (
+                                $c::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?
+                                    .as_bytes()
+                                    .to_vec(),
+                                $c::pkcs8::EncodePublicKey::to_public_key_der(&key.public_key())?
+                                    .as_bytes()
+                                    .to_vec(),
+                            )
+                        }};
+                    }
+                    ec_curve!(crv, generate)
                 }
                 "ed25519" => {
                     use ed25519_dalek::pkcs8::EncodePrivateKey as _;

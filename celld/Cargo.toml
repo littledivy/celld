@@ -71,12 +71,12 @@ libc = "0.2"
 lz4_flex = { version = "0.11", features = ["frame"] }
 md-5 = "0.10"
 object_store = { version = "0.11", default-features = false }
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 # The other NIST curves the Workers key surface accepts. Parsing and JWK
 # only -- signing stays on P-256, so neither needs `ecdsa`. Versions follow
 # deno's workspace.
-p384 = { version = "0.13", features = ["pkcs8"] }
-p521 = { version = "0.13", features = ["pkcs8"] }
+p384 = { version = "0.13", features = ["ecdh", "pkcs8"] }
+p521 = { version = "0.13", features = ["ecdh", "pkcs8"] }
 # Encrypted PKCS#8, for private keys that arrive password-protected. `rsa`
 # already pulls pkcs8 in; naming it here adds the pkcs5 cipher suite on top.
 # Feature set follows deno's ext/node_crypto.

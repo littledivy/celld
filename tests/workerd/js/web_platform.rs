@@ -1218,11 +1218,8 @@ fn workerd_crypto_extras_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_EXTRAS_KNOWN_FAILURES);
 }
 
-/// 8 of 9 groups pass. The one entry left is `deriveBitsNullLength`: ECDH
-/// `deriveBits` on P-384. celld has no key derivation at all, which is the
-/// same gap `deriveKey`/`deriveBits` occupy on `cloudflare-compat.md`.
-/// See `crypto-extras-cases.md`.
-const CRYPTO_EXTRAS_KNOWN_FAILURES: &[&str] = &["deriveBitsNullLength"];
+/// All 9 groups pass; see `crypto-extras-cases.md`.
+const CRYPTO_EXTRAS_KNOWN_FAILURES: &[&str] = &[];
 
 #[test]
 fn workerd_crypto_streams_suite_runs_through_raw_v8() {

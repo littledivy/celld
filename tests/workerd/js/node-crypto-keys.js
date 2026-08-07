@@ -399,3 +399,57 @@ export const webCryptoBridge = {
     })();
   },
 };
+
+export const ecdhDerivation = {
+  async test() {
+    // Two parties, one shared secret: the whole point of ECDH is that both
+    // sides compute the same bytes from opposite halves of the key pairs.
+    for (const [curve, size] of [["P-256", 32], ["P-384", 48], ["P-521", 66]]) {
+      const alice = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: curve }, false, ["deriveBits"]);
+      const bob = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: curve }, false, ["deriveBits"]);
+
+      const mine = await crypto.subtle.deriveBits(
+        { name: "ECDH", public: bob.publicKey }, alice.privateKey, null);
+      const theirs = await crypto.subtle.deriveBits(
+        { name: "ECDH", public: alice.publicKey }, bob.privateKey, null);
+
+      strictEqual(mine.byteLength, size);
+      deepStrictEqual(
+        Array.from(new Uint8Array(mine)), Array.from(new Uint8Array(theirs)));
+
+      // A shorter length truncates; a longer one is refused rather than
+      // padded, which would silently weaken the key it produces.
+      const short = await crypto.subtle.deriveBits(
+        { name: "ECDH", public: bob.publicKey }, alice.privateKey, 128);
+      strictEqual(short.byteLength, 16);
+      let threw = false;
+      try {
+        await crypto.subtle.deriveBits(
+          { name: "ECDH", public: bob.publicKey }, alice.privateKey,
+          (size + 1) * 8);
+      } catch { threw = true; }
+      strictEqual(threw, true);
+    }
+
+    // deriveKey lands a usable AES key, not just bytes.
+    const a = await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" }, false, ["deriveKey"]);
+    const b = await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" }, false, ["deriveKey"]);
+    const key = await crypto.subtle.deriveKey(
+      { name: "ECDH", public: b.publicKey },
+      a.privateKey,
+      { name: "AES-GCM", length: 256 },
+      true,
+      ["encrypt", "decrypt"],
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv }, key, new TextEncoder().encode("shared"));
+    const opened = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv }, key, sealed);
+    strictEqual(new TextDecoder().decode(opened), "shared");
+  },
+};

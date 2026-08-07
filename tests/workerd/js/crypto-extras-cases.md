@@ -24,7 +24,7 @@ ported. Between them they found six defects on first run.
   the stream, so a later `write()` rejects with the same reason instead of
   succeeding into a digest nobody will resolve. Disposing twice is a no-op.
 
-## crypto-extras: 8 of 9 groups pass
+## crypto-extras: all 9 groups pass
 
 - [x] **`TextEncoder.encode()` returned a view onto a 4x-oversized
   buffer.** The scratch buffer is `input.length * 4` and `encode` returned
@@ -65,8 +65,11 @@ ported. Between them they found six defects on first run.
   deleted. Exactly the hazard `finding-parallel-implementations` describes,
   and it cost real time here: the first fix went into the dead copy.
 
-## Not implemented
+- [x] **ECDH did not exist.** `deriveBits` and `deriveKey` now work on
+  P-256, P-384 and P-521 — no new crates, only the `ecdh` feature on curves
+  already present. `length` may be null or undefined, a recent spec change:
+  the shared secret is the curve's field size, so there is a right answer
+  without being told one. A shorter length truncates; a longer one is
+  refused rather than padded, which would silently weaken the derived key.
 
-- [~] `deriveBitsNullLength` — ECDH `deriveBits` on P-384. celld has no key
-  derivation at all, which is the same gap `deriveKey`/`deriveBits` occupy
-  on `cloudflare-compat.md`.
+The ledger is empty.
