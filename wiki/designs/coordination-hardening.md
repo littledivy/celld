@@ -141,8 +141,8 @@ Tracked in the session task list; statuses maintained here.
 | 8 | Design record: write-ack fencing — status quo timing vs C1 GET vs per-commit head CAS | Cellarium §5.4/§6.2; Heyang C1 | **recorded 2026-08-06** — [`write-ack-fencing.md`](write-ack-fencing.md); C1 is the landed floor, head CAS the recommended target, decision open |
 | 9 | Tier-2 degradation rules recorded before the fast-durability tier starts | Cellarium §6.5/§6.6 | **done 2026-08-06** — constraints recorded in [`rpo-zero.md`](rpo-zero.md) follow-up 2 |
 | 10 | Wake-entry orphan reclamation: position-gated consume, scanned-key adoption, retry failed consume DELETEs, `forget` on fence | item-6 audit | **consume gate fixed 2026-08-06** — the alarm commit is proven durable (and the owner unchanged) before the core settles, so the consume-delete needs no probe; `sync_refused` deleted. Scanned-key orphan adoption, DELETE retry, and `forget` on fence remain open |
-| 11 | WS-upgrade frame gate: frames from a *writing* connect handler are never delivered (pre-existing; probed) | item-5 fix attempt | open — blocks widening `write_position` to DDL |
-| 12 | `write_position` counts user DDL, so DDL-only handlers gate like deleteAll | item-5 audit | open — blocked by 11 |
+| 11 | WS-upgrade frame gate: frames from a *writing* connect handler are never delivered (pre-existing; probed) | item-5 fix attempt | **fixed 2026-08-06** — the deferred flush had two owners in a row that die with the dispatch (the op region aborts survivors; the isolate-local runtime stops being polled); it now spawns on the host runtime. Regression: "delivers a writing connect handler's frames, gated" |
+| 12 | `write_position` counts user DDL, so DDL-only handlers gate like deleteAll | item-5 audit | **fixed 2026-08-06** — the schema cookie replaces the deleteAll sentinel as the general mechanism, unblocked by item 11 |
 
 Costs acknowledged up front: C1 adds one GET per durability proof (on
 a path already waiting for replication); C2 makes an outbound `fetch`

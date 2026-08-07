@@ -342,7 +342,14 @@ fn valid_sql_i32(value: &str) -> bool {
 fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
     let name = name.to_ascii_lowercase();
     match name.as_str() {
-        "data_version" | "table_list" => value.is_none(),
+        // `schema_version` (read-only) is a deliberate one-pragma divergence
+        // from workerd's list: `write_position` reads the schema cookie on
+        // this connection under the normal authorizer, because toggling the
+        // authorizer off and on around the read expires prepared statements
+        // and must not run concurrently with an active one — and
+        // `write_position` is called from egress paths that can overlap a
+        // cursor.
+        "data_version" | "table_list" | "schema_version" => value.is_none(),
         "case_sensitive_like"
         | "foreign_keys"
         | "defer_foreign_keys"
@@ -641,22 +648,33 @@ fn total_changes(connection: &Connection) -> u64 {
     unsafe { total_changes_for_handle(connection.handle()) }
 }
 
-/// The cell's committed-write position: SQLite's total completed row changes on
-/// this connection, monotonic for the life of the activation. The output gate
-/// samples it around a handler to tell a write from a read. `None` when the
-/// scope has no open connection (a Worker with no Durable Object storage).
+/// The schema cookie, which every DDL statement increments. `total_changes`
+/// counts only row changes, so a handler whose sole mutation is `deleteAll()`
+/// (a `DROP TABLE` sweep) or user DDL would otherwise look read-only to the
+/// output gate and be acknowledged with no durability proof — workerd
+/// explicitly forces confirmation on deleteAll (actor-sqlite.c++:863).
 ///
-/// Row changes only: DDL does not advance this. `delete_all_with_alarm`
-/// therefore performs a counted sentinel write inside its transaction, so an
-/// acknowledged deleteAll is always behind the gate (workerd:
-/// "deleteAll always requires confirmation", actor-sqlite.c++:863). A
-/// handler whose only mutation is *user DDL* still looks read-only — a known
-/// gap, tracked in wiki/designs/coordination-hardening.md: counting DDL here
-/// (the schema cookie) makes any lazily-CREATE-ing WebSocket connect handler
-/// a "writer", and the upgrade path's accept-time frames stall behind a gate
-/// that predates this work. Fix that path first, then widen this.
+/// Read under the normal authorizer (`schema_version` is allowlisted
+/// read-only for exactly this) and with a fresh statement, never a cached
+/// one: this runs from egress paths that can overlap an active cursor, where
+/// toggling the authorizer or borrowing the statement cache is not safe.
+fn schema_version(connection: &Connection) -> u64 {
+    connection
+        .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(0) as u64
+}
+
+/// The cell's committed-write position: SQLite's total completed row changes
+/// plus the schema cookie, monotonic for the life of the activation. The
+/// output gate samples it around a handler to tell a write from a read; the
+/// cookie term makes DDL-only mutations (deleteAll, user DDL) count as
+/// writes. Widened only after the gated-frame flush learned to outlive its
+/// dispatch — before that, counting DDL turned every lazily-CREATE-ing
+/// connect handler into a "writer" whose held frames were silently lost.
+/// `None` when the scope has no open connection (a Worker with no Durable
+/// Object storage).
 pub fn write_position(scope: &str) -> Option<u64> {
-    with(scope, total_changes)
+    with(scope, |c| total_changes(c) + schema_version(c))
 }
 
 unsafe fn total_changes_for_handle(database: *mut rusqlite::ffi::sqlite3) -> u64 {
@@ -2265,21 +2283,6 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
                     let quoted = table.replace('"', "\"\"");
                     c.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\";"))?;
                 }
-                // DROP TABLE changes no rows, so without this the whole
-                // deleteAll is invisible to `write_position` and the response
-                // is acknowledged with no durability proof — SIGKILL after
-                // the ack and the deleted data resurrects on cold restore.
-                // A counted sentinel write in the same transaction puts the
-                // deleteAll behind the output gate; workerd's contract is
-                // explicit: deleteAll always requires confirmation
-                // (actor-sqlite.c++:863). Net no-op: `_cf_METADATA` survives
-                // deleteAll by design and the sentinel row does not persist.
-                c.execute_batch(
-                    "INSERT INTO _cf_METADATA(scope, actor_name) \
-                       VALUES('_cf_delete_all_sentinel', ''); \
-                     DELETE FROM _cf_METADATA \
-                       WHERE scope='_cf_delete_all_sentinel';",
-                )?;
                 c.execute_batch("COMMIT;")?;
                 schema(c)?;
                 Ok(())

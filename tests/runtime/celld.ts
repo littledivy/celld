@@ -3199,10 +3199,10 @@ Deno.test("celld holds an acknowledged deleteAll to the same durability bar", as
   // the node after that ack and the deleted data resurrected on cold
   // restore, after an acknowledged delete. workerd's contract is explicit:
   // deleteAll always requires confirmation (actor-sqlite.c++:863). The fix
-  // is a counted sentinel write inside deleteAll's transaction; this test is
-  // red without it. (User DDL-only handlers remain a tracked gap — counting
-  // DDL in write_position stalls WS-upgrade frames behind a pre-existing
-  // hole in the accept path; see coordination-hardening.md.)
+  // adds the schema cookie to write_position, so deleteAll and user DDL both
+  // enter the gate; this test is red without that term. (Widened only after
+  // the gated-frame flush learned to outlive its dispatch — before that,
+  // counting DDL silently lost lazily-CREATE-ing connect handlers' frames.)
   const s3 = new S3Fixture();
   await seedCounterDeployment(s3);
   const firstData = await Deno.makeTempDir({ prefix: "celld-wipe-kill-a-" });

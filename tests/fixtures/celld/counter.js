@@ -22,8 +22,8 @@ export class Counter {
       );
     }
     // A handler whose only mutation is deleteAll: the DROP TABLE sweep
-    // changes no rows, so only deleteAll's counted sentinel write can put
-    // this response behind the output gate.
+    // changes no rows, so only the schema-cookie term of write_position can
+    // put this response behind the output gate.
     if (request && new URL(request.url).searchParams.has("wipe")) {
       await this.state.storage.deleteAll();
       return new Response("wiped", {
