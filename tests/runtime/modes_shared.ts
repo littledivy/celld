@@ -671,3 +671,20 @@ export async function waitForJson(
     `runtime on port ${port} did not return JSON; last failure: ${lastFailure}`,
   );
 }
+
+export async function waitForExit(
+  child: Deno.ChildProcess,
+  timeoutMs: number,
+): Promise<Deno.CommandStatus> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      child.status,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("celld did not exit")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+  }
+}
