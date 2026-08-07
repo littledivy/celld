@@ -23,11 +23,11 @@ Commands: `deno task check`, `deno task test`, and `deno task test:private` afte
 (builds and tests `celld/` via `tests/run.ts`; set `CELLD_REPO` only to test an out-of-tree engine
 checkout). Engine-only: `cargo test --locked` inside `celld/`.
 
-**Before every push touching Rust**: `cargo fmt --all` inside `celld/`, `cargo fmt
---manifest-path tests/dst/Cargo.toml --all`, and `cargo clippy --all-targets --locked --
--D warnings` in both trees. CI gates fmt on both and clippy on `tests/dst`; the rusty_v8
-patch makes fmt the *only* engine check CI can run, so an unformatted push is a red main —
-it has happened three times, twice on 2026-08-07 alone.
+**Before every push touching Rust**: run `cargo fmt --all` inside `celld/` and in `tests/dst/`, then
+`cargo clippy --all-targets --locked -- -D warnings` in both trees. CI gates fmt on both and clippy
+on `tests/dst`; the rusty_v8 patch makes fmt the _only_ engine check CI can run, so an unformatted
+push is a red main — it has happened three times, twice on 2026-08-07 alone. Markdown counts too:
+`deno task check` before every push, and format with bare `deno fmt`, never with paths.
 
 Use conventional commit titles; the commit message is the project log, so give wiki-touching commits
 a body that says what happened and why — never a separate log-only commit. Read
