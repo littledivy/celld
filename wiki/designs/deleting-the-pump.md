@@ -778,8 +778,8 @@ model is still blocking.
    shell keeps the waking.*
 4. **Drive cell events**, deleting `service_reentrant`, the deferral queue
    and `CELLS_IN_FLIGHT` together — they are one mechanism and removing
-   them piecemeal leaves a half-guarded stack. *Written, and not landed.
-   See "Where step 8 actually stands" below.*
+   them piecemeal leaves a half-guarded stack. *Written, corpus green, one
+   end-to-end failure left. See "Where step 8 actually stands" below.*
 5. **Cells join the stateless pool**; `CellIsolates` goes, `place_cell` and
    `Residency` return.
 6. **Re-enable the in-isolate fast path** and measure it against the 2x in
@@ -787,15 +787,15 @@ model is still blocking.
 
 ### Where step 8 actually stands
 
-Steps 0-3 are on `main`. Step 4 is written and is **not landable**: it is
-one commit on `codex/step8-cells-on-the-turn-model`, 1,196 insertions
-against 1,913 deletions, and it builds clean and clippy-clean with about
-190 of 210 conformance tests passing. Twelve routed tests hang and six
-alarm tests fail.
+Steps 0-3 are on `main`. Step 4 lives on
+`codex/step8-cells-on-the-turn-model`, three commits, and **the whole
+conformance corpus is green there: 209 of 210, zero failures**, up from 189
+when the branch was first written. It is clippy-clean and formatted.
 
-The shape is right and the deletion is real. What the branch gets wrong is
-how it lands — one commit of that size is neither reviewable nor
-bisectable — and two clusters of failures with one cause each.
+One thing blocks landing, and it is not in the corpus — see "The one
+blocker" below. The other thing that blocks landing is the shape of the
+branch itself: three WIP commits, one of them 2,300 lines, is neither
+reviewable nor bisectable.
 
 #### The corpus routes cells through the reentrancy this deletes
 
@@ -839,6 +839,63 @@ does and what workerd does, and which no longer happens by itself inside a
 handler. The corpus armed alarms and expected them to fire without anyone
 dispatching them.
 
+#### What the drives exposed, beyond the corpus
+
+Getting the corpus green found five real defects in the turn model. They
+are worth listing because every one of them was invisible until an event
+became an entry, and each was named by a test rather than by reading:
+
+- **Execution termination never failed its entry.** `abort()` and
+  `process.exit()` kill a handler without settling its promise, so an entry
+  that only watched the promise waited forever and then reported it was
+  waiting on nothing. The blocking loop broke out on
+  `take_execution_termination`; `finish_turn` does it now.
+- **`Wake::Idle` was a verdict on the wrong evidence.** An empty op set was
+  read as proof that nothing could move the entry. That is false once
+  events are entries: a cell awaits the alarm it armed, and a Worker awaits
+  a Durable Object it dispatched to in-isolate. Both used to resolve inside
+  the caller's own run loop. Nothing wakes the waiting task when another
+  entry settles its promise, so `wake` looks in on a tick and the *budget*
+  reaches the verdict.
+- **Cancellation never reached a cell's request signal.** `cancel` aborted
+  by `active_request_id`, which a cell event leaves unset on purpose — the
+  shell registers a stateless request only once it suspends, while a cell's
+  dispatcher registers its own. The id existed and nothing used it, so the
+  target's `request.signal` never fired while the caller was told the
+  client had gone. It aborts by the job's own id now.
+- **The poll path did not re-read the cancellation flag**, so a request
+  with nothing outstanding could not notice a hang-up.
+- **`schedule::route_worker_fetch` became dead**, with
+  `tests/dst/src/actor_call.rs` and `designs/dst-actor-call.md`. It chose
+  whether a Worker fetch could run on a cell isolate or had to be
+  rescheduled, and that only mattered while delivery nested.
+  WORKER-NEVER-NESTED is structural now. The DST `twin_gate` caught it the
+  first time the corpus ran green — tested by the simulator, run by nobody.
+
+#### The one blocker
+
+`tests/runtime/celld.ts`, "celld drives the existing chatroom alarm through
+a core timer", hangs. It passes on `main` in 2 s.
+
+What is known, measured rather than guessed:
+
+- The alarm **does** fire. The test gets past its assertion and hangs on
+  the `/evict/<cell>` request that follows.
+- `/evict` sends `Message::Evict` to the core's message loop and awaits the
+  reply, so **the core loop has stopped serving**. It never reaches
+  `stop_cell` — a probe there never prints.
+- Every tokio worker is parked (`sample`: all `__psynch_cvwait`). The
+  runtime is idle, so this is a **lost wakeup, not a stall**.
+- `drain_arm_gates` is not it: it returns early because the cell has no
+  wake-entry gates.
+- It needs the test's own `CELLD_MAX_RESIDENT_CELLS=1` to appear, which
+  points at the residency and eviction path rather than at the drives.
+
+The next probe belongs in the core's effect loop in `main.rs` — which
+effect is in flight when it stops. The corpus cannot see this because the
+corpus never runs the core; only the black-box binary does, which is the
+lesson worth keeping from it.
+
 #### How it should land
 
 Four commits, each green, along the seams the branch was built on:
@@ -855,6 +912,20 @@ Four commits, each green, along the seams the branch was built on:
 Step 3 is the one the branch got out of order: it deleted the old path and
 the corpus's routing mechanism in the same commit, which is why the
 failures arrived in a heap instead of one at a time.
+
+The five engine fixes above belong with the step they serve rather than in
+a commit of their own — termination and `Wake::Idle` with step 4, since
+neither is reachable until events are entries.
+
+**Order of work from here**
+
+1. Find the core-loop stall and fix it, so the private suite is green end
+   to end. Nothing else can be trusted until then: the corpus does not run
+   the core.
+2. Re-cut the branch as the four commits above, each green.
+3. Then steps 5 and 6 — cells join the stateless pool, and the in-isolate
+   fast path comes back and is measured against the 2x in
+   `engine/load-under-pressure.md`.
 
 ### What to verify, not assume
 
