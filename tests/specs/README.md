@@ -33,9 +33,11 @@ these are the exhaustive-small-config complement.
   scope entirely.
 - `CelldPersistence.cfg`'s README table below predates the proposal-stage invariants: the default
   config models the **pre-C1/C2/C3** protocol and now fails `FailedIsNotServed` by design (that is
-  C3's bug), and the four `Broken*` configs inherit that same base, so they fail on it rather than
-  isolating their specific break. `Proposed.cfg` / `ProposedSplitBrain.cfg` are the configs that
-  model what shipped.
+  C3's bug). `Proposed.cfg` / `ProposedSplitBrain.cfg` are the configs that model what shipped. The
+  four `Broken*` self-tests were rebased (2026-08-06) onto the fixed base so each isolates its own
+  break — as vendored they were missing the newer constants and "failed" on a TLC config error, a
+  tooth that had already fallen out. `BrokenPreviousEpochReuse` now **passes**, demonstrating
+  upstream's analysis that the `took_over` snapshot guard is belt and braces, not load-bearing.
 
 `check.sh` pins every config's expected verdict (18 fast configs in ~15 s; `--full` adds two
 exhaustive ones, minutes to much longer) and fails on any drift from the table. Heyang's original

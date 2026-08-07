@@ -39,10 +39,10 @@ FAST_SET=(
   "only-owncheck.cfg         CelldPersistence.tla    fail"  # C1 alone is not enough
   "MissCellRpc.cfg           CelldPersistence.tla    fail"  # ungated channels are load-bearing
   "MissWsSelf.cfg            CelldPersistence.tla    fail"
-  "BrokenEpochPrefixFence.cfg    CelldPersistence.tla fail" # checker self-tests
-  "BrokenRestorePicksLowest.cfg  CelldPersistence.tla fail"
+  "BrokenEpochPrefixFence.cfg    CelldPersistence.tla fail" # checker self-tests, on the FIXED base:
+  "BrokenRestorePicksLowest.cfg  CelldPersistence.tla fail" #   each isolates its own break
   "BrokenReuseAnySnapshot.cfg    CelldPersistence.tla fail"
-  "BrokenPreviousEpochReuse.cfg  CelldPersistence.tla fail" # fails on the base pre-fix config, not the break — see README
+  "BrokenPreviousEpochReuse.cfg  CelldPersistence.tla pass" # belt-and-braces: the took_over guard is redundant under epoch monotonicity (upstream README)
   "SealedRestore.cfg             CelldPersistence.tla pass" # the epoch seal: post-seal stale uploads never resurrect
   "UnsealedRestore.cfg           CelldPersistence.tla fail" # same protocol without the seal: the empty-epoch resurrection
 )
