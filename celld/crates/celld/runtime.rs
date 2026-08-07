@@ -38,9 +38,11 @@ fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
 /// The isolate pool's limits, built from the environment here because the
 /// decision core never reads it (wiki/designs/isolate-threading.md).
 ///
-/// `max_requests` stays `None` until the pool is wired: nothing yet reports
-/// affiliated requests, so a ceiling would be checked against a figure the
-/// shell cannot measure.
+/// `max_requests` is the node's only bound on stateless memory, and it is
+/// live: `Slot::affiliate` counts an affiliation for a request's whole life,
+/// `observe` reports it, and `isolate::admit` refuses against it. Unset
+/// means unbounded, not unwired — `engine/load-under-pressure.md` measures
+/// `CELLD_MAX_REQUESTS=32` admitting 641 rps against a theoretical 640.
 pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
