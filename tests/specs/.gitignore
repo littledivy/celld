@@ -1,0 +1,11 @@
+# TLC model checker artifacts and the vendored tools jar.
+tla2tools.jar
+states/
+*.log
+*.out
+
+# All working state written by specs/repro/*.sh lives here.
+repro/.run/
+
+# TLC counterexample traces from expected-fail runs.
+*_TTrace_*
