@@ -24,7 +24,7 @@ ported. Between them they found six defects on first run.
   the stream, so a later `write()` rejects with the same reason instead of
   succeeding into a digest nobody will resolve. Disposing twice is a no-op.
 
-## crypto-extras: 5 of 9 groups pass
+## crypto-extras: 8 of 9 groups pass
 
 - [x] **`TextEncoder.encode()` returned a view onto a 4x-oversized
   buffer.** The scratch buffer is `input.length * 4` and `encode` returned
@@ -44,13 +44,29 @@ ported. Between them they found six defects on first run.
   that do not verify against the public point the caller believes they
   imported. Now refused.
 
+- [x] **AES-CBC and AES-CTR did not exist.** celld implemented AES-GCM
+  only. Both now work for 128- and 256-bit keys, CBC with PKCS#7 padding.
+  The CTR counter block is copied before use: it belongs to the caller, and
+  `aesCounterOverflowTest` exists precisely because incrementing it in
+  place is an easy and invisible mistake.
+- [x] **AES-GCM accepted only a 12-byte IV, and said nothing when it
+  didn't.** `op_webcrypto_aes_encrypt` began `if iv.len() != 12 { return; }`
+  — a silent early return that surfaced as "AES-GCM encrypt failed". Web
+  Crypto permits any IV length; 96 bits is a recommendation. 128-bit IVs now
+  work, with J0 derived by GHASH per NIST SP 800-38D.
+- [x] **A zero-length IV was refused for the wrong reason and with the
+  wrong message.** It must be refused — GCM with no IV is unsafe — but by
+  name: `AES-GCM IV must not be empty.` An earlier attempt here made it
+  *succeed*, which the suite caught immediately.
+- [x] **Two parallel AES-GCM implementations, with different
+  capabilities.** `crypto_operation`'s `aes-gcm-encrypt`/`decrypt` arms
+  supported 256-bit keys only and had no JS caller at all; the live path is
+  the `$$aesEncrypt` op, which supported both key sizes. The dead pair is
+  deleted. Exactly the hazard `finding-parallel-implementations` describes,
+  and it cost real time here: the first fix went into the dead copy.
+
 ## Not implemented
 
-- [~] `cryptoZeroLength`, `aesCounterOverflowTest` — AES-CBC and AES-CTR.
-  celld implements AES-GCM only.
-- [~] `cryptoGcmIvZeroLength` — a zero-length AES-GCM IV. The `aes-gcm`
-  crate refuses one, and it deserves refusing: a zero IV makes GCM
-  catastrophically insecure the moment a key is reused. Cloudflare allows
-  it; matching that would mean vendoring the primitive.
 - [~] `deriveBitsNullLength` — ECDH `deriveBits` on P-384. celld has no key
-  derivation at all, and generates P-256 only.
+  derivation at all, which is the same gap `deriveKey`/`deriveBits` occupy
+  on `cloudflare-compat.md`.

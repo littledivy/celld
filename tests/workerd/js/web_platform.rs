@@ -1218,24 +1218,11 @@ fn workerd_crypto_extras_suite_runs_through_raw_v8() {
     check_suite(&results, CRYPTO_EXTRAS_KNOWN_FAILURES);
 }
 
-/// 5 of 9 groups pass. All four remaining entries are Web Crypto surface
-/// celld has not implemented, not defects in what it has:
-///
-/// - `cryptoZeroLength` and `aesCounterOverflowTest` — AES-CBC and AES-CTR.
-///   celld implements AES-GCM only.
-/// - `cryptoGcmIvZeroLength` — a zero-length AES-GCM IV, which the `aes-gcm`
-///   crate refuses outright. Cloudflare allows it, and it is a bad idea in
-///   both: a zero IV makes GCM catastrophically insecure on key reuse.
-/// - `deriveBitsNullLength` — ECDH `deriveBits` on P-384. celld generates
-///   P-256 only and has no key derivation at all.
-///
+/// 8 of 9 groups pass. The one entry left is `deriveBitsNullLength`: ECDH
+/// `deriveBits` on P-384. celld has no key derivation at all, which is the
+/// same gap `deriveKey`/`deriveBits` occupy on `cloudflare-compat.md`.
 /// See `crypto-extras-cases.md`.
-const CRYPTO_EXTRAS_KNOWN_FAILURES: &[&str] = &[
-    "aesCounterOverflowTest",
-    "cryptoGcmIvZeroLength",
-    "cryptoZeroLength",
-    "deriveBitsNullLength",
-];
+const CRYPTO_EXTRAS_KNOWN_FAILURES: &[&str] = &["deriveBitsNullLength"];
 
 #[test]
 fn workerd_crypto_streams_suite_runs_through_raw_v8() {

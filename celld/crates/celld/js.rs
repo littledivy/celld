@@ -6011,21 +6011,72 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             mac.update(&data);
             Ok(serde_json::json!({ "bytes": mac.finalize().into_bytes().to_vec() }))
         }
-        "aes-gcm-encrypt" | "aes-gcm-decrypt" => {
-            use aes_gcm::aead::{Aead, KeyInit};
+        // AES-CBC with PKCS#7 padding, and AES-CTR. Both take 128- or
+        // 256-bit keys.
+        "aes-cbc-encrypt" | "aes-cbc-decrypt" => {
+            use cbc::cipher::block_padding::Pkcs7;
+            use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
             let key = crypto_bytes(args, "key")?;
             let iv = crypto_bytes(args, "iv")?;
             let data = crypto_bytes(args, "data")?;
-            let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key)
-                .map_err(|_| anyhow!("AES-GCM requires a 256-bit key"))?;
-            let nonce = aes_gcm::Nonce::from_slice(&iv);
-            let bytes = if operation == "aes-gcm-encrypt" {
-                cipher.encrypt(nonce, data.as_ref())
-            } else {
-                cipher.decrypt(nonce, data.as_ref())
+            if iv.len() != 16 {
+                return Err(anyhow!("AES-CBC requires a 16-byte IV"));
             }
-            .map_err(|_| anyhow!("AES-GCM operation failed"))?;
+            let encrypting = operation == "aes-cbc-encrypt";
+            macro_rules! run {
+                ($aes:ty) => {{
+                    if encrypting {
+                        cbc::Encryptor::<$aes>::new_from_slices(&key, &iv)
+                            .map_err(|_| anyhow!("invalid AES-CBC key or IV"))?
+                            .encrypt_padded_vec_mut::<Pkcs7>(&data)
+                    } else {
+                        cbc::Decryptor::<$aes>::new_from_slices(&key, &iv)
+                            .map_err(|_| anyhow!("invalid AES-CBC key or IV"))?
+                            .decrypt_padded_vec_mut::<Pkcs7>(&data)
+                            .map_err(|_| anyhow!("AES-CBC decryption failed"))?
+                    }
+                }};
+            }
+            let bytes = match key.len() {
+                16 => run!(aes::Aes128),
+                32 => run!(aes::Aes256),
+                other => {
+                    return Err(anyhow!(
+                        "AES-CBC requires a 128- or 256-bit key, got {other} bytes"
+                    ))
+                }
+            };
             Ok(serde_json::json!({ "bytes": bytes }))
+        }
+        // CTR is its own inverse, so one arm serves both directions. The
+        // counter block is copied before use: it belongs to the caller, and
+        // `aesCounterOverflowTest` exists because incrementing it in place is
+        // an easy and invisible mistake.
+        "aes-ctr" => {
+            use ctr::cipher::{KeyIvInit, StreamCipher};
+            let key = crypto_bytes(args, "key")?;
+            let counter = crypto_bytes(args, "counter")?;
+            let mut data = crypto_bytes(args, "data")?;
+            if counter.len() != 16 {
+                return Err(anyhow!("AES-CTR requires a 16-byte counter block"));
+            }
+            macro_rules! run {
+                ($aes:ty) => {{
+                    let mut cipher = ctr::Ctr128BE::<$aes>::new_from_slices(&key, &counter)
+                        .map_err(|_| anyhow!("invalid AES-CTR key or counter"))?;
+                    cipher.apply_keystream(&mut data);
+                }};
+            }
+            match key.len() {
+                16 => run!(aes::Aes128),
+                32 => run!(aes::Aes256),
+                other => {
+                    return Err(anyhow!(
+                        "AES-CTR requires a 128- or 256-bit key, got {other} bytes"
+                    ))
+                }
+            }
+            Ok(serde_json::json!({ "bytes": data }))
         }
         "ed25519-sign" => {
             use ed25519_dalek::pkcs8::DecodePrivateKey;
@@ -6877,42 +6928,61 @@ fn op_webcrypto_hmac_verify(
     rv.set(v8::Boolean::new(scope, valid).into());
 }
 
+/// AES-GCM for the Web Crypto ops. Two key sizes and three IV lengths, all
+/// instantiated explicitly because the crate fixes both in the type.
+///
+/// Web Crypto permits any IV length; 96 bits is the recommendation, not the
+/// rule, so 128-bit IVs are accepted too. For anything but 96 bits the crate
+/// derives J0 by GHASHing the IV, per NIST SP 800-38D. An empty IV is
+/// rejected in the JS layer, by name, before reaching here.
+fn webcrypto_aes_gcm(key: &[u8], iv: &[u8], data: &[u8], encrypting: bool) -> Option<Vec<u8>> {
+    use aes_gcm::aead::consts::{U12, U16};
+    use aes_gcm::aead::{Aead, KeyInit};
+    macro_rules! run {
+        ($aes:ty, $size:ty) => {{
+            type Gcm = aes_gcm::AesGcm<$aes, $size>;
+            let cipher = <Gcm as KeyInit>::new_from_slice(key).ok()?;
+            let nonce = aes_gcm::Nonce::<$size>::from_slice(iv);
+            if encrypting {
+                cipher.encrypt(nonce, data)
+            } else {
+                cipher.decrypt(nonce, data)
+            }
+            .ok()?
+        }};
+    }
+    macro_rules! by_iv {
+        ($aes:ty) => {
+            match iv.len() {
+                12 => run!($aes, U12),
+                16 => run!($aes, U16),
+                _ => return None,
+            }
+        };
+    }
+    Some(match key.len() {
+        16 => by_iv!(aes::Aes128),
+        32 => by_iv!(aes::Aes256),
+        _ => return None,
+    })
+}
+
 fn op_webcrypto_aes_encrypt(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    use aes_gcm::aead::{Aead, KeyInit};
-    let Some(key) = view_bytes(args.get(0)) else {
+    let (Some(key), Some(iv), Some(data)) = (
+        view_bytes(args.get(0)),
+        view_bytes(args.get(1)),
+        view_bytes(args.get(2)),
+    ) else {
         return;
     };
-    let Some(iv) = view_bytes(args.get(1)) else {
+    let Some(out) = webcrypto_aes_gcm(&key, &iv, &data, true) else {
         return;
     };
-    let Some(data) = view_bytes(args.get(2)) else {
-        return;
-    };
-    if iv.len() != 12 {
-        return;
-    }
-    let nonce = aes_gcm::Nonce::from_slice(&iv);
-    let encrypted = match key.len() {
-        16 => {
-            let Ok(cipher) = aes_gcm::Aes128Gcm::new_from_slice(&key) else {
-                return;
-            };
-            cipher.encrypt(nonce, data.as_ref())
-        }
-        32 => {
-            let Ok(cipher) = aes_gcm::Aes256Gcm::new_from_slice(&key) else {
-                return;
-            };
-            cipher.encrypt(nonce, data.as_ref())
-        }
-        _ => return,
-    };
-    let Ok(encrypted) = encrypted else { return };
-    webcrypto_return_bytes(scope, rv, &encrypted);
+    webcrypto_return_bytes(scope, rv, &out);
 }
 
 fn op_webcrypto_aes_decrypt(
@@ -6920,37 +6990,17 @@ fn op_webcrypto_aes_decrypt(
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    use aes_gcm::aead::{Aead, KeyInit};
-    let Some(key) = view_bytes(args.get(0)) else {
+    let (Some(key), Some(iv), Some(data)) = (
+        view_bytes(args.get(0)),
+        view_bytes(args.get(1)),
+        view_bytes(args.get(2)),
+    ) else {
         return;
     };
-    let Some(iv) = view_bytes(args.get(1)) else {
+    let Some(out) = webcrypto_aes_gcm(&key, &iv, &data, false) else {
         return;
     };
-    let Some(data) = view_bytes(args.get(2)) else {
-        return;
-    };
-    if iv.len() != 12 {
-        return;
-    }
-    let nonce = aes_gcm::Nonce::from_slice(&iv);
-    let decrypted = match key.len() {
-        16 => {
-            let Ok(cipher) = aes_gcm::Aes128Gcm::new_from_slice(&key) else {
-                return;
-            };
-            cipher.decrypt(nonce, data.as_ref())
-        }
-        32 => {
-            let Ok(cipher) = aes_gcm::Aes256Gcm::new_from_slice(&key) else {
-                return;
-            };
-            cipher.decrypt(nonce, data.as_ref())
-        }
-        _ => return,
-    };
-    let Ok(decrypted) = decrypted else { return };
-    webcrypto_return_bytes(scope, rv, &decrypted);
+    webcrypto_return_bytes(scope, rv, &out);
 }
 
 fn op_zlib(

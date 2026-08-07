@@ -286,14 +286,17 @@ dependencies = [
 name = "celld"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cbc",
  "celld-logic",
  "celld-ltx",
  "crc",
+ "ctr",
  "dsa",
  "ed25519-dalek",
  "encoding_rs",

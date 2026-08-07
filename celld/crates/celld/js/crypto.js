@@ -17,7 +17,9 @@
   const _DIGEST_ALGS = new Set([
     "SHA-1", "SHA-256", "SHA-384", "SHA-512", "MD5",
   ]);
-  const _SECRET_KEY_ALGS = new Set(["HMAC", "AES-GCM", "AES-CBC"]);
+  const _SECRET_KEY_ALGS = new Set(
+    ["HMAC", "AES-GCM", "AES-CBC", "AES-CTR"],
+  );
   // Algorithms whose keys are asymmetric, whatever celld can then *do* with
   // them: import validates the key, and an unsupported operation throws
   // later at sign/verify/encrypt rather than here.
@@ -77,6 +79,27 @@
 
   function _extra(operation, input) {
     return JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
+  }
+
+  // AES-CBC and AES-CTR run through the host ops. CBC is PKCS#7-padded and
+  // CTR is its own inverse, so `encrypting` only matters for CBC.
+  function _aesBlockMode(name, algorithm, key, data, encrypting) {
+    const bytes = Array.from(_toBuf(key.__celldMaterial.bytes));
+    const input = Array.from(_toBuf(data));
+    if (name === "AES-CTR") {
+      // The counter is copied on the way in -- it is the caller's, and
+      // incrementing it in place is the bug aesCounterOverflowTest pins.
+      return _extra("aes-ctr", {
+        key: bytes,
+        counter: Array.from(_toBuf(algorithm.counter)),
+        data: input,
+      }).bytes;
+    }
+    return _extra(encrypting ? "aes-cbc-encrypt" : "aes-cbc-decrypt", {
+      key: bytes,
+      iv: Array.from(_toBuf(algorithm.iv)),
+      data: input,
+    }).bytes;
   }
 
   class SubtleCrypto {
@@ -378,6 +401,15 @@
 
     async encrypt(algorithm, key, data) {
       const name = _algorithmName(algorithm);
+      if (name === "AES-GCM" && _toBuf(algorithm.iv).byteLength === 0) {
+        throw new DOMException(
+          "AES-GCM IV must not be empty.", "OperationError");
+      }
+      if (name === "AES-CBC" || name === "AES-CTR") {
+        const out = Uint8Array.from(
+          _aesBlockMode(name, algorithm, key, data, true));
+        return out.buffer;
+      }
       if (name !== "AES-GCM") {
         throw _notSupported("unsupported encrypt algorithm: " + name);
       }
@@ -392,6 +424,15 @@
 
     async decrypt(algorithm, key, data) {
       const name = _algorithmName(algorithm);
+      if (name === "AES-GCM" && _toBuf(algorithm.iv).byteLength === 0) {
+        throw new DOMException(
+          "AES-GCM IV must not be empty.", "OperationError");
+      }
+      if (name === "AES-CBC" || name === "AES-CTR") {
+        const out = Uint8Array.from(
+          _aesBlockMode(name, algorithm, key, data, false));
+        return out.buffer;
+      }
       if (name === "AES-GCM") {
         const out = _aesDecrypt(
           key.__celldMaterial.bytes,
