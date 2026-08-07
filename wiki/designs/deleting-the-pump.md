@@ -773,13 +773,88 @@ model is still blocking.
    `EGRESS_GATE` move with step 4: they are per event, and only under
    drives does an event outlive the turn that started it.*
 3. **Restore `InputGate`'s waiter queue** and gate at a single point.
+   *Done, in the shell rather than in the core: what waits is a tokio task
+   and `celld_logic` is sans-IO, so the core keeps the decision and the
+   shell keeps the waking.*
 4. **Drive cell events**, deleting `service_reentrant`, the deferral queue
    and `CELLS_IN_FLIGHT` together — they are one mechanism and removing
-   them piecemeal leaves a half-guarded stack.
+   them piecemeal leaves a half-guarded stack. *Written, and not landed.
+   See "Where step 8 actually stands" below.*
 5. **Cells join the stateless pool**; `CellIsolates` goes, `place_cell` and
    `Residency` return.
 6. **Re-enable the in-isolate fast path** and measure it against the 2x in
    `engine/load-under-pressure.md`.
+
+### Where step 8 actually stands
+
+Steps 0-3 are on `main`. Step 4 is written and is **not landable**: it is
+one commit on `codex/step8-cells-on-the-turn-model`, 1,196 insertions
+against 1,913 deletions, and it builds clean and clippy-clean with about
+190 of 210 conformance tests passing. Twelve routed tests hang and six
+alarm tests fail.
+
+The shape is right and the deletion is real. What the branch gets wrong is
+how it lands — one commit of that size is neither reviewable nor
+bisectable — and two clusters of failures with one cause each.
+
+#### The corpus routes cells through the reentrancy this deletes
+
+This is the twelve hangs, and it is the discovery that matters most,
+because it says the private corpus depends on the mechanism being removed.
+
+The blocking dispatchers took a `&Receiver<CellJob>`, and `run_loop_then`
+serviced that channel from *inside* the running event. A test that wanted
+`A -> B` therefore did:
+
+```rust
+let (sender, receiver) = std::sync::mpsc::channel();
+routes.insert(target_scope, sender.clone());
+rpc_with_receiver(&mut worker, &scope, "exerciseIdName", &receiver);
+```
+
+The receiver looks like a dummy. It is the cell's job channel: the router
+forwards the routed RPC onto it, and `service_reentrant` picks it up and
+dispatches it back into the same isolate, nested inside the caller. One
+worker plays both cells. Delete reentrancy and nothing reads that channel,
+so every routed test blocks until the handler budget.
+
+**It cost three wrong guesses to find, and only measurement found it.**
+The stack sample said the caller was parked on an op that never resolved,
+which is true and useless. What settled it was probing the same test on
+both binaries: at `main` the router forwards the job (`ok=true`) *and* the
+reply comes back `ok`, so something was reading a channel that appeared to
+have no reader. That contradiction is what pointed at `cell_rx`.
+
+The fix is in the corpus, not the engine, and `PeerCell` on the branch
+already shows the shape: drain the route receiver and drive each job
+against the worker, rather than threading the receiver into a dispatcher.
+
+#### A cell no longer fires its own due alarm
+
+This is the six alarm failures. `run_loop_then` polled `get_alarm` between
+turns and called `service_due_alarm` inline, so an event could be
+interrupted by its own cell's alarm. Under drives an alarm is an event like
+any other, delivered by the host's alarm watcher — which is what production
+does and what workerd does, and which no longer happens by itself inside a
+handler. The corpus armed alarms and expected them to fire without anyone
+dispatching them.
+
+#### How it should land
+
+Four commits, each green, along the seams the branch was built on:
+
+1. `WS_CAPTURE` and `EGRESS_GATE` move to the `IoContext`.
+2. `Answer` grows the cell reply shapes; `begin_cell`, `start_cell_event`
+   and `Worker::turn_begin_cell` arrive beside the blocking dispatchers.
+3. The corpus moves to a driver, and the routed tests stop threading a
+   receiver into a dispatcher. **Before** anything is deleted, so the
+   corpus proves the new path while the old one still exists.
+4. `drive_cell` replaces the channel and the thread, and the reentrancy
+   machinery goes.
+
+Step 3 is the one the branch got out of order: it deleted the old path and
+the corpus's routing mechanism in the same commit, which is why the
+failures arrived in a heap instead of one at a time.
 
 ### What to verify, not assume
 
@@ -793,3 +868,6 @@ model is still blocking.
   first assertion and destroys the concurrency the second one pins.
 - **Cell cost falls.** The 2x is the reason to do the last step; if it does
   not move, the fast path is not the cost and the measurement said so.
+- **A routed test still routes.** It is the corpus's own `A -> B` that the
+  reentrancy served, so a green routed suite is the evidence that drives
+  replaced it rather than that the test stopped exercising it.
