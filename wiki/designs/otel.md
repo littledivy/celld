@@ -161,5 +161,83 @@ trace ids for testing. DST thinking inside an otel implementation.
   where Deno has exactly one script per process. Mechanism trivial,
   meaning undecided (ry).
 
+## Above and beyond: what celld could do that Cloudflare cannot
+
+Cloudflare wins on dashboard polish and zero-config on their infra.
+Where celld can beat them is structural — things their
+platform/customer boundary and non-deterministic runtime make
+impossible for them, not merely unbuilt. Ranked by how unfair the
+advantage is:
+
+1. **Show the decision, not just the spans.** Cloudflare's automatic
+   tracing shows *your* code; their routing and placement machinery
+   is their secret. celld is single-tenant and every lifecycle
+   decision already flows through the sans-IO core as an
+   Event->Effect pair — that stream is a perfect-fidelity trace of
+   *why*: why this route, why that eviction, why admission refused.
+   "Slow because placement grew an isolate and paid script compile"
+   is a span attribute celld can emit and Cloudflare structurally
+   cannot.
+2. **Traces that survive death.** Cloudflare traces are
+   request-scoped; celld's interesting stories are lifecycle-scoped:
+   arm an alarm -> hibernate -> node dies -> waker -> restore ->
+   fire. Every handoff is bucket-mediated, so a correlation id rides
+   the wake entry and the ownership record and the trace stitches
+   across processes and machines. The observability twin of "the
+   alarm outlives the process."
+3. **Durability as a span, not a promise.** The output gate holds
+   responses until writes are proved durable — emit it per request:
+   `output_gate: 11ms, position 4823 replicated`. RPO=0 stops being a
+   landing-page claim and becomes an attribute on every traced write.
+   The input gate likewise: "waited 40ms on blockConcurrencyWhile
+   held by request X" — cross-request causality, free because gates
+   and turns are already explicit objects.
+4. **Time-travel debugging: link the trace to the state it saw.** LTX
+   is point-in-time capable internally (denoland/celld#125). A trace
+   carries the cell's epoch and position; `celld debug <trace-id>`
+   restores that exact snapshot locally, same binary. Trace ->
+   restorable state is a product nobody ships.
+5. **Prod incident -> deterministic repro.** The DST drives the real
+   core, so a production event-log slice can be replayed into the
+   simulator: re-run the trace under seeded determinism, bisect the
+   decision, write the regression test from the incident. Deno's
+   deterministic id generator gestures here; celld can go the whole
+   way because determinism is already load-bearing.
+6. **The bucket is the trace store — observability with no vendor.**
+   Telemetry lands in the operator's own bucket, beside everything
+   else celld already keeps there. Concretely: nodes batch spans as
+   Arrow record batches and flush zstd **Parquet** objects,
+   time-partitioned
+   (`telemetry/traces/<node>/<yyyy/mm/dd/hh>/<ulid>.parquet`), with
+   the otel data model flattened — trace/span/parent ids, times, and
+   the gate/durability attributes promoted to columns, the rest a map
+   column, so OTLP export stays lossless. Query with **DuckDB**,
+   which reads Parquet over S3 range requests with predicate pushdown
+   — `celld traces query` embeds it and a laptop scans a month of
+   fleet telemetry touching only the row groups it needs; time-range
+   queries prune on the path partitioning, trace-id point lookups use
+   Parquet bloom filters plus a time hint (a per-hour manifest is the
+   upgrade path). Retention is an S3 lifecycle rule. Two honest
+   costs: the arrow/parquet crates are a real binary-size hit
+   (`binary-size.md`), so v0 is JSONL.zst in the same layout — the
+   lab summarizer already speaks it — with Parquet as the flip once
+   the schema settles; and telemetry PUTs are new S3 write volume,
+   though batched large-and-few is the shape S3 pricing likes. LTX
+   already ships bytes to this bucket with these credentials;
+   telemetry rides a road that exists, under its own prefix. OTLP
+   push remains the optional add-on, not the prerequisite.
+7. **A tail worker that is just a cell.** Deliver the event stream to
+   an ordinary Durable Object the user writes: alerting, sampling,
+   and aggregation in the same programming model as the app. Cloudflare's
+   tail workers are this, but celld's version can carry the host
+   events of item 1, which tail workers never see.
+
+The shippable subset for v0.0.x is items 1 and 3 — mostly attribute
+plumbing on machinery that exists, and the most differentiated claim
+per line of code. Items 4 and 5 are the moonshots. The composition
+with `launch/lab-charts.md` is deliberate: the durability-gate span is
+the ack-ledger chart's per-request form, and the kill-timeline chart
+is item 2 rendered for one experiment.
+
 Not in scope here: when to build any of this. The decision that
 *is* recorded: the lab charts do not wait for it.
