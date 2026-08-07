@@ -268,7 +268,13 @@ impl ObjectStoreConfig {
             .with_bucket_name(&self.bucket)
             .with_region(region)
             // Path-style ⇔ NOT virtual-hosted-style (s3/replica_client.go:258-263).
-            .with_virtual_hosted_style_request(!self.force_path_style);
+            .with_virtual_hosted_style_request(!self.force_path_style)
+            // object_store ships with conditional puts DISABLED for S3 and
+            // answers PutMode::Create with NotImplemented. The epoch seal is a
+            // conditional create (first restorer wins), and every provider on
+            // the support matrix speaks the If-None-Match/If-Match headers
+            // this enables (wiki/engine/ownership.md's CAS matrix).
+            .with_conditional_put(object_store::aws::S3ConditionalPut::ETagMatch);
 
         if !self.endpoint.is_empty() {
             // A plaintext (http://) or local endpoint must allow non-TLS, and
