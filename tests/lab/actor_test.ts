@@ -240,6 +240,11 @@ Deno.test("reentrant Worker collisions retain a stateless fallback", async () =>
     new URL("../../celld/crates/celld/js.rs", import.meta.url),
   );
   assert.doesNotMatch(source, /reply\.send\(Err\(anyhow!\("reentrant worker-fetch unsupported"/);
-  assert.match(source, /fallback_workers\.send\(crate::WorkerJob::Fetch/);
+  // The fallback is a `Reschedule` closure now, not a `fallback_workers`
+  // channel: `WorkerPool` and its threads were deleted with the pump. The
+  // property is the same one — a Worker fetch that cannot run where it
+  // arrived is handed back to the shell carrying its request identity —
+  // so the assertion follows the mechanism rather than being dropped.
+  assert.match(source, /reschedule\(crate::WorkerJob::Fetch/);
   assert.match(source, /request_id:\s*Some\(request_id\)/);
 });
