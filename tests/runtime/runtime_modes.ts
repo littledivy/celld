@@ -2522,9 +2522,11 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
   }
 }
 
-/// Three properties of a cell's event ordering. Two hold and are asserted.
-/// The third does not hold, and this test is where that was found:
+/// Three properties of a cell's event ordering, all asserted.
 ///
+/// - **Delivery is ordered.** Two calls issued back-to-back on one stub
+///   reach the cell in that order, even though their handlers then
+///   interleave. Completion order is free; delivery order is not.
 /// - **A critical section holds off what follows it**, so a call issued
 ///   after one that enters `blockConcurrencyWhile` observes the block's
 ///   writes rather than racing them.
@@ -2532,25 +2534,19 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
 ///   the call queued behind it**, with the block's own error. Delivering
 ///   the queued one would run it against a cell whose state the reset threw
 ///   away.
-/// - **Delivery is ordered** — two calls issued back-to-back on one stub
-///   reach the cell in that order, completion order being free. Workerd
-///   guarantees this; celld did too, while a cell's events came off one
-///   channel. Step 8 deleted the channel and the guarantee went with it,
-///   unnoticed: a call now crosses three places that reorder it (the
-///   caller's `asyncrt::enqueue`, the proxy's `FuturesUnordered`, and the
-///   race between two `drive_cell` tasks for the isolate), and none of
-///   them is the last word on when the event is delivered.
 ///
-///   This test asserted it when it was written and passed, which was luck:
-///   it fails about two runs in three. That is the second time a property
-///   has been called "checked" on the strength of one green run. The order
-///   below is therefore recorded, not asserted, until the fix lands —
-///   `wiki/designs/deleting-the-pump.md` carries the work item.
+/// The first of those was broken when this test was written, and this test
+/// is what found it — but not the first time it ran. It asserted the order,
+/// passed, and was reported green; run repeatedly it failed about two runs
+/// in three, because step 8 deleted the channel that had been holding the
+/// order and nothing replaced it. `js::CallOrder` replaced it, and the rate
+/// went from 15 reorderings in 960 samples to none in 1280.
 ///
-///   The other two properties are gate properties, and a gate property
-///   asserted against an unordered delivery is really a coin toss. They
-///   space their calls instead of issuing them together, so what they
-///   assert is the gate and not the race.
+/// Which is why each round now takes eight samples rather than one. A
+/// property that fails a few percent of the time is not caught by a test
+/// that looks once, and the two gate properties below are only as sound as
+/// the delivery order they are measured against — assert them against
+/// unordered delivery and they are coin tosses wearing an assertion.
 async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
   const source = `
     export class TestObject {
@@ -2599,20 +2595,15 @@ async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
           await Promise.all([first, second]);
           return await cell.fetch(new Request("http://c/marks"));
         }
-        // The racer goes out well after the block is delivered, not in the
-        // same tick. Delivery order is a race (see the ledger on the test),
-        // so issuing them together would test that race rather than the
-        // gate; the block holds the cell for 30ms, so 10ms is inside it.
-        const settle = () => new Promise((r) => setTimeout(r, 10));
+        // Issued in the same tick, which is the point: ordered delivery is
+        // what puts the racer behind the block rather than beside it.
         if (url.pathname === "/gated") {
           const blocking = cell.fetch(new Request("http://c/block"));
-          await settle();
           const racer = cell.fetch(new Request("http://c/probe"));
           const [, seen] = await Promise.all([blocking, racer]);
           return new Response(await seen.text());
         }
         const blocking = cell.fetch(new Request("http://c/break"));
-        await settle();
         const racer = cell.fetch(new Request("http://c/probe"));
         const settled = await Promise.allSettled([blocking, racer]);
         return Response.json(settled.map((r) =>
@@ -2669,17 +2660,17 @@ async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
   try {
     await waitForBody(port, "ready", "/health");
     // Repeated because an ordering bug here would be a race, not a constant.
-    let ordered = 0;
     for (let round = 0; round < 6; round++) {
-      // Both events must arrive, and each handler must run to completion.
-      // Whether the first sent is the first delivered is the open gap.
-      const marks = await get("/order", `ord${round}`);
-      assert.match(
-        marks,
-        /^(enter1,enter2,exit2,exit1|enter2,exit2,enter1,exit1)$/,
-        `both events must be delivered and complete: ${marks}`,
+      const marks = await Promise.all(
+        Array.from({ length: 8 }, (_, k) => get("/order", `ord${round}_${k}`)),
       );
-      if (marks === "enter1,enter2,exit2,exit1") ordered++;
+      for (const seen of marks) {
+        assert.equal(
+          seen,
+          "enter1,enter2,exit2,exit1",
+          "delivery must follow send order, and handlers must still interleave",
+        );
+      }
       assert.equal(
         await get("/gated", `gate${round}`),
         "after",
@@ -2694,10 +2685,6 @@ async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
         );
       }
     }
-    console.log(
-      `  delivery followed send order in ${ordered}/6 rounds ` +
-        `(6/6 once the ordering gap is closed)`,
-    );
   } finally {
     await stop([child], [bucket.server], [runtime]);
   }

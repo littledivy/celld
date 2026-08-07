@@ -2274,8 +2274,10 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
         body,
         headers,
         reply,
+        order,
     } = call;
     let mut cancel = cancel;
+    let mut order = order;
     let mut websocket_timing = headers
         .iter()
         .any(|(name, value)| {
@@ -2332,6 +2334,11 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                     body,
                                     headers,
                                     request_id,
+                                    // Moved on the first attempt and gone on
+                                    // a retry, which is right: a retry is a
+                                    // second delivery of a call whose place
+                                    // in the order was already taken.
+                                    order: order.take(),
                                 },
                                 cancel.take(),
                             )
@@ -2816,6 +2823,8 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                         body: request_body,
                         headers,
                         request_id,
+                        // A peer's call has no caller in this process.
+                        order: None,
                     },
                     None,
                 )
@@ -4158,6 +4167,9 @@ async fn handle(
                 body,
                 headers,
                 reply,
+                // An ingress call has no caller in this process to be
+                // ordered against.
+                order: None,
             });
             if !accepted {
                 return Ok(response(

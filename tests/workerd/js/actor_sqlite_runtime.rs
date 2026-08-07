@@ -107,6 +107,7 @@ pub(super) fn install_test_routes() {
                     body: request.body,
                     headers: request.headers,
                     reply: request.reply,
+                    order: None,
                 });
             }
         });
@@ -644,6 +645,7 @@ fn fetch_do_with_headers(
         body: body.as_bytes().to_vec(),
         headers: headers.to_vec(),
         reply,
+        order: None,
     };
     cell_event(cell, job, receive).expect("DO fetch succeeds")
 }

@@ -485,6 +485,7 @@ impl SuiteWorker {
                     body: Vec::new(),
                     headers: Vec::new(),
                     reply,
+                    order: None,
                 },
                 None,
             ));

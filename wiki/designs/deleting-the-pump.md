@@ -1022,17 +1022,33 @@ written, passed, and was reported green. It fails about two runs in three.
 It now records the order rather than asserting it, and asserts the two gate
 properties with their calls spaced so that what they measure is the gate.
 
-**The shape of the fix, when it is taken.** Not a per-cell queue: keying
-admission by cell serialises unrelated callers behind a straggler, and the
-resident-cell pathology in `engine/load-under-pressure.md` is what that
-costs. The guarantee is per-caller — workerd's is a property of the actor
-channel, one pipe per stub — so the sequence belongs to the calling context
-and the cell together. Take it synchronously in `op_do_call_impl`, which is
-the only point that runs in JS call order, carry it on the `CellJob`, and
-have `drive_cell` wait for its predecessor to *begin* (not to finish, or
-handlers stop interleaving). A job that dies without beginning must still
-advance its successor, so the counter needs a drop guard rather than an
-explicit release.
+**Fixed, as `js::CallOrder`.** Not a per-cell queue: keying admission by
+cell serialises unrelated callers behind a straggler, and the resident-cell
+pathology in `engine/load-under-pressure.md` is what that costs. The
+guarantee is per-caller — workerd's is a property of the actor channel, one
+pipe per stub — so the place is keyed by the calling context and the cell
+together, taken synchronously in `op_do_call_impl` (the last point that
+still runs in JS call order), carried on the `CellJob`, and released by
+`drive_cell` once the event has *begun*. Not once it has finished: a
+handler that waits must not hold up the next call, or cell events stop
+interleaving and the Durable Object contract goes with them.
+
+It is a chain of oneshots and not a counter, which is what makes every
+failure path free. Each call leaves behind the receiver its successor waits
+on and takes its predecessor's; a call that never reaches a cell drops its
+sender, the channel closes, and the call behind it stops waiting. There is
+no release to forget and no counter to leave stuck. The chain's tail is
+removed when the last link drops, so the map holds only calls in flight.
+
+Delivery within one caller is local-only: a call routed to another node
+crosses HTTP, where the place has nowhere to ride, and is dropped there.
+Workerd has the same seam in a different place — a cell that moves
+mid-flight reorders under both.
+
+Measured, because that is the whole lesson here: 15 reorderings in 960
+samples before, none in 1280 after, and no throughput change on any of
+four load shapes (stateless, cell hello, cell write, and 64 concurrent
+requests to one slow cell, which still interleave at 1206 rps).
 
 Read points 1-3 as a warning about the whole design, not a list of three
 bugs: a guarantee that lives in a data structure dies quietly when the data

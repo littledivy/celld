@@ -45,8 +45,96 @@ pub struct DoCallReq {
     pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
     pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    /// Where this call sits in its caller's order for this cell.
+    pub order: Option<CallOrder>,
 }
 static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
+
+/// Delivery order, per caller and per cell.
+///
+/// Two calls a script makes back-to-back on one Durable Object stub reach
+/// the cell in that order. Workerd guarantees it — one pipe per stub — and
+/// celld did too, while a cell's events came off one channel. Nothing
+/// between the call and the cell keeps it now: the caller's two ops race to
+/// the proxy channel, the proxy polls them in a `FuturesUnordered`, and two
+/// drives race for the isolate. So the order is taken where it is still
+/// true, synchronously in `op_do_call_impl`, and carried to the one place
+/// that decides when an event is delivered.
+///
+/// A chain rather than a counter: each call leaves behind the receiver its
+/// successor waits on and takes its predecessor's. That makes every failure
+/// path safe without a single line to handle it — a call that never reaches
+/// a cell drops its sender, the channel closes, and the call behind it stops
+/// waiting.
+///
+/// Keyed by the calling context and not by the cell alone. Ordering
+/// unrelated callers against each other would put each of them behind the
+/// others' stragglers, and workerd promises no such thing.
+///
+/// **Local delivery only.** A call routed to another node crosses HTTP,
+/// where this order has nowhere to ride, so it is dropped there. Workerd
+/// has the same seam in a different place, and a cell that moves mid-flight
+/// reorders under both.
+pub struct CallOrder {
+    /// The call before this one, or `None` if this is the first.
+    ahead: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Held until this event is delivered; dropping it releases the next.
+    _behind: CallOrderSlot,
+}
+
+impl CallOrder {
+    /// Wait for the call before this one to be delivered.
+    pub async fn wait(&mut self) {
+        if let Some(ahead) = self.ahead.take() {
+            let _ = ahead.await;
+        }
+    }
+}
+
+/// The chain's tail for one `(caller, cell)`, removed when nothing follows.
+struct CallOrderSlot {
+    key: (u64, String),
+    seq: u64,
+    _release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Drop for CallOrderSlot {
+    fn drop(&mut self) {
+        let mut orders = call_orders().lock().unwrap();
+        if orders.get(&self.key).is_some_and(|(seq, _)| *seq == self.seq) {
+            orders.remove(&self.key);
+        }
+    }
+}
+
+type CallOrders = HashMap<(u64, String), (u64, tokio::sync::oneshot::Receiver<()>)>;
+static CALL_ORDERS: OnceLock<Mutex<CallOrders>> = OnceLock::new();
+static NEXT_CALL_ORDER: AtomicU64 = AtomicU64::new(0);
+
+fn call_orders() -> &'static Mutex<CallOrders> {
+    CALL_ORDERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Take this call's place in its caller's order for `cell`. Synchronous, so
+/// the places are taken in the order the script made the calls.
+fn enter_call_order(cell: &str) -> CallOrder {
+    let key = (current_context().id, cell.to_string());
+    let seq = NEXT_CALL_ORDER.fetch_add(1, Ordering::Relaxed);
+    let (release, next) = tokio::sync::oneshot::channel();
+    let ahead = call_orders()
+        .lock()
+        .unwrap()
+        .insert(key.clone(), (seq, next))
+        .map(|(_, ahead)| ahead);
+    CallOrder {
+        ahead,
+        _behind: CallOrderSlot {
+            key,
+            seq,
+            _release: release,
+        },
+    }
+}
 
 /// An output-gate request for the co-hosted (same-isolate) Durable Object fast
 /// path. That path runs a resident DO's `fetch` inline, bypassing
@@ -485,6 +573,9 @@ pub enum CellJob {
         body: Vec<u8>,
         headers: Vec<(String, String)>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+        /// Where this call sits in its caller's order for this cell, if it
+        /// came from a script rather than from a peer or the ingress.
+        order: Option<CallOrder>,
     },
     Rpc {
         scope: String,
@@ -537,6 +628,15 @@ impl CellJob {
             | CellJob::WsMessage { scope, .. }
             | CellJob::WsClosed { scope, .. }
             | CellJob::Alarm { scope, .. } => scope,
+        }
+    }
+
+    /// This event's place in its caller's order, taken out so the drive can
+    /// wait on it and then release the call behind it.
+    pub fn take_order(&mut self) -> Option<CallOrder> {
+        match self {
+            CellJob::Fetch { order, .. } => order.take(),
+            _ => None,
         }
     }
 
@@ -2643,6 +2743,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob) -> Begun {
             body,
             headers,
             reply,
+            order: _,
         } => {
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
                 let _ = reply.send(Err(error));
@@ -4124,6 +4225,9 @@ fn op_do_call_impl(
     let headers =
         serde_json::from_str(&args.get(5).to_rust_string_lossy(scope)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    // Taken here and nowhere later: this is the last point that still runs
+    // in the order the script made the calls.
+    let order = Some(enter_call_order(&cell));
     let (request_id, cancel, cancel_guard) = if cancellable {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
@@ -4150,6 +4254,7 @@ fn op_do_call_impl(
         body,
         headers,
         reply: tx,
+        order,
     };
     let id = asyncrt::enqueue(async move {
         let _cancel_guard = cancel_guard;
@@ -8101,6 +8206,10 @@ fn op_atob(
 /// construction, because only the isolate's holder can reach a context, and
 /// they are taken about twice per request.
 pub struct IoContext {
+    /// Identity, for things keyed by "which caller is this" —
+    /// `enter_call_order` is the only one. The `Arc`'s address would do
+    /// until an address is reused.
+    id: u64,
     /// Event frames, innermost last. A frame collects the `waitUntil`
     /// promises registered while it is the innermost one.
     ///
@@ -8138,9 +8247,12 @@ pub struct IoContext {
     egress: Mutex<Vec<(String, u64)>>,
 }
 
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 impl IoContext {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
             events: Mutex::new(Vec::new()),
             sockets: Mutex::new(Vec::new()),
             pending_sockets: Mutex::new(Vec::new()),

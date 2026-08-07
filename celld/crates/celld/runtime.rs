@@ -182,6 +182,8 @@ pub struct RuntimeFetch {
     pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
     pub request_id: Option<js::RequestId>,
+    /// Where this call sits in its caller's order for this cell.
+    pub order: Option<js::CallOrder>,
 }
 
 /// The node's replication engine: the in-process `celld-ltx` replicator,
@@ -461,6 +463,8 @@ impl RuntimeManager {
             body,
             headers,
             request_id,
+            // A resident Worker fetch is not a cell event.
+            order: _,
         } = request;
         let request_id = request_id.context("resident Worker fetch requires a request id")?;
         let isolate = self
@@ -825,6 +829,7 @@ impl RuntimeManager {
             body,
             headers,
             request_id,
+            order,
         } = request;
         let isolate = self.cell_isolate(&cell)?;
         let (reply, mut receive) = tokio::sync::oneshot::channel();
@@ -838,6 +843,7 @@ impl RuntimeManager {
             body,
             headers,
             reply,
+            order,
         };
         if let Some(request_id) = request_id {
             let mut aborts = self.remote_aborts.lock().expect("abort registry poisoned");
@@ -1491,9 +1497,19 @@ fn report_alarm_moves(report: &Option<AlarmReporter>, moves: Vec<(String, i64)>)
 /// other cell sharing the isolate.
 pub(crate) async fn drive_cell(
     slot: Arc<crate::pool::Slot>,
-    job: CellJob,
+    mut job: CellJob,
     report: Option<AlarmReporter>,
 ) {
+    // Two calls a caller made back-to-back reach the cell in that order.
+    // This is the only place that can hold it: everything upstream is a
+    // race, and everything downstream has already been delivered. Held
+    // until the event *begins*, not until it finishes — a handler that
+    // waits must not stop the next call arriving, or cell events would
+    // stop interleaving and the DO contract with them.
+    let mut order = job.take_order();
+    if let Some(order) = order.as_mut() {
+        order.wait().await;
+    }
     let budget = js::handler_budget();
     let mut ops = Ops::new();
     // `blockConcurrencyWhile` shuts the cell's gate, and a shut gate means no
@@ -1548,6 +1564,8 @@ pub(crate) async fn drive_cell(
             },
         }
     };
+    // Delivered. Whatever the caller sent next may go.
+    drop(order);
     adopt(&mut ops, started);
     report_alarm_moves(&report, moves);
     // Nothing is in flight; the reply already carries the error.
