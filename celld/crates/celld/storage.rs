@@ -42,7 +42,38 @@ pub struct Cells {
     sql_cursors: RefCell<HashMap<u64, SqlCursor>>,
     sql_statement_caches: RefCell<HashMap<String, SqlStatementCache>>,
     sql_critical_errors: RefCell<HashMap<String, String>>,
+    /// The schema cookie last read for a cell, and what it was read against.
+    schema_cookies: RefCell<HashMap<String, SchemaCookie>>,
 }
+
+/// A cached `PRAGMA schema_version`, and the two things that can invalidate
+/// it.
+///
+/// The pragma is a real query: it takes a shared pager lock, which is an
+/// `fcntl` on the database file. `write_position` samples it twice per cell
+/// event — once before the handler and once to take the write delta — so a
+/// handler that touches no storage at all still paid two locked reads. A
+/// profile of `/c/hello` found them; they were the single largest term the
+/// stateless path does not have.
+///
+/// The cookie cannot move unless a statement runs on the connection, so a
+/// sample that sees neither a new prepare nor a new completed change can
+/// reuse the last value. Both counters are cheap: one atomic load and one
+/// `sqlite3_total_changes64` call, neither of which touches the file.
+struct SchemaCookie {
+    cookie: u64,
+    changes: u64,
+    prepares: u64,
+}
+
+/// Statements prepared across every cell in the process.
+///
+/// Bumped by the SQL authorizer, which SQLite calls while preparing each
+/// statement, so it counts exactly the events that can move a schema
+/// cookie. Process-wide rather than per cell because the authorizer is a
+/// bare function with no scope in hand — which only costs a cell an extra
+/// pragma when *another* cell ran SQL, and never returns a stale answer.
+static SQL_PREPARES: AtomicU64 = AtomicU64::new(0);
 
 /// SAFETY: the cursors and statement caches hold raw SQLite handles, so this
 /// is not `Send` by inference. It is `Send` in fact: the handles move
@@ -375,6 +406,11 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
 fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
     use rusqlite::hooks::{AuthAction, Authorization};
 
+    // SQLite calls this while preparing a statement, which makes it the one
+    // place that sees everything able to move a schema cookie. See
+    // `SchemaCookie`.
+    SQL_PREPARES.fetch_add(1, Ordering::Relaxed);
+
     let prohibited = match context.action {
         // The Attach deny is also the only thing blocking VACUUM and VACUUM
         // INTO: SQLite emits no distinct authorizer action for VACUUM and
@@ -570,6 +606,7 @@ pub fn close(scope: &str) {
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
     sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
+    cells(|c| c.schema_cookies.borrow_mut().remove(scope));
     dbs(|d| d.borrow_mut().remove(scope));
     active_alarms(|alarms| alarms.borrow_mut().remove(scope));
     alarm_moves(|moves| {
@@ -681,7 +718,39 @@ fn schema_version(connection: &Connection) -> u64 {
 /// `None` when the scope has no open connection (a Worker with no Durable
 /// Object storage).
 pub fn write_position(scope: &str) -> Option<u64> {
-    with(scope, |c| total_changes(c) + schema_version(c))
+    with(scope, |c| total_changes(c) + schema_cookie(scope, c))
+}
+
+/// The cell's schema cookie, re-read only when something could have moved it.
+fn schema_cookie(scope: &str, connection: &Connection) -> u64 {
+    let changes = total_changes(connection);
+    let prepares = SQL_PREPARES.load(Ordering::Relaxed);
+    let cached = cells(|c| {
+        c.schema_cookies
+            .borrow()
+            .get(scope)
+            .filter(|seen| seen.changes == changes && seen.prepares == prepares)
+            .map(|seen| seen.cookie)
+    });
+    if let Some(cookie) = cached {
+        return cookie;
+    }
+    let cookie = schema_version(connection);
+    // Read the counter *after* the pragma, not before: preparing it calls
+    // the authorizer too, so a count taken beforehand is already stale by
+    // the time it is stored and every later sample misses.
+    let prepares = SQL_PREPARES.load(Ordering::Relaxed);
+    cells(|c| {
+        c.schema_cookies.borrow_mut().insert(
+            scope.to_string(),
+            SchemaCookie {
+                cookie,
+                changes,
+                prepares,
+            },
+        )
+    });
+    cookie
 }
 
 unsafe fn total_changes_for_handle(database: *mut rusqlite::ffi::sqlite3) -> u64 {

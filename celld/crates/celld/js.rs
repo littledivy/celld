@@ -4754,8 +4754,35 @@ fn durable_object_id_hmac(key: &[u8; 32], input: &[u8]) -> hmac::Hmac<sha2::Sha2
     mac
 }
 
+/// Ids already derived on this thread, keyed by namespace and name.
+///
+/// `getByName` costs two HMAC-SHA256 rounds, and a profile of `/c/hello`
+/// found them among the largest terms the stateless path does not have —
+/// the same name resolving to the same id, recomputed on every request.
+///
+/// Per thread and unsynchronised, which is sound because the derivation is
+/// a pure function of its inputs: a worker that has not seen a name pays
+/// for it once, and no answer can differ between threads. Bounded because
+/// names come from the application, and cleared wholesale at the cap rather
+/// than evicted one at a time — a cache this cheap to refill does not earn
+/// an LRU.
+const DO_ID_CACHE_MAX: usize = 4096;
+
 fn durable_object_id_for_name(namespace_key: &str, name: &str) -> [u8; 32] {
     use hmac::Mac;
+
+    thread_local! {
+        static IDS: RefCell<HashMap<(String, String), [u8; 32]>> =
+            RefCell::new(HashMap::new());
+    }
+    let cached = IDS.with(|ids| {
+        ids.borrow()
+            .get(&(namespace_key.to_string(), name.to_string()))
+            .copied()
+    });
+    if let Some(id) = cached {
+        return id;
+    }
 
     let key = durable_object_id_key(namespace_key);
     let mut id = [0_u8; 32];
@@ -4767,6 +4794,14 @@ fn durable_object_id_for_name(namespace_key: &str, name: &str) -> [u8; 32] {
         .finalize()
         .into_bytes();
     id[16..].copy_from_slice(&digest[..16]);
+
+    IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        if ids.len() >= DO_ID_CACHE_MAX {
+            ids.clear();
+        }
+        ids.insert((namespace_key.to_string(), name.to_string()), id);
+    });
     id
 }
 
