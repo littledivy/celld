@@ -26,6 +26,8 @@ mod lazy_node_lease;
 #[cfg(test)]
 mod lease_safety;
 #[cfg(test)]
+mod lease_skew;
+#[cfg(test)]
 mod logic_predicates;
 #[cfg(test)]
 mod node_route_cache;
