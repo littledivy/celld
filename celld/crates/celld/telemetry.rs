@@ -58,17 +58,36 @@ impl Retention {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SinkChoice {
+    /// Parquet into the operator's bucket: zero configuration beyond
+    /// the flag, no vendor, DuckDB reads it (`otel.md`).
+    Bucket,
+    /// OTLP/http-protobuf to a collector — the ClickHouse-class path.
+    Otlp,
+}
+
 #[derive(Debug)]
 pub struct Config {
+    pub sink: SinkChoice,
     /// `CELLD_OTEL_BUCKET`, same endpoint/region/credentials as the
     /// fleet bucket. `None` means the fleet bucket itself.
     pub bucket_override: Option<String>,
+    /// Base OTLP endpoint; `/v1/traces` and `/v1/logs` are appended,
+    /// per the spec's default-port convention.
+    pub otlp_endpoint: String,
+    pub otlp_headers: Vec<(String, String)>,
+    pub otlp_timeout: Duration,
+    pub service: String,
     pub sample_ratio: f64,
     /// `parentbased_*`: a caller's sampled flag decides for its children;
     /// the ratio applies to roots only.
     pub parent_based: bool,
     pub retention: Retention,
     pub flush: Duration,
+    /// How often the retention sweep runs. Only a test has a reason to
+    /// change it.
+    pub sweep: Duration,
 }
 
 impl Config {
@@ -88,14 +107,36 @@ impl Config {
             Some("0") | Some("off") | Some("false") | None => return Ok(None),
             Some(other) => bail!("CELLD_OTEL must be on or off, not {other:?}"),
         }
-        match get("CELLD_OTEL_SINK").as_deref() {
-            None | Some("bucket") => {}
-            Some("otlp") => bail!(
-                "CELLD_OTEL_SINK=otlp is not in this build yet; the bucket \
-                 sink is the only sink"
-            ),
+        let sink = match get("CELLD_OTEL_SINK").as_deref() {
+            None | Some("bucket") => SinkChoice::Bucket,
+            Some("otlp") => SinkChoice::Otlp,
             Some(other) => bail!("unknown CELLD_OTEL_SINK {other:?}"),
+        };
+        let otlp_endpoint = get("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .unwrap_or_else(|| "http://localhost:4318".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let mut otlp_headers = Vec::new();
+        if let Some(list) = get("OTEL_EXPORTER_OTLP_HEADERS") {
+            for pair in list.split(',').filter(|pair| !pair.trim().is_empty()) {
+                let (name, value) = pair
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("OTEL_EXPORTER_OTLP_HEADERS: {pair:?}"))?;
+                otlp_headers.push((name.trim().to_string(), value.trim().to_string()));
+            }
         }
+        let otlp_timeout = get("OTEL_EXPORTER_OTLP_TIMEOUT")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms > 0)
+                    .ok_or_else(|| anyhow!("OTEL_EXPORTER_OTLP_TIMEOUT: {value:?}"))
+            })
+            .transpose()?
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(10));
+        let service = get("OTEL_SERVICE_NAME").unwrap_or_else(|| "celld".to_string());
         // Per the otel spec: a `parentbased_*` sampler defers to the
         // caller's sampled flag and decides itself only for roots. That
         // is an explicit statement of upstream trust — appropriate here,
@@ -133,6 +174,17 @@ impl Config {
                 Retention::Days(days)
             }
         };
+        let sweep = get("CELLD_OTEL_SWEEP_MS")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms > 0)
+                    .ok_or_else(|| anyhow!("CELLD_OTEL_SWEEP_MS: {value:?}"))
+            })
+            .transpose()?
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(6 * 3600));
         let flush = get("CELLD_OTEL_FLUSH_MS")
             .map(|value| {
                 value
@@ -145,12 +197,18 @@ impl Config {
             .map(Duration::from_millis)
             .unwrap_or(Duration::from_secs(5));
         Ok(Some(Config {
+            sink,
             bucket_override: get("CELLD_OTEL_BUCKET")
                 .map(|name| name.trim_start_matches("s3://").to_string()),
+            otlp_endpoint,
+            otlp_headers,
+            otlp_timeout,
+            service,
             sample_ratio,
             parent_based,
             retention,
             flush,
+            sweep,
         }))
     }
 }
@@ -405,7 +463,46 @@ pub fn now_unix_us() -> i64 {
 
 /// Start the pipeline. Called at most once, from startup, only when the
 /// operator turned telemetry on and a bucket exists.
-pub fn init(config: &Config, bucket: Bucket, node: String, region: String) {
+pub fn init(
+    config: &Config,
+    bucket: Option<Bucket>,
+    node: String,
+    region: String,
+) -> anyhow::Result<()> {
+    let sink = match config.sink {
+        SinkChoice::Bucket => {
+            let bucket = bucket.expect("the bucket sink needs a bucket");
+            tracing::info!(
+                retention = %config.retention.label(),
+                sample_ratio = config.sample_ratio,
+                bucket = %bucket.name,
+                "telemetry on; Parquet to the bucket"
+            );
+            if let Retention::Days(days) = config.retention {
+                tokio::spawn(sweep_loop(bucket.clone(), days, config.sweep));
+            }
+            SinkRuntime::Bucket {
+                bucket,
+                retention: config.retention.label(),
+            }
+        }
+        SinkChoice::Otlp => {
+            tracing::info!(
+                endpoint = %config.otlp_endpoint,
+                sample_ratio = config.sample_ratio,
+                "telemetry on; OTLP to the collector"
+            );
+            SinkRuntime::Otlp {
+                client: reqwest::Client::builder()
+                    .timeout(config.otlp_timeout)
+                    .build()
+                    .map_err(|error| anyhow!("otlp client: {error}"))?,
+                traces_url: format!("{}/v1/traces", config.otlp_endpoint),
+                logs_url: format!("{}/v1/logs", config.otlp_endpoint),
+                headers: config.otlp_headers.clone(),
+            }
+        }
+    };
     let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
     let telemetry = Telemetry {
         tx,
@@ -416,20 +513,135 @@ pub fn init(config: &Config, bucket: Bucket, node: String, region: String) {
     if TELEMETRY.set(telemetry).is_err() {
         panic!("telemetry initialized twice");
     }
-    tracing::info!(
-        retention = %config.retention.label(),
-        sample_ratio = config.sample_ratio,
-        bucket = %bucket.name,
-        "telemetry on; Parquet to the bucket"
-    );
     tokio::spawn(pump(
         rx,
-        bucket,
+        sink,
         node,
         region,
-        config.retention,
+        config.service.clone(),
         config.flush,
     ));
+    Ok(())
+}
+
+enum SinkRuntime {
+    Bucket {
+        bucket: Bucket,
+        retention: String,
+    },
+    Otlp {
+        client: reqwest::Client,
+        traces_url: String,
+        logs_url: String,
+        headers: Vec<(String, String)>,
+    },
+}
+
+impl SinkRuntime {
+    /// Ship one flush interval's events. Encoding runs on the blocking
+    /// pool either way; a failed batch is warned about and lost —
+    /// telemetry never retries into backpressure.
+    async fn flush(
+        &self,
+        spans: Vec<Span>,
+        logs: Vec<Log>,
+        node: &str,
+        region: &str,
+        service: &str,
+    ) {
+        match self {
+            SinkRuntime::Bucket { bucket, retention } => {
+                let node_ = node.to_string();
+                let region_ = region.to_string();
+                let encoded = tokio::task::spawn_blocking(move || {
+                    let spans = (!spans.is_empty())
+                        .then(|| encode_spans(&spans, &node_, &region_))
+                        .transpose()?;
+                    let logs = (!logs.is_empty())
+                        .then(|| encode_logs(&logs, &node_, &region_))
+                        .transpose()?;
+                    anyhow::Ok((spans, logs))
+                })
+                .await;
+                let (span_bytes, log_bytes) = match flatten(encoded) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!(%error, "telemetry batch lost: encode failed");
+                        return;
+                    }
+                };
+                let meta = [
+                    ("celld-retention", retention.as_str()),
+                    ("celld-schema", SCHEMA_VERSION),
+                ];
+                for (prefix, bytes) in [(TRACES_PREFIX, span_bytes), (LOGS_PREFIX, log_bytes)] {
+                    let Some(bytes) = bytes else { continue };
+                    let key = object_key(prefix, node, now_unix_us());
+                    if let Err(error) = bucket.put_with_meta(&key, bytes, &meta).await {
+                        tracing::warn!(%error, key, "telemetry batch lost: put failed");
+                    }
+                }
+            }
+            SinkRuntime::Otlp {
+                client,
+                traces_url,
+                logs_url,
+                headers,
+            } => {
+                let node_ = node.to_string();
+                let region_ = region.to_string();
+                let service_ = service.to_string();
+                let encoded = tokio::task::spawn_blocking(move || {
+                    let spans = (!spans.is_empty())
+                        .then(|| crate::otlp::traces_request(&spans, &node_, &region_, &service_));
+                    let logs = (!logs.is_empty())
+                        .then(|| crate::otlp::logs_request(&logs, &node_, &region_, &service_));
+                    anyhow::Ok((spans, logs))
+                })
+                .await;
+                let (span_bytes, log_bytes) = match flatten(encoded) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!(%error, "telemetry batch lost: encode failed");
+                        return;
+                    }
+                };
+                for (url, bytes) in [(traces_url, span_bytes), (logs_url, log_bytes)] {
+                    let Some(bytes) = bytes else { continue };
+                    let mut request = client
+                        .post(url.as_str())
+                        .header("content-type", "application/x-protobuf")
+                        .body(bytes);
+                    for (name, value) in headers {
+                        request = request.header(name.as_str(), value.as_str());
+                    }
+                    match request.send().await {
+                        Ok(response) if response.status().is_success() => {}
+                        Ok(response) => {
+                            tracing::warn!(
+                                status = %response.status(),
+                                url,
+                                "telemetry batch lost: collector refused"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, url, "telemetry batch lost: post failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A `spawn_blocking` result unwrapped honestly: the panic and the
+/// encode error both lose the batch with a reason.
+fn flatten<T>(joined: Result<anyhow::Result<T>, tokio::task::JoinError>) -> anyhow::Result<T> {
+    match joined {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(anyhow!("encoder panicked: {error}")),
+    }
 }
 
 /// Drain the channel into Parquet objects — one per signal per flush
@@ -437,13 +649,12 @@ pub fn init(config: &Config, bucket: Bucket, node: String, region: String) {
 /// async I/O.
 async fn pump(
     mut rx: tokio::sync::mpsc::Receiver<Event>,
-    bucket: Bucket,
+    sink: SinkRuntime,
     node: String,
     region: String,
-    retention: Retention,
+    service: String,
     flush: Duration,
 ) {
-    let retention_label = retention.label();
     let mut batch: Vec<Event> = Vec::new();
     loop {
         let deadline = tokio::time::Instant::now() + flush;
@@ -470,40 +681,7 @@ async fn pump(
                 Event::Log(log) => logs.push(log),
             }
         }
-        let node_ = node.clone();
-        let region_ = region.clone();
-        let encoded = tokio::task::spawn_blocking(move || {
-            let spans = (!spans.is_empty())
-                .then(|| encode_spans(&spans, &node_, &region_))
-                .transpose()?;
-            let logs = (!logs.is_empty())
-                .then(|| encode_logs(&logs, &node_, &region_))
-                .transpose()?;
-            anyhow::Ok((spans, logs))
-        })
-        .await;
-        let (span_bytes, log_bytes) = match encoded {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "telemetry batch lost: encode failed");
-                continue;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "telemetry batch lost: encoder panicked");
-                continue;
-            }
-        };
-        let meta = [
-            ("celld-retention", retention_label.as_str()),
-            ("celld-schema", SCHEMA_VERSION),
-        ];
-        for (prefix, bytes) in [(TRACES_PREFIX, span_bytes), (LOGS_PREFIX, log_bytes)] {
-            let Some(bytes) = bytes else { continue };
-            let key = object_key(prefix, &node, now_unix_us());
-            if let Err(error) = bucket.put_with_meta(&key, bytes, &meta).await {
-                tracing::warn!(%error, key, "telemetry batch lost: put failed");
-            }
-        }
+        sink.flush(spans, logs, &node, &region, &service).await;
         let dropped = TELEMETRY
             .get()
             .map(|telemetry| telemetry.dropped.swap(0, Ordering::Relaxed))
@@ -523,6 +701,77 @@ fn object_key(prefix: &str, node: &str, unix_us: i64) -> String {
     let hour = seconds.rem_euclid(86_400) / 3_600;
     let tag: u32 = rand::random();
     format!("{prefix}/{node}/{y:04}/{m:02}/{d:02}/{hour:02}/{unix_us}-{tag:08x}.parquet")
+}
+
+/// The retention sweep: celld deletes its own old telemetry, because
+/// an S3 lifecycle rule needs bucket-level permissions the deliberately
+/// object-scoped credentials must not require (`otel.md`). Prefix
+/// deletes over the day-partitioned layout, idempotent and safe to
+/// race between nodes — every node sweeps the whole telemetry prefix,
+/// so a dead node's data expires too. The sweep enforces the *current*
+/// configuration; the per-object retention stamp is forensic.
+async fn sweep_loop(bucket: Bucket, retention_days: u32, every: Duration) {
+    loop {
+        let cutoff = cutoff_date(now_unix_us(), retention_days);
+        let mut deleted = 0u64;
+        for prefix in [TRACES_PREFIX, LOGS_PREFIX] {
+            let objects = match bucket.list(&format!("{prefix}/")).await {
+                Ok(objects) => objects,
+                Err(error) => {
+                    tracing::warn!(%error, prefix, "telemetry sweep could not list");
+                    continue;
+                }
+            };
+            for object in objects {
+                let key = object.location.as_ref();
+                if !expired(key, prefix, cutoff) {
+                    continue;
+                }
+                match bucket.delete(key).await {
+                    Ok(()) => deleted += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, key, "telemetry sweep delete failed");
+                    }
+                }
+            }
+        }
+        if deleted > 0 {
+            tracing::info!(deleted, retention_days, "telemetry swept");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// The newest civil date old enough to delete: strictly before
+/// `retention_days` whole days ago.
+fn cutoff_date(now_unix_us: i64, retention_days: u32) -> (i64, u32, u32) {
+    let today = (now_unix_us / 1_000_000).div_euclid(86_400);
+    civil_from_days(today - retention_days as i64)
+}
+
+/// Whether a telemetry object key's day partition is older than the
+/// cutoff. Keys that do not parse as
+/// `<prefix>/<node>/<yyyy>/<mm>/<dd>/...` are never touched: the sweep
+/// deletes only what the layout proves is telemetry with a date.
+fn expired(key: &str, prefix: &str, cutoff: (i64, u32, u32)) -> bool {
+    let Some(rest) = key
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let _node = parts.next();
+    let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(y), Ok(m), Ok(d)) = (y.parse::<i64>(), m.parse::<u32>(), d.parse::<u32>()) else {
+        return false;
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return false;
+    }
+    (y, m, d) < cutoff
 }
 
 /// Days since the Unix epoch to a civil date (Howard Hinnant's
@@ -743,8 +992,36 @@ mod tests {
     }
 
     #[test]
-    fn otlp_sink_is_refused_until_built() {
-        assert!(config(&[("CELLD_OTEL", "1"), ("CELLD_OTEL_SINK", "otlp")]).is_err());
+    fn otlp_sink_parses_the_spec_env() {
+        let otlp = config(&[
+            ("CELLD_OTEL", "1"),
+            ("CELLD_OTEL_SINK", "otlp"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector:4318/"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=abc, x-team=core"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "2500"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(otlp.sink, SinkChoice::Otlp);
+        assert_eq!(otlp.otlp_endpoint, "https://collector:4318");
+        assert_eq!(
+            otlp.otlp_headers,
+            vec![
+                ("x-api-key".to_string(), "abc".to_string()),
+                ("x-team".to_string(), "core".to_string()),
+            ],
+        );
+        assert_eq!(otlp.otlp_timeout, Duration::from_millis(2500));
+        // Defaults: bucket sink, the spec's localhost collector port.
+        let plain = config(&[("CELLD_OTEL", "1")]).unwrap().unwrap();
+        assert_eq!(plain.sink, SinkChoice::Bucket);
+        assert_eq!(plain.otlp_endpoint, "http://localhost:4318");
+        assert_eq!(plain.service, "celld");
+        assert!(config(&[
+            ("CELLD_OTEL", "1"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "no-equals-sign"),
+        ])
+        .is_err());
     }
 
     #[test]
@@ -900,6 +1177,37 @@ mod tests {
         );
         // Roots decide against their own fresh id either way.
         assert_eq!(decide(true, u64::MAX / 2, None, fresh), Some(fresh));
+    }
+
+    #[test]
+    fn the_sweep_expires_by_day_partition_and_touches_nothing_else() {
+        // 2026-08-07, retention 30 days: the cutoff is 2026-07-08.
+        let cutoff = cutoff_date(1_786_111_207_000_000, 30);
+        assert_eq!(cutoff, (2026, 7, 8));
+        let old = "telemetry/traces/n1/2026/07/07/23/1-aa.parquet";
+        let boundary = "telemetry/traces/n1/2026/07/08/00/1-aa.parquet";
+        let fresh = "telemetry/traces/n1/2026/08/07/14/1-aa.parquet";
+        assert!(expired(old, TRACES_PREFIX, cutoff));
+        assert!(!expired(boundary, TRACES_PREFIX, cutoff));
+        assert!(!expired(fresh, TRACES_PREFIX, cutoff));
+        // Unparseable keys are never deleted, whatever prefix they sit
+        // under; foreign prefixes never match at all.
+        assert!(!expired(
+            "telemetry/traces/n1/not/a/date/x.parquet",
+            TRACES_PREFIX,
+            cutoff
+        ));
+        assert!(!expired(
+            "telemetry/traces/manifest.json",
+            TRACES_PREFIX,
+            cutoff
+        ));
+        assert!(!expired("deploy/current.json", TRACES_PREFIX, cutoff));
+        assert!(expired(
+            "telemetry/logs/n2/2020/01/01/00/1-aa.parquet",
+            LOGS_PREFIX,
+            cutoff
+        ));
     }
 
     #[test]

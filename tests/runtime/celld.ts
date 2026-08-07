@@ -2163,6 +2163,126 @@ Deno.test("celld joins a caller's trace and threads it into the cell", async () 
   }
 });
 
+Deno.test("celld sweeps telemetry older than the retention window", async () => {
+  const s3 = new S3Fixture();
+  // Old day-partitions from two nodes — one of them long dead — plus a
+  // key the layout does not prove is dated telemetry, which the sweep
+  // must never touch.
+  s3.putText("telemetry/traces/node-old/2020/01/01/00/1-aa.parquet", "old");
+  s3.putText("telemetry/logs/node-dead/2021/06/15/09/2-bb.parquet", "old");
+  s3.putText("telemetry/traces/manifest.json", "not-a-partition");
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-otel-sweep-" });
+  const scriptPath = `${dataDir}/noop.js`;
+  await Deno.writeTextFile(
+    scriptPath,
+    `export default { fetch() { return new Response("ok"); } };`,
+  );
+  const { child, origin } = await start({
+    ...s3Environment(s3, "node-sweeper"),
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_OTEL: "1",
+    CELLD_OTEL_FLUSH_MS: "100",
+    CELLD_OTEL_SWEEP_MS: "200",
+  });
+  try {
+    assertEquals(await (await fetch(`${origin}/js`)).text(), "ok");
+    const freshKey = () =>
+      [...s3.objects.keys()].find((key) =>
+        key.startsWith("telemetry/traces/node-sweeper/") && key.endsWith(".parquet")
+      );
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      if (
+        !s3.objects.has("telemetry/traces/node-old/2020/01/01/00/1-aa.parquet") &&
+        !s3.objects.has("telemetry/logs/node-dead/2021/06/15/09/2-bb.parquet") &&
+        freshKey() !== undefined
+      ) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert(
+      !s3.objects.has("telemetry/traces/node-old/2020/01/01/00/1-aa.parquet"),
+      "an expired traces partition must be swept",
+    );
+    assert(
+      !s3.objects.has("telemetry/logs/node-dead/2021/06/15/09/2-bb.parquet"),
+      "a dead node's expired logs must be swept too",
+    );
+    assert(
+      s3.objects.has("telemetry/traces/manifest.json"),
+      "keys the layout does not date are never touched",
+    );
+    // Today's objects survive sweeps running on a 200ms cadence.
+    assert(freshKey(), "fresh telemetry must survive the sweep");
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld ships telemetry to an OTLP collector without any bucket", async () => {
+  const posts: Array<{ path: string; contentType: string; probe: string; body: Uint8Array }> = [];
+  const collector = Deno.serve({ hostname: "127.0.0.1", port: 0 }, async (request) => {
+    posts.push({
+      path: new URL(request.url).pathname,
+      contentType: request.headers.get("content-type") ?? "",
+      probe: request.headers.get("x-probe") ?? "",
+      body: new Uint8Array(await request.arrayBuffer()),
+    });
+    return new Response(null, { status: 200 });
+  });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-otlp-" });
+  const scriptPath = `${dataDir}/otlp.js`;
+  await Deno.writeTextFile(
+    scriptPath,
+    `export default {
+      async fetch() {
+        console.log("otlp-e2e-log-line");
+        return new Response("ok");
+      }
+    };`,
+  );
+  const addr = collector.addr as Deno.NetAddr;
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_OTEL: "1",
+    CELLD_OTEL_SINK: "otlp",
+    CELLD_OTEL_FLUSH_MS: "100",
+    OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${addr.port}`,
+    OTEL_EXPORTER_OTLP_HEADERS: "x-probe=celld-otlp",
+  });
+  try {
+    assertEquals(await (await fetch(`${origin}/js`)).text(), "ok");
+    const decoder = new TextDecoder();
+    const got = (path: string, marker: string) =>
+      posts.some((post) =>
+        post.path === path &&
+        post.contentType === "application/x-protobuf" &&
+        post.probe === "celld-otlp" &&
+        // Protobuf strings are length-delimited raw UTF-8, so markers
+        // are findable without a decoder.
+        decoder.decode(post.body).includes(marker)
+      );
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      if (got("/v1/traces", "celld.fetch") && got("/v1/logs", "otlp-e2e-log-line")) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert(got("/v1/traces", "celld.fetch"), "the collector must receive the request span");
+    assert(got("/v1/logs", "otlp-e2e-log-line"), "the collector must receive the console line");
+    assert(
+      posts.every((post) => decoder.decode(post.body).includes("service.name")),
+      "every export carries the resource",
+    );
+  } finally {
+    await stop(child, origin);
+    await collector.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld refuses telemetry without a bucket to sink it", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/hello.js", import.meta.url).pathname,

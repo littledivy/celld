@@ -448,8 +448,22 @@ too, costing ~13% at 1% sampling — the fix is that untraced turns
 never touch CPED, and the number after it is the noise-band result
 above.
 
-Still to come from the v1 list: the retention sweep, the OTLP sink,
-and the fleet tax measurement for the chart.
+**v1 is complete (2026-08-08).** The final two items landed together:
+the OTLP sink (`CELLD_OTEL_SINK=otlp`) — hand-encoded OTLP/HTTP
+protobuf, no prost, no tonic, no generated crates, the same
+keep-it-out-of-the-binary trade the Parquet sink made by skipping
+arrow; standard `OTEL_EXPORTER_OTLP_{ENDPOINT,HEADERS,TIMEOUT}` and
+`OTEL_SERVICE_NAME`; boots with no bucket at all, black-box-tested
+against a fake collector receiving both signals with the resource
+attached — and the retention sweep: a task beside the pump listing
+day partitions across *all* nodes' prefixes (a dead node's telemetry
+expires too), deleting only keys the layout proves are dated
+telemetry, enforcing the current configuration with the per-object
+stamp kept as forensics. The sweep e2e seeds expired partitions from
+dead nodes, watches them vanish on a 200ms test cadence, and pins
+that undated keys and fresh objects survive. What v1 still owes is
+exactly one thing, and it is a measurement, not a feature: the fleet
+observability-tax run for the lab chart.
 
 **Trace context across boundaries (landed 2026-08-07, except the
 peer hop).** celld is one component in a larger system (ry), so

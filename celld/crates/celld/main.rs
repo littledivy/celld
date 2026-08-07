@@ -3917,22 +3917,29 @@ async fn async_main() -> anyhow::Result<()> {
             )
         };
     if let Some(config) = &telemetry_config {
-        let Some(bucket) = settings.bucket.clone() else {
-            anyhow::bail!(
-                "CELLD_OTEL is on but this node has no bucket; the bucket \
-                 sink needs one (CELLD_BUCKET)"
-            );
+        let sink_bucket = match config.sink {
+            celld::telemetry::SinkChoice::Bucket => {
+                let Some(bucket) = settings.bucket.clone() else {
+                    anyhow::bail!(
+                        "CELLD_OTEL is on but this node has no bucket; the \
+                         bucket sink needs one (CELLD_BUCKET), or choose \
+                         CELLD_OTEL_SINK=otlp"
+                    );
+                };
+                // Its own client even for the fleet bucket: each open is its
+                // own transport (bucket.rs), so telemetry PUT bursts never
+                // share a connection pool with ownership traffic.
+                Some(fleet::s3_client_with_credentials(
+                    config.bucket_override.as_deref().unwrap_or(&bucket),
+                    settings.endpoint.as_deref(),
+                    &settings.region,
+                    managed_storage.as_ref(),
+                )?)
+            }
+            // The collector path needs no bucket at all.
+            celld::telemetry::SinkChoice::Otlp => None,
         };
-        // Its own client even for the fleet bucket: each open is its own
-        // transport (bucket.rs), so telemetry PUT bursts never share a
-        // connection pool with ownership traffic.
-        let sink = fleet::s3_client_with_credentials(
-            config.bucket_override.as_deref().unwrap_or(&bucket),
-            settings.endpoint.as_deref(),
-            &settings.region,
-            managed_storage.as_ref(),
-        )?;
-        celld::telemetry::init(config, sink, node.clone(), settings.region.clone());
+        celld::telemetry::init(config, sink_bucket, node.clone(), settings.region.clone())?;
     }
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     let actor = Actor::from_environment(

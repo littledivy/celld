@@ -23,6 +23,7 @@ mod fault;
 pub mod fleet;
 pub mod js;
 pub mod ltx_repl;
+mod otlp;
 pub mod ownership_store;
 pub mod peer_auth;
 pub mod peer_probe;
