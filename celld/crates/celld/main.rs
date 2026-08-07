@@ -1758,7 +1758,6 @@ impl Actor {
                     let ownership = self.ownership.clone();
                     let node = self.state.node().to_string();
                     in_flight.push(Box::pin(async move {
-                        let before = celld::storage::write_position(&cell);
                         let mut result = runtime
                             .fire_alarm(cell.clone(), scheduled_ms)
                             .await
@@ -1775,38 +1774,32 @@ impl Actor {
                         // (wiki/designs/wake-entry-consume.md). On failure the
                         // core re-arms the alarm: at-least-once holds and the
                         // entry stays discoverable.
-                        if result.is_ok() {
-                            let after = celld::storage::write_position(&cell);
-                            if let (Some(before), Some(after)) = (before, after) {
-                                if after > before {
-                                    let proven =
-                                        match runtime.await_durable(&cell, epoch, after).await {
-                                            Ok(_) => match ownership.read_owner(&cell).await {
-                                                Ok(Some(record)) => {
-                                                    record.node.as_deref() == Some(node.as_str())
-                                                        && record.epoch == epoch
-                                                }
-                                                _ => false,
-                                            },
-                                            Err(error) => {
-                                                eprintln!(
-                                                    "celld alarm durability proof failed for \
-                                                 {cell} epoch {epoch}: {error:#}"
-                                                );
-                                                false
-                                            }
-                                        };
-                                    if !proven {
-                                        result = Err(Failure::Ambiguous);
+                        if let Ok((_, _, Some(position))) = result {
+                            let proven = match runtime.await_durable(&cell, epoch, position).await {
+                                Ok(_) => match ownership.read_owner(&cell).await {
+                                    Ok(Some(record)) => {
+                                        record.node.as_deref() == Some(node.as_str())
+                                            && record.epoch == epoch
                                     }
+                                    _ => false,
+                                },
+                                Err(error) => {
+                                    eprintln!(
+                                        "celld alarm durability proof failed for \
+                                         {cell} epoch {epoch}: {error:#}"
+                                    );
+                                    false
                                 }
+                            };
+                            if !proven {
+                                result = Err(Failure::Ambiguous);
                             }
                         }
                         CompletedEffect::plain(Event::AlarmFinished {
                             op,
                             now_ms: now_ms(),
                             now_mono_ms: started_at.elapsed().as_millis() as u64,
-                            result,
+                            result: result.map(|(at_ms, covered, _)| (at_ms, covered)),
                         })
                     }));
                 } else {

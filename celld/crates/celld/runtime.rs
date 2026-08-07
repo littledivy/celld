@@ -951,7 +951,7 @@ impl RuntimeManager {
         &self,
         cell: String,
         scheduled_ms: i64,
-    ) -> anyhow::Result<(Option<i64>, bool)> {
+    ) -> anyhow::Result<(Option<i64>, bool, Option<u64>)> {
         let tx = self
             .cells
             .lock()
@@ -967,13 +967,13 @@ impl RuntimeManager {
             reply,
         })
         .map_err(|_| anyhow!("cell isolate stopped"))?;
-        let at_ms = receive
+        let (at_ms, wrote) = receive
             .await
             .context("cell isolate dropped alarm result")??;
         js::drain_arm_gates(&cell)
             .await
             .map_err(|error| anyhow!(error))?;
-        Ok((at_ms, self.alarm_covered(&cell, at_ms)))
+        Ok((at_ms, self.alarm_covered(&cell, at_ms), wrote))
     }
 
     pub async fn ws_open(&self, cell: String, ws_id: u64, protocol: String) -> anyhow::Result<()> {
@@ -1559,6 +1559,10 @@ fn run_cell_isolate(
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as i64;
+                // `run_due_alarm` samples the handler's write delta inside
+                // its own turn — cell storage cannot be reached outside one —
+                // and the delta rides the reply so the shell can prove the
+                // consuming commit durable before the core settles the alarm.
                 let result = if now < scheduled_ms {
                     Err(anyhow!("alarm dispatched before its deadline"))
                 } else {

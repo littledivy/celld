@@ -549,7 +549,11 @@ pub enum CellJob {
     Alarm {
         scope: String,
         scheduled_ms: i64,
-        reply: tokio::sync::oneshot::Sender<Result<Option<i64>>>,
+        /// Replies with (next alarm, the handler's write delta). The delta is
+        /// sampled here, on the isolate thread inside the turn — cell storage
+        /// must never be reached from the shell — and the shell uses it to
+        /// prove the consuming commit durable before the core settles.
+        reply: tokio::sync::oneshot::Sender<Result<(Option<i64>, Option<u64>)>>,
     },
     Shutdown,
 }
@@ -1757,7 +1761,7 @@ fn handle_reentrant_job(
             let result = if now < scheduled_ms {
                 Err(anyhow!("alarm dispatched before its deadline"))
             } else {
-                service_due_alarm(tc, &scope, rx).map(|()| storage::get_alarm(&scope))
+                service_due_alarm_with_delta(tc, &scope, rx)
             };
             let _ = reply.send(result);
         }
@@ -1991,6 +1995,22 @@ fn call_fire_alarm(
     };
     run_event_value(tc, ret, Some(rx), None, None).map_err(AlarmRunError::user)?;
     Ok(())
+}
+
+/// `service_due_alarm`, returning (next alarm, the handler's write delta).
+/// The samples happen here because this call site already runs inside the
+/// cell's turn — cell storage cannot be reached outside one.
+fn service_due_alarm_with_delta(
+    tc: &mut v8::PinScope,
+    scope: &str,
+    rx: &std::sync::mpsc::Receiver<CellJob>,
+) -> Result<(Option<i64>, Option<u64>)> {
+    let before = storage::write_position(scope);
+    service_due_alarm(tc, scope, rx)?;
+    Ok((
+        storage::get_alarm(scope),
+        write_delta(before, storage::write_position(scope)),
+    ))
 }
 
 fn service_due_alarm(
@@ -3585,8 +3605,12 @@ impl Worker {
         scope: &str,
         now: i64,
         rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> Option<i64> {
+    ) -> (Option<i64>, Option<u64>) {
         let _cells = self.cells.install();
+        // The write delta is sampled inside this turn — cell storage cannot
+        // be reached outside one — and returned so the shell can prove the
+        // consuming commit durable before the core settles the alarm.
+        let before = storage::write_position(scope);
         if let Some((scheduled_at, retry)) = storage::due_alarm_entry(scope, now) {
             storage::begin_alarm_handler(scope, scheduled_at);
             match self.fire_alarm(scope, retry, rx) {
@@ -3599,7 +3623,10 @@ impl Worker {
                 ),
             }
         }
-        storage::get_alarm(scope)
+        (
+            storage::get_alarm(scope),
+            write_delta(before, storage::write_position(scope)),
+        )
     }
 
     /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
