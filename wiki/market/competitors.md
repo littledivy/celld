@@ -49,6 +49,13 @@ heavyweight coding agents a team runs per-task (see the market snapshot below).
 - Self-host story not credible: workerd's DO storage is `none` / `inMemory` /
   `localDisk` marked EXPERIMENTAL, single-machine, no
   replication/routing/uniqueness. This is the gap. [3]
+  **Update 2026-08-06**: closing, slowly. kentonv, in celld's launch HN
+  thread, surfaced workerd PR #6780 — DO clustering for self-hosters,
+  NFSv4-backed first ("could imagine a follow-up to support LiteFS"), and
+  conceded "celld is definitely ahead of us here." The durable moat is
+  therefore bucket-native coordination (no shared filesystem), RPO=0, and
+  the private corpus — not workerd's inability. See
+  [[reception-day-one]].
 - Incident record: Jun 12 2025 (SQLite-DO error rate peaked 22% for 2.5h —
   dependency on a third-party cloud KV store); Nov 18 2025 (~2h10m global
   outage, worst since 2019, Rust unwrap panic in core proxy); Dec 5 2025

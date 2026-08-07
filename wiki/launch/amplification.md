@@ -20,3 +20,18 @@ just the "don't lose this link" file. Check it at release checkpoint E
   self-hosting, and Cloudflare as the only landlord.
   Angle at launch: agree with the architecture, offer the version that runs on
   your own machines.
+- **jpschroeder's celld-for-agents endorsement thread** —
+  <https://x.com/jpschroeder/status/2085099179110703584> (Justin Schroeder,
+  standardcode.ai, 2026-08-05): "celld might be the most important architecture
+  project of the year." A customer-voiced version of the cell-vs-sandbox
+  taxonomy: per-agent isolation without sandboxes, per-agent SQLite so logging
+  never contends, hibernation, and DO's "Achilles' heel: they only run on…
+  Cloudflare." Already asked the compat question publicly and got the
+  compat-page answer. See [[reception-day-one]].
+- **kentonv's HN comments on workerd DO clustering** —
+  <https://news.ycombinator.com/item?id=49185430> and
+  <https://github.com/cloudflare/workerd/pull/6780>: "celld is definitely ahead
+  of us here" and "I love that there are multiple implementations now."
+  Friendly, quotable, and the strongest third-party validation the launch got —
+  from the DO author. Engage the "multiple implementations" framing, not a
+  rivalry framing.

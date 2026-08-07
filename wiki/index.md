@@ -126,7 +126,9 @@ and the curated request-path numbers.
 literally the homepage hero.
 [`round-7-friction-log.md`](launch/round-7-friction-log.md) is the run behind
 that public promise. [`launch-tweet.md`](launch/launch-tweet.md) is the draft
-and its gate; [`cold-review-1.md`](launch/cold-review-1.md) is an outside
+and its gate; [`reception-day-one.md`](launch/reception-day-one.md) is what HN
+and X actually said on 2026-08-05 and the work it implies;
+[`cold-review-1.md`](launch/cold-review-1.md) is an outside
 reader's pass over celld.dev and the open items it left;
 [`amplification.md`](launch/amplification.md) is the post-launch list.
 
