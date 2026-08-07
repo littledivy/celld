@@ -319,11 +319,31 @@ default; the tax is a chart, not an estimate.
    (host-only / full), sink selection, telemetry-bucket override,
    sampling, flush cadence — parsed in the shell the way
    `pool_limits` is, absent from the core.
-3. **The telemetry runtime.** One dedicated thread (the Deno
-   pattern), a bounded channel from the hot path, and a drop counter
-   when the channel is full — dropped telemetry is itself telemetry,
-   never backpressure. A batch-writer trait with sinks behind it.
-   Nothing here may ever block a tokio worker or hold a turn.
+3. **The telemetry pipeline — on the shared runtime, not a
+   dedicated thread.** An earlier revision imported Deno's
+   dedicated-thread pattern; re-derived from celld's constraints
+   (ry's question), it comes out differently. Deno needs the thread
+   because its main loop is a current-thread runtime interleaved
+   with JS — telemetry I/O there steals time from user code. celld's
+   host runtime is multi-threaded and already owns all I/O; a
+   telemetry PUT is one more async upload, and D1's principle is one
+   runtime, no special threads — step 8 existed to delete them. So:
+   record inline (build the wide event, push to a **bounded**
+   channel; a full channel increments a drop counter and never
+   blocks — under saturation celld sheds telemetry, counted, not
+   requests); one ordinary tokio task drains and batches; encode
+   bursts (zstd, later Parquet) go to `spawn_blocking`, the
+   `prune_local_cache` treatment; sinks behind a batch-writer trait.
+   Exit-time flush is bounded and timeout-guarded in the shutdown
+   path. If the lab ever shows telemetry I/O contaminating serving
+   p99, a dedicated thread is a one-commit fallback — everything
+   behind the channel is sink-agnostic. Also adopted from the tokio
+   ecosystem's own shape (inline atomics, channel to an aggregator
+   task, export wherever pointed): sample
+   `tokio::runtime::RuntimeMetrics` — queue depths, busy ratios,
+   steal counts — into the metrics stream, so "was the node
+   saturated" has an answer in every incident for the cost of
+   reading atomics.
 
 **Phase 1 — host-only tracing. The ~1-2% product.**
 
