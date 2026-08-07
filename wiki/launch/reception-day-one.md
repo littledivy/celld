@@ -139,16 +139,16 @@ celld as part of a moment rather than an outlier.
   Rivet, Restate, and the late Jamsocket/Plane were named. The
   competitive set the thread assembled matches [[competitors]].
 
-## Messaging drift to watch
+## Litestream, informally
 
 ry's X replies say celld "is built on litestream (well, a rust port of
-it)" and answered "is it using litestream for replication?" with
-"yes". [[launch-tweet]] settled the precise claim the other way: celld
-runs no Litestream; it replicates in Litestream's v0.5 LTX format and
-is *verified against* Litestream as an oracle. The informal answer is
-fine for X, but the precise version lives in `crates/ltx/README.md`
-and the chalkboard credit — keep those the authority, because the HN
-thread already repeated "they used litestream" as fact.
+it)", and the HN thread repeated "they used litestream". ry's call
+(2026-08-07): that is fine — to a first approximation it *is*
+Litestream, and the informal answer is the right one in public. The
+precise provenance (replicates in Litestream's v0.5 LTX format,
+verified byte-for-byte against the real binary as an oracle) lives in
+`crates/ltx/README.md` and the chalkboard credit for anyone who wants
+it; no correction campaign needed.
 
 Two launch-adjacent observations, no action needed yet: the no-PR
 contribution policy was the top HN thread and read as sympathetic
