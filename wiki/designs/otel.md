@@ -283,5 +283,16 @@ at span creation, host-only vs full mode, sink selection (bucket /
 OTLP / both), and batch/flush cadence. Boot-time env configuration
 is enough for v0; runtime toggling is a later luxury.
 
+**The telemetry bucket is its own knob, defaulting to the main one.**
+Zero configuration means telemetry lands in the fleet bucket under
+its own prefix — but the destination is overridable, because the two
+kinds of data want different treatment: telemetry tolerates a
+lifecycle rule, a cheaper storage class, and looser credentials than
+the replication objects the fleet's durability rests on, and an
+operator may reasonably want the write-heavy telemetry stream and
+its access patterns kept away from the bucket that holds the
+databases. Same config shape as the main bucket, one extra optional
+value, no behavior change when unset.
+
 Not in scope here: when to build any of this. The decision that
 *is* recorded: the lab charts do not wait for it.
