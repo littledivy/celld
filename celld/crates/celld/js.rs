@@ -13,7 +13,7 @@ use crate::storage;
 use anyhow::{anyhow, Context as _, Result};
 use futures_util::StreamExt as _;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -453,46 +453,29 @@ pub struct HttpResponse {
     pub write_position: Option<u64>,
 }
 
-/// Jobs accepted by one resident cell isolate. While a handler awaits an
-/// outbound operation, the isolate may service another event, matching the
-/// Durable Objects event-loop semantics and allowing RPC call-backs (A→B→A).
-/// Hand an event back to the shell to run somewhere else.
-///
-/// Used by the one case that cannot run where it arrived: a top-level
-/// Worker fetch reaching a cell isolate that is already running an actor
-/// event. `celld_logic::schedule::route_worker_fetch` decides; this
-/// performs.
-pub type Reschedule = Arc<dyn Fn(crate::WorkerJob) + Send + Sync>;
+/// Which alarm a dispatch runs, and who owns its bookkeeping.
+pub enum AlarmDispatch {
+    /// Claim whatever is due now, and record the outcome. Production only
+    /// ever asks for this.
+    Due,
+    /// Claim whatever is armed, however far ahead its deadline. Test-only:
+    /// the corpus asserts on retry accounting without waiting out real
+    /// deadlines.
+    Armed,
+    /// The caller has already claimed it. Dispatch with this retry count and
+    /// leave the bookkeeping to them. Test-only, so the corpus can assert on
+    /// the claim and the handler separately.
+    Claimed(i64),
+}
 
+/// One event a cell receives.
+///
+/// Every variant is something the outside world did to the cell, and each
+/// becomes an `InFlight` entry driven by its own tokio task. Lifecycle —
+/// taking a cell in, giving it back, cancelling a request — is not here: it
+/// is a direct call on the isolate, because it is not an event and has no
+/// handler to run.
 pub enum CellJob {
-    /// Take a cell into this isolate, or give it back.
-    ///
-    /// The per-cell half of startup that needs V8: marking the cell local so
-    /// the harness dispatches to it in-isolate, and restoring its persisted
-    /// id name. Everything else a cell needs at startup — opening its
-    /// SQLite, watching its alarm — touches no isolate and stays on the
-    /// caller.
-    ///
-    /// A job rather than a direct call because the isolate belongs to a
-    /// thread that may be mid-handler, and `SharedIsolate::lock` blocks. A
-    /// tokio worker parked on V8 is the one thing this runtime refuses.
-    Adopt {
-        scope: String,
-        /// The cell's SQLite, when it is arriving. `None` when it leaves.
-        ///
-        /// Opened here rather than by the caller because `storage`'s
-        /// connections are thread-local: a connection belongs to the thread
-        /// that opened it, and the thread that must use it is this one.
-        /// Closing has the same constraint, which is what makes deferring
-        /// this job out of reentrant dispatch load-bearing rather than
-        /// tidy — the close must not happen while a handler is suspended.
-        db_path: Option<String>,
-        alarm_watcher: Option<Arc<std::sync::atomic::AtomicI64>>,
-        owned: bool,
-        /// The cell's next alarm, so the caller can tell the observer
-        /// without needing the connection itself.
-        reply: tokio::sync::oneshot::Sender<Result<Option<i64>>>,
-    },
     Fetch {
         request_id: Option<RequestId>,
         scope: String,
@@ -501,29 +484,6 @@ pub enum CellJob {
         method: String,
         body: Vec<u8>,
         headers: Vec<(String, String)>,
-        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-    },
-    /// Run the worker's `export default fetch` INSIDE this cell isolate. When
-    /// the worker routes `env.NS.get(id)` to a scope this isolate owns, the DO
-    /// call resolves in-isolate, avoiding the `__do_call` host round trip.
-    WorkerFetch {
-        request_id: RequestId,
-        url: String,
-        method: String,
-        body: Vec<u8>,
-        headers: Vec<(String, String)>,
-        /// Keeps the landing cell unavailable to another top-level Worker
-        /// request until this event, including post-response work, is done.
-        inline_activity: crate::CellActivityGuard,
-        /// If this job is observed while another event is already driving the
-        /// landing isolate, run it on the ordinary stateless Worker pool. A
-        /// Worker fetch cannot be nested in the same V8 isolate, but its DO
-        /// calls may safely re-enter this cell through the normal host path.
-        /// Where to send this event instead, because it cannot run here.
-        /// A closure rather than a queue: the cell isolate does not know
-        /// what a pool is, and the thing on the other end changed once
-        /// already (worker threads to the isolate pool).
-        reschedule: Reschedule,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     },
     Rpc {
@@ -553,19 +513,44 @@ pub enum CellJob {
         was_clean: bool,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
-    AbortFetch {
-        request_id: RequestId,
-    },
     Alarm {
         scope: String,
         scheduled_ms: i64,
+        /// Which alarm to run, and who owns the bookkeeping.
+        claim: AlarmDispatch,
         /// Replies with (next alarm, the handler's write delta). The delta is
-        /// sampled here, on the isolate thread inside the turn — cell storage
-        /// must never be reached from the shell — and the shell uses it to
-        /// prove the consuming commit durable before the core settles.
+        /// sampled inside the turn — cell storage must never be reached from
+        /// the shell — and the shell uses it to prove the consuming commit
+        /// durable before the core settles. Every answer shape samples it the
+        /// same way now, in `InFlight::answer_settled`.
         reply: tokio::sync::oneshot::Sender<Result<(Option<i64>, Option<u64>)>>,
     },
-    Shutdown,
+}
+
+impl CellJob {
+    /// The cell this event addresses, which is also the realm it runs in.
+    pub fn scope(&self) -> &str {
+        match self {
+            CellJob::Fetch { scope, .. }
+            | CellJob::Rpc { scope, .. }
+            | CellJob::WsOpen { scope, .. }
+            | CellJob::WsMessage { scope, .. }
+            | CellJob::WsClosed { scope, .. }
+            | CellJob::Alarm { scope, .. } => scope,
+        }
+    }
+
+    /// Fail this event without running it.
+    pub fn fail(self, error: anyhow::Error) {
+        match self {
+            CellJob::Fetch { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::Rpc { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::WsOpen { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::WsMessage { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::WsClosed { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::Alarm { reply, .. } => drop(reply.send(Err(error))),
+        }
+    }
 }
 
 /// Outbound WebSocket traffic from a DO's `ws.send`/`ws.close`. The host holds
@@ -814,51 +799,21 @@ pub fn ws_unregister(id: u64) {
         decrement_regular_ws(&meta.scope);
     }
 }
-// Deliberately NOT on `IoContext`: this is reached only from the cell
-// `webSocketMessage` path, and the DO contract serializes a cell's events, so
-// there is no second request to confuse it with. It moves when cells adopt
-// the multiplexing loop, which is its own design.
-thread_local! {
-    // Output-gate capture. While a `webSocketMessage` runs, its outbound frames
-    // are collected here instead of hitting the wire, so the shell can hold them
-    // until the message's write is durable. A stack: a reentrant event pushes
-    // its own buffer, and frames nested inside a capturing event land on top.
-    //
-    // What may be captured is decided per socket, by `ws_gate_may_hold`, and
-    // that check is what keeps this from deadlocking. Delivering a message runs
-    // the isolate's event loop, which drives every ready task on this thread,
-    // not just this handler -- so anything captured here is withheld for as
-    // long as that loop runs.
-    static WS_CAPTURE: RefCell<Vec<Vec<(u64, WsOut)>>> = const { RefCell::new(Vec::new()) };
-}
-
-thread_local! {
-    // Which cell an event belongs to, and the committed-write position it
-    // started at. An outbound effect raised during that event consults this:
-    // if the handler has advanced the position, the effect waits for the
-    // output gate before leaving the process.
-    //
-    // A stack, like WS_CAPTURE, so a reentrant event nests. Empty for
-    // stateless Worker code, which owns no cell and gates nothing.
-    static EGRESS_GATE: RefCell<Vec<(String, u64)>> = const { RefCell::new(Vec::new()) };
-}
-
 /// Held for the duration of one cell event; pops on every exit path.
 pub struct EgressGateScope;
 
 impl Drop for EgressGateScope {
     fn drop(&mut self) {
-        EGRESS_GATE.with(|gate| {
-            gate.borrow_mut().pop();
-        });
+        current_context().egress.lock().unwrap().pop();
     }
 }
 
 pub fn egress_gate_enter(cell: &str, position: Option<u64>) -> EgressGateScope {
-    EGRESS_GATE.with(|gate| {
-        gate.borrow_mut()
-            .push((cell.to_string(), position.unwrap_or(0)))
-    });
+    current_context()
+        .egress
+        .lock()
+        .unwrap()
+        .push((cell.to_string(), position.unwrap_or(0)));
     EgressGateScope
 }
 
@@ -867,12 +822,11 @@ pub fn egress_gate_enter(cell: &str, position: Option<u64>) -> EgressGateScope {
 /// effect may go straight out -- the ordinary read-only case, which must not
 /// pay a durability round trip.
 fn egress_gate_pending() -> Option<(String, u64)> {
-    EGRESS_GATE.with(|gate| {
-        let stack = gate.borrow();
-        let (cell, before) = stack.last()?;
-        let position = storage::write_position(cell)?;
-        (position > *before).then(|| (cell.clone(), position))
-    })
+    let context = current_context();
+    let stack = context.egress.lock().unwrap();
+    let (cell, before) = stack.last()?;
+    let position = storage::write_position(cell)?;
+    (position > *before).then(|| (cell.clone(), position))
 }
 
 /// Wait for the cell's outstanding write to be proven durable before an
@@ -931,11 +885,20 @@ async fn gated_channel_send<T>(
 }
 
 fn ws_capture_begin() {
-    WS_CAPTURE.with(|c| c.borrow_mut().push(Vec::new()));
+    current_context()
+        .ws_capture
+        .lock()
+        .unwrap()
+        .push(Vec::new());
 }
 
 fn ws_capture_take() -> Vec<(u64, WsOut)> {
-    WS_CAPTURE.with(|c| c.borrow_mut().pop().unwrap_or_default())
+    current_context()
+        .ws_capture
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap_or_default()
 }
 
 /// Whether a socket is one the output gate may hold frames for: a hibernatable
@@ -974,11 +937,13 @@ fn ws_deferred() -> &'static std::sync::Mutex<HashMap<u64, Vec<WsOut>>> {
 }
 
 fn ws_emit(id: u64, out: WsOut) {
-    let capturing = WS_CAPTURE.with(|c| !c.borrow().is_empty());
-    if capturing && ws_gate_may_hold(id) {
-        WS_CAPTURE.with(|c| c.borrow_mut().last_mut().unwrap().push((id, out)));
+    let context = current_context();
+    let mut capture = context.ws_capture.lock().unwrap();
+    if !capture.is_empty() && ws_gate_may_hold(id) {
+        capture.last_mut().unwrap().push((id, out));
         return;
     }
+    drop(capture);
     // A socket the isolate opened itself, which the capture above deliberately
     // will not hold: releasing captured frames waits for the handler to
     // return, and this handler may be awaiting a reply to the very frame being
@@ -1092,24 +1057,55 @@ fn cell_gates() -> &'static Mutex<HashMap<String, celld_logic::gate::InputGate>>
     CELL_GATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// May another event be delivered to this cell right now?
+static GATE_WAITERS: OnceLock<Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<()>>>>> =
+    OnceLock::new();
+
+/// Events waiting for a cell's input gate to open, in arrival order.
 ///
-/// The one question the delivery points ask. A cell with no gate — the
-/// common case, since only `blockConcurrencyWhile` takes one — is open.
-fn cell_gate_is_open(scope: &str) -> bool {
-    cell_gates()
-        .lock()
-        .unwrap()
-        .get(scope)
-        .is_none_or(|gate| gate.is_open())
+/// Step 6 deleted this queue, correctly at the time: an event the gate
+/// refused stayed on the cell's job channel until a later delivery point
+/// took it, so the channel *was* the queue and a second one could disagree
+/// with it. Drives have no channel, so a refused event needs somewhere to
+/// wait, and workerd keeps the same structure for the same reason
+/// (`io-gate.h`, `kj::List<Waiter, &Waiter::link> waiters`).
+///
+/// In the shell rather than in `celld_logic::gate`, because what waits is a
+/// tokio task and the core is sans-IO. The core still owns the decision —
+/// `is_open` — and this owns only the waking.
+fn gate_waiters() -> &'static Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<()>>>> {
+    GATE_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// May this cell take another event now?
+/// Take a ticket to be woken when `cell`'s gate opens, or `None` if it is
+/// open now.
 ///
-/// Every delivery point asks exactly this, and a non-cell event — a
-/// stateless request, an internal fetch — has no gate and is never refused.
-fn may_deliver(actor_scope: Option<&str>) -> bool {
-    actor_scope.is_none_or(cell_gate_is_open)
+/// The gate's lock is held across the check and the enqueue, so a release
+/// that lands between the two cannot leave an event waiting on a gate that
+/// is already open.
+pub fn cell_gate_wait(cell: &str) -> Option<tokio::sync::oneshot::Receiver<()>> {
+    let gates = cell_gates().lock().unwrap();
+    if gates.get(cell).is_none_or(|gate| gate.is_open()) {
+        return None;
+    }
+    let (wake, waiter) = tokio::sync::oneshot::channel();
+    gate_waiters()
+        .lock()
+        .unwrap()
+        .entry(cell.to_string())
+        .or_default()
+        .push(wake);
+    drop(gates);
+    Some(waiter)
+}
+
+/// Wake everything waiting on `cell`'s gate. Each re-checks and re-queues if
+/// another block took the gate first, so waking all of them is correct and
+/// the order they resume in is theirs to lose, not this function's to keep.
+fn wake_gate_waiters(cell: &str) {
+    let waiters = gate_waiters().lock().unwrap().remove(cell);
+    for wake in waiters.into_iter().flatten() {
+        let _ = wake.send(());
+    }
 }
 
 /// The event holding this cell's gate died without releasing it.
@@ -1121,6 +1117,7 @@ fn cell_gate_abandon(scope: &str) {
     if let Some(gate) = cell_gates().lock().unwrap().get_mut(scope) {
         gate.abandon();
     }
+    wake_gate_waiters(scope);
 }
 
 /// JS promise resolvers awaiting an async op, keyed by the op's id.
@@ -1259,8 +1256,6 @@ enum RunLoopOutcome<T> {
 fn run_loop_then<'s, T, F>(
     tc: &mut v8::PinScope<'s, '_>,
     promise: v8::Local<v8::Promise>,
-    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
-    actor_scope: Option<&str>,
     request_id: Option<RequestId>,
     drain_spawned_ops: bool,
     on_fulfilled: F,
@@ -1289,10 +1284,6 @@ where
     let mut output = None;
     let mut background = None;
     let mut request_cancelled = false;
-    // Unknown until the handler first suspends. Cache the deadline so an actor
-    // with pending async I/O does not query SQLite on every 10 ms input-gate
-    // wakeup. Reentrant events invalidate it because they may change the alarm.
-    let mut next_alarm_at: Option<Option<i64>> = None;
     let result = loop {
         let mut published_this_turn = false;
         if !request_cancelled && take_request_cancellation(request_id) {
@@ -1327,55 +1318,6 @@ where
                     break Err(anyhow!("rejected: {}", reject_reason(tc, promise)))
                 }
                 v8::PromiseState::Pending => {}
-            }
-        }
-        // Reentrant jobs are serviced before AND after the response publishes:
-        // post-response waitUntil work may call back into this cell (A→A), and
-        // a pending job would otherwise stall until the handler budget.
-        if let Some(rx) = cell_rx {
-            let mut serviced_event = false;
-            while service_reentrant(tc, actor_scope, rx)? {
-                serviced_event = true;
-                // Adopt ops the job just enqueued (an AbortFetch's abort
-                // listener registering waitUntil work, say) BEFORE the next
-                // job runs: a reentrant dispatch drains the shared spawn
-                // queue into its own region and aborts the survivors on
-                // exit, so an op left queued here would be silently killed
-                // and its promise purged — this event then waits on it
-                // forever.
-                for (id, fut) in asyncrt::drain_spawns() {
-                    let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
-                    idmap.insert(h.id(), id);
-                }
-            }
-            if output.is_none() && !request_cancelled && take_request_cancellation(request_id) {
-                request_cancelled = true;
-                if let Some(id) = request_id {
-                    let _ = abort_incoming_request(tc, id);
-                }
-                background = end_event_context(tc)?;
-            }
-            if serviced_event {
-                next_alarm_at = None;
-            }
-            tc.perform_microtask_checkpoint();
-            if let Some(error) = take_execution_termination(tc) {
-                break Err(error);
-            }
-            if !request_cancelled && output.is_none() {
-                match promise.state() {
-                    v8::PromiseState::Fulfilled => {
-                        let callback = on_fulfilled.take().expect("handler callback used once");
-                        let (value, wait_until) = callback(tc, promise.result(tc))?;
-                        published_this_turn = wait_until.is_some();
-                        output = Some(value);
-                        background = wait_until;
-                    }
-                    v8::PromiseState::Rejected => {
-                        break Err(anyhow!("rejected: {}", reject_reason(tc, promise)))
-                    }
-                    v8::PromiseState::Pending => {}
-                }
             }
         }
         // Response marshalling can start a bounded JS-to-host body pump and
@@ -1414,50 +1356,10 @@ where
                 break Ok(RunLoopOutcome::Complete(output.take().unwrap()));
             }
         }
-        // An alarm is an incoming event like any other, so a held gate stops
-        // it too. It stays due and fires after the block releases.
-        if !request_cancelled && output.is_none() && may_deliver(actor_scope) {
-            if let Some(scope) = actor_scope {
-                let alarm_at = *next_alarm_at.get_or_insert_with(|| storage::get_alarm(scope));
-                if alarm_at.is_some_and(|alarm_at| alarm_at <= unix_now_ms()) {
-                    service_due_alarm(tc, scope, cell_rx.expect("actor events have a receiver"))?;
-                    next_alarm_at = None;
-                    continue;
-                }
-            }
-        }
         if region.is_empty() {
             if request_cancelled {
                 tracing::warn!("request-cancellation waitUntil stalled with no pending op");
                 break Ok(RunLoopOutcome::RequestCancelled);
-            }
-            // The third delivery point: an event with nothing left to await
-            // but an alarm ahead of it blocks on the channel. Gated like the
-            // other two — a holder that reaches here is genuinely stalled,
-            // and falls through to say so rather than eat the budget.
-            if output.is_none() && may_deliver(actor_scope) {
-                if let (Some(rx), Some(Some(alarm_at))) = (cell_rx, next_alarm_at) {
-                    let elapsed = started.elapsed();
-                    if elapsed >= budget {
-                        break Err(anyhow!("handler exceeded {}s budget", budget.as_secs()));
-                    }
-                    let until_alarm =
-                        Duration::from_millis(alarm_at.saturating_sub(unix_now_ms()).max(0) as u64);
-                    let wait = (budget - elapsed).min(until_alarm);
-                    match rx.recv_timeout(wait) {
-                        Ok(job) => {
-                            if !handle_reentrant_job(tc, rx, job)? {
-                                break Err(anyhow!("cell shutting down"));
-                            }
-                            next_alarm_at = None;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            break Err(anyhow!("cell channel disconnected"));
-                        }
-                    }
-                    continue;
-                }
             }
             break match output.take() {
                 Some(_) => Err(anyhow!("waitUntil stalled with no pending op")),
@@ -1479,16 +1381,11 @@ where
         // cancellation raised on another thread, so its wait is bounded the
         // same way an actor's is. Non-abortable internal fetches retain the
         // uncapped wait.
-        let mut wait = if cell_rx.is_some() || request_id.is_some() {
+        let wait = if request_id.is_some() {
             remaining.min(Duration::from_millis(10))
         } else {
             remaining
         };
-        if let Some(Some(alarm_at)) = next_alarm_at {
-            wait = wait.min(Duration::from_millis(
-                alarm_at.saturating_sub(unix_now_ms()).max(0) as u64,
-            ));
-        }
         let joined = asyncrt::block_on(async {
             tokio::time::timeout(wait, region.join_next_with_id()).await
         });
@@ -1496,17 +1393,15 @@ where
             Ok(Some(Ok((tid, (id, res))))) => {
                 idmap.remove(&tid);
                 resolve_res(tc, id, res);
-                next_alarm_at = None;
             }
             Ok(Some(Err(je))) => {
                 // op panicked/aborted → reject its promise
                 if let Some(id) = idmap.remove(&je.id()) {
                     resolve_res(tc, id, Err("op aborted".into()));
-                    next_alarm_at = None;
                 }
             }
             Ok(None) => {} // region drained concurrently; loop re-checks
-            Err(_) if cell_rx.is_some() || request_id.is_some() => continue,
+            Err(_) if request_id.is_some() => continue,
             Err(_) => break Err(anyhow!("handler exceeded {}s budget", budget.as_secs())),
         }
     };
@@ -1527,11 +1422,8 @@ where
 fn run_loop<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     promise: v8::Local<v8::Promise>,
-    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
 ) -> Result<v8::Local<'s, v8::Value>> {
-    match run_loop_then(tc, promise, cell_rx, None, None, false, |_tc, value| {
-        Ok((value, None))
-    })? {
+    match run_loop_then(tc, promise, None, false, |_tc, value| Ok((value, None)))? {
         RunLoopOutcome::Complete(value) => Ok(value),
         RunLoopOutcome::RequestCancelled => Err(anyhow!("The client has disconnected")),
     }
@@ -1553,7 +1445,6 @@ fn resolved_promise<'s>(
 fn complete_fetch_event<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     ret: v8::Local<'s, v8::Value>,
-    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
     critical_scope: Option<&str>,
     // The cell's committed-write position sampled before the handler ran. The
     // response's `write_position` is set only if the handler advanced it, so
@@ -1569,32 +1460,24 @@ fn complete_fetch_event<'s>(
     };
     let mut reply = Some(reply);
     let result = promise.and_then(|promise| {
-        run_loop_then(
-            tc,
-            promise,
-            cell_rx,
-            critical_scope,
-            request_id,
-            false,
-            |tc, value| {
-                if let Some(error) = critical_scope.and_then(storage::sql_critical_error) {
-                    return Err(anyhow!(error));
-                }
-                let mut response = read_response(tc, value, cell_rx)?;
-                // Gate on durability only if this handler advanced the cell's
-                // committed-write position past where it was before the handler
-                // ran -- a per-request write, not celld's activation writes.
-                response.write_position = write_delta(
-                    writes_before,
-                    critical_scope.and_then(storage::write_position),
-                );
-                let wait_until = end_event_context(tc)?;
-                if let Some(reply) = reply.take() {
-                    let _ = reply.send(Ok(response));
-                }
-                Ok(((), wait_until))
-            },
-        )
+        run_loop_then(tc, promise, request_id, false, |tc, value| {
+            if let Some(error) = critical_scope.and_then(storage::sql_critical_error) {
+                return Err(anyhow!(error));
+            }
+            let mut response = read_response(tc, value)?;
+            // Gate on durability only if this handler advanced the cell's
+            // committed-write position past where it was before the handler
+            // ran -- a per-request write, not celld's activation writes.
+            response.write_position = write_delta(
+                writes_before,
+                critical_scope.and_then(storage::write_position),
+            );
+            let wait_until = end_event_context(tc)?;
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(Ok(response));
+            }
+            Ok(((), wait_until))
+        })
     });
     let result = match critical_scope.and_then(storage::sql_critical_error) {
         Some(error) => Err(anyhow!(error)),
@@ -1621,23 +1504,15 @@ fn complete_fetch_event<'s>(
 fn run_event_value<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     ret: v8::Local<'s, v8::Value>,
-    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
-    actor_scope: Option<&str>,
     request_id: Option<RequestId>,
 ) -> Result<v8::Local<'s, v8::Value>> {
     let promise = match ret.try_cast::<v8::Promise>() {
         Ok(promise) => promise,
         Err(_) => resolved_promise(tc, ret)?,
     };
-    let result = run_loop_then(
-        tc,
-        promise,
-        cell_rx,
-        actor_scope,
-        request_id,
-        true,
-        |tc, value| Ok((value, end_event_context(tc)?)),
-    );
+    let result = run_loop_then(tc, promise, request_id, true, |tc, value| {
+        Ok((value, end_event_context(tc)?))
+    });
     match result {
         Ok(RunLoopOutcome::Complete(value)) => Ok(value),
         Ok(RunLoopOutcome::RequestCancelled) => Err(anyhow!("The client has disconnected")),
@@ -1646,153 +1521,6 @@ fn run_event_value<'s>(
             Err(error)
         }
     }
-}
-
-fn handle_reentrant_job(
-    tc: &mut v8::PinScope,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-    job: CellJob,
-) -> Result<bool> {
-    let _in_flight = InFlightCell::enter(job_scope(&job));
-    match job {
-        CellJob::Fetch {
-            request_id,
-            scope,
-            name,
-            url,
-            method,
-            body,
-            headers,
-            reply,
-        } => {
-            let result = register_actor_name(tc, &scope, name.as_deref()).and_then(|()| {
-                call_dispatch_to(
-                    tc,
-                    &scope,
-                    FetchRequest {
-                        url: &url,
-                        method: &method,
-                        body: &body,
-                        headers: &headers,
-                        request_id,
-                    },
-                    rx,
-                )
-            });
-            let _ = reply.send(result);
-        }
-        CellJob::Rpc {
-            scope,
-            name,
-            method,
-            args,
-            reply,
-        } => {
-            let result = register_actor_name(tc, &scope, name.as_deref())
-                .and_then(|()| call_dispatch_rpc(tc, &scope, &method, args, rx));
-            let _ = reply.send(result);
-        }
-        CellJob::WsOpen {
-            scope,
-            ws_id,
-            protocol,
-            reply,
-        } => {
-            let result = call_dispatch_ws_open(tc, &scope, ws_id, &protocol, rx);
-            let _ = reply.send(result);
-        }
-        CellJob::WsMessage {
-            scope,
-            ws_id,
-            data,
-            reply,
-        } => {
-            let result = call_dispatch_ws(tc, &scope, ws_id, data, rx);
-            let _ = reply.send(result);
-        }
-        CellJob::WsClosed {
-            scope,
-            ws_id,
-            code,
-            reason,
-            was_clean,
-            reply,
-        } => {
-            let result = call_dispatch_ws_closed(tc, &scope, ws_id, code, &reason, was_clean, rx);
-            let _ = reply.send(result);
-        }
-        // Two top-level Worker events cannot run concurrently in one isolate.
-        // The idle reservation normally prevents this path, but a queued job
-        // can be observed by a nested actor event under enough overlap. Move
-        // it to the stateless pool; any call back to this cell then arrives as
-        // an ordinary reentrant CellJob::Fetch, which is supported above.
-        CellJob::WorkerFetch {
-            request_id,
-            url,
-            method,
-            body,
-            headers,
-            inline_activity: _inline_activity,
-            reschedule,
-            reply,
-        } => {
-            // The reentrant pump implies this isolate is running an actor event,
-            // so the sans-IO routing is fixed: a Worker event never runs nested
-            // — reschedule to the pool carrying the request identity.
-            debug_assert_eq!(
-                celld_logic::schedule::route_worker_fetch(true),
-                celld_logic::schedule::Route::RescheduleToPool,
-            );
-            reschedule(crate::WorkerJob::Fetch {
-                queued_at: Instant::now(),
-                url,
-                method,
-                body,
-                headers,
-                request_id: Some(request_id),
-                reply,
-            });
-        }
-        CellJob::AbortFetch { request_id } => match abort_incoming_request(tc, request_id) {
-            Ok(true) => {
-                cancelled_requests().lock().unwrap().insert(request_id);
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%error, request_id, "incoming request abort listener failed");
-            }
-        },
-        CellJob::Alarm {
-            scope,
-            scheduled_ms,
-            reply,
-        } => {
-            let now = unix_now_ms();
-            let result = if now < scheduled_ms {
-                Err(anyhow!("alarm dispatched before its deadline"))
-            } else {
-                service_due_alarm_with_delta(tc, &scope, rx)
-            };
-            let _ = reply.send(result);
-        }
-        CellJob::Adopt {
-            scope,
-            db_path,
-            alarm_watcher,
-            owned,
-            reply,
-        } => {
-            let _ = reply.send(adopt_cell(
-                tc,
-                &scope,
-                db_path.as_deref(),
-                alarm_watcher,
-                owned,
-            ));
-        }
-        CellJob::Shutdown => return Ok(false),
-    }
-    Ok(true)
 }
 
 fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Result<bool> {
@@ -1809,528 +1537,6 @@ fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Resul
         .call(tc, recv, &[request_id.into()])
         .ok_or_else(|| anyhow!("__abortIncomingRequest threw"))?;
     Ok(result.boolean_value(tc))
-}
-
-thread_local! {
-    /// Lifecycle jobs taken off the channel that must not run *here*.
-    ///
-    /// `CellJob::Adopt` is only safe between events. Run reentrantly it can
-    /// give a cell back while a handler for that same cell is suspended in
-    /// an enclosing run loop — the caller then closes the cell's SQLite and
-    /// the handler resumes against it. Deferring rebuilds the barrier that
-    /// a per-cell thread's exit used to give for free.
-    ///
-    /// Thread-local, unlike the rest of this file, and correctly so: an
-    /// isolate serving cells *is* a thread, and a deferred job belongs to
-    /// that loop and no other. The stateless path has no cell jobs at all.
-    static DEFERRED_CELL_JOBS: RefCell<VecDeque<CellJob>> =
-        const { RefCell::new(VecDeque::new()) };
-}
-
-/// A lifecycle job the cell loop must run itself, if one was deferred.
-///
-/// Drained after every event and before the loop blocks for the next job:
-/// deferral happens *during* an event, so the loop that owns the event is
-/// the one that must come back for it.
-/// Mark a cell's handler as running for the life of the returned guard.
-/// The outer cell loop's own job needs this too, or a release deferred by a
-/// nested dispatch would see an empty map and run anyway.
-pub fn enter_cell_job(job: &CellJob) -> impl Drop {
-    InFlightCell::enter(job_scope(job))
-}
-
-pub fn take_deferred_cell_job() -> Option<CellJob> {
-    DEFERRED_CELL_JOBS.with(|queue| queue.borrow_mut().pop_front())
-}
-
-thread_local! {
-    /// Cells with a handler on this thread's stack, and how deep.
-    ///
-    /// Reentrant dispatch nests events, so "is anything running" is not the
-    /// question — "is *this cell* running" is.
-    static CELLS_IN_FLIGHT: RefCell<HashMap<String, usize>> =
-        RefCell::new(HashMap::new());
-}
-
-/// Mark a cell's handler as running for as long as the guard lives.
-struct InFlightCell(Option<String>);
-
-impl InFlightCell {
-    fn enter(scope: Option<&str>) -> Self {
-        if let Some(scope) = scope {
-            CELLS_IN_FLIGHT.with(|cells| {
-                *cells.borrow_mut().entry(scope.to_string()).or_insert(0) += 1;
-            });
-        }
-        Self(scope.map(str::to_string))
-    }
-}
-
-impl Drop for InFlightCell {
-    fn drop(&mut self) {
-        let Some(scope) = self.0.take() else { return };
-        CELLS_IN_FLIGHT.with(|cells| {
-            let mut cells = cells.borrow_mut();
-            if let Some(depth) = cells.get_mut(&scope) {
-                *depth -= 1;
-                if *depth == 0 {
-                    cells.remove(&scope);
-                }
-            }
-        });
-    }
-}
-
-fn cell_in_flight(scope: &str) -> bool {
-    CELLS_IN_FLIGHT.with(|cells| cells.borrow().contains_key(scope))
-}
-
-/// Whether this job may run inside another event, or has to wait.
-///
-/// Only *releasing* a cell has to wait, and only on that cell. Release
-/// closes the cell's SQLite, so it must not run while a handler for **that
-/// cell** is suspended in an enclosing run loop — the connection would go
-/// out from under it.
-///
-/// Both halves of that are load-bearing, and each was learned by breaking
-/// it. Deferring the *take* deadlocks cold start: cell A fetches cell B, B
-/// is cold, so B's `Adopt` arrives with A mid-flight, and A waits for B
-/// while B waits for A to finish. Deferring a release behind *any* running
-/// handler deadlocks eviction: a waterfall nests four handlers deep and the
-/// evicting task waits for a loop that cannot become idle until the
-/// waterfall it is blocking completes.
-fn may_run_reentrantly(job: &CellJob) -> bool {
-    match job {
-        CellJob::Adopt {
-            scope,
-            owned: false,
-            ..
-        } => !cell_in_flight(scope),
-        _ => true,
-    }
-}
-
-/// The cell an incoming job is addressed to, when it has one.
-///
-/// `WorkerFetch` is the top-level Worker handler rather than a cell event,
-/// and `AbortFetch`/`Shutdown` carry no cell, so none of them are gated.
-fn job_scope(job: &CellJob) -> Option<&str> {
-    match job {
-        CellJob::Fetch { scope, .. }
-        | CellJob::Rpc { scope, .. }
-        | CellJob::WsOpen { scope, .. }
-        | CellJob::WsMessage { scope, .. }
-        | CellJob::WsClosed { scope, .. }
-        | CellJob::Alarm { scope, .. }
-        | CellJob::Adopt { scope, .. } => Some(scope),
-        CellJob::WorkerFetch { .. } | CellJob::AbortFetch { .. } | CellJob::Shutdown => None,
-    }
-}
-
-/// Take one queued event for this cell and run it, if the gate allows.
-///
-/// **The delivery point the input gate governs**, and the one that matters:
-/// while a `blockConcurrencyWhile` is held the job is left in the channel
-/// rather than taken, and arrives when the block releases. Leaving it queued
-/// is what makes the gate cheap — no parking structure, no reordering, and a
-/// cell that is not blocking pays one uncontended lock.
-///
-/// Without this the block serialised only against other blocks, and any
-/// other event walked straight into the critical section.
-fn service_reentrant(
-    tc: &mut v8::PinScope,
-    _scope: Option<&str>,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<bool> {
-    let job = match rx.try_recv() {
-        Ok(job) => job,
-        Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(false),
-    };
-    // Gated on the job's OWN cell, not the running event's. An isolate used
-    // to serve one cell, so those were the same thing; now a block held by
-    // cell A must not hold off an event for cell B sharing the isolate.
-    //
-    // A refused job is deferred rather than dropped: the loop takes it once
-    // the current event ends, by which point no suspended event can be
-    // holding a gate, because a suspended event's run loop sits between the
-    // loop and here.
-    if !may_run_reentrantly(&job) || !may_deliver(job_scope(&job)) {
-        DEFERRED_CELL_JOBS.with(|queue| queue.borrow_mut().push_back(job));
-        return Ok(false);
-    }
-    handle_reentrant_job(tc, rx, job)
-}
-
-fn unix_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
-fn call_fire_alarm(
-    tc: &mut v8::PinScope,
-    scope: &str,
-    scheduled_time: i64,
-    retry: i64,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> std::result::Result<(), AlarmRunError> {
-    let context = tc.get_current_context();
-    let global = context.global(tc);
-    let key = v8::String::new(tc, "__fireAlarm").unwrap();
-    let function: v8::Local<v8::Function> = global
-        .get(tc, key.into())
-        .ok_or_else(|| AlarmRunError::infrastructure(anyhow!("no __fireAlarm")))?
-        .try_into()
-        .map_err(|_| AlarmRunError::infrastructure(anyhow!("__fireAlarm is not a function")))?;
-    // An alarm handler's egress is gated exactly as a request handler's is.
-    // "Write, then tell someone" is the canonical alarm shape -- retry a
-    // charge, send the reminder, post the webhook -- so leaving this dispatch
-    // outside the gate would leave the most likely case for it uncovered.
-    let _egress = egress_gate_enter(scope, storage::write_position(scope));
-    let scope = v8::String::new(tc, scope).unwrap();
-    let scheduled_time = v8::Number::new(tc, scheduled_time as f64);
-    let retry = v8::Number::new(tc, retry as f64);
-    let recv = v8::undefined(tc).into();
-    begin_event_context(tc).map_err(AlarmRunError::infrastructure)?;
-    let Some(ret) = function.call(
-        tc,
-        recv,
-        &[scope.into(), scheduled_time.into(), retry.into()],
-    ) else {
-        let _ = end_event_context(tc);
-        return Err(AlarmRunError::user(anyhow!("alarm threw")));
-    };
-    run_event_value(tc, ret, Some(rx), None, None).map_err(AlarmRunError::user)?;
-    Ok(())
-}
-
-/// `service_due_alarm`, returning (next alarm, the handler's write delta).
-/// The samples happen here because this call site already runs inside the
-/// cell's turn — cell storage cannot be reached outside one.
-fn service_due_alarm_with_delta(
-    tc: &mut v8::PinScope,
-    scope: &str,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<(Option<i64>, Option<u64>)> {
-    let before = storage::write_position(scope);
-    service_due_alarm(tc, scope, rx)?;
-    Ok((
-        storage::get_alarm(scope),
-        write_delta(before, storage::write_position(scope)),
-    ))
-}
-
-fn service_due_alarm(
-    tc: &mut v8::PinScope,
-    scope: &str,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<()> {
-    let now = unix_now_ms();
-    let Some((scheduled_time, retry)) = storage::due_alarm_entry(scope, now) else {
-        return Ok(());
-    };
-    storage::begin_alarm_handler(scope, scheduled_time);
-    match call_fire_alarm(tc, scope, scheduled_time, retry, rx) {
-        Ok(()) => {
-            storage::finish_alarm_handler(scope, true, now);
-            tracing::info!(cell = %scope, scheduled_time, "alarm fired reentrantly");
-        }
-        Err(error) => {
-            let counts_against_limit = error.counts_against_limit();
-            storage::finish_alarm_handler_with_retry_policy(
-                scope,
-                false,
-                now,
-                counts_against_limit,
-            );
-            tracing::warn!(
-                %error,
-                cell = %scope,
-                scheduled_time,
-                counts_against_limit,
-                "reentrant alarm failed; backing off",
-            );
-        }
-    }
-    Ok(())
-}
-
-fn call_dispatch_to(
-    tc: &mut v8::PinScope,
-    scope: &str,
-    request: FetchRequest<'_>,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<HttpResponse> {
-    let context = tc.get_current_context();
-    let global = context.global(tc);
-    let key = v8::String::new(tc, "__dispatchTo").unwrap();
-    let f: v8::Local<v8::Function> = global
-        .get(tc, key.into())
-        .ok_or_else(|| anyhow!("no __dispatchTo"))?
-        .try_into()
-        .map_err(|_| anyhow!("not fn"))?;
-    let sc = v8::String::new(tc, scope).unwrap();
-    let u = v8::String::new(tc, request.url).unwrap();
-    let m = v8::String::new(tc, request.method).unwrap();
-    let b = bytes_value(tc, request.body.to_vec());
-    let h = v8::String::new(tc, &serde_json::to_string(request.headers)?).unwrap();
-    let request_id_value: v8::Local<v8::Value> = match request.request_id {
-        Some(request_id) => v8::String::new(tc, &request_id_string(request_id))
-            .unwrap()
-            .into(),
-        None => v8::null(tc).into(),
-    };
-    let recv = v8::undefined(tc).into();
-    // Sample the committed-write position across the handler, exactly as the
-    // non-reentrant dispatch (`dispatch_to_and_reply`) and `call_dispatch_ws`
-    // do. Without it this path answers with `write_position: None` and the
-    // output gate acknowledges a write it never proved durable.
-    //
-    // It was reachable before only when a cell called itself while one of its
-    // handlers was in flight. Once stateless requests run concurrently, a
-    // burst at one cell is serviced almost entirely here, so the gap stopped
-    // being a corner and became the common path — 18 of 20 acknowledged
-    // writes lost in `cold-restores every acknowledged write after a SIGKILL`.
-    let before = storage::write_position(scope);
-    let _egress = egress_gate_enter(scope, before);
-    begin_event_context(tc)?;
-    let Some(ret) = f.call(
-        tc,
-        recv,
-        &[sc.into(), u.into(), m.into(), b, h.into(), request_id_value],
-    ) else {
-        let _ = end_event_context(tc);
-        return Err(anyhow!("dispatchTo threw"));
-    };
-    let ret = run_event_value(tc, ret, Some(rx), Some(scope), request.request_id);
-    if let Some(error) = storage::sql_critical_error(scope) {
-        return Err(anyhow!(error));
-    }
-    let ret = ret?;
-    let mut response = read_response(tc, ret, Some(rx))?;
-    response.write_position = match (before, storage::write_position(scope)) {
-        (Some(before), Some(after)) if after > before => Some(after),
-        _ => None,
-    };
-    Ok(response)
-}
-
-/// An `RpcData` payload as the JS argument `__dispatchRpc` expects: a string
-/// for the JSON flavor, a `Uint8Array` for structured clone.
-fn rpc_data_value<'s>(scope: &mut v8::PinScope<'s, '_>, data: RpcData) -> v8::Local<'s, v8::Value> {
-    match data {
-        RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
-        RpcData::V8(bytes) => bytes_value(scope, bytes),
-    }
-}
-
-/// The inverse: `__dispatchRpc` answers in the flavor it was asked in.
-fn rpc_data_ret(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> RpcData {
-    match view_bytes(ret) {
-        Some(bytes) => RpcData::V8(bytes),
-        None => RpcData::Json(ret.to_rust_string_lossy(scope)),
-    }
-}
-
-fn call_dispatch_rpc(
-    tc: &mut v8::PinScope,
-    scope: &str,
-    method: &str,
-    args: RpcData,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<RpcOutcome> {
-    let context = tc.get_current_context();
-    let global = context.global(tc);
-    let key = v8::String::new(tc, "__dispatchRpc").unwrap();
-    let f: v8::Local<v8::Function> = global
-        .get(tc, key.into())
-        .ok_or_else(|| anyhow!("no __dispatchRpc"))?
-        .try_into()
-        .map_err(|_| anyhow!("not fn"))?;
-    let sc = v8::String::new(tc, scope).unwrap();
-    let method = v8::String::new(tc, method).unwrap();
-    let args = rpc_data_value(tc, args);
-    let recv = v8::undefined(tc).into();
-    // Sample the committed-write position around the method, exactly as the
-    // fetch and WebSocket paths do. Without this an RPC method that writes
-    // returns no position, the output gate has nothing to hold the reply
-    // behind, and the write is acknowledged before it is durable.
-    let before = storage::write_position(scope);
-    let _egress = egress_gate_enter(scope, before);
-    begin_event_context(tc)?;
-    let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args]) else {
-        let _ = end_event_context(tc);
-        return Err(anyhow!("dispatchRpc threw"));
-    };
-    let ret = run_event_value(tc, ret, Some(rx), Some(scope), None);
-    if let Some(error) = storage::sql_critical_error(scope) {
-        return Err(anyhow!(error));
-    }
-    let ret = ret?;
-    Ok(RpcOutcome {
-        data: rpc_data_ret(tc, ret),
-        write_position: write_delta(before, storage::write_position(scope)),
-    })
-}
-
-/// A committed-write position only counts when the handler advanced it; celld's
-/// own activation writes are already below `before`.
-pub(crate) fn write_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
-    match (before, after) {
-        (Some(before), Some(after)) if after > before => Some(after),
-        _ => None,
-    }
-}
-
-/// What a Durable Object RPC method returned, plus the position its writes
-/// reached, so the caller can hold the reply behind durability.
-pub struct RpcOutcome {
-    pub data: RpcData,
-    pub write_position: Option<u64>,
-}
-
-fn call_dispatch_ws(
-    tc: &mut v8::PinScope,
-    scope: &str,
-    ws_id: u64,
-    data: WsIn,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<WsDispatch> {
-    let context = tc.get_current_context();
-    let global = context.global(tc);
-    let (key, data) = match data {
-        WsIn::Text(text) => ("__wsMessage", v8::String::new(tc, &text).unwrap().into()),
-        WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)),
-    };
-    let key = v8::String::new(tc, key).unwrap();
-    let f: v8::Local<v8::Function> = global
-        .get(tc, key.into())
-        .ok_or_else(|| anyhow!("no WebSocket message dispatcher"))?
-        .try_into()
-        .map_err(|_| anyhow!("not fn"))?;
-    let sc = v8::String::new(tc, scope).unwrap();
-    let id = v8::Number::new(tc, ws_id as f64);
-    let recv = v8::undefined(tc).into();
-    // Sample the committed-write position and capture outbound frames across the
-    // handler: the output gate holds a message's frames until its write proves
-    // durable (the same delta discipline as the fetch path).
-    let before = storage::write_position(scope);
-    let _egress = egress_gate_enter(scope, before);
-    ws_capture_begin();
-    begin_event_context(tc)?;
-    let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), data]) else {
-        let _ = end_event_context(tc);
-        let _ = ws_capture_take();
-        return Err(anyhow!("WebSocket message dispatch threw"));
-    };
-    let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
-    let frames = ws_capture_take();
-    if let Some(error) = storage::sql_critical_error(scope) {
-        return Err(anyhow!(error));
-    }
-    result?;
-    let write_position = write_delta(before, storage::write_position(scope));
-    // A handler that did not write has nothing to hold its frames behind, so
-    // send them here rather than shipping them to the actor and back. That
-    // detour is not free: it races the socket's own teardown, and a frame that
-    // arrives after `ws_unregister` is discarded -- the handler's send silently
-    // never happens. Only a write's frames take the barrier path.
-    if write_position.is_none() {
-        ws_emit_batch(frames);
-        return Ok(WsDispatch {
-            frames: Vec::new(),
-            write_position,
-        });
-    }
-    Ok(WsDispatch {
-        frames,
-        write_position,
-    })
-}
-
-fn call_dispatch_ws_open(
-    tc: &mut v8::PinScope,
-    scope: &str,
-    ws_id: u64,
-    protocol: &str,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<()> {
-    let context = tc.get_current_context();
-    let global = context.global(tc);
-    let key = v8::String::new(tc, "__wsOpen").unwrap();
-    let f: v8::Local<v8::Function> = global
-        .get(tc, key.into())
-        .ok_or_else(|| anyhow!("no __wsOpen"))?
-        .try_into()
-        .map_err(|_| anyhow!("not fn"))?;
-    let sc = v8::String::new(tc, scope).unwrap();
-    let id = v8::Number::new(tc, ws_id as f64);
-    let protocol = v8::String::new(tc, protocol).unwrap();
-    let recv = v8::undefined(tc).into();
-    // Every cell event is a place a handler can write and then emit, so
-    // each one enters the egress gate. Missing one leaves a hole exactly
-    // the shape of the bug this closes.
-    let _egress = egress_gate_enter(scope, storage::write_position(scope));
-    begin_event_context(tc)?;
-    let Some(ret) = f.call(tc, recv, &[sc.into(), id.into(), protocol.into()]) else {
-        let _ = end_event_context(tc);
-        return Err(anyhow!("wsOpen threw"));
-    };
-    run_event_value(tc, ret, Some(rx), Some(scope), None)?;
-    Ok(())
-}
-
-fn call_dispatch_ws_closed(
-    tc: &mut v8::PinScope,
-    scope: &str,
-    ws_id: u64,
-    code: u16,
-    reason: &str,
-    was_clean: bool,
-    rx: &std::sync::mpsc::Receiver<CellJob>,
-) -> Result<()> {
-    let context = tc.get_current_context();
-    let global = context.global(tc);
-    let key = v8::String::new(tc, "__wsClosed").unwrap();
-    let f: v8::Local<v8::Function> = global
-        .get(tc, key.into())
-        .ok_or_else(|| anyhow!("no __wsClosed"))?
-        .try_into()
-        .map_err(|_| anyhow!("not fn"))?;
-    let sc = v8::String::new(tc, scope).unwrap();
-    let id = v8::Number::new(tc, ws_id as f64);
-    let code = v8::Number::new(tc, f64::from(code));
-    let reason = v8::String::new(tc, reason).unwrap();
-    let was_clean = v8::Boolean::new(tc, was_clean);
-    let recv = v8::undefined(tc).into();
-    // Every cell event is a place a handler can write and then emit, so
-    // each one enters the egress gate. Missing one leaves a hole exactly
-    // the shape of the bug this closes.
-    let _egress = egress_gate_enter(scope, storage::write_position(scope));
-    begin_event_context(tc)?;
-    let Some(ret) = f.call(
-        tc,
-        recv,
-        &[
-            sc.into(),
-            id.into(),
-            code.into(),
-            reason.into(),
-            was_clean.into(),
-        ],
-    ) else {
-        let _ = end_event_context(tc);
-        return Err(anyhow!("wsClosed threw"));
-    };
-    let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
-    if let Some(error) = storage::sql_critical_error(scope) {
-        return Err(anyhow!(error));
-    }
-    result?;
-    Ok(())
 }
 
 /// The rejection reason of a settled-rejected promise, with a little stack.
@@ -2717,44 +1923,6 @@ impl Drop for WorkerIsolate {
     }
 }
 
-#[derive(Debug)]
-pub struct AlarmRunError {
-    source: anyhow::Error,
-    counts_against_limit: bool,
-}
-
-impl AlarmRunError {
-    fn infrastructure(source: anyhow::Error) -> Self {
-        Self {
-            source,
-            counts_against_limit: false,
-        }
-    }
-
-    fn user(source: anyhow::Error) -> Self {
-        Self {
-            source,
-            counts_against_limit: true,
-        }
-    }
-
-    pub fn counts_against_limit(&self) -> bool {
-        self.counts_against_limit
-    }
-}
-
-impl std::fmt::Display for AlarmRunError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.source.fmt(formatter)
-    }
-}
-
-impl std::error::Error for AlarmRunError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.source()
-    }
-}
-
 /// One in-flight request inside a shared isolate.
 ///
 /// Owned by the request's own tokio task, which is why every field is
@@ -2769,18 +1937,28 @@ impl std::error::Error for AlarmRunError {
 pub enum Answer {
     Fetch(tokio::sync::oneshot::Sender<Result<HttpResponse>>),
     Rpc(tokio::sync::oneshot::Sender<Result<Vec<u8>>>),
+    /// A DO method call, which answers a value rather than a response.
+    CellRpc(tokio::sync::oneshot::Sender<Result<RpcOutcome>>),
+    /// A `webSocketMessage`, which answers the frames the output gate held
+    /// and the write they are gated on.
+    WsMessage(tokio::sync::oneshot::Sender<Result<WsDispatch>>),
+    /// An event whose result is that it finished: `webSocketOpen`,
+    /// `webSocketClose`.
+    Ack(tokio::sync::oneshot::Sender<Result<()>>),
+    /// An alarm, which answers whatever alarm the handler left armed.
+    Alarm(tokio::sync::oneshot::Sender<Result<(Option<i64>, Option<u64>)>>),
 }
 
 impl Answer {
     /// Send an error, whichever shape the caller is waiting for.
     fn fail(self, error: anyhow::Error) {
         match self {
-            Answer::Fetch(reply) => {
-                let _ = reply.send(Err(error));
-            }
-            Answer::Rpc(reply) => {
-                let _ = reply.send(Err(error));
-            }
+            Answer::Fetch(reply) => drop(reply.send(Err(error))),
+            Answer::Rpc(reply) => drop(reply.send(Err(error))),
+            Answer::CellRpc(reply) => drop(reply.send(Err(error))),
+            Answer::WsMessage(reply) => drop(reply.send(Err(error))),
+            Answer::Ack(reply) => drop(reply.send(Err(error))),
+            Answer::Alarm(reply) => drop(reply.send(Err(error))),
         }
     }
 }
@@ -2791,6 +1969,18 @@ pub struct InFlight {
     /// `Worker::Lock` never does.
     promise: v8::Global<v8::Promise>,
     context: Arc<IoContext>,
+    /// The cell this event belongs to, and `None` for stateless work.
+    ///
+    /// It decides which realm a later turn enters, and it is what the
+    /// storage-shaped parts of settling — the durability position, a fatal
+    /// SQL error — are read against.
+    scope: Option<String>,
+    /// The cell's committed-write position before the handler ran.
+    ///
+    /// The answer carries a write position only if the handler advanced it,
+    /// so the output gate sees a write this event made and ignores celld's
+    /// own activation writes (the actor name, alarm bookkeeping).
+    writes_before: Option<u64>,
     request_id: Option<RequestId>,
     active_request_id: Option<RequestId>,
     reply: Option<Answer>,
@@ -2801,46 +1991,135 @@ pub struct InFlight {
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
     ops: std::collections::HashSet<u64>,
+    /// The alarm bookkeeping this entry still owes, if it is one.
+    alarm: Option<AlarmClaim>,
     started: Instant,
 }
 
 impl InFlight {
-    /// Answer a fetch. Panics if this entry is an RPC, which would mean
-    /// `settle` read the promise in the wrong shape.
-    fn answer(&mut self, result: Result<HttpResponse>) {
-        match self.reply.take() {
-            Some(Answer::Fetch(reply)) => {
-                let _ = reply.send(result);
-            }
-            Some(Answer::Rpc(reply)) => {
-                let _ = reply.send(Err(anyhow!("fetch answered an RPC entry")));
-            }
-            None => {}
+    /// Read the handler's settled value in the shape this entry answers, end
+    /// the event, and reply.
+    ///
+    /// Every shape ends the event exactly once, whether it produced a value
+    /// or an error — ending it is what yields the `waitUntil` work the entry
+    /// keeps driving afterwards, and a shape that skipped it on the error
+    /// path would leave the context open.
+    fn answer_settled<'s>(
+        &mut self,
+        tc: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) {
+        let Some(reply) = self.reply.take() else {
+            return;
+        };
+        // A cell whose SQL failed fatally cannot answer whatever the handler
+        // returned: the storage the handler read may not be what the cell
+        // has.
+        if let Some(error) = self.scope.as_deref().and_then(storage::sql_critical_error) {
+            let _ = end_event_context(tc);
+            reply.fail(anyhow!(error));
+            return;
         }
+        self.background = match reply {
+            Answer::Fetch(reply) => {
+                let read = read_response(tc, value).map(|mut response| {
+                    response.write_position = self.write_delta();
+                    response
+                });
+                send_and_end(tc, reply, read)
+            }
+            Answer::Rpc(reply) => {
+                let read =
+                    view_bytes(value).ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"));
+                send_and_end(tc, reply, read)
+            }
+            Answer::CellRpc(reply) => {
+                let outcome = RpcOutcome {
+                    data: rpc_data_ret(tc, value),
+                    write_position: self.write_delta(),
+                };
+                send_and_end(tc, reply, Ok(outcome))
+            }
+            Answer::WsMessage(reply) => {
+                let dispatch = WsDispatch {
+                    frames: ws_capture_take(),
+                    write_position: self.write_delta(),
+                };
+                send_and_end(tc, reply, Ok(dispatch))
+            }
+            Answer::Ack(reply) => send_and_end(tc, reply, Ok(())),
+            Answer::Alarm(reply) => {
+                // The handler ran and returned, so close the claim as a
+                // success. This is the only path that does: every other
+                // `settle_alarm` call site records a failure, and without
+                // this one a *successful* alarm was recorded as one to
+                // retry — which re-armed it forever, kept the cell busy,
+                // and meant an eviction waiting for the cell to go quiet
+                // never got its turn.
+                self.settle_alarm(true, false);
+                // Read what stands *after* that cleanup, and take the delta
+                // last so it covers the cleanup's own commit — which is the
+                // write the core must prove durable before it settles the
+                // alarm.
+                let alarm = self
+                    .scope
+                    .as_deref()
+                    .map(storage::get_alarm)
+                    .unwrap_or(None);
+                send_and_end(tc, reply, Ok((alarm, self.write_delta())))
+            }
+        };
     }
 
-    /// Answer an entrypoint RPC.
-    fn answer_rpc(&mut self, result: Result<Vec<u8>>) {
-        match self.reply.take() {
-            Some(Answer::Rpc(reply)) => {
-                let _ = reply.send(result);
-            }
-            Some(Answer::Fetch(reply)) => {
-                let _ = reply.send(Err(anyhow!("RPC answered a fetch entry")));
-            }
-            None => {}
-        }
+    /// The write position to gate this answer on: `None` unless the handler
+    /// advanced the cell's committed writes past where they were.
+    fn write_delta(&self) -> Option<u64> {
+        write_delta(
+            self.writes_before,
+            self.scope.as_deref().and_then(storage::write_position),
+        )
     }
 
     /// Fail whichever shape is waiting, without knowing which.
+    ///
+    /// An alarm that fails here failed for a reason that is not the
+    /// handler's — a budget overrun, a disconnect — so it does not count
+    /// against the retry limit. A handler that threw is recorded by
+    /// `settle`, which knows that it did, before it reaches this.
     fn fail(&mut self, error: anyhow::Error) {
         if let Some(reply) = self.reply.take() {
+            self.settle_alarm(false, false);
             reply.fail(error);
         }
     }
 
-    fn is_rpc(&self) -> bool {
-        matches!(self.reply, Some(Answer::Rpc(_)))
+    /// Record how a claimed alarm ended. Runs once; later calls do nothing.
+    fn settle_alarm(&mut self, ok: bool, counts_against_limit: bool) {
+        let (Some(scope), Some(claim)) = (self.scope.as_deref(), self.alarm.take()) else {
+            return;
+        };
+        if ok {
+            storage::finish_alarm_handler(scope, true, claim.now_ms);
+        } else {
+            storage::finish_alarm_handler_with_retry_policy(
+                scope,
+                false,
+                claim.now_ms,
+                counts_against_limit,
+            );
+        }
+    }
+
+    /// The realm this entry's turns run in: its cell's, or the default one
+    /// every stateless path shares.
+    fn realm(&self) -> &str {
+        self.scope.as_deref().unwrap_or(DEFAULT_REALM)
+    }
+
+    /// Whether a claimed alarm's outcome is still unrecorded. True only
+    /// where the event ended without ever entering the isolate again.
+    pub fn owes_alarm(&self) -> bool {
+        self.alarm.is_some()
     }
 
     /// Done when the response has been sent and nothing is left running.
@@ -2936,8 +2215,8 @@ impl Worker {
                 let ops = finish_turn(tc, &mut entry);
                 (Some(*entry), ops)
             }
-            Begun::Threw(reply) => {
-                let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
+            Begun::Threw(answer) => {
+                answer.fail(anyhow!("fetch threw: {}", exc!(tc)));
                 (None, Vec::new())
             }
             Begun::Nothing => (None, Vec::new()),
@@ -2955,7 +2234,7 @@ impl Worker {
         };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = inner.realm(hs, DEFAULT_REALM);
+        let realm = inner.realm(hs, entry.realm());
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -2978,7 +2257,7 @@ impl Worker {
         };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = inner.realm(hs, DEFAULT_REALM);
+        let realm = inner.realm(hs, entry.realm());
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -3009,6 +2288,16 @@ impl Worker {
 fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     settle(tc, entry);
     tc.perform_microtask_checkpoint();
+    // `abort()` and `process.exit()` terminate execution without settling
+    // the handler's promise, so an entry that only watched the promise would
+    // wait on it forever and then report that it was waiting on nothing.
+    // The blocking loop broke out of its loop here; an entry fails here.
+    if let Some(error) = take_execution_termination(tc) {
+        entry.fail(error);
+        entry.background = None;
+        entry.abandon();
+        return Vec::new();
+    }
     settle(tc, entry);
     adopt(entry)
 }
@@ -3036,7 +2325,7 @@ enum Begun {
     /// The handler threw before it could suspend, so nothing is in flight.
     /// The exception belongs to the caller's `TryCatch` — an unnameable type
     /// no signature here can take — so the caller reads it and answers.
-    Threw(tokio::sync::oneshot::Sender<Result<HttpResponse>>),
+    Threw(Answer),
     /// Nothing started: the job was not a fetch, or the reply already
     /// carries the error.
     Nothing,
@@ -3083,7 +2372,7 @@ fn begin<'s>(
         },
         Ok(Started::Threw) => {
             drop(guard);
-            return Begun::Threw(reply);
+            return Begun::Threw(Answer::Fetch(reply));
         }
         Err(error) => Err(error),
     };
@@ -3093,11 +2382,14 @@ fn begin<'s>(
             let entry = InFlight {
                 promise: v8::Global::new(tc, promise),
                 context,
+                scope: None,
+                writes_before: None,
                 request_id,
                 active_request_id,
                 reply: Some(Answer::Fetch(reply)),
                 background: None,
                 ops: std::collections::HashSet::new(),
+                alarm: None,
                 started: Instant::now(),
             };
             drop(guard);
@@ -3154,11 +2446,14 @@ fn begin_entrypoint_rpc(
             let entry = InFlight {
                 promise: v8::Global::new(tc, promise),
                 context,
+                scope: None,
+                writes_before: None,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
                 background: None,
                 ops: std::collections::HashSet::new(),
+                alarm: None,
                 started: Instant::now(),
             };
             drop(guard);
@@ -3169,6 +2464,369 @@ fn begin_entrypoint_rpc(
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
+        }
+    }
+}
+
+/// for the JSON flavor, a `Uint8Array` for structured clone.
+fn rpc_data_value<'s>(scope: &mut v8::PinScope<'s, '_>, data: RpcData) -> v8::Local<'s, v8::Value> {
+    match data {
+        RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
+        RpcData::V8(bytes) => bytes_value(scope, bytes),
+    }
+}
+
+/// The inverse: `__dispatchRpc` answers in the flavor it was asked in.
+fn rpc_data_ret(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> RpcData {
+    match view_bytes(ret) {
+        Some(bytes) => RpcData::V8(bytes),
+        None => RpcData::Json(ret.to_rust_string_lossy(scope)),
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
+/// End the event, then answer with what the handler produced.
+///
+/// Ending it is what yields the `waitUntil` aggregate the entry keeps
+/// driving after the caller has been served, so it happens for every answer
+/// shape and on the error path too.
+fn send_and_end<T>(
+    tc: &mut v8::PinScope,
+    reply: tokio::sync::oneshot::Sender<Result<T>>,
+    value: Result<T>,
+) -> Option<v8::Global<v8::Promise>> {
+    let background = end_event_context(tc).ok().flatten();
+    let _ = reply.send(value);
+    background.map(|promise| v8::Global::new(tc, promise))
+}
+
+/// A committed-write position only counts when the handler advanced it; celld's
+/// own activation writes are already below `before`.
+pub(crate) fn write_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    match (before, after) {
+        (Some(before), Some(after)) if after > before => Some(after),
+        _ => None,
+    }
+}
+
+/// What a Durable Object RPC method returned, plus the position its writes
+/// reached, so the caller can hold the reply behind durability.
+pub struct RpcOutcome {
+    pub data: RpcData,
+    pub write_position: Option<u64>,
+}
+
+/// What a claimed alarm still owes its bookkeeping.
+///
+/// `finish_alarm_handler` must run exactly once however the event ends, and
+/// an event can now end without running JS at all — a budget overrun, a
+/// handler waiting on nothing — so the entry carries the claim rather than
+/// the caller that made it.
+struct AlarmClaim {
+    /// The instant the dispatch was judged due against, so the outcome is
+    /// recorded against the same one.
+    now_ms: i64,
+}
+
+/// Start one cell event: the half that runs before the handler can suspend.
+///
+/// Every cell event does the same four things — name the cell it belongs to,
+/// sample the writes its answer will be gated on, open an event context, and
+/// keep the promise the dispatcher returned. Only the call and the shape of
+/// the answer differ, which is what the arguments say.
+fn start_cell_event<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    scope: &str,
+    answer: Answer,
+    request_id: Option<RequestId>,
+    capture_frames: bool,
+    call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
+) -> Begun {
+    let context = IoContext::new();
+    let guard = CurrentGuard::enter(context.clone());
+    // Sampled before the handler runs so the output gate can tell a write
+    // this event made from celld's own activation writes.
+    let writes_before = storage::write_position(scope);
+    // No guard: this frame is the context's outermost one and the context
+    // ends with the event, so there is nothing to pop it before.
+    context
+        .egress
+        .lock()
+        .unwrap()
+        .push((scope.to_string(), writes_before.unwrap_or(0)));
+    if capture_frames {
+        ws_capture_begin();
+    }
+    let started = (|| {
+        begin_event_context(tc)?;
+        let ret = call(tc)?;
+        match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
+        }
+    })();
+    match started {
+        Ok(promise) => {
+            tc.perform_microtask_checkpoint();
+            let entry = InFlight {
+                promise: v8::Global::new(tc, promise),
+                context,
+                scope: Some(scope.to_string()),
+                writes_before,
+                request_id,
+                // A cell's dispatcher registers the incoming request itself,
+                // so there is nothing for the shell to finish; `cancel`
+                // aborts by the job's own id.
+                active_request_id: None,
+                reply: Some(answer),
+                background: None,
+                ops: std::collections::HashSet::new(),
+                alarm: None,
+                started: Instant::now(),
+            };
+            drop(guard);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            let _ = end_event_context(tc);
+            drop(guard);
+            answer.fail(error);
+            Begun::Nothing
+        }
+    }
+}
+
+/// Look one of the harness dispatchers up on the current realm's global.
+fn dispatcher<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Result<v8::Local<'s, v8::Function>> {
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, name).unwrap();
+    global
+        .get(tc, key.into())
+        .ok_or_else(|| anyhow!("no {name}"))?
+        .try_into()
+        .map_err(|_| anyhow!("{name} is not a function"))
+}
+
+/// Start a cell event's first turn.
+///
+/// The counterpart of `begin` for the events a cell receives. Where the
+/// blocking loop ran each of these to completion inside one call — and
+/// serviced other cells' events inside *that* — each is now an entry a tokio
+/// task drives, so two events of one cell interleave by suspending rather
+/// than by nesting. See `wiki/designs/deleting-the-pump.md`.
+fn begin_cell(tc: &mut v8::PinScope, job: CellJob) -> Begun {
+    match job {
+        CellJob::Fetch {
+            request_id,
+            scope,
+            name,
+            url,
+            method,
+            body,
+            headers,
+            reply,
+        } => {
+            if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
+                let _ = reply.send(Err(error));
+                return Begun::Nothing;
+            }
+            start_cell_event(tc, &scope, Answer::Fetch(reply), request_id, false, |tc| {
+                let f = dispatcher(tc, "__dispatchTo")?;
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::String::new(tc, &url).unwrap().into(),
+                    v8::String::new(tc, &method).unwrap().into(),
+                    bytes_value(tc, body),
+                    v8::String::new(tc, &serde_json::to_string(&headers)?)
+                        .unwrap()
+                        .into(),
+                    match request_id {
+                        Some(id) => v8::String::new(tc, &request_id_string(id)).unwrap().into(),
+                        None => v8::null(tc).into(),
+                    },
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments)
+                    .ok_or_else(|| anyhow!("dispatchTo threw"))
+            })
+        }
+        CellJob::Rpc {
+            scope,
+            name,
+            method,
+            args,
+            reply,
+        } => {
+            if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
+                let _ = reply.send(Err(error));
+                return Begun::Nothing;
+            }
+            start_cell_event(tc, &scope, Answer::CellRpc(reply), None, false, |tc| {
+                let f = dispatcher(tc, "__dispatchRpc")?;
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::String::new(tc, &method).unwrap().into(),
+                    rpc_data_value(tc, args),
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments)
+                    .ok_or_else(|| anyhow!("dispatchRpc threw"))
+            })
+        }
+        CellJob::WsOpen {
+            scope,
+            ws_id,
+            protocol,
+            reply,
+        } => start_cell_event(tc, &scope, Answer::Ack(reply), None, false, |tc| {
+            let f = dispatcher(tc, "__wsOpen")?;
+            let arguments = [
+                v8::String::new(tc, &scope).unwrap().into(),
+                v8::Number::new(tc, ws_id as f64).into(),
+                v8::String::new(tc, &protocol).unwrap().into(),
+            ];
+            let recv = v8::undefined(tc).into();
+            f.call(tc, recv, &arguments)
+                .ok_or_else(|| anyhow!("wsOpen threw"))
+        }),
+        CellJob::WsMessage {
+            scope,
+            ws_id,
+            data,
+            reply,
+        } => start_cell_event(tc, &scope, Answer::WsMessage(reply), None, true, |tc| {
+            let (name, data) = match data {
+                WsIn::Text(text) => ("__wsMessage", v8::String::new(tc, &text).unwrap().into()),
+                WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)),
+            };
+            let f = dispatcher(tc, name)?;
+            let arguments = [
+                v8::String::new(tc, &scope).unwrap().into(),
+                v8::Number::new(tc, ws_id as f64).into(),
+                data,
+            ];
+            let recv = v8::undefined(tc).into();
+            f.call(tc, recv, &arguments)
+                .ok_or_else(|| anyhow!("WebSocket message dispatch threw"))
+        }),
+        CellJob::WsClosed {
+            scope,
+            ws_id,
+            code,
+            reason,
+            was_clean,
+            reply,
+        } => start_cell_event(tc, &scope, Answer::Ack(reply), None, false, |tc| {
+            let f = dispatcher(tc, "__wsClosed")?;
+            let arguments = [
+                v8::String::new(tc, &scope).unwrap().into(),
+                v8::Number::new(tc, ws_id as f64).into(),
+                v8::Number::new(tc, f64::from(code)).into(),
+                v8::String::new(tc, &reason).unwrap().into(),
+                v8::Boolean::new(tc, was_clean).into(),
+            ];
+            let recv = v8::undefined(tc).into();
+            f.call(tc, recv, &arguments)
+                .ok_or_else(|| anyhow!("wsClosed threw"))
+        }),
+        CellJob::Alarm {
+            scope,
+            scheduled_ms,
+            claim,
+            reply,
+        } => begin_alarm(tc, &scope, scheduled_ms, claim, reply),
+    }
+}
+
+/// Start an alarm, claiming the due entry so nothing else fires it.
+///
+/// The claim is recorded on the entry rather than closed here, because the
+/// handler has not run yet: the outcome is known only when the event ends,
+/// which is now many turns away.
+fn begin_alarm(
+    tc: &mut v8::PinScope,
+    scope: &str,
+    scheduled_ms: i64,
+    claim: AlarmDispatch,
+    reply: tokio::sync::oneshot::Sender<Result<(Option<i64>, Option<u64>)>>,
+) -> Begun {
+    let now = unix_now_ms();
+    if now < scheduled_ms {
+        let _ = reply.send(Err(anyhow!("alarm dispatched before its deadline")));
+        return Begun::Nothing;
+    }
+    if let AlarmDispatch::Claimed(retry) = claim {
+        let Some(scheduled_at) = storage::active_alarm_scheduled_time(scope) else {
+            let _ = reply.send(Err(anyhow!("alarm dispatched without a claim")));
+            return Begun::Nothing;
+        };
+        return fire_alarm_handler(tc, scope, scheduled_at, retry, None, reply);
+    }
+    let due_by = match claim {
+        AlarmDispatch::Armed => i64::MAX,
+        _ => now,
+    };
+    let Some((scheduled_at, retry)) = storage::due_alarm_entry(scope, due_by) else {
+        // Nothing is due: another dispatch already ran it, or the handler
+        // that armed it cleared it. Answer what stands now, with no delta —
+        // no handler ran, so there is nothing written to prove.
+        let _ = reply.send(Ok((storage::get_alarm(scope), None)));
+        return Begun::Nothing;
+    };
+    storage::begin_alarm_handler(scope, scheduled_at);
+    fire_alarm_handler(
+        tc,
+        scope,
+        scheduled_at,
+        retry,
+        Some(AlarmClaim { now_ms: now }),
+        reply,
+    )
+}
+
+/// Call `alarm()`, carrying whatever claim its outcome must close.
+fn fire_alarm_handler(
+    tc: &mut v8::PinScope,
+    scope: &str,
+    scheduled_at: i64,
+    retry: i64,
+    claim: Option<AlarmClaim>,
+    reply: tokio::sync::oneshot::Sender<Result<(Option<i64>, Option<u64>)>>,
+) -> Begun {
+    let begun = start_cell_event(tc, scope, Answer::Alarm(reply), None, false, |tc| {
+        let f = dispatcher(tc, "__fireAlarm")?;
+        let arguments = [
+            v8::String::new(tc, scope).unwrap().into(),
+            v8::Number::new(tc, scheduled_at as f64).into(),
+            v8::Number::new(tc, retry as f64).into(),
+        ];
+        let recv = v8::undefined(tc).into();
+        f.call(tc, recv, &arguments)
+            .ok_or_else(|| anyhow!("alarm threw"))
+    });
+    match begun {
+        Begun::Running(mut entry) => {
+            entry.alarm = claim;
+            Begun::Running(entry)
+        }
+        // The dispatcher never ran, so nothing can have changed the alarm.
+        // Give the claim back as a failure that does not count against the
+        // retry limit: the handler is not what failed.
+        begun => {
+            if let Some(claim) = claim {
+                storage::finish_alarm_handler_with_retry_policy(scope, false, claim.now_ms, false);
+            }
+            begun
         }
     }
 }
@@ -3207,8 +2865,17 @@ fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight) {
 /// V8 — and only then enters to act on it.
 fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight) {
     let guard = CurrentGuard::enter(entry.context.clone());
-    if let Some(id) = entry.active_request_id {
+    // The id that names this request to the JS side. A stateless handler is
+    // registered by the shell, and only once it suspends, so the shell holds
+    // the id; a cell's dispatcher registers the request itself, so the job's
+    // own id is the one to abort. Aborting the wrong one — or neither —
+    // leaves the target's `request.signal` unfired while the caller is told
+    // the client has gone.
+    if let Some(id) = entry.active_request_id.or(entry.request_id) {
         let _ = abort_incoming_request(tc, id);
+    }
+    // Finishing is the shell's to undo only where the shell registered.
+    if let Some(id) = entry.active_request_id {
         finish_incoming_request(tc, id);
     }
     let background = end_event_context(tc).ok().flatten();
@@ -3224,40 +2891,10 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
         let promise = v8::Local::new(tc, &entry.promise);
         match promise.state() {
             v8::PromiseState::Pending => {}
-            v8::PromiseState::Fulfilled if entry.is_rpc() => {
-                // An entrypoint RPC answers bytes, not a Response. Same turn
-                // loop, same region, same budget — only the shape differs.
-                let guard = CurrentGuard::enter(entry.context.clone());
-                let value = promise.result(tc);
-                let answer = view_bytes(value)
-                    .ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"))
-                    .and_then(|bytes| Ok((bytes, end_event_context(tc)?)));
-                match answer {
-                    Ok((bytes, background)) => {
-                        entry.background = background.map(|p| v8::Global::new(tc, p));
-                        entry.answer_rpc(Ok(bytes));
-                    }
-                    Err(error) => entry.answer_rpc(Err(error)),
-                }
-                drop(guard);
-            }
             v8::PromiseState::Fulfilled => {
                 let guard = CurrentGuard::enter(entry.context.clone());
                 let value = promise.result(tc);
-                let answer = read_response(tc, value, None).and_then(|response| {
-                    // Ending the event yields this request's waitUntil
-                    // aggregate, which the pump keeps driving after the
-                    // response goes out.
-                    let background = end_event_context(tc)?;
-                    Ok((response, background))
-                });
-                match answer {
-                    Ok((response, background)) => {
-                        entry.background = background.map(|p| v8::Global::new(tc, p));
-                        entry.answer(Ok(response));
-                    }
-                    Err(error) => entry.answer(Err(error)),
-                }
+                entry.answer_settled(tc, value);
                 if let Some(request_id) = entry.active_request_id {
                     finish_incoming_request(tc, request_id);
                 }
@@ -3266,6 +2903,10 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
             v8::PromiseState::Rejected => {
                 let guard = CurrentGuard::enter(entry.context.clone());
                 let reason = reject_reason(tc, promise);
+                // The handler is what failed, so an alarm's failure here
+                // counts against its retry limit — unlike a budget overrun
+                // or a disconnect, which `fail` records as not counting.
+                entry.settle_alarm(false, true);
                 let _ = end_event_context(tc);
                 if let Some(request_id) = entry.active_request_id {
                     finish_incoming_request(tc, request_id);
@@ -3603,211 +3244,70 @@ impl Worker {
         register_actor_name(&mut tc.init(), scope, Some(name))
     }
 
-    /// Run a cell's due alarm and answer whatever alarm it leaves armed.
+    /// Start a cell event's first turn.
     ///
-    /// The bookkeeping around the handler — claiming the due entry, recording
-    /// the outcome, re-reading the alarm — is all reads and writes of the
-    /// cell's storage, so it belongs to the isolate that owns that storage.
-    /// The caller used to do it, which was only correct while the caller and
-    /// the isolate were the same thread.
-    pub fn run_due_alarm(
-        &mut self,
-        scope: &str,
-        now: i64,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> (Option<i64>, Option<u64>) {
-        let _cells = self.cells.install();
-        // The write delta is sampled inside this turn — cell storage cannot
-        // be reached outside one — and returned so the shell can prove the
-        // consuming commit durable before the core settles the alarm.
-        let before = storage::write_position(scope);
-        if let Some((scheduled_at, retry)) = storage::due_alarm_entry(scope, now) {
-            storage::begin_alarm_handler(scope, scheduled_at);
-            match self.fire_alarm(scope, retry, rx) {
-                Ok(()) => storage::finish_alarm_handler(scope, true, now),
-                Err(error) => storage::finish_alarm_handler_with_retry_policy(
-                    scope,
-                    false,
-                    now,
-                    error.counts_against_limit(),
-                ),
-            }
-        }
-        (
-            storage::get_alarm(scope),
-            write_delta(before, storage::write_position(scope)),
-        )
-    }
-
-    /// Fire the DO's alarm() handler for `scope`. Returns Ok on success, Err if
-    /// the handler threw (caller retries per the at-least-once contract).
-    pub fn fire_alarm(
-        &mut self,
-        scope: &str,
-        retry: i64,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> std::result::Result<(), AlarmRunError> {
-        let (mut locker, _cells) = self.lock();
-        let scheduled_time = storage::active_alarm_scheduled_time(scope).ok_or_else(|| {
-            AlarmRunError::infrastructure(anyhow!(
-                "alarm handler started without a scheduled alarm",
-            ))
-        })?;
+    /// The cell counterpart of `turn_begin`: it enters the realm the event's
+    /// cell owns rather than the default one, and hands back what is now in
+    /// flight for `runtime::drive_cell` to pump.
+    pub fn turn_begin_cell(&mut self, job: CellJob) -> (Option<InFlight>, Vec<Op>) {
+        let cell = job.scope().to_string();
+        let Some(inner) = self.inner.as_mut() else {
+            return (None, Vec::new());
+        };
+        let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, scope);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let result = call_fire_alarm(&mut tc.init(), scope, scheduled_time, retry, rx);
-        if let Some(error) = storage::sql_critical_error(scope) {
-            return Err(AlarmRunError::user(anyhow!(error)));
-        }
-        result
-    }
-
-    /// Run a specific DO instance's fetch, addressed by its scope — the target
-    /// of a cross-node proxy hop. Bypasses the Worker's default export (which
-    /// would re-route). Called on the owner node via the `/__do/<scope>` endpoint.
-    pub fn dispatch_to_and_reply(
-        &mut self,
-        scope: &str,
-        request: FetchRequest<'_>,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-    ) {
-        let (mut locker, _cells) = self.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, scope);
+        let realm = inner.realm(hs, &cell);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let global = context.global(tc);
-        let key = v8::String::new(tc, "__dispatchTo").unwrap();
-        let f: v8::Local<v8::Function> = match global
-            .get(tc, key.into())
-            .ok_or_else(|| anyhow!("no __dispatchTo"))
-            .and_then(|value| value.try_into().map_err(|_| anyhow!("not fn")))
-        {
-            Ok(f) => f,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
+
+        match begin_cell(tc, job) {
+            Begun::Running(mut entry) => {
+                let ops = finish_turn(tc, &mut entry);
+                (Some(*entry), ops)
             }
-        };
-        let sc = v8::String::new(tc, scope).unwrap();
-        let u = v8::String::new(tc, request.url).unwrap();
-        let m = v8::String::new(tc, request.method).unwrap();
-        let b = bytes_value(tc, request.body.to_vec());
-        let headers = match serde_json::to_string(request.headers) {
-            Ok(headers) => v8::String::new(tc, &headers).unwrap(),
-            Err(error) => {
-                let _ = reply.send(Err(error.into()));
-                return;
+            Begun::Threw(answer) => {
+                answer.fail(anyhow!("cell event threw: {}", exc!(tc)));
+                (None, Vec::new())
             }
-        };
-        let request_id_value: v8::Local<v8::Value> = match request.request_id {
-            Some(request_id) => v8::String::new(tc, &request_id_string(request_id))
-                .unwrap()
-                .into(),
-            None => v8::null(tc).into(),
-        };
-        let recv = v8::undefined(tc).into();
-        // Sample the committed-write position before the handler runs, so the
-        // output gate can tell an app write from celld's own activation writes.
-        let writes_before = storage::write_position(scope);
-        let _egress = egress_gate_enter(scope, writes_before);
-        if let Err(error) = begin_event_context(tc) {
-            let _ = reply.send(Err(error));
-            return;
+            Begun::Nothing => (None, Vec::new()),
         }
-        let Some(ret) = f.call(
-            tc,
-            recv,
-            &[
-                sc.into(),
-                u.into(),
-                m.into(),
-                b,
-                headers.into(),
-                request_id_value,
-            ],
-        ) else {
-            let _ = end_event_context(tc);
-            let _ = reply.send(Err(anyhow!("dispatchTo threw: {}", exc!(tc))));
-            return;
-        };
-        complete_fetch_event(
-            tc,
-            ret,
-            Some(rx),
-            Some(scope),
-            writes_before,
-            request.request_id,
-            reply,
-        );
     }
 
-    /// Invoke one public method on a DO instance (Cloudflare native RPC),
-    /// with arguments and result in either `RpcData` flavor.
-    pub fn dispatch_rpc_data(
-        &mut self,
-        scope: &str,
-        method: &str,
-        args: RpcData,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> Result<RpcOutcome> {
-        let (mut locker, _cells) = self.lock();
+    /// Enter the isolate solely to see whether another event settled this
+    /// one's promise.
+    ///
+    /// A promise resolved by a different entry has no waker pointing here,
+    /// so the driving task cannot be told and has to look. That is why this
+    /// is a poll and not an event, and it is the same reason the blocking
+    /// loop woke every 10 ms.
+    pub fn turn_poll(&mut self, entry: &mut InFlight) -> Vec<Op> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, scope);
+        let realm = inner.realm(hs, entry.realm());
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let global = context.global(tc);
-        let key = v8::String::new(tc, "__dispatchRpc").unwrap();
-        let f: v8::Local<v8::Function> = global
-            .get(tc, key.into())
-            .ok_or_else(|| anyhow!("no __dispatchRpc"))?
-            .try_into()
-            .map_err(|_| anyhow!("not fn"))?;
-        let sc = v8::String::new(tc, scope).unwrap();
-        let method = v8::String::new(tc, method).unwrap();
-        let args = rpc_data_value(tc, args);
-        let recv = v8::undefined(tc).into();
-        // Same sampling as `call_dispatch_rpc`; these two are parallel
-        // implementations of one dispatch and must not drift again.
-        let before = storage::write_position(scope);
-        begin_event_context(tc)?;
-        let Some(ret) = f.call(tc, recv, &[sc.into(), method.into(), args]) else {
-            let _ = end_event_context(tc);
-            return Err(anyhow!("dispatchRpc threw: {}", exc!(tc)));
-        };
-        let ret = run_event_value(tc, ret, Some(rx), Some(scope), None);
-        if let Some(error) = storage::sql_critical_error(scope) {
-            return Err(anyhow!(error));
-        }
-        let ret = ret?;
-        Ok(RpcOutcome {
-            data: rpc_data_ret(tc, ret),
-            write_position: write_delta(before, storage::write_position(scope)),
-        })
+
+        finish_turn(tc, entry)
     }
 
-    /// JSON-flavored `dispatch_rpc_data`, the test harness's entry point.
-    #[cfg(test)]
-    pub fn dispatch_rpc(
-        &mut self,
-        scope: &str,
-        method: &str,
-        args: &str,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> Result<String> {
-        let args = RpcData::Json(args.into());
-        match self.dispatch_rpc_data(scope, method, args, rx)?.data {
-            RpcData::Json(json) => Ok(json),
-            RpcData::V8(_) => Err(anyhow!("JSON RPC answered bytes")),
-        }
+    /// Enter the isolate solely to record how a claimed alarm ended.
+    ///
+    /// Reached only when the event ended without running JS again — a budget
+    /// overrun, or a handler waiting on nothing. The bookkeeping is storage
+    /// the isolate owns, so it cannot be done from the driving task.
+    pub fn turn_finish_alarm(&mut self, entry: &mut InFlight) {
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (_locker, _cells) = inner.lock();
+        entry.settle_alarm(false, false);
     }
 
     /// Invoke `method` on the named `WorkerEntrypoint`. The service-binding
@@ -3843,98 +3343,8 @@ impl Worker {
             let _ = end_event_context(tc);
             return Err(anyhow!("entrypoint RPC threw: {}", exc!(tc)));
         };
-        let ret = run_event_value(tc, ret, None, None, None)?;
+        let ret = run_event_value(tc, ret, None)?;
         view_bytes(ret).ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"))
-    }
-
-    pub fn dispatch_ws_open(
-        &mut self,
-        scope: &str,
-        ws_id: u64,
-        protocol: &str,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> Result<()> {
-        let (mut locker, _cells) = self.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, scope);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-        call_dispatch_ws_open(tc, scope, ws_id, protocol, rx)
-    }
-
-    /// Deliver a WebSocket message to the cell's DO (`webSocketMessage`). The
-    /// socket lives in the host; `ws.send` inside the handler routes back out by
-    /// wsId. The isolate may have been hibernated between messages — the host
-    /// re-activates before calling this.
-    pub fn dispatch_ws(
-        &mut self,
-        scope: &str,
-        ws_id: u64,
-        data: WsIn,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> Result<WsDispatch> {
-        let (mut locker, _cells) = self.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, scope);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-        call_dispatch_ws(tc, scope, ws_id, data, rx)
-    }
-
-    pub fn dispatch_ws_closed(
-        &mut self,
-        scope: &str,
-        ws_id: u64,
-        code: u16,
-        reason: &str,
-        was_clean: bool,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-    ) -> Result<()> {
-        let (mut locker, _cells) = self.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, scope);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-        let global = context.global(tc);
-        let key = v8::String::new(tc, "__wsClosed").unwrap();
-        let f: v8::Local<v8::Function> = global
-            .get(tc, key.into())
-            .ok_or_else(|| anyhow!("no __wsClosed"))?
-            .try_into()
-            .map_err(|_| anyhow!("not fn"))?;
-        let sc = v8::String::new(tc, scope).unwrap();
-        let id = v8::Number::new(tc, ws_id as f64);
-        let code = v8::Number::new(tc, f64::from(code));
-        let reason = v8::String::new(tc, reason).unwrap();
-        let was_clean = v8::Boolean::new(tc, was_clean);
-        let recv = v8::undefined(tc).into();
-        begin_event_context(tc)?;
-        let Some(ret) = f.call(
-            tc,
-            recv,
-            &[
-                sc.into(),
-                id.into(),
-                code.into(),
-                reason.into(),
-                was_clean.into(),
-            ],
-        ) else {
-            let _ = end_event_context(tc);
-            return Err(anyhow!("wsClosed threw: {}", exc!(tc)));
-        };
-        let result = run_event_value(tc, ret, Some(rx), Some(scope), None);
-        if let Some(error) = storage::sql_critical_error(scope) {
-            return Err(anyhow!(error));
-        }
-        result?;
-        Ok(())
     }
 
     /// Run the worker `fetch` and reply on the oneshot. Test-only: it drives
@@ -4001,106 +3411,7 @@ impl Worker {
                     return;
                 }
             };
-        complete_fetch_event(tc, ret, None, None, None, active_request_id, reply);
-        if let Some(request_id) = active_request_id {
-            finish_incoming_request(tc, request_id);
-        }
-    }
-
-    /// Run the worker `fetch` in a CELL isolate, pumping this cell's job
-    /// receiver so an in-isolate `env.NS.get(ownScope).fetch()` resolves without
-    /// a host hop. Identical to `fetch_and_reply_id` except the event loop is
-    /// driven with `Some(rx)`.
-    pub fn worker_fetch_and_reply(
-        &mut self,
-        request: FetchRequest<'_>,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-    ) -> Result<()> {
-        self.worker_fetch_and_reply_inner(request, rx, reply);
-        self.reload_after_process_exit()
-    }
-
-    fn worker_fetch_and_reply_inner(
-        &mut self,
-        request: FetchRequest<'_>,
-        rx: &std::sync::mpsc::Receiver<CellJob>,
-        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-    ) {
-        let (mut locker, _cells) = self.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, DEFAULT_REALM);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-        let built = match request.request_id {
-            Some(_) => make_incoming_request(
-                tc,
-                request.url,
-                request.method,
-                request.body,
-                request.headers,
-            ),
-            None => make_request(
-                tc,
-                request.url,
-                request.method,
-                request.body,
-                request.headers,
-            ),
-        };
-        let req = match built {
-            Ok(req) => req,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
-        let env = match harness_env(tc) {
-            Ok(env) => env,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
-        let recv = v8::undefined(tc).into();
-        let f = realm.fetch;
-        let execution_ctx = match begin_event_context(tc) {
-            Ok(execution_ctx) => execution_ctx,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
-        let Some(ret) = f.call(tc, recv, &[req, env, execution_ctx]) else {
-            let error = take_execution_termination(tc)
-                .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
-            let _ = end_event_context(tc);
-            let _ = reply.send(Err(error));
-            return;
-        };
-        let active_request_id = match request.request_id {
-            Some(request_id)
-                if ret
-                    .try_cast::<v8::Promise>()
-                    .is_ok_and(|promise| promise.state() == v8::PromiseState::Pending) =>
-            {
-                if let Err(error) = register_incoming_request(tc, request_id, req) {
-                    clear_request_cancellation(request_id);
-                    let _ = end_event_context(tc);
-                    let _ = reply.send(Err(error));
-                    return;
-                }
-                Some(request_id)
-            }
-            Some(request_id) => {
-                clear_request_cancellation(request_id);
-                None
-            }
-            None => None,
-        };
-        complete_fetch_event(tc, ret, Some(rx), None, None, active_request_id, reply);
+        complete_fetch_event(tc, ret, None, None, active_request_id, reply);
         if let Some(request_id) = active_request_id {
             finish_incoming_request(tc, request_id);
         }
@@ -5310,6 +4621,16 @@ fn op_timer(
 /// delivery point found the gate open, so no second event is running to
 /// acquire second. `celld_logic::gate::InputGate::acquire` panics if that is
 /// ever untrue.
+/// `__gate_acquire(scope)` — take the cell's input gate for a
+/// `blockConcurrencyWhile`, waiting if another block holds it.
+///
+/// Answers a promise of the event id, not the id itself. It was synchronous,
+/// and that was right while a cell's events came off one channel: only one
+/// ran at a time, a delivery point had already found the gate open, and
+/// yielding even one microtask reopened a window in which a nested delivery
+/// could wait on a gate nothing would release. Neither half holds now —
+/// events are independent tasks, several run at once, and nothing nests —
+/// so two blocks can meet and the second must queue.
 fn op_gate_acquire(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -5317,13 +4638,50 @@ fn op_gate_acquire(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
-    cell_gates()
+    // Taken under the gates lock so the test and the take are one step: a
+    // release landing between them would leave this block queued behind a
+    // gate that is already open.
+    let taken = cell_gates()
         .lock()
         .unwrap()
-        .entry(cell)
+        .entry(cell.clone())
         .or_default()
         .acquire(event);
-    rv.set(v8::Number::new(scope, event as f64).into());
+    if taken {
+        let id = asyncrt::enqueue(async move { Ok(event.to_string()) });
+        rv.set(promise_for(scope, id));
+        return;
+    }
+    let id = asyncrt::enqueue(async move {
+        loop {
+            // Ask for a ticket first: `cell_gate_wait` tests and enqueues
+            // under the gates lock, so a release landing between the two
+            // cannot leave this waiter behind an open gate.
+            let waiting = cell_gate_wait(&cell);
+            let taken = cell_gates()
+                .lock()
+                .unwrap()
+                .entry(cell.clone())
+                .or_default()
+                .acquire(event);
+            if taken {
+                return Ok(event.to_string());
+            }
+            match waiting {
+                Some(open) => {
+                    if open.await.is_err() {
+                        return Err("cell stopped while waiting for its input gate".to_string());
+                    }
+                }
+                // The gate was open when we asked and shut before we took
+                // it: another block won the race. Yield rather than spin —
+                // this runs on a tokio worker, and a bare `continue` here
+                // starved the runtime.
+                None => tokio::task::yield_now().await,
+            }
+        }
+    });
+    rv.set(promise_for(scope, id));
 }
 
 /// `__gate_release(scope, event)` — the block is over. The next delivery
@@ -5338,6 +4696,7 @@ fn op_gate_release(
     if let Some(gate) = cell_gates().lock().unwrap().get_mut(&cell) {
         gate.release(event);
     }
+    wake_gate_waiters(&cell);
 }
 
 fn op_timer_alloc(
@@ -8667,6 +8026,23 @@ pub struct IoContext {
     /// socket built at the top of a handler has no frame yet; the loop
     /// adopts these when it starts.
     pending_sockets: Mutex<Vec<u64>>,
+    /// Output-gate capture. While a `webSocketMessage` runs, the frames it
+    /// sends are collected here instead of reaching the wire, so the shell
+    /// can hold them until the message's write is durable. A stack, so a
+    /// nested dispatch keeps its frames apart from the outer one's.
+    ///
+    /// On the event and not on the thread, because an event outlives the
+    /// turn that began it: capture starts in one turn and is taken in a
+    /// later one, which tokio may run on a different worker.
+    ws_capture: Mutex<Vec<Vec<(u64, WsOut)>>>,
+    /// Which cell an event belongs to, and the committed-write position it
+    /// started at, innermost last. An outbound effect raised during the
+    /// event consults this: if the handler has advanced the position, the
+    /// effect waits for the output gate before it leaves the process.
+    ///
+    /// Empty for stateless Worker code, which owns no cell and gates
+    /// nothing.
+    egress: Mutex<Vec<(String, u64)>>,
 }
 
 impl IoContext {
@@ -8675,6 +8051,8 @@ impl IoContext {
             events: Mutex::new(Vec::new()),
             sockets: Mutex::new(Vec::new()),
             pending_sockets: Mutex::new(Vec::new()),
+            ws_capture: Mutex::new(Vec::new()),
+            egress: Mutex::new(Vec::new()),
         })
     }
 
@@ -10374,11 +9752,7 @@ fn make_request<'s>(
         .ok_or_else(|| anyhow!("makeRequest threw"))
 }
 
-fn read_response(
-    scope: &mut v8::PinScope,
-    ret: v8::Local<v8::Value>,
-    cell_rx: Option<&std::sync::mpsc::Receiver<CellJob>>,
-) -> Result<HttpResponse> {
+fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<HttpResponse> {
     let ctx = scope.get_current_context();
     let global = ctx.global(scope);
     let key = v8::String::new(scope, "__readResponse").unwrap();
@@ -10392,7 +9766,7 @@ fn read_response(
         .call(scope, recv, &[ret])
         .ok_or_else(|| anyhow!("readResponse threw"))?;
     let out = if let Ok(promise) = out.try_cast::<v8::Promise>() {
-        run_loop(scope, promise, cell_rx)?
+        run_loop(scope, promise)?
     } else {
         out
     };

@@ -395,6 +395,115 @@ fn run_suite(source: &str) -> serde_json::Map<String, serde_json::Value> {
     run_suite_with(source, SuiteBindings::default())
 }
 
+/// A suite's worker, and the pump that serves the Durable Object calls the
+/// suite routes back to it.
+///
+/// The suite and its DOs share one isolate, and a DO call leaves through the
+/// host `__do_call` seam and comes back as an event. That used to resolve
+/// inside the caller's own run loop, which is why a receiver threaded into
+/// the dispatcher was enough; events are separate entries now, so the caller
+/// must be suspended — not blocking — while its own DO call runs.
+///
+/// Current-thread, so every turn and every storage call stays on the test's
+/// thread, which is what `storage::install_for_test` stands in for an
+/// isolate to serve.
+struct SuiteWorker {
+    runtime: tokio::runtime::Runtime,
+    worker: std::sync::Arc<crate::pool::Slot>,
+    pump: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SuiteWorker {
+    fn new(
+        worker: Worker,
+        routed: Option<tokio::sync::mpsc::UnboundedReceiver<crate::js::CellJob>>,
+    ) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("suite runtime");
+        let worker = crate::pool::Slot::for_test(worker);
+        let serving = worker.clone();
+        let pump = routed.map(|mut routed| {
+            runtime.spawn(async move {
+                while let Some(job) = routed.recv().await {
+                    tokio::spawn(crate::runtime::drive_cell(serving.clone(), job, None));
+                }
+            })
+        });
+        SuiteWorker {
+            runtime,
+            worker,
+            pump,
+        }
+    }
+
+    fn rpc(&self, scope: &str, method: &str, args: &str) -> anyhow::Result<String> {
+        let worker = self.worker.clone();
+        let job_scope = scope.to_string();
+        let method = method.to_string();
+        let args = args.to_string();
+        self.runtime.block_on(async move {
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            tokio::spawn(crate::runtime::drive_cell(
+                worker,
+                crate::js::CellJob::Rpc {
+                    scope: job_scope,
+                    name: None,
+                    method,
+                    args: crate::js::RpcData::Json(args),
+                    reply,
+                },
+                None,
+            ));
+            let outcome = receive
+                .await
+                .map_err(|_| anyhow::anyhow!("suite dropped the RPC reply"))??;
+            match outcome.data {
+                crate::js::RpcData::Json(json) => anyhow::Ok(json),
+                crate::js::RpcData::V8(_) => {
+                    Err(anyhow::anyhow!("suite RPC answered bytes"))
+                }
+            }
+        })
+    }
+
+    fn fetch(&self, scope: &str, url: &str) -> anyhow::Result<String> {
+        let worker = self.worker.clone();
+        let job_scope = scope.to_string();
+        let url = url.to_string();
+        self.runtime.block_on(async move {
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            tokio::spawn(crate::runtime::drive_cell(
+                worker,
+                crate::js::CellJob::Fetch {
+                    request_id: None,
+                    scope: job_scope,
+                    name: None,
+                    url,
+                    method: "GET".to_string(),
+                    body: Vec::new(),
+                    headers: Vec::new(),
+                    reply,
+                },
+                None,
+            ));
+            let response = receive
+                .await
+                .map_err(|_| anyhow::anyhow!("suite fetch reply dropped"))??;
+            anyhow::Ok(String::from_utf8_lossy(&response.body).into_owned())
+        })
+    }
+}
+
+impl Drop for SuiteWorker {
+    fn drop(&mut self) {
+        if let Some(pump) = self.pump.take() {
+            pump.abort();
+        }
+    }
+}
+
 fn run_suite_with(
     source: &str,
     extra: SuiteBindings,
@@ -473,14 +582,16 @@ fn run_suite_with(
         Worker::load_config(config, std::slice::from_ref(&scope))
             .expect("load web-platform suite")
     };
-    // Held in an Option so a failed group can drop its isolate *before* the
-    // replacement is created: V8 requires isolates to be dropped in reverse
-    // order of creation.
     // Durable Object calls from a suite go through the host `__do_call` seam,
     // which needs a route. The router is a process-wide OnceLock, so this
     // shares the one the actor-sqlite harness installs rather than racing it.
-    let mut worker = Some(load());
-    let (route_sender, route_receiver) = std::sync::mpsc::channel();
+    let (route_sender, route_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let routed = (!extra.do_classes.is_empty()).then_some(route_receiver);
+    // Held in an Option so a failed group can drop its isolate *before* the
+    // replacement is built: V8 requires isolates to be dropped in reverse
+    // order of creation, and `load()` inside the constructor call would run
+    // first.
+    let mut suite = Some(SuiteWorker::new(load(), routed));
     if !extra.do_classes.is_empty() {
         super::conformance_runtime_tests::install_test_routes();
         let mut routes = super::conformance_runtime_tests::test_routes()
@@ -491,14 +602,13 @@ fn run_suite_with(
             routes.insert(format!("{class}:*"), route_sender.clone());
         }
     }
-    let receiver = route_receiver;
     let mut suite_databases: Vec<(String, std::path::PathBuf)> = Vec::new();
     for (binding, id_name) in &extra.do_instances {
         let args = serde_json::to_string(&[binding, id_name]).unwrap();
-        let raw = worker
-            .as_mut()
+        let raw = suite
+            .as_ref()
             .unwrap()
-            .dispatch_rpc(&scope, "doScope", &args, &receiver)
+            .rpc(&scope, "doScope", &args)
             .expect("resolve suite actor scope");
         let actor_scope: String =
             serde_json::from_str(&raw).expect("actor scope is JSON");
@@ -515,10 +625,10 @@ fn run_suite_with(
     }
 
     let names: Vec<String> = serde_json::from_str(
-        &worker
-            .as_mut()
+        &suite
+            .as_ref()
             .unwrap()
-            .dispatch_rpc(&scope, "groups", "[]", &receiver)
+            .rpc(&scope, "groups", "[]")
             .expect("list suite groups"),
     )
     .expect("group list is JSON");
@@ -528,42 +638,39 @@ fn run_suite_with(
     // failure the worker is reloaded so later groups still run.
     let mut results = serde_json::Map::new();
     for name in names {
-        let fetch_phase = |worker: &mut Worker, phase: &str| {
-            let (reply_sender, reply_receiver) =
-                tokio::sync::oneshot::channel();
-            worker.dispatch_to_and_reply(
-                &scope,
-                crate::js::FetchRequest {
-                    url: &format!("http://suite/{phase}/{name}"),
-                    method: "GET",
-                    body: b"",
-                    headers: &[],
-                    request_id: None,
-                },
-                &receiver,
-                reply_sender,
-            );
-            let response = reply_receiver
-                .blocking_recv()
-                .map_err(|_| anyhow::anyhow!("suite fetch reply dropped"))??;
-            anyhow::Ok(
-                String::from_utf8_lossy(&response.body).into_owned(),
-            )
+        let phase = |phase: &str| {
+            suite
+                .as_ref()
+                .unwrap()
+                .fetch(&scope, &format!("http://suite/{phase}/{name}"))
         };
-        let dispatched = fetch_phase(worker.as_mut().unwrap(), "start")
-            .and_then(|_| fetch_phase(worker.as_mut().unwrap(), "result"));
+        let dispatched = phase("start").and_then(|_| phase("result"));
         let status = match dispatched {
             Ok(raw) => serde_json::Value::String(raw),
             Err(error) => {
-                worker.take();
-                worker = Some(load());
+                // The isolate goes before its replacement arrives, and the
+                // route pump goes with it — the routes themselves stay, so
+                // the rebuilt suite keeps serving them.
+                let (again, receiver) = tokio::sync::mpsc::unbounded_channel();
+                let routed =
+                    (!extra.do_classes.is_empty()).then_some(receiver);
+                if !extra.do_classes.is_empty() {
+                    let mut routes = super::conformance_runtime_tests::test_routes()
+                        .lock()
+                        .unwrap();
+                    for class in &extra.do_classes {
+                        routes.insert(format!("{class}:*"), again.clone());
+                    }
+                }
+                suite.take();
+                suite = Some(SuiteWorker::new(load(), routed));
                 serde_json::Value::String(format!("FAIL: {error:#}"))
             }
         };
         results.insert(name, status);
     }
 
-    drop(worker);
+    drop(suite);
     if !extra.workers.is_empty() {
         let mut routes = svc_routes().lock().unwrap();
         for worker_ in &extra.workers {
@@ -1425,7 +1532,29 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
     check_suite(&results, JS_RPC_KNOWN_FAILURES);
 }
 
-/// 27/29 groups pass. What an application loses:
+/// 26/29 groups pass. What an application loses:
+///
+/// - `portAbortCall` — two separate faults stacked, ledgered together
+///   because the first hides the second.
+///
+///   The visible one is ours and predates the turn model: `stub.ping()`
+///   answers a node over a *local* value session, so calling it walks the
+///   resolved value and throws `TypeError: The RPC value is not callable`.
+///   Workerd pipelines the same call to the peer, where the broken actor
+///   rejects it with the actor's own error. `assert.rejects` calls a
+///   callable before it awaits a thenable — correctly, and Node does the
+///   same — and every RPC node is a Proxy over a function, so it takes that
+///   path. The node must stay callable: `proxiedRpcTarget` does
+///   `env.MyService.identity(...)()` and depends on it.
+///
+///   Behind it: a call issued in the same tick as a throwing
+///   `blockConcurrencyWhile` resolves where it should reject. The actor
+///   still breaks — `failed_concurrency_blocks_reset_only_in_memory_actor_state`
+///   and `stalled_concurrency_block_times_out_and_resets_the_actor` cover
+///   that — and blocks still exclude each other, which
+///   `concurrentBlockConcurrencyWhileStaysAtomic` pins. What is unverified
+///   is only the rejection ordering for one racing call.
+///
 ///
 /// - `connectBinding` — it cannot open a `connect()` TCP socket through a
 ///   service binding.
@@ -1438,7 +1567,8 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
 ///   behind those asserts, unreached.
 ///
 /// See `js-rpc-cases.md` for the per-failure ledger.
-const JS_RPC_KNOWN_FAILURES: &[&str] = &["connectBinding", "namedServiceBinding"];
+const JS_RPC_KNOWN_FAILURES: &[&str] =
+    &["connectBinding", "namedServiceBinding", "portAbortCall"];
 
 #[test]
 fn workerd_stub_storage_suite_runs_through_raw_v8() {

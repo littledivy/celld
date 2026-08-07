@@ -30,14 +30,14 @@ mod tests {
     #[test]
     fn a_hold_shuts_the_gate_against_everyone_else() {
         let mut gate = InputGate::new();
-        gate.acquire(1);
+        assert!(gate.acquire(1));
         assert!(!gate.is_open());
     }
 
     #[test]
     fn releasing_opens_the_gate() {
         let mut gate = InputGate::new();
-        gate.acquire(1);
+        assert!(gate.acquire(1));
         gate.release(1);
         assert!(gate.is_open());
     }
@@ -47,9 +47,9 @@ mod tests {
     #[test]
     fn a_later_event_may_hold_the_gate_in_turn() {
         let mut gate = InputGate::new();
-        gate.acquire(1);
+        assert!(gate.acquire(1));
         gate.release(1);
-        gate.acquire(2);
+        assert!(gate.acquire(2));
         assert!(!gate.is_open());
         gate.release(2);
         assert!(gate.is_open());
@@ -61,9 +61,9 @@ mod tests {
     #[test]
     fn the_gate_stays_shut_until_the_last_hold_ends() {
         let mut gate = InputGate::new();
-        gate.acquire(1);
-        gate.acquire(1);
-        gate.acquire(1);
+        assert!(gate.acquire(1));
+        assert!(gate.acquire(1));
+        assert!(gate.acquire(1));
 
         gate.release(1);
         assert!(!gate.is_open());
@@ -80,12 +80,12 @@ mod tests {
     #[test]
     fn an_event_that_dies_holding_the_gate_does_not_wedge_the_cell() {
         let mut gate = InputGate::new();
-        gate.acquire(1);
-        gate.acquire(1);
+        assert!(gate.acquire(1));
+        assert!(gate.acquire(1));
 
         gate.abandon();
         assert!(gate.is_open());
-        gate.acquire(2);
+        assert!(gate.acquire(2));
         gate.release(2);
         assert!(gate.is_open());
     }
@@ -97,28 +97,36 @@ mod tests {
         let mut gate = InputGate::new();
         gate.abandon();
         assert!(gate.is_open());
-        gate.acquire(1);
+        assert!(gate.acquire(1));
         gate.release(1);
         assert!(gate.is_open());
     }
 
-    /// Acquiring cannot fail in production: a block runs inside an event,
-    /// and an event only runs because a delivery point found the gate open.
-    /// If this ever fires, a delivery point stopped asking — which is the
-    /// bug that wedged cells before, and it must not be silent.
+    /// A second event asking for a gate another one holds is refused, not
+    /// refused loudly.
+    ///
+    /// This used to panic, and that was right while a cell's events came off
+    /// one channel: only one ran at a time, and a delivery point had already
+    /// found the gate open, so a second acquire meant the shell had stopped
+    /// asking. Events are independent tasks now and several are in flight by
+    /// design, so two can reach a `blockConcurrencyWhile` together. The
+    /// second waits — which is a state to represent, not a bug to report.
     #[test]
-    #[should_panic(expected = "input gate held by event 1")]
-    fn acquiring_a_gate_another_event_holds_is_a_shell_bug() {
+    fn a_gate_another_event_holds_refuses_the_second_acquirer() {
         let mut gate = InputGate::new();
-        gate.acquire(1);
-        gate.acquire(2);
+        assert!(gate.acquire(1), "an open gate is taken by the first asker");
+        assert!(!gate.acquire(2), "a held gate refuses the second");
+        assert!(!gate.is_open(), "and stays shut while the first holds it");
+        gate.release(1);
+        assert!(gate.is_open(), "releasing reopens it for the waiter");
+        assert!(gate.acquire(2), "which can then take it");
     }
 
     #[test]
     #[should_panic(expected = "input gate held by event 1")]
     fn releasing_a_gate_another_event_holds_is_a_shell_bug() {
         let mut gate = InputGate::new();
-        gate.acquire(1);
+        assert!(gate.acquire(1));
         gate.release(2);
     }
 
@@ -142,7 +150,7 @@ mod tests {
 
         // Request 1 enters blockConcurrencyWhile. The cell now delivers
         // nothing, and request 2 stays on the job channel.
-        gate.acquire(1);
+        assert!(gate.acquire(1));
         assert!(!gate.is_open());
 
         // The block ends; request 2 is delivered and the cell is consistent.

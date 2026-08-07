@@ -89,23 +89,27 @@ impl InputGate {
         self.holder.is_none()
     }
 
-    /// `event` entered a `blockConcurrencyWhile`. Shuts the gate.
+    /// `event` entered a `blockConcurrencyWhile`. Shuts the gate, and
+    /// answers whether it got it.
     ///
-    /// # Panics
-    ///
-    /// If another event holds the gate — see the module comment. That means
-    /// a delivery point failed to consult [`is_open`](Self::is_open), which
-    /// is a bug in the shell and not a condition to recover from.
-    pub fn acquire(&mut self, event: EventId) {
+    /// `false` means another event holds it and this one must wait. That
+    /// used to be impossible: while a cell's events came off one channel
+    /// only one ran at a time, and a delivery point had already found the
+    /// gate open. Events are independent tasks now, several are in flight
+    /// at once by design, so two can reach a block together.
+    #[must_use]
+    pub fn acquire(&mut self, event: EventId) -> bool {
         match self.holder {
             None => {
                 self.holder = Some(event);
                 self.outstanding = 1;
+                true
             }
-            Some(holder) if holder == event => self.outstanding += 1,
-            Some(holder) => {
-                panic!("input gate held by event {holder}, acquired by {event}")
+            Some(holder) if holder == event => {
+                self.outstanding += 1;
+                true
             }
+            Some(_) => false,
         }
     }
 

@@ -7,9 +7,7 @@
 //! starting to externally dispatchable to closed.
 
 use crate::asyncrt;
-use crate::js::{
-    self, CellJob, FetchRequest, HttpResponse, Worker, WorkerConfig, WorkerConfigOptions,
-};
+use crate::js::{self, CellJob, HttpResponse, Worker, WorkerConfig, WorkerConfigOptions};
 use crate::ltx_repl::LtxRepl;
 use crate::replication::{ActivationOptions, StorageCredentials, SyncWait};
 use crate::wake::WakeFlusher;
@@ -17,8 +15,8 @@ use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Once};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
@@ -78,99 +76,12 @@ struct StatelessRuntime {
     isolates: Arc<crate::pool::Pool>,
 }
 
-/// One isolate serving cells, and the thread that runs its loop.
-///
-/// Cells get their own isolates rather than joining the stateless pool
-/// because the two are *entered* differently: a stateless turn takes an
-/// isolate and gives it back, a cell's blocking run loop holds it for the
-/// event. Step 7 merges them when the pump goes.
-struct CellIsolate {
-    tx: mpsc::Sender<CellJob>,
-    /// Cells placed here. Not a count of live work — a cell stays until it
-    /// is evicted or handed to another node.
-    cells: AtomicUsize,
-}
-
-impl CellIsolate {
-    fn observe(&self) -> celld_logic::isolate::IsolateLoad {
-        celld_logic::isolate::IsolateLoad {
-            cells: self.cells.load(Ordering::Relaxed),
-            ..Default::default()
-        }
-    }
-}
-
-/// The isolates one Worker script's cells run on.
-struct CellIsolates {
-    config: Arc<WorkerConfig>,
-    isolates: Mutex<Vec<Arc<CellIsolate>>>,
-    limits: celld_logic::isolate::PoolLimits,
-}
-
-impl CellIsolates {
-    fn new(config: Arc<WorkerConfig>) -> Self {
-        Self {
-            config,
-            isolates: Mutex::new(Vec::new()),
-            limits: pool_limits(),
-        }
-    }
-
-    /// Choose the isolate that will host a cell, growing the set if the
-    /// decision core says to. Consulted once per cell.
-    async fn place(&self) -> anyhow::Result<Arc<CellIsolate>> {
-        let load = celld_logic::isolate::PoolLoad {
-            isolates: self
-                .isolates
-                .lock()
-                .expect("cell isolates poisoned")
-                .iter()
-                .map(|isolate| isolate.observe())
-                .collect(),
-            limits: self.limits,
-        };
-        match celld_logic::isolate::place_cell(&load) {
-            celld_logic::isolate::Placement::Existing(id) => {
-                let isolate = self.isolates.lock().expect("cell isolates poisoned")[id].clone();
-                isolate.cells.fetch_add(1, Ordering::Relaxed);
-                Ok(isolate)
-            }
-            celld_logic::isolate::Placement::Grow => self.grow().await,
-        }
-    }
-
-    /// Start an isolate and its loop. Awaited, so a script that does not
-    /// load fails the cell that asked for it rather than every later one.
-    async fn grow(&self) -> anyhow::Result<Arc<CellIsolate>> {
-        let (tx, rx) = mpsc::channel::<CellJob>();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let config = self.config.clone();
-        let name = config.script_name.clone();
-        std::thread::Builder::new()
-            .name(format!("celld-cells-{name}"))
-            .spawn(move || run_cell_isolate(config, rx, ready_tx))
-            .with_context(|| format!("spawn cell isolate for {name}"))?;
-        ready_rx
-            .await
-            .context("cell isolate exited during startup")??;
-        let isolate = Arc::new(CellIsolate {
-            tx,
-            cells: AtomicUsize::new(1),
-        });
-        let mut isolates = self.isolates.lock().expect("cell isolates poisoned");
-        isolates.push(isolate.clone());
-        tracing::info!(script = %name, total = isolates.len(), "cell isolate started");
-        Ok(isolate)
-    }
-}
-
 struct CellHandle {
     epoch: u64,
     startup_us: u64,
-    tx: mpsc::Sender<CellJob>,
-    /// The isolate hosting this cell, so stopping it gives the placement
-    /// back. Shared with every other cell placed there.
-    isolate: Arc<CellIsolate>,
+    /// The cell's claim on the isolate holding its realm. An event knows
+    /// where to run from it, and dropping it gives the placement back.
+    residency: crate::pool::Residency,
     next_alarm_ms: Arc<AtomicI64>,
 }
 
@@ -187,10 +98,11 @@ pub struct RuntimeManager {
     stateless: StatelessRuntime,
     services: Arc<HashMap<String, StatelessRuntime>>,
     cell_configs: Arc<HashMap<String, Arc<WorkerConfig>>>,
-    /// Cell isolates per Worker script. Cells of one script share them, so
-    /// cells of one class share module scope exactly when they are
-    /// colocated — which is what Durable Objects do.
-    cell_isolates: Arc<HashMap<String, Arc<CellIsolates>>>,
+    /// The isolates a Worker script's cells live in — the same `Pool` the
+    /// stateless path admits into, because an isolate is an isolate. Cells
+    /// of one script share them, so cells of one class share module scope
+    /// exactly when they are colocated, which is what Durable Objects do.
+    cell_isolates: Arc<HashMap<String, Arc<crate::pool::Pool>>>,
     cells: Arc<Mutex<CellRegistry>>,
     /// A peer abort can arrive before the forwarded fetch. The tombstone and
     /// cell enqueue share this lock so neither ordering can lose cancellation.
@@ -434,9 +346,14 @@ impl RuntimeManager {
                 cell_configs
                     .values()
                     .map(|config| {
+                        let config = config.clone();
+                        let build = config.clone();
                         (
                             config.script_name.clone(),
-                            Arc::new(CellIsolates::new(config.clone())),
+                            Arc::new(crate::pool::Pool::new(
+                                pool_limits(),
+                                Box::new(move || load_cell_isolate(build.clone())),
+                            )),
                         )
                     })
                     .collect(),
@@ -506,27 +423,38 @@ impl RuntimeManager {
             request_id,
         } = request;
         let request_id = request_id.context("resident Worker fetch requires a request id")?;
-        let tx = self
+        let isolate = self
             .cells
             .lock()
             .expect("cell registry poisoned")
             .published
             .get(&cell)
             .filter(|handle| handle.epoch == epoch)
-            .map(|handle| handle.tx.clone())
+            .map(|handle| handle.residency.slot().clone())
             .ok_or_else(|| anyhow!("cell runtime is not published at epoch {epoch}: {cell}"))?;
+        // The Worker entry, run in the isolate that hosts the cell it will
+        // route to, so `env.NS.get(ownScope)` resolves in-isolate instead of
+        // going back out through the host.
+        //
+        // It needs no rescheduling any more. A Worker fetch could not be
+        // nested inside an actor event, and delivery used to nest, so a job
+        // that arrived mid-event had to be handed back to the stateless
+        // pool. Events no longer nest: this is an entry like any other, and
+        // it waits for its turn rather than for the isolate to go idle.
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tx.send(CellJob::WorkerFetch {
-            request_id,
+        let job = crate::WorkerJob::Fetch {
+            queued_at: Instant::now(),
             url,
             method,
             body,
             headers,
-            inline_activity,
-            reschedule: self.stateless.reschedule(),
+            request_id: Some(request_id),
             reply,
-        })
-        .map_err(|_| anyhow!("cell isolate stopped"))?;
+        };
+        tokio::spawn(async move {
+            let _inline_activity = inline_activity;
+            drive_worker_on_cell(isolate, job).await;
+        });
         receive
             .await
             .context("cell isolate dropped Worker response")?
@@ -706,38 +634,45 @@ impl RuntimeManager {
             .get(&config.script_name)
             .cloned()
             .ok_or_else(|| anyhow!("no cell isolates for script {}", config.script_name))?;
-        let isolate = match isolates.place().await {
-            Ok(isolate) => isolate,
+        // Building an isolate compiles the script, so it runs on a blocking
+        // thread: the pool builds before taking its lock, but the caller is a
+        // tokio worker either way.
+        let placed = {
+            let isolates = isolates.clone();
+            tokio::task::spawn_blocking(move || isolates.place_cell())
+                .await
+                .context("cell placement panicked")?
+        };
+        let residency = match placed {
+            Ok(residency) => residency,
             Err(error) => {
                 startup_timing.emit("error", "worker_load");
                 return Err(error);
             }
         };
+        let isolate = residency.slot().clone();
 
-        // Everything the cell needs, run on the isolate's thread: its SQLite
-        // (whose connection is thread-local), its persisted id name, its
-        // alarm watch, and the `__cell.owned` entry that lets the harness
-        // dispatch to it without a host round trip.
-        let (adopted_tx, adopted_rx) = tokio::sync::oneshot::channel();
-        let adopt = CellJob::Adopt {
-            scope: cell.clone(),
-            db_path: Some(path_text(&db_path).to_string()),
-            alarm_watcher: Some(next_alarm_ms.clone()),
-            owned: true,
-            reply: adopted_tx,
-        };
-        let thread_tx = isolate.tx.clone();
-        let adopted = match thread_tx.send(adopt) {
-            Ok(()) => adopted_rx
-                .await
-                .unwrap_or(Err(anyhow!("cell isolate stopped"))),
-            Err(_) => Err(anyhow!("cell isolate stopped")),
-        };
+        // Everything the cell needs that the isolate must do: open its
+        // SQLite — which the isolate owns, not the caller — restore its
+        // persisted id name, watch its alarm, and record `__cell.owned` so
+        // the harness can dispatch to it without a host round trip.
+        //
+        // A direct call rather than a job: adoption is not an event, it runs
+        // no handler, and it needs one turn.
+        let adopted = isolate
+            .turn(|worker| {
+                worker.own_cell(
+                    &cell,
+                    Some(path_text(&db_path)),
+                    Some(next_alarm_ms.clone()),
+                    true,
+                )
+            })
+            .await;
         let alarm = match adopted {
             Ok(alarm) => alarm,
             Err(error) => {
                 startup_timing.emit("error", "storage_open");
-                isolate.cells.fetch_sub(1, Ordering::Relaxed);
                 return Err(error);
             }
         };
@@ -754,8 +689,7 @@ impl RuntimeManager {
                 CellHandle {
                     epoch,
                     startup_us,
-                    tx: thread_tx,
-                    isolate,
+                    residency,
                     next_alarm_ms,
                 },
             );
@@ -779,7 +713,9 @@ impl RuntimeManager {
             .expect("checked started runtime");
         let startup_us = handle.startup_us;
         if let Some(replaced) = cells.published.insert(cell.to_string(), handle) {
-            let _ = replaced.tx.send(CellJob::Shutdown);
+            // Nothing to shut down: the isolate serves other cells, and
+            // dropping the handle drops the residency that held its place.
+            drop(replaced);
             return Err(anyhow!("replaced published cell runtime for {cell}"));
         }
         drop(cells);
@@ -823,23 +759,19 @@ impl RuntimeManager {
         let stopped_runtime = !stopped.is_empty();
         for handle in stopped {
             // Give the cell back rather than shutting the isolate down: it
-            // serves other cells. The reply is the barrier a per-cell
-            // thread's exit used to be — `Adopt` is deferred out of
-            // reentrant dispatch, so it runs only between events, and by the
-            // time it answers no handler for this cell can run again. Only
-            // then is closing its SQLite safe.
-            let (released_tx, released_rx) = tokio::sync::oneshot::channel();
-            let sent = handle.tx.send(CellJob::Adopt {
-                scope: cell.to_string(),
-                db_path: None,
-                alarm_watcher: None,
-                owned: false,
-                reply: released_tx,
-            });
-            if sent.is_ok() {
-                let _ = released_rx.await;
-            }
-            handle.isolate.cells.fetch_sub(1, Ordering::Relaxed);
+            // serves other cells. Taking the isolate for this turn is the
+            // barrier — an event of this cell either finished its turn
+            // before it, or has not started one — so closing its SQLite
+            // cannot land under a handler that is mid-turn.
+            let _ = handle
+                .residency
+                .slot()
+                .turn(|worker| worker.own_cell(cell, None, None, false))
+                .await;
+            // Dropping the handle drops its residency, which is what gives
+            // the isolate its place back — and what lets `retire` reclaim
+            // the isolate once no cell is left in it.
+            drop(handle);
         }
         if stopped_runtime && evict {
             if let Some(replication) = &self.replication {
@@ -862,28 +794,18 @@ impl RuntimeManager {
             headers,
             request_id,
         } = request;
-        let tx = self
-            .cells
-            .lock()
-            .expect("cell registry poisoned")
-            .published
-            .get(&cell)
-            .map(|handle| handle.tx.clone())
-            .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
+        let isolate = self.cell_isolate(&cell)?;
         let (reply, mut receive) = tokio::sync::oneshot::channel();
         let scope = cell.clone();
-        let send = || {
-            tx.send(CellJob::Fetch {
-                request_id,
-                scope: cell,
-                name,
-                url,
-                method,
-                body,
-                headers,
-                reply,
-            })
-            .map_err(|_| anyhow!("cell isolate stopped"))
+        let job = CellJob::Fetch {
+            request_id,
+            scope: cell,
+            name,
+            url,
+            method,
+            body,
+            headers,
+            reply,
         };
         if let Some(request_id) = request_id {
             let mut aborts = self.remote_aborts.lock().expect("abort registry poisoned");
@@ -891,16 +813,17 @@ impl RuntimeManager {
             if aborts.remove(&request_id).is_some() {
                 return Err(anyhow!("the client disconnected before dispatch"));
             }
-            send()?;
-        } else {
-            send()?;
         }
+        let alarm = self.alarm_watch(&scope);
+        tokio::spawn(drive_cell(isolate, job, alarm));
         let result = match (request_id, cancel) {
             (Some(request_id), Some(mut cancel)) => tokio::select! {
                 result = &mut receive => result,
                 cancelled = &mut cancel => {
                     if cancelled.is_ok() {
-                        let _ = tx.send(CellJob::AbortFetch { request_id });
+                        // The drive re-reads this between turns and enters
+                        // the isolate only once it has really fired.
+                        js::abort_request(request_id);
                     }
                     receive.await
                 }
@@ -930,16 +853,9 @@ impl RuntimeManager {
         let mut aborts = self.remote_aborts.lock().expect("abort registry poisoned");
         prune_remote_aborts(&mut aborts);
         aborts.insert(request_id, Instant::now());
-        let tx = self
-            .cells
-            .lock()
-            .expect("cell registry poisoned")
-            .published
-            .get(cell)
-            .map(|handle| handle.tx.clone());
-        if let Some(tx) = tx {
-            let _ = tx.send(CellJob::AbortFetch { request_id });
-        }
+        drop(aborts);
+        js::abort_request(request_id);
+        let _ = cell;
     }
 
     pub fn published_epoch(&self, cell: &str) -> Option<u64> {
@@ -976,24 +892,16 @@ impl RuntimeManager {
         cell: String,
         scheduled_ms: i64,
     ) -> anyhow::Result<(Option<i64>, bool, Option<u64>)> {
-        let tx = self
-            .cells
-            .lock()
-            .expect("cell registry poisoned")
-            .published
-            .get(&cell)
-            .map(|handle| handle.tx.clone())
-            .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tx.send(CellJob::Alarm {
+        let job = CellJob::Alarm {
             scope: cell.clone(),
             scheduled_ms,
+            claim: js::AlarmDispatch::Due,
             reply,
-        })
-        .map_err(|_| anyhow!("cell isolate stopped"))?;
-        let (at_ms, wrote) = receive
-            .await
-            .context("cell isolate dropped alarm result")??;
+        };
+        let (at_ms, wrote) = self
+            .cell_event(&cell, job, receive, "cell isolate dropped alarm result")
+            .await?;
         js::drain_arm_gates(&cell)
             .await
             .map_err(|error| anyhow!(error))?;
@@ -1001,18 +909,15 @@ impl RuntimeManager {
     }
 
     pub async fn ws_open(&self, cell: String, ws_id: u64, protocol: String) -> anyhow::Result<()> {
-        let tx = self.cell_sender(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tx.send(CellJob::WsOpen {
-            scope: cell,
+        let job = CellJob::WsOpen {
+            scope: cell.clone(),
             ws_id,
             protocol,
             reply,
-        })
-        .map_err(|_| anyhow!("cell isolate stopped"))?;
-        receive
+        };
+        self.cell_event(&cell, job, receive, "cell isolate dropped WebSocket open")
             .await
-            .context("cell isolate dropped WebSocket open")?
     }
 
     pub async fn rpc(
@@ -1022,17 +927,16 @@ impl RuntimeManager {
         method: String,
         args: js::RpcData,
     ) -> anyhow::Result<js::RpcOutcome> {
-        let tx = self.cell_sender(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tx.send(CellJob::Rpc {
-            scope: cell,
+        let job = CellJob::Rpc {
+            scope: cell.clone(),
             name,
             method,
             args,
             reply,
-        })
-        .map_err(|_| anyhow!("cell isolate stopped"))?;
-        receive.await.context("cell isolate dropped RPC result")?
+        };
+        self.cell_event(&cell, job, receive, "cell isolate dropped RPC result")
+            .await
     }
 
     pub async fn ws_message(
@@ -1041,18 +945,20 @@ impl RuntimeManager {
         ws_id: u64,
         data: js::WsIn,
     ) -> anyhow::Result<js::WsDispatch> {
-        let tx = self.cell_sender(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tx.send(CellJob::WsMessage {
-            scope: cell,
+        let job = CellJob::WsMessage {
+            scope: cell.clone(),
             ws_id,
             data,
             reply,
-        })
-        .map_err(|_| anyhow!("cell isolate stopped"))?;
-        receive
-            .await
-            .context("cell isolate dropped WebSocket message")?
+        };
+        self.cell_event(
+            &cell,
+            job,
+            receive,
+            "cell isolate dropped WebSocket message",
+        )
+        .await
     }
 
     pub async fn ws_closed(
@@ -1063,30 +969,60 @@ impl RuntimeManager {
         reason: String,
         was_clean: bool,
     ) -> anyhow::Result<()> {
-        let tx = self.cell_sender(&cell)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tx.send(CellJob::WsClosed {
-            scope: cell,
+        let job = CellJob::WsClosed {
+            scope: cell.clone(),
             ws_id,
             code,
             reason,
             was_clean,
             reply,
-        })
-        .map_err(|_| anyhow!("cell isolate stopped"))?;
-        receive
+        };
+        self.cell_event(&cell, job, receive, "cell isolate dropped WebSocket close")
             .await
-            .context("cell isolate dropped WebSocket close")?
     }
 
-    fn cell_sender(&self, cell: &str) -> anyhow::Result<mpsc::Sender<CellJob>> {
+    /// The isolate a published cell's events run in.
+    fn cell_isolate(&self, cell: &str) -> anyhow::Result<Arc<crate::pool::Slot>> {
         self.cells
             .lock()
             .expect("cell registry poisoned")
             .published
             .get(cell)
-            .map(|handle| handle.tx.clone())
+            .map(|handle| handle.residency.slot().clone())
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
+    }
+
+    /// How a running handler's newly armed alarm reaches the host.
+    fn alarm_watch(&self, cell: &str) -> Option<AlarmWatch> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let handle = cells
+            .published
+            .get(cell)
+            .or_else(|| cells.starting.get(cell))?;
+        Some(AlarmWatch {
+            cell: cell.to_string(),
+            next_alarm_ms: handle.next_alarm_ms.clone(),
+            observe: self.alarm_observer.clone(),
+        })
+    }
+
+    /// Start one cell event and wait for its answer.
+    ///
+    /// The event is driven by its own task, so this future holds nothing
+    /// while it waits: the isolate is taken and given back one turn at a
+    /// time by `drive_cell`.
+    async fn cell_event<T>(
+        &self,
+        cell: &str,
+        job: CellJob,
+        receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+        dropped: &'static str,
+    ) -> anyhow::Result<T> {
+        let isolate = self.cell_isolate(cell)?;
+        let alarm = self.alarm_watch(cell);
+        tokio::spawn(drive_cell(isolate, job, alarm));
+        receive.await.context(dropped)?
     }
 
     fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
@@ -1131,12 +1067,8 @@ async fn drive(
     let budget = js::handler_budget();
     let mut ops = Ops::new();
 
-    let begun = {
-        let mut turn = slot.enter().await;
-        let (entry, started) = turn.turn_begin(job);
-        adopt(&mut ops, started);
-        entry
-    };
+    let (begun, started) = slot.turn(|worker| worker.turn_begin(job)).await;
+    adopt(&mut ops, started);
     // Nothing is in flight; the reply already carries the error.
     let Some(mut entry) = begun else {
         return;
@@ -1146,13 +1078,10 @@ async fn drive(
     while !entry.finished() {
         let started = match wake(&mut ops, &entry, budget).await {
             Wake::Op(op, result) => {
-                let mut turn = slot.enter().await;
-                turn.turn_deliver(&mut entry, op, result)
+                slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
+                    .await
             }
-            Wake::Cancelled => {
-                let mut turn = slot.enter().await;
-                turn.turn_cancel(&mut entry)
-            }
+            Wake::Cancelled => slot.turn(|worker| worker.turn_cancel(&mut entry)).await,
             Wake::Expired => {
                 entry.time_out(budget);
                 break;
@@ -1161,6 +1090,7 @@ async fn drive(
                 entry.stuck();
                 break;
             }
+            Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
         };
         adopt(&mut ops, started);
         timing.answered(&entry);
@@ -1181,6 +1111,9 @@ enum Wake {
     Expired,
     /// Nothing outstanding could ever move it.
     Idle,
+    /// Nothing of its own is outstanding, but another event of the same cell
+    /// still could settle it. Look in and see.
+    Poll,
 }
 
 /// Wait for whichever comes first, holding no isolate.
@@ -1190,9 +1123,6 @@ enum Wake {
 /// holds the isolate or is arithmetic.
 async fn wake(ops: &mut Ops, entry: &js::InFlight, budget: Duration) -> Wake {
     loop {
-        if ops.is_empty() {
-            return Wake::Idle;
-        }
         let Some(left) = entry.remaining(budget) else {
             // Answered already, so this is `waitUntil` work: not charged the
             // handler budget, and with no client left to hang up.
@@ -1210,6 +1140,29 @@ async fn wake(ops: &mut Ops, entry: &js::InFlight, budget: Duration) -> Wake {
         } else {
             left
         };
+        // Nothing of this entry's own is outstanding, so there is no future
+        // to wait on — only the chance that some *other* entry in this
+        // isolate has settled it since the last look. That is an ordinary
+        // thing rather than a stall: a cell awaits the alarm it armed, and a
+        // Worker awaits a Durable Object it dispatched to in-isolate. Both
+        // used to resolve inside the caller's own run loop, so there was
+        // nothing to wait for; both are separate entries now.
+        //
+        // So "waiting on nothing" is a verdict the budget reaches, not one
+        // an empty op set proves.
+        if ops.is_empty() {
+            if left.is_zero() {
+                return Wake::Idle;
+            }
+            tokio::time::sleep(capped.min(CANCELLATION_TICK)).await;
+            // Re-read the flag on this path too. A request with nothing
+            // outstanding can still have its client hang up, and only the
+            // branch below used to look.
+            if js::take_request_cancellation(entry.request_id()) {
+                return Wake::Cancelled;
+            }
+            return Wake::Poll;
+        }
         match tokio::time::timeout(capped, ops.next()).await {
             Ok(Some((op, result))) => return Wake::Op(op, result),
             Ok(None) => return Wake::Idle,
@@ -1372,37 +1325,6 @@ impl StatelessRuntime {
         }
     }
 
-    /// A closure that runs a job on this pool from outside async context.
-    ///
-    /// The cell isolates call it from a V8 callback on their own thread,
-    /// which is not a tokio worker, so the handle is captured here rather
-    /// than reached for at the call site.
-    fn reschedule(&self) -> js::Reschedule {
-        let stateless = self.clone();
-        let handle = tokio::runtime::Handle::current();
-        Arc::new(move |job| {
-            let crate::WorkerJob::Fetch {
-                url,
-                method,
-                body,
-                headers,
-                request_id,
-                reply,
-                ..
-            } = job
-            else {
-                return;
-            };
-            let stateless = stateless.clone();
-            handle.spawn(async move {
-                let result = stateless
-                    .fetch(url, method, body, headers, request_id)
-                    .await;
-                let _ = reply.send(result);
-            });
-        })
-    }
-
     /// An entrypoint RPC, on the isolate pool like fetch.
     ///
     /// It used to go to the worker threads, because `dispatch_entrypoint_rpc`
@@ -1465,17 +1387,11 @@ impl CellIsolateStartupTiming {
     }
 }
 
-/// One isolate serving every cell placed on it.
+/// Build one isolate for a Worker script's cells.
 ///
-/// What used to be `run_cell`, minus everything that belonged to a single
-/// cell. Opening SQLite, watching an alarm and reading a persisted id name
-/// are per-cell and touch no isolate, so they moved to `start_cell`; what
-/// is left here is per-isolate and happens once.
-fn run_cell_isolate(
-    config: Arc<WorkerConfig>,
-    rx: mpsc::Receiver<CellJob>,
-    ready: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
-) {
+/// No cells yet: `Worker::own_cell` fills in `__cell.owned` as each is
+/// placed here, because this isolate outlives any of them.
+fn load_cell_isolate(config: Arc<WorkerConfig>) -> anyhow::Result<Worker> {
     asyncrt::init();
     #[cfg(debug_assertions)]
     if let Ok(barrier) = std::env::var("CELLD_TEST_CELL_STARTUP_BARRIER") {
@@ -1485,174 +1401,141 @@ fn run_cell_isolate(
     }
     #[cfg(debug_assertions)]
     if std::env::var("CELLD_TEST_CELL_STARTUP_FAILURE").as_deref() == Ok("1") {
-        let _ = ready.send(Err(anyhow!("injected cell isolate startup failure")));
-        return;
+        return Err(anyhow!("injected cell isolate startup failure"));
     }
-    // No cells yet: `__cell.owned` is filled in by `CellJob::Adopt` as each
-    // one is placed here, because this isolate outlives any of them.
-    let mut worker = match Worker::load_config(config, &[]) {
-        Ok(worker) => worker,
-        Err(error) => {
-            let _ = ready.send(Err(error.context("cell isolate load failed")));
-            return;
-        }
-    };
-    if ready.send(Ok(())).is_err() {
+    Worker::load_config(config, &[]).map_err(|error| error.context("cell isolate load failed"))
+}
+
+/// Drive the Worker entry in a cell's isolate.
+///
+/// The stateless `drive` loop, with the isolate named rather than admitted:
+/// this request must run *here*, because the cell it will route to lives
+/// here and routing to it in-isolate is the point.
+async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJob) {
+    let budget = js::handler_budget();
+    let mut ops = Ops::new();
+    let (begun, started) = slot.turn(|worker| worker.turn_begin(job)).await;
+    adopt(&mut ops, started);
+    let Some(mut entry) = begun else {
         return;
+    };
+    while !entry.finished() {
+        let started = match wake(&mut ops, &entry, budget).await {
+            Wake::Op(op, result) => {
+                slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
+                    .await
+            }
+            Wake::Cancelled => slot.turn(|worker| worker.turn_cancel(&mut entry)).await,
+            Wake::Expired => {
+                entry.time_out(budget);
+                break;
+            }
+            Wake::Idle => {
+                entry.stuck();
+                break;
+            }
+            Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
+        };
+        adopt(&mut ops, started);
+    }
+    entry.abandon();
+}
+
+/// Drive one cell event to completion, one turn at a time.
+///
+/// The same loop as `drive`, and deliberately so: what makes a cell event
+/// different is which realm its turns enter and that it waits for the input
+/// gate first — not how it is pumped. Between turns it holds no isolate, so
+/// a handler awaiting I/O stops neither its own cell's next event nor any
+/// other cell sharing the isolate.
+/// What tells the host that a running handler has armed an alarm.
+///
+/// The host otherwise hears about a cell's alarm only when the request
+/// finishes, because `ActivityGuard` reports it on drop. That is too late
+/// for a handler that arms an alarm and then *awaits* it: the timer would
+/// not be scheduled until the request ended, and the request cannot end
+/// until the alarm fires. The blocking run loop hid this by polling
+/// `get_alarm` between turns and firing a due alarm inline; with events as
+/// entries, the host has to be told as soon as the arming turn returns.
+pub(crate) struct AlarmWatch {
+    pub cell: String,
+    pub next_alarm_ms: Arc<AtomicI64>,
+    pub observe: AlarmObserver,
+}
+
+impl AlarmWatch {
+    /// Tell the host if this turn moved the cell's alarm.
+    fn report(&self, seen: &mut i64) {
+        let now = self.next_alarm_ms.load(Ordering::Acquire);
+        if now != *seen {
+            *seen = now;
+            (self.observe)(self.cell.clone(), (now >= 0).then_some(now));
+        }
+    }
+}
+
+pub(crate) async fn drive_cell(
+    slot: Arc<crate::pool::Slot>,
+    job: CellJob,
+    alarm: Option<AlarmWatch>,
+) {
+    // `blockConcurrencyWhile` shuts the cell's gate, and a shut gate means
+    // no event reaches that cell until it opens. The blocking loop left a
+    // refused job on the channel; there is no channel now, so the event
+    // waits here.
+    while let Some(open) = js::cell_gate_wait(job.scope()) {
+        if open.await.is_err() {
+            break;
+        }
+    }
+    let budget = js::handler_budget();
+    let mut ops = Ops::new();
+    let mut seen_alarm = alarm
+        .as_ref()
+        .map_or(-1, |watch| watch.next_alarm_ms.load(Ordering::Acquire));
+    let (begun, started) = slot.turn(|worker| worker.turn_begin_cell(job)).await;
+    adopt(&mut ops, started);
+    if let Some(watch) = &alarm {
+        watch.report(&mut seen_alarm);
+    }
+    // Nothing is in flight; the reply already carries the error.
+    let Some(mut entry) = begun else {
+        return;
+    };
+
+    while !entry.finished() {
+        let started = match wake(&mut ops, &entry, budget).await {
+            Wake::Op(op, result) => {
+                slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
+                    .await
+            }
+            Wake::Cancelled => slot.turn(|worker| worker.turn_cancel(&mut entry)).await,
+            Wake::Expired => {
+                entry.time_out(budget);
+                break;
+            }
+            Wake::Idle => {
+                entry.stuck();
+                break;
+            }
+            Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
+        };
+        adopt(&mut ops, started);
+        // A turn that ran JS may have armed an alarm this very request is
+        // waiting on, so the host hears about it now rather than when the
+        // request ends.
+        if let Some(watch) = &alarm {
+            watch.report(&mut seen_alarm);
+        }
     }
 
-    loop {
-        // Lifecycle jobs a reentrant dispatch took off the channel and could
-        // not safely run. Drained here, between events, which is the whole
-        // point of deferring them — see `js::take_deferred_cell_job`.
-        let job = match js::take_deferred_cell_job() {
-            Some(job) => job,
-            None => match rx.recv() {
-                Ok(job) => job,
-                Err(_) => break,
-            },
-        };
-        // The outermost handler's cell, so a release deferred by a nested
-        // dispatch can tell whether that cell is the one still running.
-        let _in_flight = js::enter_cell_job(&job);
-        match job {
-            CellJob::Fetch {
-                request_id,
-                scope,
-                name,
-                url,
-                method,
-                body,
-                headers,
-                reply,
-            } => {
-                if let Some(name) = name {
-                    if let Err(error) = worker.set_id_name(&scope, &name) {
-                        let _ = reply.send(Err(error));
-                        continue;
-                    }
-                }
-                worker.dispatch_to_and_reply(
-                    &scope,
-                    FetchRequest {
-                        url: &url,
-                        method: &method,
-                        body: &body,
-                        headers: &headers,
-                        request_id,
-                    },
-                    &rx,
-                    reply,
-                );
-            }
-            CellJob::WorkerFetch {
-                request_id,
-                url,
-                method,
-                body,
-                headers,
-                inline_activity: _inline_activity,
-                reschedule: _reschedule,
-                reply,
-            } => {
-                if let Err(error) = worker.worker_fetch_and_reply(
-                    FetchRequest {
-                        url: &url,
-                        method: &method,
-                        body: &body,
-                        headers: &headers,
-                        request_id: Some(request_id),
-                    },
-                    &rx,
-                    reply,
-                ) {
-                    tracing::warn!(%error, "cell Worker isolate reload failed");
-                    break;
-                }
-            }
-            // An abort observed by the outer loop arrived after the request
-            // stopped pumping. The cross-thread pending-abort registry has
-            // already made it visible while the handler was live.
-            CellJob::AbortFetch { .. } => {}
-            CellJob::Alarm {
-                scope,
-                scheduled_ms,
-                reply,
-            } => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64;
-                // `run_due_alarm` samples the handler's write delta inside
-                // its own turn — cell storage cannot be reached outside one —
-                // and the delta rides the reply so the shell can prove the
-                // consuming commit durable before the core settles the alarm.
-                let result = if now < scheduled_ms {
-                    Err(anyhow!("alarm dispatched before its deadline"))
-                } else {
-                    Ok(worker.run_due_alarm(&scope, now, &rx))
-                };
-                let _ = reply.send(result);
-            }
-            CellJob::WsOpen {
-                scope,
-                ws_id,
-                protocol,
-                reply,
-            } => {
-                let result = worker.dispatch_ws_open(&scope, ws_id, &protocol, &rx);
-                let _ = reply.send(result);
-            }
-            CellJob::Rpc {
-                scope,
-                name,
-                method,
-                args,
-                reply,
-            } => {
-                let result = name
-                    .as_deref()
-                    .map_or(Ok(()), |name| worker.set_id_name(&scope, name))
-                    .and_then(|()| worker.dispatch_rpc_data(&scope, &method, args, &rx));
-                let _ = reply.send(result);
-            }
-            CellJob::WsMessage {
-                scope,
-                ws_id,
-                data,
-                reply,
-            } => {
-                let result = worker.dispatch_ws(&scope, ws_id, data, &rx);
-                let _ = reply.send(result);
-            }
-            CellJob::WsClosed {
-                scope,
-                ws_id,
-                code,
-                reason,
-                was_clean,
-                reply,
-            } => {
-                let result =
-                    worker.dispatch_ws_closed(&scope, ws_id, code, &reason, was_clean, &rx);
-                let _ = reply.send(result);
-            }
-            CellJob::Adopt {
-                scope,
-                db_path,
-                alarm_watcher,
-                owned,
-                reply,
-            } => {
-                let _ =
-                    reply.send(worker.own_cell(&scope, db_path.as_deref(), alarm_watcher, owned));
-            }
-            CellJob::Shutdown => break,
-        }
+    // An alarm that ended without running JS again still owes its outcome,
+    // and recording it is storage only the isolate can reach.
+    if entry.owes_alarm() {
+        slot.turn(|worker| worker.turn_finish_alarm(&mut entry))
+            .await;
     }
-    // Nothing to close: a cell's SQLite belongs to the cell, and `stop_cell`
-    // closes it when the cell leaves. This isolate may have hosted many and
-    // may still hold none.
+    entry.abandon();
 }
 
 fn path_text(path: &Path) -> &str {

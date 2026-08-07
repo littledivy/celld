@@ -235,16 +235,18 @@ Deno.test("actor chain summary exposes starved and overlapping groups", () => {
   assert.deepEqual(summary.least_progress_groups.map((group) => group.group), [2, 1, 0]);
 });
 
-Deno.test("reentrant Worker collisions retain a stateless fallback", async () => {
-  const source = await Deno.readTextFile(
-    new URL("../../celld/crates/celld/js.rs", import.meta.url),
-  );
-  assert.doesNotMatch(source, /reply\.send\(Err\(anyhow!\("reentrant worker-fetch unsupported"/);
-  // The fallback is a `Reschedule` closure now, not a `fallback_workers`
-  // channel: `WorkerPool` and its threads were deleted with the pump. The
-  // property is the same one — a Worker fetch that cannot run where it
-  // arrived is handed back to the shell carrying its request identity —
-  // so the assertion follows the mechanism rather than being dropped.
-  assert.match(source, /reschedule\(crate::WorkerJob::Fetch/);
-  assert.match(source, /request_id:\s*Some\(request_id\)/);
-});
+// "reentrant Worker collisions retain a stateless fallback" was here, and it
+// is gone with the thing it guarded.
+//
+// It asserted that a Worker fetch reaching a cell isolate mid-event was
+// handed back to the shell rather than run nested. That question only
+// exists while delivery nests: a cell event is an entry driven by its own
+// task now, so a Worker fetch always runs where it arrives and there is no
+// collision to fall back from. `celld_logic::schedule::route_worker_fetch`,
+// its DST module and its design doc were retired for the same reason — see
+// designs/deleting-the-pump.md.
+//
+// It also stands as an argument against its own shape: it proved a
+// behaviour by grepping js.rs for an implementation detail, so it went
+// stale the moment that implementation was right to change, and reported
+// the property as gone when only the spelling had moved.

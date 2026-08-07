@@ -1,7 +1,6 @@
 #![allow(dead_code)]
 
 #[cfg(test)]
-mod actor_call;
 #[cfg(test)]
 mod admission;
 #[cfg(test)]

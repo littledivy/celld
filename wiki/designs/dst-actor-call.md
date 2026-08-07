@@ -1,5 +1,20 @@
 # DST: nested actor-call scheduling & the Worker/cell isolate boundary
 
+Status: **retired 2026-08-06**, with `celld_logic::schedule::route_worker_fetch`
+and `tests/dst/src/actor_call.rs`. Step 8 of
+[`deleting-the-pump.md`](deleting-the-pump.md) made a cell event an entry
+driven by its own task, so nothing nests: there is no "isolate already
+pumping an actor event" for a Worker fetch to collide with, and no routing
+choice to get wrong. WORKER-NEVER-NESTED is now structural rather than
+enforced, which is the outcome this model was written to protect.
+
+The `twin_gate` DST test is what caught it — production stopped calling
+`route_worker_fetch`, so the decision was tested by the simulator and run by
+nobody. That is exactly the state the gate exists to refuse, and it refused
+it the first time the corpus ran green.
+
+What follows is kept for the reasoning, not as a description of the code.
+
 Status: accepted 2026-08-01 (ry). Implements DST wishlist item "Nested
 actor-call scheduling and fairness" from [`dst.md`](dst.md). Both the abstract
 model (B) and the reification into `celld-logic` driven by production (A).

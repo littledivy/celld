@@ -6,7 +6,7 @@
 
 use super::{
     init_engine_for_tests, next_do_request_id, parse_request_id, request_id_string, CellJob,
-    Compat, DoCallReq, FetchRequest, RpcCallReq, RpcOutcome, Worker, WorkerConfig,
+    Compat, DoCallReq, RpcCallReq, RpcOutcome, Worker, WorkerConfig,
     WorkerConfigOptions,
 };
 use crate::{asyncrt, storage};
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
-static TEST_ROUTES: OnceLock<Mutex<HashMap<String, std::sync::mpsc::Sender<CellJob>>>> =
+static TEST_ROUTES: OnceLock<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<CellJob>>>> =
     OnceLock::new();
 static INSTALL_TEST_ROUTES: Once = Once::new();
 // These process-global routes model the production router, but individual
@@ -33,7 +33,7 @@ fn lock_test_route_case() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub(super) fn test_routes(
-) -> &'static Mutex<HashMap<String, std::sync::mpsc::Sender<CellJob>>> {
+) -> &'static Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<CellJob>>> {
     TEST_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -53,9 +53,9 @@ fn cancellation_request_ids_are_unique_and_lossless_across_the_js_http_boundary(
 /// diverged, so a class-wildcard route worked for `fetch()` but not for an
 /// RPC method on the same object.
 fn resolve_test_route(
-    routes: &HashMap<String, std::sync::mpsc::Sender<CellJob>>,
+    routes: &HashMap<String, tokio::sync::mpsc::UnboundedSender<CellJob>>,
     scope: &str,
-) -> Option<std::sync::mpsc::Sender<CellJob>> {
+) -> Option<tokio::sync::mpsc::UnboundedSender<CellJob>> {
     if let Some(route) = routes.get(scope) {
         return Some(route.clone());
     }
@@ -170,58 +170,30 @@ struct PeerCell {
 
 impl PeerCell {
     fn spawn(scope: &str) -> Self {
-        let (route_sender, route_receiver) = std::sync::mpsc::channel::<CellJob>();
+        let (route_sender, mut route_receiver) =
+            tokio::sync::mpsc::unbounded_channel::<CellJob>();
         test_routes().lock().unwrap().insert(scope.to_string(), route_sender);
         let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
         let scope_ = scope.to_string();
         let thread = std::thread::spawn(move || {
+            // A runtime, because a peer must serve events concurrently: an
+            // A->B->A cycle needs B's second event to start while its first
+            // is suspended. The blocking dispatchers used to get that by
+            // servicing the channel from inside the handler; a driven event
+            // gets it by being a task.
+            //
+            // Current-thread, so every turn and every storage call stays on
+            // this thread — which is what `storage::install_for_test` makes
+            // stand in for an isolate.
             let _database = TestDatabase::for_scope(scope_.clone());
-            let mut worker = test_worker(&scope_, false);
-            let (_unused_sender, event_receiver) = std::sync::mpsc::channel();
+            let cell = test_worker(&scope_, false);
+            let slot = cell.slot();
             ready_sender.send(()).unwrap();
-            while let Ok(job) = route_receiver.recv() {
-                match job {
-                    CellJob::Fetch {
-                        request_id,
-                        scope,
-                        name,
-                        url,
-                        method,
-                        body,
-                        headers,
-                        reply,
-                    } => {
-                        if let Some(name) = name {
-                            worker.set_id_name(&scope, &name).unwrap();
-                        }
-                        worker.dispatch_to_and_reply(
-                            &scope,
-                            FetchRequest {
-                                url: &url,
-                                method: &method,
-                                body: &body,
-                                headers: &headers,
-                                request_id,
-                            },
-                            &route_receiver,
-                            reply,
-                        );
-                    }
-                    CellJob::Rpc { scope, name, method, args, reply } => {
-                        if let Some(name) = name {
-                            worker.set_id_name(&scope, &name).unwrap();
-                        }
-                        let result =
-                            worker.dispatch_rpc_data(&scope, &method, args, &event_receiver);
-                        let _ = reply.send(result);
-                    }
-                    // An abort for a request that already settled, or a Shutdown
-                    // from a prior scheme: the disconnect on Drop is the only
-                    // terminator, so both are no-ops here.
-                    CellJob::AbortFetch { .. } | CellJob::Shutdown => {}
-                    _ => {}
+            cell.drive(async move {
+                while let Some(job) = route_receiver.recv().await {
+                    tokio::spawn(crate::runtime::drive_cell(slot.clone(), job, None));
                 }
-            }
+            });
         });
         ready_receiver.recv().unwrap();
         PeerCell { scope: scope.to_string(), thread: Some(thread) }
@@ -296,11 +268,11 @@ fn test_worker_for_script_with_owned(
     script_name: &str,
     delete_all_deletes_alarm: bool,
     owned: &[String],
-) -> Worker {
+) -> Cell {
     arm_test_watchdog();
     init_engine_for_tests();
     asyncrt::init();
-    Worker::load(
+    let worker = Worker::load(
         WorkerConfigOptions {
             src: include_str!("actor-sqlite-runtime.js").to_string(),
             script_name: script_name.to_string(),
@@ -328,14 +300,15 @@ fn test_worker_for_script_with_owned(
         },
         owned,
     )
-    .expect("load storage integration worker")
+    .expect("load storage integration worker");
+    Cell::new(worker)
 }
 
 fn test_worker_for_script(
     scope: &str,
     script_name: &str,
     delete_all_deletes_alarm: bool,
-) -> Worker {
+) -> Cell {
     test_worker_for_script_with_owned(
         script_name,
         delete_all_deletes_alarm,
@@ -368,82 +341,320 @@ fn arm_test_watchdog() {
     });
 }
 
-fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Worker {
+fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Cell {
     test_worker_for_script(scope, "workerd-test-script", delete_all_deletes_alarm)
 }
 
-fn rpc(worker: &mut Worker, scope: &str, method: &str) -> serde_json::Value {
-    let (_sender, receiver) = std::sync::mpsc::channel();
-    rpc_with_receiver(worker, scope, method, &receiver)
+/// An isolate under test, entered exactly the way production enters one.
+///
+/// The corpus used to drive events through a blocking loop of its own
+/// (`Worker::run_cell_event`), which meant two hundred tests exercised a
+/// driver the shipped binary never runs. Everything goes through
+/// `runtime::drive_cell` now: the same turns, the same `Slot::enter`, the
+/// same suspension between them.
+pub(super) struct Cell {
+    /// Current-thread, and owned here rather than in a thread-local. The
+    /// isolate below and the cells' storage are torn down when this struct
+    /// drops; a thread-local runtime would be destroyed in an order nothing
+    /// specifies relative to them, and the teardown reached a thread-local
+    /// that was already gone.
+    ///
+    /// Declared first so it drops first: shutting the runtime down releases
+    /// the `Arc<Slot>` clones its tasks hold, and only then is the isolate
+    /// free to go.
+    runtime: tokio::runtime::Runtime,
+    slot: std::sync::Arc<crate::pool::Slot>,
 }
 
-fn rpc_with_receiver(
-    worker: &mut Worker,
+impl Cell {
+    fn new(worker: Worker) -> Self {
+        Cell {
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test isolate runtime"),
+            slot: crate::pool::Slot::for_test(worker),
+        }
+    }
+
+    /// The isolate, for a drive that outlives the borrow.
+    fn slot(&self) -> std::sync::Arc<crate::pool::Slot> {
+        self.slot.clone()
+    }
+
+    /// Run `future` to completion on this cell's runtime.
+    ///
+    /// Current-thread, so every turn and every storage call stays on the
+    /// thread `storage::install_for_test` gave the cells to. A test drives
+    /// its events one at a time, so nothing nests inside `block_on`.
+    fn drive<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        self.runtime.block_on(future)
+    }
+}
+
+/// Drive one event to completion against `cell`, as the shell does.
+fn cell_event<T: Send + 'static>(
+    cell: &Cell,
+    job: CellJob,
+    receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let slot = cell.slot();
+    cell.drive(async move {
+        tokio::spawn(crate::runtime::drive_cell(slot, job, None));
+        receive
+            .await
+            .map_err(|_| anyhow::anyhow!("cell dropped the reply"))?
+    })
+}
+
+/// The raw, fallible form: tests that assert on an error need the `Result`
+/// rather than a panic.
+fn try_rpc(cell: &Cell, scope: &str, method: &str, args: &str) -> anyhow::Result<String> {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let job = CellJob::Rpc {
+        scope: scope.to_string(),
+        name: None,
+        method: method.to_string(),
+        args: super::RpcData::Json(args.to_string()),
+        reply,
+    };
+    match cell_event(cell, job, receive)?.data {
+        super::RpcData::Json(json) => Ok(json),
+        super::RpcData::V8(_) => Err(anyhow::anyhow!("{method} answered bytes")),
+    }
+}
+
+/// Reach the isolate for the calls that are not events — naming an actor,
+/// firing an alarm the caller has claimed. Production reaches them the same
+/// way, through `Slot::turn`; only the blocking is the test's.
+fn on_worker<T>(cell: &Cell, body: impl FnOnce(&mut Worker) -> T) -> T {
+    let slot = cell.slot();
+    cell.drive(async move { slot.turn(body).await })
+}
+
+/// Run a cell's `alarm()` against a claim the caller already made. The
+/// corpus opens and closes the bookkeeping by hand so it can assert on each
+/// half separately from the handler.
+fn fire_claimed_alarm(
+    cell: &Cell,
     scope: &str,
-    method: &str,
-    receiver: &std::sync::mpsc::Receiver<CellJob>,
-) -> serde_json::Value {
-    rpc_with_args(worker, scope, method, "[]", receiver)
+    retry: i64,
+) -> anyhow::Result<(Option<i64>, Option<u64>)> {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let job = CellJob::Alarm {
+        scope: scope.to_string(),
+        scheduled_ms: 0,
+        claim: super::AlarmDispatch::Claimed(retry),
+        reply,
+    };
+    cell_event(cell, job, receive)
+}
+
+/// Run whatever alarm the cell has armed, claiming and closing the
+/// bookkeeping as production does.
+fn run_armed_alarm(cell: &Cell, scope: &str) -> anyhow::Result<(Option<i64>, Option<u64>)> {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let job = CellJob::Alarm {
+        scope: scope.to_string(),
+        scheduled_ms: 0,
+        claim: super::AlarmDispatch::Armed,
+        reply,
+    };
+    cell_event(cell, job, receive)
+}
+
+fn ws_message(cell: &Cell, scope: &str, ws_id: u64, data: super::WsIn) -> super::WsDispatch {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let job = CellJob::WsMessage {
+        scope: scope.to_string(),
+        ws_id,
+        data,
+        reply,
+    };
+    cell_event(cell, job, receive).expect("dispatch WebSocket message")
+}
+
+fn ws_closed(
+    cell: &Cell,
+    scope: &str,
+    ws_id: u64,
+    code: u16,
+    reason: &str,
+    was_clean: bool,
+) -> anyhow::Result<()> {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let job = CellJob::WsClosed {
+        scope: scope.to_string(),
+        ws_id,
+        code,
+        reason: reason.to_string(),
+        was_clean,
+        reply,
+    };
+    cell_event(cell, job, receive)
+}
+
+fn rpc(cell: &Cell, scope: &str, method: &str) -> serde_json::Value {
+    rpc_with_args(cell, scope, method, "[]")
 }
 
 fn rpc_with_args(
-    worker: &mut Worker,
+    cell: &Cell,
     scope: &str,
     method: &str,
     args: &str,
-    receiver: &std::sync::mpsc::Receiver<CellJob>,
 ) -> serde_json::Value {
-    let result = worker
-        .dispatch_rpc(scope, method, args, receiver)
+    let json = try_rpc(cell, scope, method, args)
         .unwrap_or_else(|error| panic!("{method} failed: {error:#}"));
-    serde_json::from_str(&result).expect("RPC result is JSON")
+    serde_json::from_str(&json).expect("RPC result is JSON")
+}
+
+/// Run one RPC on a worker that must also serve the events routed back to it.
+///
+/// The corpus's own `A -> B` used to resolve by nesting: the dispatcher took
+/// the route receiver as the cell's job channel and serviced it from inside
+/// the running event, so one isolate played both cells on one stack. Events
+/// are tasks now, so the caller and the routed target are two drives against
+/// one isolate — which means the isolate is shared rather than borrowed, and
+/// something has to keep taking jobs off the route while the caller is
+/// suspended.
+///
+/// Current-thread on purpose: every turn and every storage call stays on this
+/// thread, which is what `storage::install_for_test` stands in for an isolate
+/// to serve.
+fn rpc_routed(
+    cell: &Cell,
+    scope: &str,
+    method: &str,
+    args: &str,
+    routed: tokio::sync::mpsc::UnboundedReceiver<CellJob>,
+) -> serde_json::Value {
+    drive_rpc(cell, scope, method, args, Some(routed), false)
+}
+
+/// Run one RPC on a worker whose handler waits for its own cell's alarm.
+///
+/// The blocking run loop polled `get_alarm` between turns and fired a due
+/// one inline, so a handler could await an alarm it had just armed. An alarm
+/// is an ordinary event now, delivered by the host's watcher — and a test
+/// has no host, so this stands in for one.
+fn rpc_watching_alarms(
+    cell: &Cell,
+    scope: &str,
+    method: &str,
+    args: &str,
+) -> serde_json::Value {
+    drive_rpc(cell, scope, method, args, None, true)
+}
+
+fn drive_rpc(
+    cell: &Cell,
+    scope: &str,
+    method: &str,
+    args: &str,
+    mut routed: Option<tokio::sync::mpsc::UnboundedReceiver<CellJob>>,
+    watch_alarms: bool,
+) -> serde_json::Value {
+    let worker = cell.slot();
+    let result = cell.drive(async move {
+        let serving = worker.clone();
+        let pump = routed.take().map(|mut routed| {
+            tokio::spawn(async move {
+                while let Some(job) = routed.recv().await {
+                    tokio::spawn(crate::runtime::drive_cell(serving.clone(), job, None));
+                }
+            })
+        });
+        // Whatever is due gets dispatched; a poll that finds nothing armed
+        // answers immediately and costs one turn, which is what makes an
+        // unconditional poll cheap enough to be simple.
+        let watcher = watch_alarms.then(|| {
+            let watched = worker.clone();
+            let scope = scope.to_string();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    let (reply, _outcome) = tokio::sync::oneshot::channel();
+                    crate::runtime::drive_cell(
+                        watched.clone(),
+                        CellJob::Alarm {
+                            scope: scope.clone(),
+                            scheduled_ms: 0,
+                            claim: super::AlarmDispatch::Due,
+                            reply,
+                        },
+                        None,
+                    )
+                    .await;
+                }
+            })
+        });
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Rpc {
+            scope: scope.to_string(),
+            name: None,
+            method: method.to_string(),
+            args: super::RpcData::Json(args.to_string()),
+            reply,
+        };
+        tokio::spawn(crate::runtime::drive_cell(worker.clone(), job, None));
+        let outcome = receive.await.expect("cell dropped the RPC reply");
+        if let Some(pump) = pump {
+            pump.abort();
+        }
+        if let Some(watcher) = watcher {
+            watcher.abort();
+        }
+        outcome
+    });
+    let outcome = result.unwrap_or_else(|error| panic!("{method} failed: {error:#}"));
+    match outcome.data {
+        super::RpcData::Json(json) => {
+            serde_json::from_str(&json).expect("RPC result is JSON")
+        }
+        super::RpcData::V8(_) => panic!("{method} answered bytes"),
+    }
 }
 
 fn fetch_do(
-    worker: &mut Worker,
+    cell: &Cell,
     scope: &str,
     url: &str,
     method: &str,
     body: &str,
 ) -> super::HttpResponse {
-    fetch_do_with_headers(worker, scope, url, method, body, &[])
+    fetch_do_with_headers(cell, scope, url, method, body, &[])
 }
 
 fn fetch_do_with_headers(
-    worker: &mut Worker,
+    cell: &Cell,
     scope: &str,
     url: &str,
     method: &str,
     body: &str,
     headers: &[(String, String)],
 ) -> super::HttpResponse {
-    let (_sender, receiver) = std::sync::mpsc::channel();
-    let (reply, result) = tokio::sync::oneshot::channel();
-    worker.dispatch_to_and_reply(
-        scope,
-        FetchRequest {
-            url,
-            method,
-            body: body.as_bytes(),
-            headers,
-            request_id: None,
-        },
-        &receiver,
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let job = CellJob::Fetch {
+        request_id: None,
+        scope: scope.to_string(),
+        name: None,
+        url: url.to_string(),
+        method: method.to_string(),
+        body: body.as_bytes().to_vec(),
+        headers: headers.to_vec(),
         reply,
-    );
-    result
-        .blocking_recv()
-        .expect("fetch reply channel")
-        .expect("DO fetch succeeds")
+    };
+    cell_event(cell, job, receive).expect("DO fetch succeeds")
 }
 
 #[test]
 fn workerd_storage_contract_runs_through_raw_v8() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseKv"),
+        rpc(&worker, &database.scope, "exerciseKv"),
         json!({
             "single": "one",
             "firstDelete": true,
@@ -457,7 +668,7 @@ fn workerd_storage_contract_runs_through_raw_v8() {
     );
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseNestedTransactions",),
+        rpc(&worker, &database.scope, "exerciseNestedTransactions",),
         json!({
             "outer": 1,
             "nested": 2,
@@ -467,7 +678,7 @@ fn workerd_storage_contract_runs_through_raw_v8() {
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "exerciseBatchAtomicityInsideTransaction",
         ),
@@ -496,10 +707,10 @@ fn workerd_actor_kv_full_surface_runs_through_raw_v8() {
     // proves deleteAll cleared the store, and `txn` proves a synchronous
     // transaction callback's return value flows back out.
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseActorKv"),
+        rpc(&worker, &database.scope, "exerciseActorKv"),
         json!({
             "missing": null,
             "manyKeys": ["foo2", "testKey1"],
@@ -524,10 +735,10 @@ fn workerd_importable_exports_surface_runs_through_raw_v8() {
     // persists across `scheduler.wait()`. Namespace RPC itself is covered
     // by actor-stub-test.
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseExports"),
+        rpc(&worker, &database.scope, "exerciseExports"),
         json!({
             "keys": ["FailingInitializationDO", "RuntimeStorageDO", "StoredStubGreeter", "WebSocketHibernationDO", "marker"],
             "persistedAfterWait": ["FailingInitializationDO", "RuntimeStorageDO", "StoredStubGreeter", "WebSocketHibernationDO", "marker"],
@@ -551,18 +762,18 @@ fn workerd_ctx_id_name_recovery_runs_through_raw_v8() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
     // Discover the three deterministic target scopes and route each one
     // specifically — a shared "*" route would clobber the concurrent
     // exerciseStub test.
-    let targets = rpc(&mut worker, &database.scope, "idNameTargets");
+    let targets = rpc(&worker, &database.scope, "idNameTargets");
     let scopes: Vec<String> = targets
         .as_array()
         .unwrap()
         .iter()
         .map(|id| format!("RuntimeStorageDO:{}", id.as_str().unwrap()))
         .collect();
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     {
         let mut routes = test_routes().lock().unwrap();
         for scope in &scopes {
@@ -571,7 +782,7 @@ fn workerd_ctx_id_name_recovery_runs_through_raw_v8() {
     }
 
     assert_eq!(
-        rpc_with_receiver(&mut worker, &database.scope, "exerciseIdName", &receiver),
+        rpc_routed(&worker, &database.scope, "exerciseIdName", "[]", receiver),
         json!({
             "unique": "undefined",
             "short": "retained-name-123",
@@ -581,7 +792,6 @@ fn workerd_ctx_id_name_recovery_runs_through_raw_v8() {
         }),
     );
 
-    drop(receiver);
     let mut routes = test_routes().lock().unwrap();
     for scope in &scopes {
         routes.remove(scope);
@@ -596,10 +806,10 @@ fn workerd_api_rtti_durable_object_id_surface_is_exposed() {
     // hands out, that they share one type, and that equals() ties them
     // together. See cpp-ports/api-rtti-cases.md.
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseDurableObjectIdSurface"),
+        rpc(&worker, &database.scope, "exerciseDurableObjectIdSurface"),
         json!({
             "surface": true,
             "oneType": true,
@@ -673,9 +883,10 @@ fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
             entrypoint_service("TO_MISSING", "nonExistent"),
         ]),
     );
-    let mut worker =
+    let worker = Cell::new(
         Worker::load_config(config, std::slice::from_ref(&database.scope))
-            .expect("load getexportedhandler worker");
+            .expect("load getexportedhandler worker"),
+    );
 
     let do_class_message = |name: &str| {
         format!(
@@ -688,7 +899,7 @@ fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
                            this worker. Ensure the worker exports an \
                            entrypoint with that name.";
     assert_eq!(
-        rpc(&mut worker, &database.scope, "probe"),
+        rpc(&worker, &database.scope, "probe"),
         json!({
             "actorFetch": do_class_message("SomeActor"),
             "actorRpc": do_class_message("SomeActor"),
@@ -702,10 +913,10 @@ fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
 #[test]
 fn workerd_sync_kv_contract_runs_through_raw_v8() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSyncKv"),
+        rpc(&worker, &database.scope, "exerciseSyncKv"),
         json!({
             "missing": null,
             "foo": 123,
@@ -739,9 +950,9 @@ fn workerd_sync_kv_list_deserializes_rows_lazily() {
     let database = TestDatabase::new();
     storage::put_serialized(&database.scope, "lazy:b", &[0xff, 0x0e, 0x06])
         .expect("seed corrupt second row");
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "exerciseSyncKvLazyList");
+    let result = rpc(&worker, &database.scope, "exerciseSyncKvLazyList");
     assert_eq!(result["created"], true);
     assert_eq!(result["first"], json!(["lazy:a", "first"]));
     assert_eq!(result["creationError"], "");
@@ -790,10 +1001,10 @@ fn sync_kv_native_cursor_is_invalidated_and_finalized_with_its_cell() {
 #[test]
 fn workerd_sql_restricts_reserved_names_case_insensitively() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlReservedNames"),
+        rpc(&worker, &database.scope, "exerciseSqlReservedNames"),
         json!({
             "blocked": [true, true, true, true, true],
             "ordinaryVirtualTableWorked": true,
@@ -804,11 +1015,11 @@ fn workerd_sql_restricts_reserved_names_case_insensitively() {
 #[test]
 fn workerd_sql_copies_resizable_array_buffer_bindings_before_cursor_reads() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "exerciseSqlResizableArrayBufferBindings",
         ),
@@ -826,10 +1037,10 @@ fn workerd_sql_copies_resizable_array_buffer_bindings_before_cursor_reads() {
 #[test]
 fn workerd_sql_cursor_basics_match_object_raw_and_one_contracts() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlCursorBasics"),
+        rpc(&worker, &database.scope, "exerciseSqlCursorBasics"),
         json!({
             "numberRows": [{"123": 123}],
             "rawRows": [[123]],
@@ -859,11 +1070,11 @@ fn workerd_sql_cursor_basics_match_object_raw_and_one_contracts() {
 #[test]
 fn workerd_sql_to_array_stops_materializing_after_heap_limit_condemnation() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "exerciseSqlToArrayHeapLimit",
         ),
@@ -884,26 +1095,24 @@ fn workerd_sql_to_array_stops_materializing_after_heap_limit_condemnation() {
 #[test]
 fn workerd_block_concurrency_while_allows_64_levels_and_rejects_65() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        worker
-            .dispatch_rpc(
+        try_rpc(
+                &worker,
                 &database.scope,
                 "probeBlockConcurrencyAtDepth",
                 "[63]",
-                &std::sync::mpsc::channel().1,
             )
             .expect("depth 64 remains legal"),
         r#"{"threw":false,"message":""}"#,
     );
     assert_eq!(
-        worker
-            .dispatch_rpc(
+        try_rpc(
+                &worker,
                 &database.scope,
                 "probeBlockConcurrencyAtDepth",
                 "[64]",
-                &std::sync::mpsc::channel().1,
             )
             .expect("depth 65 is reported"),
         concat!(
@@ -912,12 +1121,11 @@ fn workerd_block_concurrency_while_allows_64_levels_and_rejects_65() {
         ),
     );
     assert_eq!(
-        worker
-            .dispatch_rpc(
+        try_rpc(
+                &worker,
                 &database.scope,
                 "probeBlockConcurrencyAtDepth",
                 "[0]",
-                &std::sync::mpsc::channel().1,
             )
             .expect("limit rejection does not break the input gate"),
         r#"{"threw":false,"message":""}"#,
@@ -927,29 +1135,26 @@ fn workerd_block_concurrency_while_allows_64_levels_and_rejects_65() {
 #[test]
 fn failed_concurrency_blocks_reset_only_in_memory_actor_state() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "concurrencyBlockGeneration",
         ),
         json!({"generation": 1, "marker": null}),
     );
-    let (_sender, receiver) = std::sync::mpsc::channel();
-    let error = worker
-        .dispatch_rpc(
+    let error = try_rpc(
+            &worker,
             &database.scope,
             "failConcurrencyBlock",
-            "[]",
-            &receiver,
-        )
+            "[]")
         .expect_err("failed critical section rejects its event");
     assert!(error.to_string().contains("test broken critical section"));
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "concurrencyBlockGeneration",
         ),
@@ -958,7 +1163,7 @@ fn failed_concurrency_blocks_reset_only_in_memory_actor_state() {
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "catchFailedConcurrencyBlock",
         ),
@@ -966,7 +1171,7 @@ fn failed_concurrency_blocks_reset_only_in_memory_actor_state() {
     );
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "concurrencyBlockGeneration",
         ),
@@ -978,15 +1183,14 @@ fn failed_concurrency_blocks_reset_only_in_memory_actor_state() {
 fn failed_constructor_concurrency_block_retries_with_a_fresh_actor() {
     let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
     let database = TestDatabase::for_scope(format!("FailingInitializationDO:{sequence}"));
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&database.scope, false);
 
-    let error = worker
-        .dispatch_rpc(&database.scope, "status", "[]", &receiver)
+    let error = try_rpc(
+            &worker,&database.scope, "status", "[]")
         .expect_err("failed initialization rejects the first event");
     assert!(error.to_string().contains("test initialization failure"));
     assert_eq!(
-        rpc(&mut worker, &database.scope, "status"),
+        rpc(&worker, &database.scope, "status"),
         json!({"attempt": 2, "ready": true}),
     );
 }
@@ -994,27 +1198,22 @@ fn failed_constructor_concurrency_block_retries_with_a_fresh_actor() {
 #[test]
 fn stalled_concurrency_block_times_out_and_resets_the_actor() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        worker
-            .dispatch_rpc(
+        try_rpc(
+                &worker,
                 &database.scope,
                 "configureConcurrencyBlockTimeoutForTest",
-                "[25]",
-                &receiver,
-            )
+                "[25]")
             .expect("configure short test timeout"),
         "1",
     );
-    let error = worker
-        .dispatch_rpc(
+    let error = try_rpc(
+            &worker,
             &database.scope,
             "timeoutConcurrencyBlock",
-            "[]",
-            &receiver,
-        )
+            "[]")
         .expect_err("stalled critical section must time out");
     assert!(
         error.to_string().contains(
@@ -1025,7 +1224,7 @@ fn stalled_concurrency_block_times_out_and_resets_the_actor() {
     );
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "concurrencyBlockTimeoutGeneration",
         ),
@@ -1036,19 +1235,18 @@ fn stalled_concurrency_block_times_out_and_resets_the_actor() {
 #[test]
 fn durable_object_abort_is_uncatchable_resets_and_discards_unflushed_writes() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "seedAbortState"),
+        rpc(&worker, &database.scope, "seedAbortState"),
         json!(1),
     );
-    let error = worker
-        .dispatch_rpc(&database.scope, "abortActor", "[]", &receiver)
+    let error = try_rpc(
+            &worker,&database.scope, "abortActor", "[]")
         .expect_err("abort rejects the active event");
     assert!(error.to_string().contains("test abort reason"), "{error:#}");
     assert_eq!(
-        rpc(&mut worker, &database.scope, "readAbortState"),
+        rpc(&worker, &database.scope, "readAbortState"),
         json!({
             "generation": 2,
             "committed": "persisted",
@@ -1056,15 +1254,15 @@ fn durable_object_abort_is_uncatchable_resets_and_discards_unflushed_writes() {
         }),
     );
 
-    let error = worker
-        .dispatch_rpc(&database.scope, "catchActorAbort", "[]", &receiver)
+    let error = try_rpc(
+            &worker,&database.scope, "catchActorAbort", "[]")
         .expect_err("user code cannot catch actor termination");
     assert!(
         error.to_string().contains("test caught abort reason"),
         "{error:#}",
     );
     assert_eq!(
-        rpc(&mut worker, &database.scope, "readAbortState"),
+        rpc(&worker, &database.scope, "readAbortState"),
         json!({
             "generation": 3,
             "committed": "persisted",
@@ -1076,15 +1274,14 @@ fn durable_object_abort_is_uncatchable_resets_and_discards_unflushed_writes() {
 #[test]
 fn workerd_process_exit_is_uncatchable_and_resets_the_actor() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "seedProcessExitState"),
+        rpc(&worker, &database.scope, "seedProcessExitState"),
         json!(1),
     );
-    let error = worker
-        .dispatch_rpc(&database.scope, "processExitActor", "[]", &receiver)
+    let error = try_rpc(
+            &worker,&database.scope, "processExitActor", "[]")
         .expect_err("process.exit rejects the active event");
     assert!(
         error
@@ -1093,7 +1290,7 @@ fn workerd_process_exit_is_uncatchable_and_resets_the_actor() {
         "{error:#}",
     );
     assert_eq!(
-        rpc(&mut worker, &database.scope, "readProcessExitState"),
+        rpc(&worker, &database.scope, "readProcessExitState"),
         json!({
             "generation": 2,
             "committed": "persisted",
@@ -1218,10 +1415,10 @@ fn workerd_process_exit_replaces_the_default_worker_isolate() {
 #[test]
 fn workerd_sql_cursor_counters_are_per_statement_and_advance_with_iteration() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlCursorCounters"),
+        rpc(&worker, &database.scope, "exerciseSqlCursorCounters"),
         json!({
             "insertRowsWritten": 3,
             "selectRowsWritten": 0,
@@ -1233,9 +1430,9 @@ fn workerd_sql_cursor_counters_are_per_statement_and_advance_with_iteration() {
 #[test]
 fn workerd_sql_cursor_steps_rows_lazily_across_the_v8_boundary() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "exerciseSqlCursorLaziness");
+    let result = rpc(&worker, &database.scope, "exerciseSqlCursorLaziness");
     assert_eq!(result["created"], true);
     assert_eq!(result["first"], json!({"value": 1}));
     assert_eq!(result["creationError"], "");
@@ -1250,10 +1447,10 @@ fn workerd_sql_cursor_steps_rows_lazily_across_the_v8_boundary() {
 #[test]
 fn workerd_sql_cursors_can_be_interleaved_on_one_actor_connection() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlCursorInterleaving"),
+        rpc(&worker, &database.scope, "exerciseSqlCursorInterleaving"),
         json!({
             "joined": [[1, "a"], [1, "b"], [2, "a"], [2, "b"]],
             "outerRowsRead": 2,
@@ -1264,9 +1461,9 @@ fn workerd_sql_cursors_can_be_interleaved_on_one_actor_connection() {
 #[test]
 fn workerd_sql_prepared_statements_are_reusable_and_cursor_independent() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "exerciseSqlPreparedBasics");
+    let result = rpc(&worker, &database.scope, "exerciseSqlPreparedBasics");
     assert_eq!(result["firstRows"], json!([{"789": 789}]));
     assert_eq!(result["secondRows"], json!([{"789": 789}]));
     assert_eq!(result["boundRows"], json!([{"value": 456}]));
@@ -1279,10 +1476,10 @@ fn workerd_sql_prepared_statements_are_reusable_and_cursor_independent() {
 #[test]
 fn workerd_sql_multi_statement_exec_streams_the_final_statement() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlMultiStatement"),
+        rpc(&worker, &database.scope, "exerciseSqlMultiStatement"),
         json!({
             "rows": [{"value": 123}],
             "rowsWritten": 2,
@@ -1296,9 +1493,9 @@ fn workerd_sql_multi_statement_exec_streams_the_final_statement() {
 #[test]
 fn workerd_sql_database_size_tracks_used_sqlite_pages() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "exerciseSqlDatabaseSize");
+    let result = rpc(&worker, &database.scope, "exerciseSqlDatabaseSize");
     assert_eq!(result["beforePositive"], true);
     assert_eq!(result["grewByPage"], true);
     assert_eq!(result["reclaimed"], true);
@@ -1308,9 +1505,9 @@ fn workerd_sql_database_size_tracks_used_sqlite_pages() {
 #[test]
 fn workerd_sql_ingest_executes_only_complete_statements() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "exerciseSqlIngest");
+    let result = rpc(&worker, &database.scope, "exerciseSqlIngest");
     assert_eq!(
         result["remainders"],
         json!([
@@ -1359,7 +1556,7 @@ fn workerd_sql_ingest_executes_only_complete_statements() {
 #[test]
 fn workerd_streaming_request_body_ingests_sql_incrementally() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
     let statements = (0..256)
         .map(|id| {
             format!(
@@ -1386,7 +1583,7 @@ fn workerd_streaming_request_body_ingests_sql_incrementally() {
     );
 
     let response = fetch_do(
-        &mut worker,
+        &worker,
         &database.scope,
         "https://example.test/streaming-ingestion",
         "POST",
@@ -1416,10 +1613,10 @@ fn workerd_streaming_request_body_ingests_sql_incrementally() {
 #[test]
 fn workerd_sql_duplicate_columns_preserve_raw_rows_and_last_object_value() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlDuplicateColumns"),
+        rpc(&worker, &database.scope, "exerciseSqlDuplicateColumns"),
         json!({
             "objectWidths": [5, 5, 5, 5],
             "duplicateValues": [7, 1, 7, 1],
@@ -1441,10 +1638,10 @@ fn workerd_sql_duplicate_columns_preserve_raw_rows_and_last_object_value() {
 #[test]
 fn workerd_sql_cursor_survives_parent_storage_collection() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlCursorLifetime"),
+        rpc(&worker, &database.scope, "exerciseSqlCursorLifetime"),
         json!({
             "rows": [{"value": 1}, {"value": 2}, {"value": 3}],
             "columns": ["value"],
@@ -1457,10 +1654,10 @@ fn workerd_sql_cursor_survives_parent_storage_collection() {
 #[test]
 fn workerd_sql_enforces_compound_select_resource_limit() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     let result = rpc(
-        &mut worker,
+        &worker,
         &database.scope,
         "exerciseSqlCompoundSelectLimit",
     );
@@ -1473,8 +1670,8 @@ fn workerd_sql_enforces_compound_select_resource_limit() {
 #[test]
 fn workerd_sql_enforces_connection_resource_budgets() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let result = rpc(&mut worker, &database.scope, "exerciseSqlResourceLimits");
+    let worker = test_worker(&database.scope, false);
+    let result = rpc(&worker, &database.scope, "exerciseSqlResourceLimits");
 
     assert_eq!(result["columnsWithin"], 1);
     assert!(result["columnsOver"]
@@ -1527,10 +1724,10 @@ fn workerd_sql_connection_limits_match_upstream_security_budgets() {
 #[test]
 fn workerd_sql_fts5_search_helpers_vocab_and_triggers_match() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlFts"),
+        rpc(&worker, &database.scope, "exerciseSqlFts"),
         json!({
             "stemmedIds": [1, 2],
             "rankedIds": [2, 1],
@@ -1557,9 +1754,9 @@ fn workerd_sql_fts5_search_helpers_vocab_and_triggers_match() {
 #[test]
 fn workerd_sql_check_and_foreign_key_constraints_are_transactional() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "exerciseSqlConstraints");
+    let result = rpc(&worker, &database.scope, "exerciseSqlConstraints");
     assert!(result["checkError"]
         .as_str()
         .is_some_and(|error| error.contains("CHECK constraint failed")));
@@ -1596,15 +1793,12 @@ fn workerd_sql_check_and_foreign_key_constraints_are_transactional() {
 #[test]
 fn workerd_sqlite_full_poisoning_rolls_back_and_resets_on_reopen() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
-    let error = worker
-        .dispatch_rpc(
+    let worker = test_worker(&database.scope, false);
+    let error = try_rpc(
+            &worker,
             &database.scope,
             "exerciseSqlCriticalFull",
-            "[]",
-            &receiver,
-        )
+            "[]")
         .expect_err("critical SQL error breaks the event");
     let full_error = error.to_string();
     assert!(
@@ -1619,9 +1813,9 @@ fn workerd_sqlite_full_poisoning_rolls_back_and_resets_on_reopen() {
         database.path.to_str().expect("temporary path is UTF-8"),
     )
     .expect("reopen database after critical error");
-    let mut recovered = test_worker(&database.scope, false);
+    let recovered = test_worker(&database.scope, false);
     assert_eq!(
-        rpc(&mut recovered, &database.scope, "sqlCriticalFullIds"),
+        rpc(&recovered, &database.scope, "sqlCriticalFullIds"),
         json!([1]),
     );
 }
@@ -1629,15 +1823,12 @@ fn workerd_sqlite_full_poisoning_rolls_back_and_resets_on_reopen() {
 #[test]
 fn workerd_sqlite_full_does_not_mask_explicit_rollback_error() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
-    let error = worker
-        .dispatch_rpc(
+    let worker = test_worker(&database.scope, false);
+    let error = try_rpc(
+            &worker,
             &database.scope,
             "exerciseSqlCriticalFullRollback",
-            "[]",
-            &receiver,
-        )
+            "[]")
         .expect_err("critical SQL error overrides the caught rollback error");
     assert!(
         error.to_string().contains("database or disk is full"),
@@ -1651,9 +1842,9 @@ fn workerd_sqlite_full_does_not_mask_explicit_rollback_error() {
         database.path.to_str().expect("temporary path is UTF-8"),
     )
     .expect("reopen database after critical rollback");
-    let mut recovered = test_worker(&database.scope, false);
+    let recovered = test_worker(&database.scope, false);
     assert_eq!(
-        rpc(&mut recovered, &database.scope, "sqlCriticalRollbackIds"),
+        rpc(&recovered, &database.scope, "sqlCriticalRollbackIds"),
         json!([1]),
     );
 }
@@ -1661,9 +1852,9 @@ fn workerd_sqlite_full_does_not_mask_explicit_rollback_error() {
 #[test]
 fn workerd_async_transaction_can_explicitly_roll_back_nested_writes() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlManualRollback"),
+        rpc(&worker, &database.scope, "exerciseSqlManualRollback"),
         json!({
             "result": "rolled back",
             "syncResult": "sync rolled back",
@@ -1675,15 +1866,12 @@ fn workerd_async_transaction_can_explicitly_roll_back_nested_writes() {
 #[test]
 fn workerd_async_manual_rollback_preserves_critical_sql_error() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
-    let error = worker
-        .dispatch_rpc(
+    let worker = test_worker(&database.scope, false);
+    let error = try_rpc(
+            &worker,
             &database.scope,
             "exerciseSqlCriticalFullAsyncRollback",
-            "[]",
-            &receiver,
-        )
+            "[]")
         .expect_err("critical SQL error breaks async rollback event");
     assert!(
         error.to_string().contains("database or disk is full"),
@@ -1697,9 +1885,9 @@ fn workerd_async_manual_rollback_preserves_critical_sql_error() {
         database.path.to_str().expect("temporary path is UTF-8"),
     )
     .expect("reopen database after async critical rollback");
-    let mut recovered = test_worker(&database.scope, false);
+    let recovered = test_worker(&database.scope, false);
     assert_eq!(
-        rpc(&mut recovered, &database.scope, "sqlCriticalAsyncIds"),
+        rpc(&recovered, &database.scope, "sqlCriticalAsyncIds"),
         json!([1]),
     );
 }
@@ -1714,10 +1902,9 @@ fn assert_injected_critical_error(
     ids: &str,
     expected: &str,
 ) {
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
-    let error = worker
-        .dispatch_rpc(&database.scope, exercise, "[]", &receiver)
+    let worker = test_worker(&database.scope, false);
+    let error = try_rpc(
+            &worker,&database.scope, exercise, "[]")
         .expect_err("critical SQL error breaks the event");
     storage::set_write_fault_for_test(false);
     assert!(error.to_string().contains(expected), "{error:#}");
@@ -1729,8 +1916,8 @@ fn assert_injected_critical_error(
         database.path.to_str().expect("temporary path is UTF-8"),
     )
     .expect("reopen database after injected critical error");
-    let mut recovered = test_worker(&database.scope, false);
-    assert_eq!(rpc(&mut recovered, &database.scope, ids), json!([1]));
+    let recovered = test_worker(&database.scope, false);
+    assert_eq!(rpc(&recovered, &database.scope, ids), json!([1]));
 }
 
 #[test]
@@ -1776,10 +1963,10 @@ fn workerd_sqlite_commit_time_ioerr_poisons_and_resets_on_reopen() {
 #[test]
 fn workerd_sql_statement_cache_reuses_idle_queries_and_survives_schema_changes() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseSqlStatementCache"),
+        rpc(&worker, &database.scope, "exerciseSqlStatementCache"),
         json!({
             "literal": [false, true, true],
             "computed": [false, true],
@@ -1799,9 +1986,9 @@ fn workerd_sql_statement_cache_reuses_idle_queries_and_survives_schema_changes()
 #[test]
 fn workerd_sql_authorizer_protects_transaction_and_process_boundaries() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "exerciseSqlAuthorization");
+    let result = rpc(&worker, &database.scope, "exerciseSqlAuthorization");
     assert_eq!(
         result["denied"],
         json!([
@@ -1965,8 +2152,8 @@ fn reserved_sql_objects_cannot_be_read_mutated_or_dropped() {
 #[test]
 fn workerd_durable_object_ids_and_stubs_match_namespace_contract() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let result = rpc(&mut worker, &database.scope, "exerciseIds");
+    let worker = test_worker(&database.scope, false);
+    let result = rpc(&worker, &database.scope, "exerciseIds");
 
     assert_eq!(result["id"].as_str().map(str::len), Some(64));
     assert!(result["id"]
@@ -1995,24 +2182,23 @@ fn workerd_durable_object_ids_and_stubs_match_namespace_contract() {
 #[test]
 fn durable_object_ids_are_stable_per_script_and_isolated_between_scripts() {
     let database = TestDatabase::new();
-    let mut first = test_worker_for_script(&database.scope, "script-a", false);
-    let first_id = rpc(&mut first, &database.scope, "exerciseIds")["id"]
+    let first = test_worker_for_script(&database.scope, "script-a", false);
+    let first_id = rpc(&first, &database.scope, "exerciseIds")["id"]
         .as_str()
         .expect("first ID")
         .to_string();
 
-    let mut redeploy = test_worker_for_script(&database.scope, "script-a", false);
-    let redeploy_id = rpc(&mut redeploy, &database.scope, "exerciseIds")["id"]
+    let redeploy = test_worker_for_script(&database.scope, "script-a", false);
+    let redeploy_id = rpc(&redeploy, &database.scope, "exerciseIds")["id"]
         .as_str()
         .expect("redeploy ID")
         .to_string();
     assert_eq!(redeploy_id, first_id);
 
-    let mut other_script = test_worker_for_script(&database.scope, "script-b", false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let other_script = test_worker_for_script(&database.scope, "script-b", false);
     let args = serde_json::to_string(&json!([first_id])).unwrap();
-    let result = other_script
-        .dispatch_rpc(&database.scope, "namespaceIdentity", &args, &receiver)
+    let result = try_rpc(
+            &other_script,&database.scope, "namespaceIdentity", &args)
         .expect("check other script namespace");
     let result: serde_json::Value = serde_json::from_str(&result).expect("namespace result");
     assert_ne!(result["id"], redeploy_id);
@@ -2024,21 +2210,21 @@ fn workerd_durable_object_stub_dispatch_matches_remote_contract() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let target_id = rpc(&mut worker, &database.scope, "stubTargetId")
+    let worker = test_worker(&database.scope, false);
+    let target_id = rpc(&worker, &database.scope, "stubTargetId")
         .as_str()
         .expect("stub target ID")
         .to_string();
     let target_scope = format!("RuntimeStorageDO:{target_id}");
     let _target_database = TestDatabase::for_scope(target_scope.clone());
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut routes = test_routes().lock().unwrap();
     routes.insert(target_scope.clone(), sender.clone());
     routes.insert("*".to_string(), sender);
     drop(routes);
 
     assert_eq!(
-        rpc_with_receiver(&mut worker, &database.scope, "exerciseStub", &receiver),
+        rpc_routed(&worker, &database.scope, "exerciseStub", "[]", receiver),
         json!({
             "keys": ["id", "name"],
             "name": "stub-target",
@@ -2054,7 +2240,6 @@ fn workerd_durable_object_stub_dispatch_matches_remote_contract() {
         }),
     );
 
-    drop(receiver);
     let mut routes = test_routes().lock().unwrap();
     routes.remove(&target_scope);
     routes.remove("*");
@@ -2087,33 +2272,30 @@ fn structured_clone_do_rpc_survives_the_host_channel() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, resolve_receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&database.scope, false);
     let target_id = rpc_with_args(
-        &mut worker,
+        &worker,
         &database.scope,
         "rpcCloneTargetId",
         r#"["rpc-clone-routed"]"#,
-        &resolve_receiver,
     );
     let target_scope =
         format!("RuntimeStorageDO:{}", target_id.as_str().expect("target id"));
     let _target_database = TestDatabase::for_scope(target_scope.clone());
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     test_routes().lock().unwrap().insert(target_scope.clone(), sender);
 
     assert_eq!(
-        rpc_with_args(
-            &mut worker,
+        rpc_routed(
+            &worker,
             &database.scope,
             "exerciseRpcClone",
             r#"["rpc-clone-routed"]"#,
-            &receiver,
+            receiver,
         ),
         rpc_clone_ok("stub:42"),
     );
 
-    drop(receiver);
     test_routes().lock().unwrap().remove(&target_scope);
 }
 
@@ -2123,30 +2305,27 @@ fn structured_clone_do_rpc_survives_the_host_channel() {
 #[test]
 fn structured_clone_do_rpc_survives_the_owned_fast_path() {
     let database = TestDatabase::new();
-    let mut bootstrap = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let bootstrap = test_worker(&database.scope, false);
     let target_id = rpc_with_args(
-        &mut bootstrap,
+        &bootstrap,
         &database.scope,
         "rpcCloneTargetId",
         r#"["rpc-clone-owned"]"#,
-        &receiver,
     );
     drop(bootstrap);
     let target_scope =
         format!("RuntimeStorageDO:{}", target_id.as_str().expect("target id"));
     let _target_database = TestDatabase::for_scope(target_scope.clone());
     let owned = vec![database.scope.clone(), target_scope];
-    let mut worker =
+    let worker =
         test_worker_for_script_with_owned("workerd-test-script", false, &owned);
 
     assert_eq!(
         rpc_with_args(
-            &mut worker,
+            &worker,
             &database.scope,
             "exerciseRpcClone",
             r#"["rpc-clone-owned"]"#,
-            &receiver,
         ),
         rpc_clone_ok("stub:42"),
     );
@@ -2160,15 +2339,15 @@ fn structured_clone_do_rpc_survives_the_owned_fast_path() {
 fn workerd_stored_stubs_survive_isolate_restart() {
     let database = TestDatabase::new();
     {
-        let mut worker = test_worker(&database.scope, false);
+        let worker = test_worker(&database.scope, false);
         assert_eq!(
-            rpc(&mut worker, &database.scope, "storeDurableStubs"),
+            rpc(&worker, &database.scope, "storeDurableStubs"),
             json!(true),
         );
     }
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
     assert_eq!(
-        rpc(&mut worker, &database.scope, "useStoredStubs"),
+        rpc(&worker, &database.scope, "useStoredStubs"),
         json!({
             "greeting": "Yo, Alice!",
             "peerIdMatches": true,
@@ -2182,8 +2361,8 @@ fn workerd_broken_stub_stays_broken_until_replaced() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
-    let mut source_worker = test_worker(&source_database.scope, false);
-    let target_id = rpc(&mut source_worker, &source_database.scope, "brokenStubTargetId")
+    let source_worker = test_worker(&source_database.scope, false);
+    let target_id = rpc(&source_worker, &source_database.scope, "brokenStubTargetId")
         .as_str()
         .expect("broken stub target ID")
         .to_string();
@@ -2192,7 +2371,7 @@ fn workerd_broken_stub_stays_broken_until_replaced() {
 
     assert_eq!(
         rpc(
-            &mut source_worker,
+            &source_worker,
             &source_database.scope,
             "exerciseBrokenStub",
         ),
@@ -2211,9 +2390,9 @@ fn workerd_process_exit_breaks_only_the_observing_stub_until_replaced() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
-    let mut source_worker = test_worker(&source_database.scope, false);
+    let source_worker = test_worker(&source_database.scope, false);
     let target_id = rpc(
-        &mut source_worker,
+        &source_worker,
         &source_database.scope,
         "processExitStubTargetId",
     )
@@ -2225,7 +2404,7 @@ fn workerd_process_exit_breaks_only_the_observing_stub_until_replaced() {
 
     assert_eq!(
         rpc(
-            &mut source_worker,
+            &source_worker,
             &source_database.scope,
             "exerciseProcessExitBrokenStub",
         ),
@@ -2244,9 +2423,9 @@ fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
-    let mut source_worker = test_worker(&source_database.scope, false);
+    let source_worker = test_worker(&source_database.scope, false);
     let target_id = rpc(
-        &mut source_worker,
+        &source_worker,
         &source_database.scope,
         "requestSignalTargetId",
     )
@@ -2258,7 +2437,7 @@ fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
 
     assert_eq!(
         rpc(
-            &mut source_worker,
+            &source_worker,
             &source_database.scope,
             "exerciseRequestSignalCancellation",
         ),
@@ -2294,9 +2473,9 @@ fn workerd_abort_signal_cancels_a_routed_durable_object_fetch() {
 #[test]
 fn workerd_abort_signal_cancels_an_owned_inline_durable_object_fetch() {
     let source_database = TestDatabase::new();
-    let mut bootstrap = test_worker(&source_database.scope, false);
+    let bootstrap = test_worker(&source_database.scope, false);
     let target_id = rpc(
-        &mut bootstrap,
+        &bootstrap,
         &source_database.scope,
         "requestSignalInlineTargetId",
     )
@@ -2307,12 +2486,12 @@ fn workerd_abort_signal_cancels_an_owned_inline_durable_object_fetch() {
     drop(bootstrap);
     let _target_database = TestDatabase::for_scope(target_scope.clone());
     let owned = vec![source_database.scope.clone(), target_scope];
-    let mut worker =
+    let worker =
         test_worker_for_script_with_owned("workerd-test-script", false, &owned);
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &source_database.scope,
             "exerciseRequestSignalInlineCancellation",
         ),
@@ -2345,9 +2524,9 @@ fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
-    let mut source_worker = test_worker(&source_database.scope, false);
+    let source_worker = test_worker(&source_database.scope, false);
     let ids = rpc(
-        &mut source_worker,
+        &source_worker,
         &source_database.scope,
         "requestSignalSubrequestIds",
     );
@@ -2364,7 +2543,7 @@ fn workerd_aborted_parent_request_does_not_abort_its_wait_until_subrequest() {
 
     assert_eq!(
         rpc(
-            &mut source_worker,
+            &source_worker,
             &source_database.scope,
             "exerciseRequestSignalSubrequestIsolation",
         ),
@@ -2391,9 +2570,9 @@ fn workerd_canceling_response_reader_aborts_the_producing_request() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
-    let mut source_worker = test_worker(&source_database.scope, false);
+    let source_worker = test_worker(&source_database.scope, false);
     let target_id = rpc(
-        &mut source_worker,
+        &source_worker,
         &source_database.scope,
         "requestSignalStreamTargetId",
     )
@@ -2405,7 +2584,7 @@ fn workerd_canceling_response_reader_aborts_the_producing_request() {
 
     assert_eq!(
         rpc(
-            &mut source_worker,
+            &source_worker,
             &source_database.scope,
             "exerciseRequestSignalResponseCancellation",
         ),
@@ -2432,9 +2611,9 @@ fn workerd_canceling_forwarded_response_reader_aborts_each_producing_request() {
     let _route_case = lock_test_route_case();
     install_test_routes();
     let source_database = TestDatabase::new();
-    let mut source_worker = test_worker(&source_database.scope, false);
+    let source_worker = test_worker(&source_database.scope, false);
     let ids = rpc(
-        &mut source_worker,
+        &source_worker,
         &source_database.scope,
         "requestSignalForwardedStreamIds",
     );
@@ -2455,7 +2634,7 @@ fn workerd_canceling_forwarded_response_reader_aborts_each_producing_request() {
 
     assert_eq!(
         rpc(
-            &mut source_worker,
+            &source_worker,
             &source_database.scope,
             "exerciseRequestSignalForwardedResponseCancellation",
         ),
@@ -2488,9 +2667,9 @@ fn workerd_canceling_forwarded_response_reader_aborts_each_producing_request() {
 #[test]
 fn workerd_canceling_inline_forwarded_response_aborts_each_request() {
     let source_database = TestDatabase::new();
-    let mut bootstrap = test_worker(&source_database.scope, false);
+    let bootstrap = test_worker(&source_database.scope, false);
     let ids = rpc(
-        &mut bootstrap,
+        &bootstrap,
         &source_database.scope,
         "requestSignalInlineForwardedStreamIds",
     );
@@ -2514,12 +2693,12 @@ fn workerd_canceling_inline_forwarded_response_aborts_each_request() {
         forwarder_scope,
         target_scope,
     ];
-    let mut worker =
+    let worker =
         test_worker_for_script_with_owned("workerd-test-script", false, &owned);
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &source_database.scope,
             "exerciseRequestSignalInlineForwardedResponseCancellation",
         ),
@@ -2665,12 +2844,11 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
     let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
     let scope = format!("WebSocketHibernationDO:{sequence}");
     let _database = TestDatabase::for_scope(scope.clone());
-    let mut worker = test_worker(&scope, false);
-    let (_event_sender, event_receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&scope, false);
     let headers = vec![("Upgrade".to_string(), "websocket".to_string())];
 
     let response = fetch_do_with_headers(
-        &mut worker,
+        &worker,
         &scope,
         "http://example.com/",
         "GET",
@@ -2686,28 +2864,25 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
     // them hit the wire, so the host decides when they go out — after the
     // message's write is durable, if it wrote. Nothing here is gating, so
     // flush them the way an ungated host does.
-    let dispatched = worker
-        .dispatch_ws(
+    let dispatched = ws_message(
+            &worker,
             &scope,
             regular.id,
             super::WsIn::Text("Hi from Worker!".into()),
-            &event_receiver,
-        )
-        .expect("dispatch regular WebSocket message");
+        );
     super::ws_emit_batch(dispatched.frames);
     match regular_receiver.try_recv().expect("regular message response") {
         super::WsOut::Text(message) => assert_eq!(message, "regular message from DO"),
         super::WsOut::Binary(_) => panic!("regular message arrived as a binary frame"),
         super::WsOut::Close(_, _) => panic!("regular message unexpectedly closed the socket"),
     }
-    worker
-        .dispatch_ws_closed(
+    ws_closed(
+            &worker,
             &scope,
             regular.id,
             1000,
             "bye from Worker!",
             true,
-            &event_receiver,
         )
         .expect("dispatch regular WebSocket close");
     match regular_receiver.try_recv().expect("regular close response") {
@@ -2720,7 +2895,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
         }
     }
     assert_eq!(
-        rpc(&mut worker, &scope, "closeObservation"),
+        rpc(&worker, &scope, "closeObservation"),
         json!({
             "kind": "regular",
             "code": 1000,
@@ -2732,7 +2907,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
     assert!(!super::has_regular_websocket(&scope));
 
     let response = fetch_do_with_headers(
-        &mut worker,
+        &worker,
         &scope,
         "http://example.com/hibernation",
         "GET",
@@ -2746,7 +2921,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
         tokio::sync::mpsc::unbounded_channel();
     super::ws_register(hibernatable.id, hibernatable_sender);
     assert_eq!(
-        rpc(&mut worker, &scope, "socketInventory"),
+        rpc(&worker, &scope, "socketInventory"),
         json!({
             "count": 1,
             // The whole point of denoland/celld#126: the attachment goes
@@ -2766,9 +2941,9 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
     );
 
     drop(worker);
-    let mut reactivated = test_worker(&scope, false);
+    let reactivated = test_worker(&scope, false);
     assert_eq!(
-        rpc(&mut reactivated, &scope, "socketInventory"),
+        rpc(&reactivated, &scope, "socketInventory"),
         json!({
             "count": 1,
             // The whole point of denoland/celld#126: the attachment goes
@@ -2786,14 +2961,12 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
             },
         }),
     );
-    let dispatched = reactivated
-        .dispatch_ws(
+    let dispatched = ws_message(
+            &reactivated,
             &scope,
             hibernatable.id,
             super::WsIn::Text("Hi from Worker!".into()),
-            &event_receiver,
-        )
-        .expect("dispatch hibernatable WebSocket message");
+        );
     super::ws_emit_batch(dispatched.frames);
     match hibernatable_receiver
         .try_recv()
@@ -2809,14 +2982,13 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
             panic!("hibernatable message unexpectedly closed the socket");
         }
     }
-    reactivated
-        .dispatch_ws_closed(
+    ws_closed(
+            &reactivated,
             &scope,
             hibernatable.id,
             1000,
             "bye from Worker!",
             true,
-            &event_receiver,
         )
         .expect("dispatch hibernatable WebSocket close");
     match hibernatable_receiver
@@ -2832,7 +3004,7 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
         }
     }
     assert_eq!(
-        rpc(&mut reactivated, &scope, "closeObservation"),
+        rpc(&reactivated, &scope, "closeObservation"),
         json!({
             "kind": "hibernatable",
             "code": 1000,
@@ -2846,8 +3018,8 @@ fn workerd_regular_and_hibernatable_websockets_use_distinct_event_paths() {
 #[test]
 fn workerd_named_id_survives_delete_all_and_isolate_restart() {
     let seed_database = TestDatabase::new();
-    let mut seed_worker = test_worker(&seed_database.scope, false);
-    let id = rpc(&mut seed_worker, &seed_database.scope, "exerciseIds")
+    let seed_worker = test_worker(&seed_database.scope, false);
+    let id = rpc(&seed_worker, &seed_database.scope, "exerciseIds")
         .get("id")
         .and_then(serde_json::Value::as_str)
         .expect("named ID")
@@ -2859,14 +3031,14 @@ fn workerd_named_id_survives_delete_all_and_isolate_restart() {
     let database = TestDatabase::for_scope(scope.clone());
     storage::set_actor_name(&scope, "foo").expect("persist actor name");
 
-    let mut worker = test_worker(&scope, false);
-    worker.set_id_name(&scope, "foo").expect("inject actor name");
-    assert!(worker.set_id_name(&scope, "bar").is_err());
+    let worker = test_worker(&scope, false);
+    on_worker(&worker, |w| w.set_id_name(&scope, "foo")).expect("inject actor name");
+    assert!(on_worker(&worker, |w| w.set_id_name(&scope, "bar")).is_err());
     assert_eq!(
-        rpc(&mut worker, &scope, "readContextId"),
+        rpc(&worker, &scope, "readContextId"),
         json!({ "id": id, "name": "foo" }),
     );
-    rpc(&mut worker, &scope, "exerciseDeleteAll");
+    rpc(&worker, &scope, "exerciseDeleteAll");
     drop(worker);
 
     storage::close(&scope);
@@ -2878,25 +3050,22 @@ fn workerd_named_id_survives_delete_all_and_isolate_restart() {
     let persisted_name = storage::get_actor_name(&scope)
         .expect("read actor name")
         .expect("actor name survived deleteAll");
-    let mut reloaded_worker = test_worker(&scope, false);
-    reloaded_worker
-        .set_id_name(&scope, &persisted_name)
+    let reloaded_worker = test_worker(&scope, false);
+    on_worker(&reloaded_worker, |w| w.set_id_name(&scope, &persisted_name))
         .expect("inject persisted actor name");
     assert_eq!(
-        rpc(&mut reloaded_worker, &scope, "readContextId"),
+        rpc(&reloaded_worker, &scope, "readContextId"),
         json!({ "id": id, "name": "foo" }),
     );
 
-    let (_sender, receiver) = std::sync::mpsc::channel();
     let (scheduled_at, retry) =
         storage::due_alarm_entry(&scope, i64::MAX).expect("preserved alarm");
     storage::begin_alarm_handler(&scope, scheduled_at);
-    reloaded_worker
-        .fire_alarm(&scope, retry, &receiver)
+    fire_claimed_alarm(&reloaded_worker, &scope, retry)
         .expect("alarm handler");
     storage::finish_alarm_handler(&scope, true, scheduled_at);
     assert_eq!(
-        rpc(&mut reloaded_worker, &scope, "readAlarmIdName"),
+        rpc(&reloaded_worker, &scope, "readAlarmIdName"),
         json!("foo"),
     );
 }
@@ -2904,11 +3073,11 @@ fn workerd_named_id_survives_delete_all_and_isolate_restart() {
 #[test]
 fn workerd_storage_uses_structured_clone_values() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "exerciseStructuredCloneValues",
         ),
@@ -2944,11 +3113,11 @@ fn workerd_storage_reads_v8_wire_formats_through_version_15() {
     ] {
         storage::put_serialized(&database.scope, key, bytes).unwrap();
     }
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "readHistoricalSerializedBooleans",
         ),
@@ -2964,10 +3133,10 @@ fn workerd_storage_reads_cells_legacy_json_rows() {
         "legacy-json",
         r#"{"kept":"across-upgrade"}"#,
     );
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "readLegacyJsonValue"),
+        rpc(&worker, &database.scope, "readLegacyJsonValue"),
         json!({
             "kept": "across-upgrade",
         }),
@@ -2979,15 +3148,15 @@ fn workerd_storage_deserialization_errors_include_actor_and_key() {
     let database = TestDatabase::new();
     storage::put_serialized(&database.scope, "corrupt", &[0xff, 0x0e, 0x06])
         .expect("seed corrupt V8 value");
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "readCorruptValue");
+    let result = rpc(&worker, &database.scope, "readCorruptValue");
     assert_eq!(result["threw"], true);
     let message = result["message"].as_str().expect("error message");
     assert!(message.contains(&database.scope), "{message}");
     assert!(message.contains("corrupt"), "{message}");
 
-    let sync_result = rpc(&mut worker, &database.scope, "readCorruptSyncValue");
+    let sync_result = rpc(&worker, &database.scope, "readCorruptSyncValue");
     assert_eq!(sync_result["threw"], true);
     let sync_message = sync_result["message"].as_str().expect("sync error message");
     assert!(sync_message.contains(&database.scope), "{sync_message}");
@@ -2997,10 +3166,10 @@ fn workerd_storage_deserialization_errors_include_actor_and_key() {
 #[test]
 fn workerd_delete_all_preserves_alarm_by_default_through_raw_v8() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseDeleteAll"),
+        rpc(&worker, &database.scope, "exerciseDeleteAll"),
         // alarmBefore confirms the alarm was set and readable; the absent `value`
         // confirms deleteAll() cleared KV; alarm==123456 confirms the default
         // (flag off) preserves the alarm.
@@ -3014,10 +3183,10 @@ fn workerd_delete_all_preserves_alarm_by_default_through_raw_v8() {
 #[test]
 fn workerd_delete_all_deletes_alarm_in_modern_compatibility_mode() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, true);
+    let worker = test_worker(&database.scope, true);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseDeleteAll"),
+        rpc(&worker, &database.scope, "exerciseDeleteAll"),
         // Flag on: deleteAll() also deletes the alarm (alarm==null), while KV is
         // still cleared (absent `value`).
         json!({
@@ -3030,11 +3199,11 @@ fn workerd_delete_all_deletes_alarm_in_modern_compatibility_mode() {
 #[test]
 fn workerd_repeated_delete_all_preserves_unset_alarm() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
         rpc(
-            &mut worker,
+            &worker,
             &database.scope,
             "exerciseRepeatedDeleteAllWithoutAlarm",
         ),
@@ -3047,10 +3216,10 @@ fn workerd_repeated_delete_all_preserves_unset_alarm() {
 #[test]
 fn workerd_alarm_transactions_run_through_raw_v8() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "exerciseAlarmTransactions",),
+        rpc(&worker, &database.scope, "exerciseAlarmTransactions",),
         json!({
             "rolledBack": 2000,
             "nestedRollback": 3000,
@@ -3062,18 +3231,16 @@ fn workerd_alarm_transactions_run_through_raw_v8() {
 #[test]
 fn workerd_alarm_handler_hides_and_consumes_alarm_through_raw_v8() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&database.scope, false);
 
-    rpc(&mut worker, &database.scope, "configureAlarm");
+    rpc(&worker, &database.scope, "configureAlarm");
     storage::begin_alarm_handler(&database.scope, 123456);
-    worker
-        .fire_alarm(&database.scope, 0, &receiver)
+    fire_claimed_alarm(&worker, &database.scope, 0)
         .expect("run alarm handler");
     storage::finish_alarm_handler(&database.scope, true, 123456);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "readAlarmObservation"),
+        rpc(&worker, &database.scope, "readAlarmObservation"),
         json!({
             "observed": "null",
             "alarm": null,
@@ -3084,9 +3251,10 @@ fn workerd_alarm_handler_hides_and_consumes_alarm_through_raw_v8() {
 #[test]
 fn workerd_scheduled_alarm_can_wake_the_request_that_armed_it() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "waitForScheduledAlarm");
+    let result =
+        rpc_watching_alarms(&worker, &database.scope, "waitForScheduledAlarm", "[]");
     assert_eq!(result["observedScheduledTime"], result["scheduledTime"]);
     assert_eq!(result["retryCount"], 0);
     assert_eq!(result["isRetry"], false);
@@ -3101,12 +3269,13 @@ fn workerd_scheduled_alarm_can_wake_the_request_that_armed_it() {
 #[test]
 fn workerd_alarm_deadline_refreshes_after_an_async_boundary() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(
-        &mut worker,
+    let result = rpc_watching_alarms(
+        &worker,
         &database.scope,
         "waitForScheduledAlarmAfterAsyncBoundary",
+        "[]",
     );
     assert_eq!(result["observedScheduledTime"], result["scheduledTime"]);
     assert_eq!(result["alarmAfterHandler"], serde_json::Value::Null);
@@ -3115,9 +3284,9 @@ fn workerd_alarm_deadline_refreshes_after_an_async_boundary() {
 #[test]
 fn workerd_delete_alarm_before_and_during_handler_prevents_a_second_alarm() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    let result = rpc(&mut worker, &database.scope, "waitForAlarmDeletion");
+    let result = rpc_watching_alarms(&worker, &database.scope, "waitForAlarmDeletion", "[]");
     assert_eq!(result["observedDuringHandler"], serde_json::Value::Null);
     assert_eq!(result["deletedBeforeRunning"], serde_json::Value::Null);
     assert_eq!(result["alarmsTriggered"], 1);
@@ -3127,21 +3296,19 @@ fn workerd_delete_alarm_before_and_during_handler_prevents_a_second_alarm() {
 #[test]
 fn workerd_rearmed_alarm_survives_handler_cleanup_through_raw_v8() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&database.scope, false);
 
     let args = serde_json::to_string(&json!(["rearm"])).unwrap();
-    worker
-        .dispatch_rpc(&database.scope, "configureAlarm", &args, &receiver)
+    try_rpc(
+            &worker,&database.scope, "configureAlarm", &args)
         .expect("configure rearming alarm");
     storage::begin_alarm_handler(&database.scope, 123456);
-    worker
-        .fire_alarm(&database.scope, 0, &receiver)
+    fire_claimed_alarm(&worker, &database.scope, 0)
         .expect("run rearming alarm handler");
     storage::finish_alarm_handler(&database.scope, true, 123456);
 
     assert_eq!(
-        rpc(&mut worker, &database.scope, "readAlarmObservation"),
+        rpc(&worker, &database.scope, "readAlarmObservation"),
         json!({
             "observed": "null",
             "alarm": 654321,
@@ -3152,12 +3319,12 @@ fn workerd_rearmed_alarm_survives_handler_cleanup_through_raw_v8() {
 #[test]
 fn workerd_deferred_alarm_transactions_run_through_raw_v8() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
+    let worker = test_worker(&database.scope, false);
 
-    rpc(&mut worker, &database.scope, "configureAlarm");
+    rpc(&worker, &database.scope, "configureAlarm");
     storage::begin_alarm_handler(&database.scope, 123456);
     let result = rpc(
-        &mut worker,
+        &worker,
         &database.scope,
         "exerciseDeferredAlarmTransactions",
     );
@@ -3178,27 +3345,19 @@ fn workerd_deferred_alarm_transactions_run_through_raw_v8() {
 #[test]
 fn workerd_user_alarm_failures_count_toward_retry_limit() {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, false);
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let worker = test_worker(&database.scope, false);
     let args = serde_json::to_string(&json!(["fail"])).unwrap();
 
-    worker
-        .dispatch_rpc(&database.scope, "configureAlarm", &args, &receiver)
+    try_rpc(
+            &worker,&database.scope, "configureAlarm", &args)
         .expect("configure failing alarm");
+    // The claim and its outcome are the engine's now, so this drives the
+    // production path and asserts what the retry limit is *for*: a handler
+    // that keeps rejecting has its alarm abandoned rather than retried
+    // forever.
     for _ in 0..=6 {
-        let (scheduled_at, retry) =
-            storage::due_alarm_entry(&database.scope, i64::MAX).expect("alarm scheduled");
-        storage::begin_alarm_handler(&database.scope, scheduled_at);
-        let error = worker
-            .fire_alarm(&database.scope, retry, &receiver)
+        run_armed_alarm(&worker, &database.scope)
             .expect_err("alarm handler rejects");
-        assert!(error.counts_against_limit());
-        storage::finish_alarm_handler_with_retry_policy(
-            &database.scope,
-            false,
-            scheduled_at,
-            error.counts_against_limit(),
-        );
     }
 
     assert_eq!(storage::get_alarm(&database.scope), None);
@@ -3206,12 +3365,12 @@ fn workerd_user_alarm_failures_count_toward_retry_limit() {
 
 fn assert_delete_all_during_alarm(delete_all_deletes_alarm: bool) {
     let database = TestDatabase::new();
-    let mut worker = test_worker(&database.scope, delete_all_deletes_alarm);
+    let worker = test_worker(&database.scope, delete_all_deletes_alarm);
 
-    rpc(&mut worker, &database.scope, "configureAlarm");
+    rpc(&worker, &database.scope, "configureAlarm");
     storage::begin_alarm_handler(&database.scope, 123456);
     assert_eq!(
-        rpc(&mut worker, &database.scope, "deleteAllDuringAlarm"),
+        rpc(&worker, &database.scope, "deleteAllDuringAlarm"),
         json!({
             "alarm": null,
         }),

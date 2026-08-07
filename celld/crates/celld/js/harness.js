@@ -1079,11 +1079,25 @@ class DurableObjectState {
     // gate sits at the delivery points, so nothing else is delivered to this
     // cell at all while the block runs.
     //
-    // The acquire is synchronous and must stay so. Yielding first — even one
-    // microtask — reopens the window in which this cell delivers an event
-    // that then waits on a gate nothing can release.
-    const event = __gate_acquire(this._scope);
+    // The acquire waits. It used to be synchronous, and had to be: a cell's
+    // events came off one channel, so yielding even one microtask reopened a
+    // window in which this cell delivered an event that then waited on a
+    // gate nothing would release. Events are independent tasks now, so two
+    // can reach a block together and the second has to queue — and nothing
+    // nests, so waiting cannot deadlock on an event suspended beneath it.
+    // Asked for synchronously, awaited asynchronously, and the split is the
+    // whole point. The op shuts the gate in this very call, so no event can
+    // be delivered to this cell from here on — that immediacy is what makes
+    // `failCriticalSection()` reject a `ping()` issued right after it.
+    // Waiting for the *ticket* is separate: events are independent tasks
+    // now, so two of them can reach a block together and the second has to
+    // queue behind the first. Calling this inside the async body instead
+    // costs one microtask, and an event delivered in that window walks
+    // straight into the critical section.
+    const acquired = __gate_acquire(this._scope);
     const next = (async () => {
+      // The op answers a string; the gate keys events by number.
+      const event = Number(await acquired);
       try {
         return await this._runConcurrencyBlock(f);
       } finally {

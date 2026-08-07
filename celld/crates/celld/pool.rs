@@ -46,6 +46,10 @@ pub struct Slot {
     worker: tokio::sync::Mutex<Option<js::Worker>>,
     turns: AtomicUsize,
     requests: AtomicUsize,
+    /// Cells whose realm lives in this isolate. Not a count of live work: a
+    /// cell stays until it is evicted or handed to another node, which is
+    /// why `retire` refuses an isolate holding any.
+    cells: AtomicUsize,
     retiring: AtomicBool,
 }
 
@@ -54,26 +58,31 @@ impl Slot {
         IsolateLoad {
             turns: self.turns.load(Ordering::Relaxed),
             requests: self.requests.load(Ordering::Relaxed),
-            // This pool serves stateless requests only; cells have their own
-            // isolates (`runtime::CellIsolates`) because the two are entered
-            // differently. Step 7 merges them.
-            cells: 0,
+            cells: self.cells.load(Ordering::Relaxed),
             retiring: self.retiring.load(Ordering::Relaxed),
         }
     }
 
-    /// Enter the isolate for one turn. Awaits the gate, so the caller must be
-    /// in async context; the returned guard holds the isolate until dropped,
-    /// and nothing may await while it is alive.
-    pub async fn enter(&self) -> Turn<'_> {
+    /// Enter the isolate for one turn and run `f` inside it.
+    ///
+    /// Only the gate is awaited; `f` is synchronous by type, so holding the
+    /// isolate across an await is unwritable rather than a rule a comment
+    /// asks callers to remember.
+    pub async fn turn<T>(&self, f: impl FnOnce(&mut js::Worker) -> T) -> T {
+        struct Counted<'a>(&'a Slot);
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.0.turns.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         self.turns.fetch_add(1, Ordering::Relaxed);
-        let worker = self.worker.lock().await;
-        assert!(
-            worker.is_some(),
-            "entered isolate {} after it was freed",
-            self.id
-        );
-        Turn { slot: self, worker }
+        let _turn = Counted(self);
+        let mut worker = self.worker.lock().await;
+        let worker = match worker.as_mut() {
+            Some(worker) => worker,
+            None => panic!("entered isolate {} after it was freed", self.id),
+        };
+        f(worker)
     }
 
     /// Mark a request as living in this isolate. Held for the request's whole
@@ -84,35 +93,31 @@ impl Slot {
         Affiliation(self.clone())
     }
 
+    /// A slot holding a worker the caller built, outside any pool.
+    ///
+    /// Test-only. The corpus drives events against one isolate it owns and
+    /// has no pool to place into, and this keeps it on the same `turn`
+    /// path production uses rather than a mutex of its own.
+    pub fn for_test(worker: js::Worker) -> Arc<Self> {
+        Arc::new(Slot {
+            id: 0,
+            worker: tokio::sync::Mutex::new(Some(worker)),
+            turns: AtomicUsize::new(0),
+            requests: AtomicUsize::new(0),
+            cells: AtomicUsize::new(0),
+            retiring: AtomicBool::new(false),
+        })
+    }
+
+    /// Give this isolate a cell's realm. Held for as long as the cell lives
+    /// here, which is what stops the isolate being retired underneath it.
+    pub fn house(self: &Arc<Self>) -> Residency {
+        self.cells.fetch_add(1, Ordering::Relaxed);
+        Residency(self.clone())
+    }
+
     pub fn is_retiring(&self) -> bool {
         self.retiring.load(Ordering::Relaxed)
-    }
-}
-
-/// The isolate, entered. Dropping it releases the gate and drops the turn
-/// count, so an early return cannot strand either.
-pub struct Turn<'a> {
-    slot: &'a Slot,
-    worker: tokio::sync::MutexGuard<'a, Option<js::Worker>>,
-}
-
-impl std::ops::Deref for Turn<'_> {
-    type Target = js::Worker;
-
-    fn deref(&self) -> &js::Worker {
-        self.worker.as_ref().expect("turn on a freed isolate")
-    }
-}
-
-impl std::ops::DerefMut for Turn<'_> {
-    fn deref_mut(&mut self) -> &mut js::Worker {
-        self.worker.as_mut().expect("turn on a freed isolate")
-    }
-}
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        self.slot.turns.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -128,6 +133,25 @@ impl Affiliation {
 impl Drop for Affiliation {
     fn drop(&mut self) {
         self.0.requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A cell's claim on the isolate that holds its realm.
+///
+/// The counterpart of [`Affiliation`], and the difference between them is
+/// the whole reason both exist: an affiliation lasts one request, a
+/// residency lasts until the cell is evicted or moves node.
+pub struct Residency(Arc<Slot>);
+
+impl Residency {
+    pub fn slot(&self) -> &Arc<Slot> {
+        &self.0
+    }
+}
+
+impl Drop for Residency {
+    fn drop(&mut self) {
+        self.0.cells.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -182,6 +206,7 @@ impl Pool {
             worker: tokio::sync::Mutex::new(Some(worker)),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
+            cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
         });
         slots.push(slot.clone());
@@ -216,6 +241,17 @@ impl Pool {
     pub fn admit(&self, shedding: bool) -> Result<Arc<Slot>, AdmitError> {
         let placement = celld_logic::isolate::admit(&self.load(), shedding)?;
         self.resolve(placement).map_err(AdmitError::Build)
+    }
+
+    /// Give a cell a home, building an isolate if every one is full.
+    ///
+    /// The counterpart of [`admit`](Self::admit) and deliberately the same
+    /// shape: one call against one snapshot. It cannot refuse — by the time
+    /// a cell needs a realm, ownership has already agreed the node serves
+    /// it, so `celld_logic::isolate::place_cell` always answers.
+    pub fn place_cell(&self) -> Result<Residency> {
+        let placement = celld_logic::isolate::place_cell(&self.load());
+        Ok(self.resolve(placement)?.house())
     }
 
     /// One maintenance pass: give back an isolate the pool no longer needs,
