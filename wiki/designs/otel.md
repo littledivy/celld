@@ -225,7 +225,11 @@ advantage is:
    though batched large-and-few is the shape S3 pricing likes. LTX
    already ships bytes to this bucket with these credentials;
    telemetry rides a road that exists, under its own prefix. OTLP
-   push remains the optional add-on, not the prerequisite.
+   push remains the optional add-on, not the prerequisite. The
+   either/or with ClickHouse-class backends is false: ClickHouse
+   reads Parquet from S3 natively (the `s3()` table function,
+   `clickhouse-local`), so the bucket is the substrate a bigger
+   engine sits on, not its competitor.
 7. **A tail worker that is just a cell.** Deliver the event stream to
    an ordinary Durable Object the user writes: alerting, sampling,
    and aggregation in the same programming model as the app. Cloudflare's
@@ -238,6 +242,46 @@ per line of code. Items 4 and 5 are the moonshots. The composition
 with `launch/lab-charts.md` is deliberate: the durability-gate span is
 the ack-ledger chart's per-request form, and the kill-timeline chart
 is item 2 rendered for one experiment.
+
+## Decided shape (ry, 2026-08-07)
+
+**Both sinks.** The bucket-Parquet store is the zero-configuration
+default: telemetry exists the moment a fleet does, queryable from a
+laptop, no vendor. The traditional path — OTLP to a collector,
+most likely feeding ClickHouse — is the configured upgrade for teams
+that want live dashboards, streaming alerting, and sub-second query
+serving. The write path commits to the neutral at-rest format; every
+engine is a consumer, none is a dependency.
+
+**Observability is not free, and the controls are part of the
+design.** Full JS-side tracing plausibly costs 10-20% on the hot
+path — on the stateless hello-world path all of V8 is 5-7% of the
+request, so a per-request span with attribute traffic can cost as
+much as the workload. Three consequences:
+
+- **Off is structurally free, not checked-per-event.** Deno shows
+  the trick: telemetry off means the CPED slot stays null (V8
+  fast-paths empty continuation data), `enterIfActive`
+  short-circuits, unsampled spans never allocate. The mechanism is
+  absent, not skipped — the same discipline as the `enabled!` gate
+  on `worker_fetch_timing`, applied at the substrate.
+- **Host-only is a mode Deno cannot have and celld should.** The
+  shell's telemetry — routing decisions, gate waits, durability
+  positions, the Event->Effect stream — costs no isolate time. The
+  10-20% lives entirely in JS-side spans. Host-only tracing keeps
+  most of the above-and-beyond value at roughly 1-2%, and is
+  probably the right default once it exists.
+- **The tax gets measured, not assumed.** worker-probe with tracing
+  off / host-only / full is a lab A/B, and "the observability tax,
+  measured" belongs in `launch/lab-charts.md`'s catalog — a
+  falsifiable-title chart like the rest.
+
+The knob set: a master switch (structurally free when off),
+per-signal switches (tracing / metrics / console capture — Deno's
+`OTEL_DENO_*` granularity is the right shape), head sampling decided
+at span creation, host-only vs full mode, sink selection (bucket /
+OTLP / both), and batch/flush cadence. Boot-time env configuration
+is enough for v0; runtime toggling is a later luxury.
 
 Not in scope here: when to build any of this. The decision that
 *is* recorded: the lab charts do not wait for it.
