@@ -2097,6 +2097,72 @@ Deno.test("celld writes telemetry Parquet into the bucket when asked", async () 
   }
 });
 
+Deno.test("celld joins a caller's trace and threads it into the cell", async () => {
+  const s3 = new S3Fixture();
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-otel-join-" });
+  const scriptPath = `${dataDir}/join.js`;
+  await Deno.writeTextFile(
+    scriptPath,
+    `export class Probe {
+      fetch() { return new Response("from-do"); }
+    }
+    export default {
+      async fetch(request, env) {
+        return env.PROBE.get(env.PROBE.idFromName("x")).fetch(request);
+      }
+    };`,
+  );
+  const { child, origin } = await start({
+    ...s3Environment(s3, "node-otel-join"),
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Probe",
+    CELLD_TEST_DO_BINDINGS: "PROBE=Probe",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_OTEL: "1",
+    CELLD_OTEL_FLUSH_MS: "100",
+    // Ratio zero under parentbased: ONLY spans joined to a sampled
+    // caller's trace can record. Fresh roots are unsampled, so the cell
+    // span appearing at all proves the Worker->DO join carried the
+    // caller's context end to end.
+    OTEL_TRACES_SAMPLER: "parentbased_traceidratio",
+    OTEL_TRACES_SAMPLER_ARG: "0",
+  });
+  const callerTrace = "abadc0de".repeat(4);
+  try {
+    const response = await fetch(`${origin}/do`, {
+      headers: { traceparent: `00-${callerTrace}-1234567890abcdef-01` },
+    });
+    assertEquals(await response.text(), "from-do");
+    const decoder = new TextDecoder();
+    const traces = () =>
+      [...s3.objects.keys()]
+        .filter((key) =>
+          key.startsWith("telemetry/traces/node-otel-join/") && key.endsWith(".parquet")
+        )
+        .map((key) => decoder.decode(s3.objects.get(key)!.body))
+        .join("");
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const text = traces();
+      if (text.includes(callerTrace) && text.includes("celld.cell_fetch")) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const text = traces();
+    assert(
+      text.includes(callerTrace),
+      "the caller's trace id must be adopted by celld's spans",
+    );
+    assert(
+      text.includes("celld.cell_fetch"),
+      "the cell span must join the caller's trace (at ratio 0, nothing else records)",
+    );
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld refuses telemetry without a bucket to sink it", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/hello.js", import.meta.url).pathname,

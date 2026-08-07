@@ -47,6 +47,9 @@ pub struct DoCallReq {
     pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     /// Where this call sits in its caller's order for this cell.
     pub order: Option<CallOrder>,
+    /// The dispatching handler's trace context, read from CPED at the
+    /// call site, so the cell's span joins the caller's trace.
+    pub parent: Option<crate::telemetry::TraceIds>,
 }
 static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
 
@@ -2313,6 +2316,54 @@ impl InFlight {
     }
 }
 
+/// The CPED slot carries two riders in one immutable record: the
+/// harness's async-context frame (`__als_get`/`__als_set` — ALS and
+/// request-context confinement) and telemetry's trace context. Each
+/// write builds a fresh two-element array preserving the other rider,
+/// so V8's per-reaction snapshots restore both atomically and neither
+/// feature can stomp the other — the collision the trace-join test
+/// caught when telemetry first took the whole slot.
+///
+/// The empty state stays *empty*: when both riders are absent the slot
+/// is undefined, which V8 fast-paths, and "off is structural" holds.
+fn cped_parts<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> (v8::Local<'s, v8::Value>, v8::Local<'s, v8::Value>) {
+    let data = scope.get_continuation_preserved_embedder_data();
+    if let Ok(record) = v8::Local::<v8::Array>::try_from(data) {
+        if record.length() == 2 {
+            let undefined = v8::undefined(scope).into();
+            return (
+                record.get_index(scope, 0).unwrap_or(undefined),
+                record.get_index(scope, 1).unwrap_or(undefined),
+            );
+        }
+    }
+    // Any non-record value is a bare frame from before this scheme, or
+    // the empty slot.
+    (data, v8::undefined(scope).into())
+}
+
+fn cped_frame<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    cped_parts(scope).0
+}
+
+fn cped_trace<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    cped_parts(scope).1
+}
+
+fn set_cped(scope: &mut v8::PinScope, frame: v8::Local<v8::Value>, trace: v8::Local<v8::Value>) {
+    if frame.is_undefined() && trace.is_undefined() {
+        let undefined = v8::undefined(scope).into();
+        scope.set_continuation_preserved_embedder_data(undefined);
+        return;
+    }
+    let record = v8::Array::new(scope, 2);
+    record.set_index(scope, 0, frame);
+    record.set_index(scope, 1, trace);
+    scope.set_continuation_preserved_embedder_data(record.into());
+}
+
 /// Install a trace context into the isolate's CPED slot for one turn.
 ///
 /// V8 snapshots continuation-preserved embedder data when a promise
@@ -2345,7 +2396,8 @@ fn install_trace<'s>(
         std::ptr::copy_nonoverlapping(ids.trace_id.as_ptr(), bytes, 16);
         std::ptr::copy_nonoverlapping(ids.span_id.as_ptr(), bytes.add(16), 8);
     }
-    scope.set_continuation_preserved_embedder_data(buffer.into());
+    let frame = cped_frame(scope);
+    set_cped(scope, frame, buffer.into());
     Some(previous)
 }
 
@@ -2363,7 +2415,7 @@ pub(crate) fn current_trace_ids(scope: &mut v8::PinScope) -> Option<crate::telem
     if !crate::telemetry::active() {
         return None;
     }
-    let data = scope.get_continuation_preserved_embedder_data();
+    let data = cped_trace(scope);
     let buffer = v8::Local::<v8::ArrayBuffer>::try_from(data).ok()?;
     if buffer.byte_length() != 24 {
         return None;
@@ -4365,6 +4417,7 @@ fn op_do_call_impl(
         headers,
         reply: tx,
         order,
+        parent: current_trace_ids(scope),
     };
     let id = asyncrt::enqueue(async move {
         let _cancel_guard = cancel_guard;
@@ -4459,7 +4512,7 @@ fn op_fetch(
     } else {
         serde_json::from_str(&b.to_rust_string_lossy(scope)).ok()
     };
-    let headers: Vec<(String, String)> =
+    let mut headers: Vec<(String, String)> =
         serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)).unwrap_or_default();
     let redirect = args.get(4).to_rust_string_lossy(scope);
     let client = if redirect == "manual" {
@@ -4470,6 +4523,20 @@ fn op_fetch(
     // The creating context, read here while JS is still running: the op
     // future resolves on whatever worker polls it, far from any CPED.
     let trace = current_trace_ids(scope);
+    // The child's ids are minted before the request leaves so the
+    // traceparent header carries them: whatever this fetch reaches can
+    // join the trace celld is part of.
+    let child = trace
+        .as_ref()
+        .map(crate::telemetry::child_ids);
+    if let Some(child) = child.as_ref() {
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
+        {
+            headers.push(("traceparent".into(), crate::telemetry::traceparent(child)));
+        }
+    }
     let span_url = trace.as_ref().map(|_| url.clone());
     // Whatever this handler has written must be durable before the request
     // leaves: a third party that has acted on a write celld then loses cannot
@@ -4477,13 +4544,11 @@ fn op_fetch(
     let gate = egress_gate_pending();
     let id = asyncrt::enqueue(async move {
         let span_started = trace.as_ref().map(|_| crate::telemetry::now_unix_us());
-        let mut span = trace.as_ref().map(|parent| {
-            let mut span = crate::telemetry::Span::new(
-                crate::telemetry::child_ids(parent),
-                "fetch",
-                crate::telemetry::KIND_CLIENT,
-            );
+        let mut span = trace.as_ref().zip(child).map(|(parent, child)| {
+            let mut span =
+                crate::telemetry::Span::new(child, "fetch", crate::telemetry::KIND_CLIENT);
             span.parent_span_id = Some(parent.span_id);
+            span.parent_remote = Some(false);
             span.url = span_url;
             span
         });
@@ -6832,7 +6897,7 @@ fn op_als_get(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    rv.set(scope.get_continuation_preserved_embedder_data());
+    rv.set(cped_frame(scope));
 }
 
 fn op_als_set(
@@ -6840,7 +6905,8 @@ fn op_als_set(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    scope.set_continuation_preserved_embedder_data(args.get(0));
+    let trace = cped_trace(scope);
+    set_cped(scope, args.get(0), trace);
 }
 
 // node:util prelude calls these; registration is the sole per-isolate cost.

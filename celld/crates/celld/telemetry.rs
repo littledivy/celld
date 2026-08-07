@@ -64,6 +64,9 @@ pub struct Config {
     /// fleet bucket. `None` means the fleet bucket itself.
     pub bucket_override: Option<String>,
     pub sample_ratio: f64,
+    /// `parentbased_*`: a caller's sampled flag decides for its children;
+    /// the ratio applies to roots only.
+    pub parent_based: bool,
     pub retention: Retention,
     pub flush: Duration,
 }
@@ -93,10 +96,17 @@ impl Config {
             ),
             Some(other) => bail!("unknown CELLD_OTEL_SINK {other:?}"),
         }
-        let sample_ratio = match get("OTEL_TRACES_SAMPLER").as_deref() {
-            None | Some("parentbased_always_on") | Some("always_on") => 1.0,
-            Some("always_off") => 0.0,
-            Some("traceidratio") | Some("parentbased_traceidratio") => {
+        // Per the otel spec: a `parentbased_*` sampler defers to the
+        // caller's sampled flag and decides itself only for roots. That
+        // is an explicit statement of upstream trust — appropriate here,
+        // because celld's ingress sits behind the operator's own edge.
+        let sampler = get("OTEL_TRACES_SAMPLER");
+        let sampler = sampler.as_deref().unwrap_or("parentbased_always_on");
+        let parent_based = sampler.starts_with("parentbased_");
+        let sample_ratio = match sampler {
+            "parentbased_always_on" | "always_on" => 1.0,
+            "parentbased_always_off" | "always_off" => 0.0,
+            "traceidratio" | "parentbased_traceidratio" => {
                 let arg = get("OTEL_TRACES_SAMPLER_ARG")
                     .ok_or_else(|| anyhow!("OTEL_TRACES_SAMPLER_ARG is required"))?;
                 let ratio: f64 = arg
@@ -107,7 +117,7 @@ impl Config {
                 }
                 ratio
             }
-            Some(other) => bail!("unsupported OTEL_TRACES_SAMPLER {other:?}"),
+            other => bail!("unsupported OTEL_TRACES_SAMPLER {other:?}"),
         };
         let retention = match get("CELLD_OTEL_RETENTION").as_deref() {
             None => Retention::Days(30),
@@ -138,6 +148,7 @@ impl Config {
             bucket_override: get("CELLD_OTEL_BUCKET")
                 .map(|name| name.trim_start_matches("s3://").to_string()),
             sample_ratio,
+            parent_based,
             retention,
             flush,
         }))
@@ -159,6 +170,57 @@ pub struct TraceIds {
     pub span_id: [u8; 8],
 }
 
+/// A caller's trace context, extracted from a W3C `traceparent` header.
+/// celld does not terminate TLS; whoever can reach its ingress is the
+/// operator's own edge, so honoring this is trusting infrastructure the
+/// operator already trusts (`otel.md`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParentContext {
+    pub trace_id: [u8; 16],
+    pub span_id: [u8; 8],
+    pub sampled: bool,
+}
+
+/// Parse `00-<32 hex>-<16 hex>-<2 hex>`. Anything malformed — wrong
+/// shape, all-zero ids, the invalid version — is `None`, and the request
+/// becomes an ordinary root, exactly as if the header were absent.
+pub fn parse_traceparent(value: &str) -> Option<ParentContext> {
+    let mut parts = value.trim().split('-');
+    let version = parts.next()?;
+    if version.len() != 2 || version.eq_ignore_ascii_case("ff") {
+        return None;
+    }
+    u8::from_str_radix(version, 16).ok()?;
+    let trace_id: [u8; 16] = unhex(parts.next()?)?;
+    let span_id: [u8; 8] = unhex(parts.next()?)?;
+    let flags = u8::from_str_radix(parts.next()?, 16).ok()?;
+    if trace_id == [0; 16] || span_id == [0; 8] {
+        return None;
+    }
+    Some(ParentContext {
+        trace_id,
+        span_id,
+        sampled: flags & 1 == 1,
+    })
+}
+
+/// The header for an outbound request made inside a recorded trace. The
+/// sampled flag is always set: an unrecorded trace has no ids to send.
+pub fn traceparent(ids: &TraceIds) -> String {
+    format!("00-{}-{}-01", hex(&ids.trace_id), hex(&ids.span_id))
+}
+
+fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 /// One wide event. Flat on purpose: every field is a Parquet column, and
 /// the column names are the schema contract (`otel.md`).
 pub struct Span {
@@ -177,6 +239,9 @@ pub struct Span {
     pub queue_wait_us: Option<i64>,
     pub url: Option<String>,
     pub http_status: Option<u16>,
+    /// `Some(true)` for a parent extracted from a caller's traceparent,
+    /// `Some(false)` for an in-process parent, `None` for a root.
+    pub parent_remote: Option<bool>,
 }
 
 /// One captured console line, correlated to the trace whose turn (or
@@ -206,6 +271,7 @@ impl Span {
             queue_wait_us: None,
             url: None,
             http_status: None,
+            parent_remote: None,
         }
     }
 }
@@ -219,8 +285,12 @@ struct Telemetry {
     tx: tokio::sync::mpsc::Sender<Event>,
     dropped: AtomicU64,
     /// `sample_ratio` scaled to u64: a trace records when the first eight
-    /// bytes of its random id land at or under this.
+    /// bytes of its trace id land at or under this. Applied to the trace
+    /// id rather than a fresh roll so the decision is consistent for one
+    /// trace across every node that sees it, as the spec's traceidratio
+    /// intends.
     sample_threshold: u64,
+    parent_based: bool,
 }
 
 static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
@@ -229,17 +299,58 @@ pub fn active() -> bool {
     TELEMETRY.get().is_some()
 }
 
-/// Decide a new trace at its creation. `None` means off or unsampled,
-/// and the caller builds nothing at all.
+/// Decide a new root trace at its creation. `None` means off or
+/// unsampled, and the caller builds nothing at all.
 pub fn start_trace() -> Option<TraceIds> {
+    start_trace_with_parent(None)
+}
+
+/// Decide a trace at its creation, under a foreign parent when the
+/// caller sent one. `None` means off or unsampled.
+pub fn start_trace_with_parent(parent: Option<&ParentContext>) -> Option<TraceIds> {
     let telemetry = TELEMETRY.get()?;
-    let trace_id: [u8; 16] = rand::random();
-    let head = u64::from_be_bytes(trace_id[..8].try_into().unwrap());
-    if head > telemetry.sample_threshold {
-        return None;
-    }
+    let trace_id = decide(
+        telemetry.parent_based,
+        telemetry.sample_threshold,
+        parent,
+        rand::random(),
+    )?;
     Some(TraceIds {
         trace_id,
+        span_id: rand::random(),
+    })
+}
+
+/// The sampling decision, pure so the semantics are testable: adopt the
+/// parent's trace id either way; `parent_based` defers to its sampled
+/// flag, everything else applies the threshold to the trace id itself.
+fn decide(
+    parent_based: bool,
+    threshold: u64,
+    parent: Option<&ParentContext>,
+    fresh: [u8; 16],
+) -> Option<[u8; 16]> {
+    let (trace_id, parent_sampled) = match parent {
+        Some(parent) => (parent.trace_id, Some(parent.sampled)),
+        None => (fresh, None),
+    };
+    let sampled = match (parent_sampled, parent_based) {
+        (Some(sampled), true) => sampled,
+        _ => {
+            let head = u64::from_be_bytes(trace_id[..8].try_into().unwrap());
+            head <= threshold
+        }
+    };
+    sampled.then_some(trace_id)
+}
+
+/// Join an in-process parent: same trace, fresh span id, no re-roll —
+/// the parent's existence is the sampling decision, made once at the
+/// trace's root.
+pub fn child_of(parent: &TraceIds) -> Option<TraceIds> {
+    TELEMETRY.get()?;
+    Some(TraceIds {
+        trace_id: parent.trace_id,
         span_id: rand::random(),
     })
 }
@@ -300,6 +411,7 @@ pub fn init(config: &Config, bucket: Bucket, node: String, region: String) {
         tx,
         dropped: AtomicU64::new(0),
         sample_threshold: (config.sample_ratio * u64::MAX as f64) as u64,
+        parent_based: config.parent_based,
     };
     if TELEMETRY.set(telemetry).is_err() {
         panic!("telemetry initialized twice");
@@ -459,6 +571,7 @@ message celld_span {
   optional int64 queue_wait_us;
   optional binary url (STRING);
   optional int32 http_status (INTEGER(16,false));
+  optional boolean parent_remote;
 }";
 
 /// The logs signal: one row per captured console line, joined to traces
@@ -545,6 +658,7 @@ fn encode_spans(spans: &[Span], node: &str, region: &str) -> anyhow::Result<Vec<
     column!(Int64Type, opt each.clone().map(|s| s.queue_wait_us).collect::<Vec<_>>());
     column!(ByteArrayType, opt each.clone().map(|s| s.url.as_deref().map(text)).collect::<Vec<_>>());
     column!(Int32Type, opt each.clone().map(|s| s.http_status.map(|v| v as i32)).collect::<Vec<_>>());
+    column!(BoolType, opt each.clone().map(|s| s.parent_remote).collect::<Vec<_>>());
 
     group.close()?;
     Ok(writer.into_inner()?)
@@ -731,6 +845,61 @@ mod tests {
         cap_body(&mut multibyte);
         assert!(multibyte.len() < LOG_BODY_CAP);
         assert!(multibyte.is_char_boundary(multibyte.len()));
+    }
+
+    #[test]
+    fn traceparent_roundtrips_and_rejects_malformed() {
+        let ids = TraceIds {
+            trace_id: [0xab; 16],
+            span_id: [0xcd; 8],
+        };
+        let header = traceparent(&ids);
+        assert_eq!(
+            header,
+            format!("00-{}-{}-01", "ab".repeat(16), "cd".repeat(8))
+        );
+        let parsed = parse_traceparent(&header).unwrap();
+        assert_eq!(parsed.trace_id, ids.trace_id);
+        assert_eq!(parsed.span_id, ids.span_id);
+        assert!(parsed.sampled);
+
+        let unsampled = format!("00-{}-{}-00", "ab".repeat(16), "cd".repeat(8));
+        assert!(!parse_traceparent(&unsampled).unwrap().sampled);
+        // A future version parses; the invalid version and zero ids do not.
+        let future = format!("cc-{}-{}-01", "ab".repeat(16), "cd".repeat(8));
+        assert!(parse_traceparent(&future).is_some());
+        for bad in [
+            format!("ff-{}-{}-01", "ab".repeat(16), "cd".repeat(8)),
+            format!("00-{}-{}-01", "00".repeat(16), "cd".repeat(8)),
+            format!("00-{}-{}-01", "ab".repeat(16), "00".repeat(8)),
+            format!("00-{}-{}", "ab".repeat(16), "cd".repeat(8)),
+            "garbage".to_string(),
+        ] {
+            assert!(parse_traceparent(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sampling_adopts_parents_per_the_spec() {
+        let parent = |sampled| ParentContext {
+            trace_id: [0xff; 16], // heads above any ratio threshold
+            span_id: [0xcd; 8],
+            sampled,
+        };
+        let fresh = [0x00; 16]; // heads below any nonzero threshold
+                                // parentbased: the caller's flag decides, both ways.
+        assert!(decide(true, u64::MAX / 2, Some(&parent(true)), fresh).is_some());
+        assert!(decide(true, u64::MAX, Some(&parent(false)), fresh).is_none());
+        // Not parentbased: the ids are adopted for correlation, but the
+        // node's own threshold decides against the trace id — a public
+        // caller cannot force recording by setting one bit.
+        assert!(decide(false, u64::MAX / 2, Some(&parent(true)), fresh).is_none());
+        assert_eq!(
+            decide(false, u64::MAX, Some(&parent(false)), fresh),
+            Some([0xff; 16]),
+        );
+        // Roots decide against their own fresh id either way.
+        assert_eq!(decide(true, u64::MAX / 2, None, fresh), Some(fresh));
     }
 
     #[test]

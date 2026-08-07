@@ -427,7 +427,7 @@ impl SuiteWorker {
         let pump = routed.map(|mut routed| {
             runtime.spawn(async move {
                 while let Some(job) = routed.recv().await {
-                    tokio::spawn(crate::runtime::drive_cell(serving.clone(), job, None));
+                    tokio::spawn(crate::runtime::drive_cell(serving.clone(), job, None, None));
                 }
             })
         });
@@ -454,6 +454,7 @@ impl SuiteWorker {
                     args: crate::js::RpcData::Json(args),
                     reply,
                 },
+                None,
                 None,
             ));
             let outcome = receive
@@ -487,6 +488,7 @@ impl SuiteWorker {
                     reply,
                     order: None,
                 },
+                None,
                 None,
             ));
             let response = receive

@@ -184,6 +184,9 @@ pub struct RuntimeFetch {
     pub request_id: Option<js::RequestId>,
     /// Where this call sits in its caller's order for this cell.
     pub order: Option<js::CallOrder>,
+    /// The dispatching Worker's trace context, so the cell's span joins
+    /// the caller's trace instead of rooting a disconnected one.
+    pub parent: Option<crate::telemetry::TraceIds>,
 }
 
 /// The node's replication engine: the in-process `celld-ltx` replicator,
@@ -463,8 +466,10 @@ impl RuntimeManager {
             body,
             headers,
             request_id,
-            // A resident Worker fetch is not a cell event.
+            // A resident Worker fetch is not a cell event; its inbound
+            // traceparent is honored by the drive, from the headers.
             order: _,
+            parent: _,
         } = request;
         let request_id = request_id.context("resident Worker fetch requires a request id")?;
         let isolate = self
@@ -830,6 +835,7 @@ impl RuntimeManager {
             headers,
             request_id,
             order,
+            parent,
         } = request;
         let isolate = self.cell_isolate(&cell)?;
         let (reply, mut receive) = tokio::sync::oneshot::channel();
@@ -852,7 +858,12 @@ impl RuntimeManager {
                 return Err(anyhow!("the client disconnected before dispatch"));
             }
         }
-        tokio::spawn(drive_cell(isolate, job, Some(self.alarm_reporter.clone())));
+        tokio::spawn(drive_cell(
+            isolate,
+            job,
+            Some(self.alarm_reporter.clone()),
+            parent,
+        ));
         let result = match (request_id, cancel) {
             (Some(request_id), Some(mut cancel)) => tokio::select! {
                 result = &mut receive => result,
@@ -1051,7 +1062,12 @@ impl RuntimeManager {
         dropped: &'static str,
     ) -> anyhow::Result<T> {
         let isolate = self.cell_isolate(cell)?;
-        tokio::spawn(drive_cell(isolate, job, Some(self.alarm_reporter.clone())));
+        tokio::spawn(drive_cell(
+            isolate,
+            job,
+            Some(self.alarm_reporter.clone()),
+            None,
+        ));
         receive.await.context(dropped)?
     }
 
@@ -1062,6 +1078,23 @@ impl RuntimeManager {
             .join(format!("e{epoch}"))
             .join("db.sqlite")
     }
+}
+
+/// The caller's trace context, when the ingress request carried one.
+/// Malformed headers are ignored; nothing here is trusted for anything
+/// but correlation and (under parentbased samplers, deliberately) the
+/// sampling decision.
+fn inbound_parent(job: &crate::WorkerJob) -> Option<crate::telemetry::ParentContext> {
+    if !crate::telemetry::active() {
+        return None;
+    }
+    let crate::WorkerJob::Fetch { headers, .. } = job else {
+        return None;
+    };
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
+        .and_then(|(_, value)| crate::telemetry::parse_traceparent(value))
 }
 
 /// An op in flight, carrying the id of the promise it will resolve.
@@ -1091,9 +1124,12 @@ async fn drive(
     region: Arc<str>,
 ) {
     // One sampling decision per request, shared by the SERVER span and
-    // the turn context the handler's console/fetch children inherit.
-    let trace = crate::telemetry::start_trace();
-    let mut timing = FetchTiming::start(&job, slot.id, node, region, trace);
+    // the turn context the handler's console/fetch children inherit. A
+    // caller's traceparent is honored per the spec: ids adopted either
+    // way, its sampled flag deciding only under a parentbased sampler.
+    let remote = inbound_parent(&job);
+    let trace = crate::telemetry::start_trace_with_parent(remote.as_ref());
+    let mut timing = FetchTiming::start(&job, slot.id, node, region, trace, remote);
     // Held for the request's whole life, suspended or running: its promise
     // lives in this isolate's heap and every later turn must come back here.
     let _affiliation = slot.affiliate();
@@ -1225,6 +1261,8 @@ struct FetchTiming {
     /// Sampled at creation: `None` is off or unsampled, and nothing more
     /// is ever built for this request (wiki/designs/otel.md).
     trace: Option<crate::telemetry::TraceIds>,
+    /// The caller's span, when the request arrived with a traceparent.
+    remote_parent: Option<crate::telemetry::ParentContext>,
 }
 
 impl FetchTiming {
@@ -1234,6 +1272,7 @@ impl FetchTiming {
         node: Arc<str>,
         region: Arc<str>,
         trace: Option<crate::telemetry::TraceIds>,
+        remote_parent: Option<crate::telemetry::ParentContext>,
     ) -> Self {
         let (queued_at, request_id) = match job {
             crate::WorkerJob::Fetch {
@@ -1252,6 +1291,7 @@ impl FetchTiming {
             admitted: Instant::now(),
             emitted: false,
             trace,
+            remote_parent,
         }
     }
 
@@ -1274,6 +1314,8 @@ impl FetchTiming {
             span.duration_us = total_us;
             span.request_id = self.request_id.map(js::request_id_string);
             span.isolate = Some(self.isolate as u64);
+            span.parent_span_id = self.remote_parent.map(|parent| parent.span_id);
+            span.parent_remote = self.remote_parent.map(|_| true);
             span.queue_wait_us =
                 Some(self.admitted.duration_since(self.queued_at).as_micros() as i64);
             crate::telemetry::record(span);
@@ -1481,7 +1523,8 @@ fn load_cell_isolate(config: Arc<WorkerConfig>) -> anyhow::Result<Worker> {
 /// this request must run *here*, because the cell it will route to lives
 /// here and routing to it in-isolate is the point.
 async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJob) {
-    let trace = crate::telemetry::start_trace();
+    let remote = inbound_parent(&job);
+    let trace = crate::telemetry::start_trace_with_parent(remote.as_ref());
     let span_started = trace.map(|_| (Instant::now(), crate::telemetry::now_unix_us()));
     let budget = js::handler_budget();
     let mut ops = Ops::new();
@@ -1515,6 +1558,8 @@ async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJo
         span.start_unix_us = start_unix;
         span.duration_us = started.elapsed().as_micros() as i64;
         span.ok = entry.finished();
+        span.parent_span_id = remote.map(|parent| parent.span_id);
+        span.parent_remote = remote.map(|_| true);
         crate::telemetry::record(span);
     }
     entry.abandon();
@@ -1548,6 +1593,7 @@ pub(crate) async fn drive_cell(
     slot: Arc<crate::pool::Slot>,
     mut job: CellJob,
     report: Option<AlarmReporter>,
+    parent: Option<crate::telemetry::TraceIds>,
 ) {
     // Two calls a caller made back-to-back reach the cell in that order.
     // This is the only place that can hold it: everything upstream is a
@@ -1559,9 +1605,14 @@ pub(crate) async fn drive_cell(
     if let Some(order) = order.as_mut() {
         order.wait().await;
     }
-    // One sampling decision per cell event; the seed captured before the
-    // job moves, recorded once the entry settles.
-    let trace = crate::telemetry::start_trace();
+    // Join the dispatching Worker's trace when there is one — the root
+    // already made the sampling decision — else decide a fresh root.
+    // The seed is captured before the job moves, recorded once the entry
+    // settles.
+    let trace = match parent.as_ref() {
+        Some(parent) => crate::telemetry::child_of(parent),
+        None => crate::telemetry::start_trace(),
+    };
     let span_seed = trace.map(|_| {
         let name = match &job {
             CellJob::Fetch { .. } => "celld.cell_fetch",
@@ -1705,6 +1756,8 @@ pub(crate) async fn drive_cell(
         span.duration_us = started.elapsed().as_micros() as i64;
         span.ok = entry.finished();
         span.cell = Some(cell);
+        span.parent_span_id = parent.map(|parent| parent.span_id);
+        span.parent_remote = parent.map(|_| false);
         crate::telemetry::record(span);
     }
     entry.abandon();

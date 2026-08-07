@@ -2277,6 +2277,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
         headers,
         reply,
         order,
+        parent,
     } = call;
     let mut cancel = cancel;
     let mut order = order;
@@ -2341,6 +2342,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                     // second delivery of a call whose place
                                     // in the order was already taken.
                                     order: order.take(),
+                                    parent,
                                 },
                                 cancel.take(),
                             )
@@ -2825,8 +2827,10 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                         body: request_body,
                         headers,
                         request_id,
-                        // A peer's call has no caller in this process.
+                        // A peer's call has no caller in this process; its
+                        // trace context crossing nodes is phase 2.
                         order: None,
+                        parent: None,
                     },
                     None,
                 )
@@ -3363,6 +3367,11 @@ async fn handle(
                 // An ingress call has no caller in this process to be
                 // ordered against.
                 order: None,
+                // A direct-DO ingress caller's traceparent joins with the
+                // cross-node propagation work (otel.md phase 2), which is
+                // where remote parents of cell spans get their sampling
+                // decision.
+                parent: None,
             });
             if !accepted {
                 return Ok(response(

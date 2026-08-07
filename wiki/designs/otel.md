@@ -451,6 +451,56 @@ above.
 Still to come from the v1 list: the retention sweep, the OTLP sink,
 and the fleet tax measurement for the chart.
 
+**Trace context across boundaries (landed 2026-08-07, except the
+peer hop).** celld is one component in a larger system (ry), so
+foreign parents matter in both directions, plus internally:
+
+- **Inbound extract**: honor W3C `traceparent` on ingress — adopt
+  the trace id, parent the SERVER span under the caller's span id,
+  mark the parent remote. This is what puts celld's spans *inside*
+  the trace the upstream started.
+- **Sampling is the policy question, and the spec's sampler split is
+  the answer.** Plain `traceidratio` adopts foreign ids for
+  correlation but applies the node's own sampling decision;
+  `parentbased_*` defers to the caller's sampled flag — which on a
+  public ingress lets any client force recording, so parentbased is
+  an explicit operator statement of upstream trust, documented as
+  exactly that. Both names already parse; only the semantics differ
+  once parents exist.
+- **Outbound inject**: `op_fetch` already mints child ids; add the
+  `traceparent` header to traced outbound requests so downstream
+  systems join celld-originated traces.
+- **Worker->DO joins, the internal gap worth the most**: `drive_cell`
+  currently starts a fresh trace per cell event, so a Worker calling
+  a Durable Object yields two disconnected traces on one node. The
+  dispatch op reads CPED exactly as `op_fetch` does and threads the
+  ids through `RuntimeFetch` into `drive_cell`; cross-node the same
+  ids ride the peer protocol headers (the existing phase-2 item).
+- **Schema**: a foreign parent means `parent_span_id` can reference
+  a span celld never wrote — `parent_remote` (otel's `isRemote`)
+  landed with the rest.
+
+What landing it found: **the CPED slot was already taken.** The
+request-context-confinement work carries an ALS frame Map through
+the same continuation-preserved slot (`__als_get`/`__als_set`), and
+telemetry's first wiring stomped it — caught immediately by the
+trace-join e2e as `new Map(<ArrayBuffer>)` throwing inside
+`__ctxRun`. The fix is the composite record Deno's design implies:
+CPED holds an immutable two-element array `[als_frame, trace]`,
+each writer rebuilding the record while preserving the other rider,
+so V8's per-reaction snapshots restore both atomically and the
+empty state stays undefined (the fast path). Any future CPED rider
+joins the record; nothing may ever take the whole slot again. The
+e2e that pins the semantics end to end: `parentbased_traceidratio`
+at ratio 0 with a sampled inbound traceparent — only spans joined
+to the caller's trace can record, so `celld.cell_fetch` appearing
+in the bucket proves extract, adoption, and the Worker->DO join in
+one assertion. Re-benched after the composite: off, sampled, and
+ratio configs remain inside the +-3% local noise band. Still
+deferred to the peer-protocol item: cross-node propagation, and the
+direct-DO ingress path's remote parents (which need the
+remote-vs-local distinction in `drive_cell` that work will bring).
+
 4. **Request and alarm spans**: `RequestId` maps to a trace id, the
    entry carries the context; SERVER span per incoming fetch (Worker
    entry and cell dispatch), alarm events, and the gate story as
