@@ -880,21 +880,20 @@ fn cell_gate_abandon(scope: &str) {
 
 /// JS promise resolvers awaiting an async op, keyed by the op's id.
 ///
-/// **Process-wide, not per thread.** Under D1 a request's turns run on
-/// whichever tokio worker picks them up, so a resolver registered on one
+/// **Per isolate, and shared across threads.** Under D1 a request's turns run
+/// on whichever tokio worker picks them up, so a resolver registered on one
 /// thread is resolved from another; a thread-local map loses it, and
 /// `resolve_res` fails to find the resolver and returns silently, leaving the
-/// handler awaiting a promise nothing will ever settle.
+/// handler awaiting a promise nothing will ever settle. The `Mutex` is what
+/// makes that safe, not the map's location.
 ///
-/// One map for every isolate is safe because op ids come from a single
-/// process-wide counter (`asyncrt::NEXT_ID`), so an id names exactly one
-/// resolver in exactly one isolate's heap, and only that isolate's holder
-/// ever looks it up.
-static PROMISES: OnceLock<Mutex<HashMap<u64, v8::Global<v8::PromiseResolver>>>> = OnceLock::new();
-
-fn promises() -> &'static Mutex<HashMap<u64, v8::Global<v8::PromiseResolver>>> {
-    PROMISES.get_or_init(|| Mutex::new(HashMap::new()))
-}
+/// It lives on `ActorRuntimeState` — one per isolate, reached from a scope —
+/// so a resolver is only ever looked up in the heap that owns it. One map for
+/// the whole process would also work, because op ids come from a single
+/// counter (`asyncrt::NEXT_ID`) and an id names exactly one resolver. But that
+/// makes an id-allocation bug into cross-isolate handle confusion, where this
+/// makes it a miss.
+type PromiseMap = HashMap<u64, v8::Global<v8::PromiseResolver>>;
 
 /// Requests cancelled by a reentrant `AbortFetch`. Global for the same reason
 /// as [`promises`]: the turn that observes a cancellation need not be on the
@@ -905,13 +904,17 @@ fn cancelled_requests() -> &'static Mutex<HashSet<RequestId>> {
     CANCELLED_REQUESTS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn promise_store(id: u64, r: v8::Global<v8::PromiseResolver>) {
-    promises().lock().unwrap().insert(id, r);
+fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseResolver>) {
+    actor_runtime_state(scope)
+        .promises
+        .lock()
+        .unwrap()
+        .insert(id, r);
 }
 
 /// Resolve or reject op `id`'s promise with its outcome.
 fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
-    let g = match promises().lock().unwrap().remove(&id) {
+    let g = match actor_runtime_state(tc).promises.lock().unwrap().remove(&id) {
         Some(g) => g,
         None => return,
     };
@@ -1166,7 +1169,8 @@ where
     // region close: `region` drops here (aborts survivors); purge resolvers for
     // anything still pending or enqueued-but-unspawned so PROMISES can't leak.
     {
-        let mut promises = promises().lock().unwrap();
+        let state = actor_runtime_state(tc);
+        let mut promises = state.promises.lock().unwrap();
         for id in idmap.values() {
             promises.remove(id);
         }
@@ -1591,6 +1595,7 @@ enum EgressPolicy {
 
 #[derive(Default)]
 struct ActorRuntimeState {
+    promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     worker_exit_requested: AtomicBool,
@@ -1741,6 +1746,9 @@ pub struct InFlight {
     /// is off or the trace was not sampled. Installed into the isolate's
     /// CPED slot for every turn, so promise continuations carry it.
     trace: Option<crate::telemetry::TraceIds>,
+    /// The isolate this entry's ops belong to, so `abandon` can drop their
+    /// resolvers without a scope to reach the isolate through.
+    runtime_state: Arc<ActorRuntimeState>,
 }
 
 impl InFlight {
@@ -1911,15 +1919,15 @@ impl InFlight {
     /// The request is over and its remaining ops are being dropped. Purge
     /// their resolvers.
     ///
-    /// `promises()` is process-wide and an op that never completes would
-    /// otherwise leave its `Global<PromiseResolver>` there for the life of
-    /// the process. `run_loop_then` does the same when its region closes;
+    /// An op that never completes would otherwise leave its
+    /// `Global<PromiseResolver>` in the isolate's map for as long as the
+    /// isolate lives. `run_loop_then` does the same when its region closes;
     /// a request that drives itself has to do it on its own way out.
     pub fn abandon(&mut self) {
         if self.ops.is_empty() {
             return;
         }
-        let mut promises = promises().lock().unwrap();
+        let mut promises = self.runtime_state.promises.lock().unwrap();
         for id in self.ops.drain() {
             promises.remove(&id);
         }
@@ -2251,6 +2259,7 @@ fn begin<'s>(
         Ok((promise, active_request_id)) => {
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
+                runtime_state: actor_runtime_state(tc),
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -2316,6 +2325,7 @@ fn begin_entrypoint_rpc(
         Ok(promise) => {
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
+                runtime_state: actor_runtime_state(tc),
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -2449,6 +2459,7 @@ fn start_cell_event<'s>(
         Ok(promise) => {
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
+                runtime_state: actor_runtime_state(tc),
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: Some(scope.to_string()),
@@ -2900,6 +2911,7 @@ impl Worker {
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState::default());
         let runtime_state = Arc::new(ActorRuntimeState {
+            promises: std::sync::Mutex::new(PromiseMap::new()),
             egress: config.egress,
             ..Default::default()
         });
@@ -3464,7 +3476,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
 fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
     let resolver = v8::PromiseResolver::new(scope).unwrap();
     let promise = resolver.get_promise(scope);
-    promise_store(id, v8::Global::new(scope, resolver));
+    promise_store(scope, id, v8::Global::new(scope, resolver));
     promise.into()
 }
 
