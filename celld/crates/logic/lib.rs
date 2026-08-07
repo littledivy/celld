@@ -1510,10 +1510,34 @@ impl State {
         self.cells.get(id).map_or(0, |cell| cell.websockets.len())
     }
 
-    /// Distinct local cell lifecycles which require this process's node
+    /// Does anything local still need this process's node authority?
+    ///
+    /// The question every caller but the shadow snapshot actually asks, and
+    /// asking it directly is what makes it cheap: no set, no cloned ids, and
+    /// a stop at the first dependent cell.
+    ///
+    /// Counting instead put an `O(n log n)` walk of every resident cell on
+    /// the path taken after *every* state transition, which is to say on
+    /// every request. A profile of `/c/hello` with 800 resident cells spent
+    /// more time in `BTreeSet<String>` than in the request: throughput fell
+    /// from 57k to 3.5k rps, linearly in the number of resident cells.
+    fn node_lease_is_depended_on(&self) -> bool {
+        !self.node_lease_waiters.is_empty()
+            || !self.node_wake_waiters.is_empty()
+            || self
+                .cells
+                .values()
+                .any(|cell| phase_depends_on_node_lease(&cell.phase) || !cell.websockets.is_empty())
+    }
+
+    /// How many distinct local cell lifecycles require this process's node
     /// authority. Hibernated cells do not pin a lazy lease by themselves, but
     /// a hibernated cell does, because its host-held WebSocket outlives the
     /// isolate.
+    ///
+    /// The exact figure, for the shadow snapshot that reports it. Everything
+    /// else wants [`node_lease_is_depended_on`](Self::node_lease_is_depended_on),
+    /// which answers the same question without building the set.
     fn node_lease_dependency_count(&self) -> usize {
         let mut cells = BTreeSet::new();
         cells.extend(self.node_lease_waiters.values().cloned());
@@ -1530,7 +1554,7 @@ impl State {
     /// deliberately derived from core state rather than an executor-owned
     /// active-cell counter, which used to let the model and production drift.
     fn update_node_lease_dependencies(&mut self, now_mono_ms: u64) {
-        let active = self.node_lease_dependency_count();
+        let depended_on = self.node_lease_is_depended_on();
         let held = match &mut self.node_authority {
             NodeAuthority::Held(held) => Some(held),
             NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
@@ -1541,7 +1565,7 @@ impl State {
         let Some(held) = held else {
             return;
         };
-        if active == 0 {
+        if !depended_on {
             held.idle_since_mono_ms.get_or_insert(now_mono_ms);
         } else {
             held.idle_since_mono_ms = None;
@@ -2015,7 +2039,7 @@ impl State {
         let idle_since_mono_ms = prior
             .as_ref()
             .and_then(|held| held.idle_since_mono_ms)
-            .or_else(|| (self.node_lease_dependency_count() == 0).then_some(anchor_mono_ms));
+            .or_else(|| (!self.node_lease_is_depended_on()).then_some(anchor_mono_ms));
         let shadow_release_reported = prior
             .as_ref()
             .is_some_and(|held| held.shadow_release_reported);
@@ -2048,7 +2072,7 @@ impl State {
     }
 
     fn release_or_fence_node_lease(&mut self, held: HeldNodeLease, effects: &mut Vec<Effect>) {
-        if held.spec.mode == NodeLeaseMode::Lazy && self.node_lease_dependency_count() == 0 {
+        if held.spec.mode == NodeLeaseMode::Lazy && !self.node_lease_is_depended_on() {
             self.node_authority = NodeAuthority::Lapsed(held.spec);
             effects.push(Effect::ObserveNodeLeaseReleased);
         } else {
