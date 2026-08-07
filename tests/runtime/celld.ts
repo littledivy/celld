@@ -2368,6 +2368,43 @@ Deno.test("celld reactivates a hibernated chatroom from a WebSocket frame", asyn
   }
 });
 
+Deno.test("celld delivers a writing connect handler's frames, gated", async () => {
+  // A connect handler that writes and then sends a ready frame produces the
+  // one frame whose flush must outlive the dispatch: the frame is held for
+  // the write's durability, and the dispatch that produced it has already
+  // returned by the time the ticket resolves. Two owners silently killed
+  // that flush — the dispatch's op region (aborts survivors at close) and
+  // the isolate thread's local runtime (unpolled after the dispatch) — so
+  // the ready frame never left the process, with no error anywhere. The
+  // flush now lives on the host runtime; this pins it.
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/writing_connect.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-writing-connect-" });
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Greeter",
+    CELLD_TEST_DO_BINDINGS: "GREETER=Greeter",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  const socket = new WebSocket(`${origin.replace("http://", "ws://")}/greet`);
+  try {
+    await socketEvent(socket, "open");
+    const ready = await socketEvent(socket, "message") as MessageEvent;
+    const message = JSON.parse(String(ready.data));
+    assertEquals(message.type, "ready");
+    assertEquals(message.greeted, 1);
+
+    const closed = socketEvent(socket, "close");
+    socket.close(1000, "test complete");
+    await closed;
+  } finally {
+    if (socket.readyState < WebSocket.CLOSING) socket.close();
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld keeps a regular WebSocket resident until it closes", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/regular_websocket.js", import.meta.url).pathname,

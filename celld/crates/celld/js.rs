@@ -980,7 +980,17 @@ fn ws_emit(id: u64, out: WsOut) {
     if pending.is_some() || already_deferring {
         deferred.entry(id).or_default().push(out);
         if !already_deferring {
-            asyncrt::enqueue(async move {
+            // Detached onto the HOST runtime (`op_handle`) deliberately:
+            // this flush exists precisely to outlive the dispatch that
+            // produced the frames — a writing connect handler's ready frame,
+            // an alarm broadcast — and it awaits a durability ticket that
+            // resolves with no isolate involvement. Both region-owned homes
+            // silently kill it: `asyncrt::enqueue`'s future is aborted when
+            // the dispatch region closes, and the isolate thread's local
+            // runtime (`asyncrt::handle`) stops being polled the moment the
+            // dispatch returns. Either way the frames never left the
+            // process.
+            asyncrt::op_handle().spawn(async move {
                 let held = await_egress_gate(pending).await;
                 let mut deferred = ws_deferred().lock().unwrap();
                 let frames = deferred.remove(&id).unwrap_or_default();
@@ -997,7 +1007,7 @@ fn ws_emit(id: u64, out: WsOut) {
                     // one is not. The cell is reset underneath this as well,
                     // but that is a separate path and this must not depend on
                     // its timing.
-                    Err(error) => {
+                    Err(_) => {
                         ws_emit_batch(vec![(
                             id,
                             WsOut::Close(
@@ -1006,11 +1016,9 @@ fn ws_emit(id: u64, out: WsOut) {
                                     .to_string(),
                             ),
                         )]);
-                        Err(error)
                     }
                     Ok(()) => {
                         ws_emit_batch(frames.into_iter().map(|out| (id, out)).collect());
-                        Ok(String::new())
                     }
                 }
             });
