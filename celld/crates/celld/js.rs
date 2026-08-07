@@ -101,7 +101,10 @@ struct CallOrderSlot {
 impl Drop for CallOrderSlot {
     fn drop(&mut self) {
         let mut orders = call_orders().lock().unwrap();
-        if orders.get(&self.key).is_some_and(|(seq, _)| *seq == self.seq) {
+        if orders
+            .get(&self.key)
+            .is_some_and(|(seq, _)| *seq == self.seq)
+        {
             orders.remove(&self.key);
         }
     }
