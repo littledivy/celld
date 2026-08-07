@@ -3222,7 +3222,6 @@ impl Worker {
         &mut self,
         cell: &str,
         db_path: Option<&str>,
-        alarm_watcher: Option<Arc<std::sync::atomic::AtomicI64>>,
         owned: bool,
     ) -> Result<Option<i64>> {
         let (mut locker, _cells) = self.lock();
@@ -3231,7 +3230,23 @@ impl Worker {
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        adopt_cell(&mut tc.init(), cell, db_path, alarm_watcher, owned)
+        adopt_cell(&mut tc.init(), cell, db_path, owned)
+    }
+
+    /// Drain the alarm moves the last turn committed in this isolate.
+    ///
+    /// An alarm move is a turn output, exactly like the ops a turn starts:
+    /// the drive that ran the turn reports it to the host, so a handler
+    /// that arms an alarm and then awaits it is schedulable immediately,
+    /// not when the request ends. A separate call rather than part of the
+    /// turn methods' return because stateless turns cannot move an alarm
+    /// and never pay for it.
+    pub fn take_alarm_moves(&mut self) -> Vec<(String, i64)> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let (_locker, _cells) = inner.lock();
+        storage::take_alarm_moves()
     }
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
@@ -8924,7 +8939,6 @@ fn adopt_cell(
     tc: &mut v8::PinScope,
     cell: &str,
     db_path: Option<&str>,
-    alarm_watcher: Option<Arc<std::sync::atomic::AtomicI64>>,
     owned: bool,
 ) -> Result<Option<i64>> {
     if owned {
@@ -8950,15 +8964,11 @@ fn adopt_cell(
     let script = v8::Script::compile(tc, code, None).ok_or_else(|| anyhow!("adopt compile"))?;
     script.run(tc).ok_or_else(|| anyhow!("adopt run"))?;
     if !owned {
-        storage::unwatch_alarm(cell);
         storage::close(cell);
         return Ok(None);
     }
     let name = storage::get_actor_name(cell).context("read actor name")?;
     register_actor_name(tc, cell, name.as_deref())?;
-    if let Some(watcher) = alarm_watcher {
-        storage::watch_alarm(cell, watcher);
-    }
     Ok(storage::get_alarm(cell))
 }
 

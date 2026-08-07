@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// The storage of every cell one isolate hosts.
@@ -32,7 +32,11 @@ use std::sync::Arc;
 pub struct Cells {
     dbs: RefCell<HashMap<String, Connection>>,
     active_alarms: RefCell<HashMap<String, ActiveAlarm>>,
-    alarm_watchers: RefCell<HashMap<String, Arc<AtomicI64>>>,
+    /// Committed alarm mutations no turn has taken yet, `-1` for a delete.
+    /// The turn that committed one drains it (`take_alarm_moves`) and the
+    /// drive reports it to the host: the alarm move is a turn *output*,
+    /// like the ops a turn starts, not a side channel to poll.
+    alarm_moves: RefCell<HashMap<String, i64>>,
     alarm_dirty: RefCell<HashSet<String>>,
     sync_list_cursors: RefCell<HashMap<u64, SyncListCursor>>,
     sql_cursors: RefCell<HashMap<u64, SqlCursor>>,
@@ -118,8 +122,8 @@ fn active_alarms<T>(f: impl FnOnce(&RefCell<HashMap<String, ActiveAlarm>>) -> T)
     cells(|c| f(&c.active_alarms))
 }
 
-fn alarm_watchers<T>(f: impl FnOnce(&RefCell<HashMap<String, Arc<AtomicI64>>>) -> T) -> T {
-    cells(|c| f(&c.alarm_watchers))
+fn alarm_moves<T>(f: impl FnOnce(&RefCell<HashMap<String, i64>>) -> T) -> T {
+    cells(|c| f(&c.alarm_moves))
 }
 
 fn alarm_dirty<T>(f: impl FnOnce(&RefCell<HashSet<String>>) -> T) -> T {
@@ -568,6 +572,9 @@ pub fn close(scope: &str) {
     sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
     dbs(|d| d.borrow_mut().remove(scope));
     active_alarms(|alarms| alarms.borrow_mut().remove(scope));
+    alarm_moves(|moves| {
+        moves.borrow_mut().remove(scope);
+    });
     alarm_dirty(|dirty| {
         dirty.borrow_mut().remove(scope);
     });
@@ -2351,24 +2358,13 @@ pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Publish alarm mutations to the owning cell thread's eviction state.
+/// Drain the alarm moves committed since the last take, in this isolate.
 ///
-/// The observer keeps the ordinary request path free of SQLite reads: alarm
-/// state changes only when an exceptional alarm operation mutates the table.
-pub fn watch_alarm(scope: &str, watcher: Arc<AtomicI64>) {
-    watcher.store(
-        alarm_state(scope).map_or(-1, |(at_ms, _)| at_ms),
-        Ordering::Release,
-    );
-    alarm_watchers(|watchers| {
-        watchers.borrow_mut().insert(scope.to_string(), watcher);
-    });
-}
-
-pub fn unwatch_alarm(scope: &str) {
-    alarm_watchers(|watchers| {
-        watchers.borrow_mut().remove(scope);
-    });
+/// Called at the end of every cell turn, under the isolate lock like all
+/// storage. Only an alarm mutation fills the map, so the ordinary request
+/// path pays one empty-map read and no SQLite.
+pub fn take_alarm_moves() -> Vec<(String, i64)> {
+    alarm_moves(|moves| moves.borrow_mut().drain().collect())
 }
 
 /// Publish committed alarm state to the watcher. Returns the committed value
@@ -2407,10 +2403,8 @@ fn publish_alarm(scope: &str) -> Option<i64> {
     alarm_dirty(|dirty| {
         dirty.borrow_mut().remove(scope);
     });
-    alarm_watchers(|watchers| {
-        if let Some(watcher) = watchers.borrow().get(scope) {
-            watcher.store(at_ms, Ordering::Release);
-        }
+    alarm_moves(|moves| {
+        moves.borrow_mut().insert(scope.to_string(), at_ms);
     });
     Some(at_ms)
 }

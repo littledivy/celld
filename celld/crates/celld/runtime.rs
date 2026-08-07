@@ -82,10 +82,40 @@ struct CellHandle {
     /// The cell's claim on the isolate holding its realm. An event knows
     /// where to run from it, and dropping it gives the placement back.
     residency: crate::pool::Residency,
-    next_alarm_ms: Arc<AtomicI64>,
+    /// The last alarm the reporter saw, `-1` for none: the cache behind
+    /// `alarm()`'s point query. Written only by the effect path — a turn
+    /// moves an alarm, its drive reports it — never by storage directly.
+    next_alarm_ms: AtomicI64,
 }
 
 pub type AlarmObserver = Arc<dyn Fn(String, Option<i64>) + Send + Sync>;
+
+/// How a turn's alarm move reaches the host. `drive_cell` calls it with
+/// what `take_alarm_moves` drained; it caches the value on the cell's
+/// handle and forwards a real change to the observer.
+pub(crate) type AlarmReporter = Arc<dyn Fn(String, i64) + Send + Sync>;
+
+/// Re-arming the same time is not a change the host needs to hear twice —
+/// the dedupe the old watcher's diffing provided, kept by the cache. A
+/// scope without a handle was stopped mid-flight; its ActivityFinished
+/// report is gone with it, so a move for it says nothing and is dropped.
+fn alarm_reporter(cells: &Arc<Mutex<CellRegistry>>, observe: &AlarmObserver) -> AlarmReporter {
+    let cells_ = cells.clone();
+    let observe_ = observe.clone();
+    Arc::new(move |scope: String, at_ms: i64| {
+        let changed = {
+            let registry = cells_.lock().expect("cell registry poisoned");
+            registry
+                .published
+                .get(&scope)
+                .or_else(|| registry.starting.get(&scope))
+                .is_some_and(|handle| handle.next_alarm_ms.swap(at_ms, Ordering::AcqRel) != at_ms)
+        };
+        if changed {
+            observe_(scope, (at_ms >= 0).then_some(at_ms));
+        }
+    })
+}
 
 #[derive(Default)]
 struct CellRegistry {
@@ -104,6 +134,7 @@ pub struct RuntimeManager {
     /// exactly when they are colocated, which is what Durable Objects do.
     cell_isolates: Arc<HashMap<String, Arc<crate::pool::Pool>>>,
     cells: Arc<Mutex<CellRegistry>>,
+    alarm_reporter: AlarmReporter,
     /// A peer abort can arrive before the forwarded fetch. The tombstone and
     /// cell enqueue share this lock so neither ordering can lose cancellation.
     remote_aborts: Arc<Mutex<HashMap<js::RequestId, Instant>>>,
@@ -339,6 +370,8 @@ impl RuntimeManager {
                 }
             }
         }
+        let cells = Arc::new(Mutex::new(CellRegistry::default()));
+        let alarm_reporter = alarm_reporter(&cells, &alarm_observer);
         Ok(Self {
             stateless,
             services: Arc::new(service_pools),
@@ -359,7 +392,8 @@ impl RuntimeManager {
                     .collect(),
             ),
             cell_configs: Arc::new(cell_configs),
-            cells: Arc::new(Mutex::new(CellRegistry::default())),
+            cells,
+            alarm_reporter,
             remote_aborts: Arc::new(Mutex::new(HashMap::new())),
             data_dir: Arc::new(data_dir),
             default_do_class,
@@ -619,7 +653,6 @@ impl RuntimeManager {
             .get(class)
             .cloned()
             .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
-        let next_alarm_ms = Arc::new(AtomicI64::new(-1));
         let startup_timing = CellIsolateStartupTiming {
             started: Instant::now(),
             scope: cell.clone(),
@@ -654,20 +687,13 @@ impl RuntimeManager {
 
         // Everything the cell needs that the isolate must do: open its
         // SQLite — which the isolate owns, not the caller — restore its
-        // persisted id name, watch its alarm, and record `__cell.owned` so
-        // the harness can dispatch to it without a host round trip.
+        // persisted id name, and record `__cell.owned` so the harness can
+        // dispatch to it without a host round trip.
         //
         // A direct call rather than a job: adoption is not an event, it runs
         // no handler, and it needs one turn.
         let adopted = isolate
-            .turn(|worker| {
-                worker.own_cell(
-                    &cell,
-                    Some(path_text(&db_path)),
-                    Some(next_alarm_ms.clone()),
-                    true,
-                )
-            })
+            .turn(|worker| worker.own_cell(&cell, Some(path_text(&db_path)), true))
             .await;
         let alarm = match adopted {
             Ok(alarm) => alarm,
@@ -690,7 +716,7 @@ impl RuntimeManager {
                     epoch,
                     startup_us,
                     residency,
-                    next_alarm_ms,
+                    next_alarm_ms: AtomicI64::new(alarm.unwrap_or(-1)),
                 },
             );
             Ok(())
@@ -766,7 +792,7 @@ impl RuntimeManager {
             let _ = handle
                 .residency
                 .slot()
-                .turn(|worker| worker.own_cell(cell, None, None, false))
+                .turn(|worker| worker.own_cell(cell, None, false))
                 .await;
             // Dropping the handle drops its residency, which is what gives
             // the isolate its place back — and what lets `retire` reclaim
@@ -814,8 +840,7 @@ impl RuntimeManager {
                 return Err(anyhow!("the client disconnected before dispatch"));
             }
         }
-        let alarm = self.alarm_watch(&scope);
-        tokio::spawn(drive_cell(isolate, job, alarm));
+        tokio::spawn(drive_cell(isolate, job, Some(self.alarm_reporter.clone())));
         let result = match (request_id, cancel) {
             (Some(request_id), Some(mut cancel)) => tokio::select! {
                 result = &mut receive => result,
@@ -993,20 +1018,6 @@ impl RuntimeManager {
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
     }
 
-    /// How a running handler's newly armed alarm reaches the host.
-    fn alarm_watch(&self, cell: &str) -> Option<AlarmWatch> {
-        let cells = self.cells.lock().expect("cell registry poisoned");
-        let handle = cells
-            .published
-            .get(cell)
-            .or_else(|| cells.starting.get(cell))?;
-        Some(AlarmWatch {
-            cell: cell.to_string(),
-            next_alarm_ms: handle.next_alarm_ms.clone(),
-            observe: self.alarm_observer.clone(),
-        })
-    }
-
     /// Start one cell event and wait for its answer.
     ///
     /// The event is driven by its own task, so this future holds nothing
@@ -1020,8 +1031,7 @@ impl RuntimeManager {
         dropped: &'static str,
     ) -> anyhow::Result<T> {
         let isolate = self.cell_isolate(cell)?;
-        let alarm = self.alarm_watch(cell);
-        tokio::spawn(drive_cell(isolate, job, alarm));
+        tokio::spawn(drive_cell(isolate, job, Some(self.alarm_reporter.clone())));
         receive.await.context(dropped)?
     }
 
@@ -1441,14 +1451,7 @@ async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJo
     entry.abandon();
 }
 
-/// Drive one cell event to completion, one turn at a time.
-///
-/// The same loop as `drive`, and deliberately so: what makes a cell event
-/// different is which realm its turns enter and that it waits for the input
-/// gate first — not how it is pumped. Between turns it holds no isolate, so
-/// a handler awaiting I/O stops neither its own cell's next event nor any
-/// other cell sharing the isolate.
-/// What tells the host that a running handler has armed an alarm.
+/// Report a turn's alarm moves to the host.
 ///
 /// The host otherwise hears about a cell's alarm only when the request
 /// finishes, because `ActivityGuard` reports it on drop. That is too late
@@ -1457,27 +1460,25 @@ async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJo
 /// until the alarm fires. The blocking run loop hid this by polling
 /// `get_alarm` between turns and firing a due alarm inline; with events as
 /// entries, the host has to be told as soon as the arming turn returns.
-pub(crate) struct AlarmWatch {
-    pub cell: String,
-    pub next_alarm_ms: Arc<AtomicI64>,
-    pub observe: AlarmObserver,
-}
-
-impl AlarmWatch {
-    /// Tell the host if this turn moved the cell's alarm.
-    fn report(&self, seen: &mut i64) {
-        let now = self.next_alarm_ms.load(Ordering::Acquire);
-        if now != *seen {
-            *seen = now;
-            (self.observe)(self.cell.clone(), (now >= 0).then_some(now));
+fn report_alarm_moves(report: &Option<AlarmReporter>, moves: Vec<(String, i64)>) {
+    if let Some(report) = report {
+        for (scope, at_ms) in moves {
+            report(scope, at_ms);
         }
     }
 }
 
+/// Drive one cell event to completion, one turn at a time.
+///
+/// The same loop as `drive`, and deliberately so: what makes a cell event
+/// different is which realm its turns enter and that it waits for the input
+/// gate first — not how it is pumped. Between turns it holds no isolate, so
+/// a handler awaiting I/O stops neither its own cell's next event nor any
+/// other cell sharing the isolate.
 pub(crate) async fn drive_cell(
     slot: Arc<crate::pool::Slot>,
     job: CellJob,
-    alarm: Option<AlarmWatch>,
+    report: Option<AlarmReporter>,
 ) {
     // `blockConcurrencyWhile` shuts the cell's gate, and a shut gate means
     // no event reaches that cell until it opens. The blocking loop left a
@@ -1490,26 +1491,35 @@ pub(crate) async fn drive_cell(
     }
     let budget = js::handler_budget();
     let mut ops = Ops::new();
-    let mut seen_alarm = alarm
-        .as_ref()
-        .map_or(-1, |watch| watch.next_alarm_ms.load(Ordering::Acquire));
-    let (begun, started) = slot.turn(|worker| worker.turn_begin_cell(job)).await;
+    let (begun, started, moves) = slot
+        .turn(|worker| {
+            let (begun, started) = worker.turn_begin_cell(job);
+            (begun, started, worker.take_alarm_moves())
+        })
+        .await;
     adopt(&mut ops, started);
-    if let Some(watch) = &alarm {
-        watch.report(&mut seen_alarm);
-    }
+    report_alarm_moves(&report, moves);
     // Nothing is in flight; the reply already carries the error.
     let Some(mut entry) = begun else {
         return;
     };
 
     while !entry.finished() {
-        let started = match wake(&mut ops, &entry, budget).await {
+        let (started, moves) = match wake(&mut ops, &entry, budget).await {
             Wake::Op(op, result) => {
-                slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
-                    .await
+                slot.turn(|worker| {
+                    let started = worker.turn_deliver(&mut entry, op, result);
+                    (started, worker.take_alarm_moves())
+                })
+                .await
             }
-            Wake::Cancelled => slot.turn(|worker| worker.turn_cancel(&mut entry)).await,
+            Wake::Cancelled => {
+                slot.turn(|worker| {
+                    let started = worker.turn_cancel(&mut entry);
+                    (started, worker.take_alarm_moves())
+                })
+                .await
+            }
             Wake::Expired => {
                 entry.time_out(budget);
                 break;
@@ -1518,22 +1528,31 @@ pub(crate) async fn drive_cell(
                 entry.stuck();
                 break;
             }
-            Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
+            Wake::Poll => {
+                slot.turn(|worker| {
+                    let started = worker.turn_poll(&mut entry);
+                    (started, worker.take_alarm_moves())
+                })
+                .await
+            }
         };
         adopt(&mut ops, started);
         // A turn that ran JS may have armed an alarm this very request is
         // waiting on, so the host hears about it now rather than when the
         // request ends.
-        if let Some(watch) = &alarm {
-            watch.report(&mut seen_alarm);
-        }
+        report_alarm_moves(&report, moves);
     }
 
     // An alarm that ended without running JS again still owes its outcome,
     // and recording it is storage only the isolate can reach.
     if entry.owes_alarm() {
-        slot.turn(|worker| worker.turn_finish_alarm(&mut entry))
+        let moves = slot
+            .turn(|worker| {
+                worker.turn_finish_alarm(&mut entry);
+                worker.take_alarm_moves()
+            })
             .await;
+        report_alarm_moves(&report, moves);
     }
     entry.abandon();
 }
