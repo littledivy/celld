@@ -73,6 +73,64 @@ rps against an ideal 1,280 (67%), and p99 stretches to 262 ms against a p50
 of 66 ms. Events interleave, but they queue behind the loop rather than
 fanning out, and the tail shows it.
 
+## After the turn model: what a resident cell costs
+
+Re-measured once cells ran as driven entries on the stateless pool. Same
+harness, same machine.
+
+| | before | after |
+|---|---|---|
+| `/hello` c=64 | 77,666 | 78,277 |
+| `/c/hello` c=64, 1 cell | 47,923 | 57,500 |
+| `/c/slow` c=64 | 854 (p99 262 ms) | 1,226 (p99 53 ms) |
+| `/c/hello` c=64, 1500 cells | — | 50,974 |
+
+The slow case is the one the turn model was for: a suspended handler now
+interleaves instead of holding its cell, so throughput rises 43% and the
+tail falls by a factor of five.
+
+**600 cells sit in 21 isolates at ~283 KB each.** That is the first check of
+`max_cells` (32) and `max_cell_isolates` (512) against a measurement rather
+than a guess: 600 cells wants 19 isolates and got 21, and ten thousand
+cells projects to about 2.8 GB and 313 isolates — inside the ceiling.
+
+Two costs came off the cell path, both found by profiling `/c/hello` with
+`/hello` as the control, and neither of them the plumbing the turn model
+added — no `tokio::spawn` or oneshot frame appears in the profile at all.
+
+- **A cell that touched no storage was paying for storage.** The output
+  gate samples `write_position` twice per event, and its schema-cookie term
+  ran `PRAGMA schema_version` — a real query that takes a shared pager lock,
+  an `fcntl` on the database file. Cached against two counters that are free
+  to read.
+- **`getByName` re-derived its id per request**, two HMAC-SHA256 rounds for
+  the same name, 48,000 times a second. Memoized.
+
+## Pathology 3: cost that scales with cells resident, not with the request
+
+The one worth remembering, because reading the code would not have found it.
+
+`/c/hello` against a warm cell fell from 57k rps to 3.5k at 800 resident
+cells and 2.1k at 1500 — linear in cells resident, and nothing about the
+request had changed. A profile put more time in
+`btree::search::find_key_index` than anywhere else in the process.
+
+`State::update_node_lease_dependencies` runs after every state transition,
+so on every request. It counted lease dependencies by allocating a
+`BTreeSet<String>`, walking every resident cell, and cloning the id of each
+one that depended on the lease — roughly eight thousand string comparisons
+per request at 800 cells, to decide `if active == 0`.
+
+Asking `any()` instead of counting: 800 cells 3.5k -> 48.5k rps, 1500 cells
+2.1k -> 51.0k, flat in resident count.
+
+The lesson is about shape rather than that function. An exact deduplicated
+count is what you write when you have not asked what the caller does with
+the number, and the cost is invisible at the call site — `let active =
+self.node_lease_dependency_count()` reads like a field access. Per-request
+paths deserve a profile at a realistic cell count, because a node serving
+one cell and a node serving a thousand were not the same system.
+
 ## Pathology 1: refusal has no middle gear
 
 `CELLD_MAX_REQUESTS=32`, offered load 64 concurrent 50 ms requests:
