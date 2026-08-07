@@ -38,10 +38,29 @@ bucket gives a node the ownership of a cell. Replication sends the SQLite
 data of each cell to the bucket, and celld does not acknowledge a write
 before the data is there (RPO=0). The loss of a node therefore cannot
 lose an acknowledged write. To add a node to the fleet, point the node at
-the bucket.
+the bucket. The [ownership and fencing](fencing.md) page gives the full
+mechanism and the exact properties that the bucket must provide.
+
+## What do you build with cells
+
+A cell fits a workload that divides into named, stateful units:
+
+- **Real-time applications.** A multiplayer game, a chat room, or a
+  collaborative document is one cell. The cell holds the WebSocket
+  connections and the state of one room, so the room needs no lock and
+  no external message bus.
+- **Agents.** Each AI agent is one cell. The cell holds the memory, the
+  schedule, and the inbox of one agent in its own SQLite database, and
+  an idle agent hibernates to the bucket, so a large agent fleet costs
+  almost nothing between events.
+- **Sharded web applications.** One cell for each user, each tenant, or
+  each device shards the application from the start. The contention of
+  one shared database does not appear, because no shared database
+  exists.
 
 ## Contents
 
+- [What do you build with cells](#what-do-you-build-with-cells)
 - [Install](#install)
 - [Configure object storage](#configure-object-storage)
 - [Deploy an application](#deploy-an-application)
@@ -50,6 +69,7 @@ the bucket.
 - [Diagnose a fleet](#diagnose-a-fleet)
 - [Environment variables](#environment-variables)
 - [Cloudflare compatibility](cloudflare-compat.md)
+- [Ownership and fencing](fencing.md)
 - [limitations](limitations.md)
 - [Security](security.md)
 - [Testing](testing.md)
@@ -90,6 +110,13 @@ export CELLD_BUCKET=s3://YOUR-BUCKET
 The bucket credentials give full control of the fleet. Keep them safe. The
 bucket contains the deployments, the SQLite replicas, the ownership
 records, the node leases, and the peer-authentication secret.
+
+The store must provide conditional writes and read-after-write
+consistency, because the ownership records depend on them. Amazon S3,
+Cloudflare R2, Google Cloud Storage, Azure Blob Storage, and Tigris
+qualify; MinIO (community edition), Backblaze B2, Hetzner, and
+DigitalOcean Spaces do not. See [ownership and fencing](fencing.md)
+for the exact requirements.
 
 ## Deploy an application
 

@@ -28,6 +28,15 @@ Planned: **D1** (a D1 database is a Durable Object with a SQL API; celld
 already has the hard part), **Workflows** (durable execution over cells
 and alarms), **Queues** (a Durable Object shape; if demand appears).
 
+A note on durable execution, because the two terms are close. A
+durable-execution engine (Temporal, Restate, Azure Durable Functions)
+models a process: a sequence of steps that ends. A cell models an
+entity: a named unit with state that persists indefinitely. You can
+build either primitive on the other — Cloudflare builds Workflows on
+Durable Objects — so choose the one that matches the shape of the
+problem. A concert, a user, and a document are entities; an order
+pipeline is a process.
+
 Not planned: **KV** (a different consistency model), **R2** (celld runs
 *on* blob storage; celld does not provide blob storage; declared
 `r2_buckets` bindings load, but each method throws), **Cache API**,

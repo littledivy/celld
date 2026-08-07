@@ -28,7 +28,8 @@ internet.
 
 Each cell is a SQLite database with one writer: one node owns a cell at a
 time, and an ownership epoch fences each cell, so a node that lost its
-lease cannot damage the state. There is no shared multi-tenant scheduler
+lease cannot damage the state. The [ownership and fencing](fencing.md)
+page gives the mechanism. There is no shared multi-tenant scheduler
 and no shared placement layer. The damage limit of a fleet is its own
 machines, its own network, and its own bucket, never the workload of a
 different tenant, and a defective cell can only touch its own database.
