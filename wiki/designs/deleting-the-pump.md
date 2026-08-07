@@ -1,5 +1,27 @@
 # Deleting the pump
 
+> **Status: DONE (2026-08-07).** Steps 1-7 landed first; step 8 landed at
+> `3a9f4248` and cells run on the turn model on the isolates stateless
+> requests use. Step 6 of step 8 — re-enabling the in-isolate fast path —
+> is deliberately **not** done and should not be; see "The in-isolate fast
+> path is not an optimisation".
+>
+> **Four bugs were found after it landed, all by measurement and none by
+> reading**, which is the part of this page worth keeping. The input gate
+> was consulted before the turn instead of inside it (`35dafb70`); a failed
+> critical section handed its queue to the reset cell rather than refusing
+> it (`d4596ea0`); an RPC stub op never passed the gate at all, so
+> `blockConcurrencyWhile` excluded everything except calls on stubs the
+> actor had handed out (`ff317b9c`); and delivery in send order, which the
+> job channel had been holding, was silently lost with the channel
+> (`53edf834`). Three of the four were invisible on an idle machine and
+> obvious under repetition.
+>
+> The plan below is kept as written, with outcomes recorded against each
+> step. What it got wrong is marked where it was wrong rather than edited
+> out — step 3 in particular was built on a false premise and has since
+> been reversed.
+
 The implementation plan for the last piece of D1
 (`isolate-threading.md`). Everything else has landed: `WorkerIsolate`
 holds a `SharedIsolate`, `celld_logic::isolate` decides placement and
@@ -848,15 +870,18 @@ before anything is optimised: the honest next step is a profile of
 
 ### Where step 8 actually stands
 
-Steps 0-3 are on `main`. Step 4 lives on
-`codex/step8-cells-on-the-turn-model`, three commits, and **the whole
-conformance corpus is green there: 209 of 210, zero failures**, up from 189
-when the branch was first written. It is clippy-clean and formatted.
+**Landed at `3a9f4248`**, squashed from the branch, with the private suite
+green end to end — conformance, DST, clippy, and the black-box binary
+suites. The account below of how it got there is kept because the way the
+corpus depended on the mechanism being deleted is the most useful thing on
+this page.
 
-The **private suite is green end to end**, twice consecutively —
-conformance, DST, clippy, and the black-box binary suites. What blocks
-landing is now only the shape of the branch: three WIP commits, one of them
-2,300 lines, is neither reviewable nor bisectable.
+What landed with it was not the end of it. Everything after `3a9f4248` in
+the log up to `2f471301` is step 8 settling: two per-request costs removed,
+a resident-count pathology that made cells 24x cheaper at 1,500 resident,
+the four correctness bugs in the status note at the top, and the tests that
+now pin each of them. A design is done when the thing it describes works,
+not when the branch merges.
 
 #### The corpus routes cells through the reentrancy this deletes
 
