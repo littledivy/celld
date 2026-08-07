@@ -288,19 +288,23 @@ at span creation, host-only vs full mode, sink selection (bucket /
 OTLP / both), and batch/flush cadence. Boot-time env configuration
 is enough for v0; runtime toggling is a later luxury.
 
-**Retention is celld's job eventually — not v1 (ry).** An S3
-lifecycle rule needs bucket-level permissions
-(`PutLifecycleConfiguration`) that celld's deliberately
-object-scoped credentials must not require, so lifecycle is an
-optimization for operators who manage their own buckets, never the
-mechanism. The eventual mechanism: the maintenance loop — which
-already runs dead-node GC and local cache pruning — lists
-day-partitions older than the cutoff and issues batched
-`DeleteObjects`; cheap, idempotent, safe to race between nodes.
-Default 30 days, configurable, sentinel for "never delete, my
-lifecycle rules own this." Until it lands, the docs say plainly:
-telemetry accumulates until you delete it or your lifecycle rules
-do.
+**Retention is celld's job, in v1, 30 days by default (ry).** The
+default protects the inattentive: deleting telemetry on schedule is
+a convention every engineer recognizes (Prometheus defaults to 15
+days), while a bucket growing forever is a surprise discovered
+months later through a bill, with no mental frame to catch it —
+and "bounded by default" is what cheap means. The deliberate
+operator sets `retention=none` once and the sweep never touches
+their prefix, composing exactly with their own lifecycle rules. An
+S3 lifecycle rule cannot be the mechanism — it needs bucket-level
+permissions (`PutLifecycleConfiguration`) that celld's deliberately
+object-scoped credentials must not require — so celld sweeps its
+own prefix: the maintenance loop, which already runs dead-node GC
+and local cache pruning, lists day-partitions older than the cutoff
+and issues batched `DeleteObjects`; cheap, idempotent, safe to race
+between nodes. The governing policy is stamped into the telemetry
+objects' metadata, so a future reader of a sparse bucket can tell
+"policy deleted this" from "something went wrong."
 
 **The telemetry bucket is its own knob, defaulting to the main one.**
 Zero configuration means telemetry lands in the fleet bucket under
@@ -340,19 +344,29 @@ default; the tax is a chart, not an estimate.
   and most of the tax. Decided at entry creation so an unsampled
   request never builds the event; standard `OTEL_TRACES_SAMPLER` /
   `OTEL_TRACES_SAMPLER_ARG` names. A traces knob only.
-- **Custom spans**: some way for user code to open and close spans
-  that parent correctly under the request span. The mechanism is
-  v1's one open design item — a small platform API versus
-  `@opentelemetry/api` compat (the parity question above) — but
-  parenting across `await` needs async context either way, so a thin
-  slice of the CPED substrate (the `AsyncVariable` port and the
-  enqueue/deliver capture-restore) moves into v1. Full guest
-  auto-tracing does not.
+- **`console.log` correlated with requests** (ry; replaced custom
+  spans, which are cut from v1 — the expensive half of custom spans
+  was the public API decision, not the substrate). Capture mode:
+  output still reaches stderr, and each call becomes a log record
+  carrying the request's trace id, so
+  `SELECT * FROM logs WHERE trace_id = ...` joins against traces.
+  The turn model attributes most logs structurally — one entry's
+  turn runs at a time and the turn knows its entry — but the
+  cross-entry microtask edge (`Wake::Poll`'s reason for existing:
+  entry A's turn can run a continuation belonging to entry B) needs
+  exact attribution, so the thin CPED slice stays in v1 as an
+  *internal* `AsyncVariable` carrying request context, with no
+  public API surface.
 
-**Not v1**, explicitly: the retention sweep (documented gap until it
-lands), the `celld traces` CLI, `AsyncLocalStorage` parity, console
-capture, `traceparent` propagation across peers, and full guest
-auto-tracing.
+- **30-day retention, in v1** (ry): the sweep ships with the sinks,
+  `retention=none` is the sentinel for operators who own their own
+  lifecycle. A telemetry feature that can fill a bucket unboundedly
+  is not done.
+
+**Not v1**, explicitly: custom spans (v1.1 — the substrate ships in
+v1, the API decision does not), the `celld traces` CLI,
+`AsyncLocalStorage` parity, `traceparent` propagation across peers,
+and full guest auto-tracing.
 
 **Phase 0 — substrate and schema. No behavior change.**
 
@@ -420,16 +434,18 @@ auto-tracing.
 8. **The OTLP sink**: http/protobuf, flag-selected instead of the
    bucket, same batch pipeline behind the same trait. This is the
    collector-to-ClickHouse path.
-9. **The CPED slice for custom spans.** Substrate verified available
-   today: the rusty_v8 checkout binds
+9. **The CPED slice and correlated console.** Substrate verified
+   available today: the rusty_v8 checkout binds
    `get/set_continuation_preserved_embedder_data` on scopes
    (`src/scope.rs:640`), V8 flag on by default (`v8/BUILD.gn:417`) —
    unlike Locker, nothing upstream gates it. Port the
    `AsyncVariable` pattern into the harness, capture at
    `asyncrt::enqueue`, restore at `turn_deliver`, audited the way
-   the thread-local audit was: by where readers run. On top, the
-   custom-span hook — API shape (small platform API vs
-   `@opentelemetry/api` compat) is v1's one open design item.
+   the thread-local audit was: by where readers run. Internal only
+   in v1: console capture reads the request context from it at op
+   time, giving exact attribution including the cross-entry
+   microtask edge; log records carry the trace id into the logs
+   signal.
 10. **The DuckDB bootstrap is documentation, not a command.** The
     layout-and-schema page carries the copy-paste snippet — S3
     secret, views with hive partitioning,
@@ -437,16 +453,21 @@ auto-tracing.
     DuckDB themselves. The snippet is the schema's living
     documentation and the compatibility contract: changing a column
     means changing that page.
-11. **The lab gate**: worker-probe A/B — off, on-unsampled,
+11. **The retention sweep**: in the maintenance loop, 30-day
+    default, `retention=none` sentinel, day-partition prefix
+    deletes via batched `DeleteObjects`, policy stamped in object
+    metadata.
+12. **The lab gate**: worker-probe A/B — off, on-unsampled,
     on-sampled — and the observability-tax chart joins the catalog
     with the honest number in the footer.
 
-**Phase 2 — after v1.** The retention sweep in the maintenance loop
-(the documented gap closes). `traceparent` over the peer protocol —
-fleet-wide distributed traces where every hop is celld.
-`AsyncLocalStorage` parity on the same substrate. Console capture in
-Deno's ignore/capture/replace shape. Full guest auto-tracing, priced
-by the lab before it earns any default.
+**Phase 2 — after v1.** Custom spans: the API-shape decision (small
+platform API vs `@opentelemetry/api` compat — the parity question),
+made calmly on top of the substrate v1 already ships. `traceparent`
+over the peer protocol — fleet-wide distributed traces where every
+hop is celld. `AsyncLocalStorage` parity on the same substrate.
+Full guest auto-tracing, priced by the lab before it earns any
+default.
 
 **Phase 3 — recorded, not scheduled.** The `celld traces` CLI ideas
 (`sql` printing the fleet's DuckDB bootstrap, `tail` for
