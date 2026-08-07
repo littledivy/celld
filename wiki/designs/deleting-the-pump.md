@@ -781,9 +781,65 @@ model is still blocking.
    them piecemeal leaves a half-guarded stack. *Done on a branch, private
    suite green. See "Where step 8 actually stands" below.*
 5. **Cells join the stateless pool**; `CellIsolates` goes, `place_cell` and
-   `Residency` return.
-6. **Re-enable the in-isolate fast path** and measure it against the 2x in
-   `engine/load-under-pressure.md`.
+   `Residency` return. *Done.*
+6. ~~**Re-enable the in-isolate fast path**~~ — **do not**, see below. Make
+   the request boundary cheap instead.
+
+### The in-isolate fast path is not an optimisation, and workerd says so
+
+Step 6 above used to read "re-enable the in-isolate fast path and measure
+it". That instruction was wrong on its own terms, and the reason only
+became clear after reading workerd rather than reasoning from our own code.
+
+`__cell.owned[scope]` makes cell A's call to cell B run **B's handler
+inside A's JS execution**, skipping the host round trip. It is disabled
+today because with shared isolates it made `A -> B` nest inside A, and a
+cycle back to A nested again until it timed out. Step 8 removes nesting, so
+the obvious conclusion was that the fast path becomes safe.
+
+It does not, because nesting was never the only thing it skipped.
+
+**workerd has no such path.** Every Durable Object call goes through the
+same route wherever the target lives:
+
+```c++
+// api/actor.c++ — the only dispatch there is
+return actorChannel->startRequest({...});
+```
+
+An `ActorChannel` is a `SubrequestChannel` (`io-channels.h`: "ActorChannel
+used to be its own type, but no longer is"), which yields a
+`WorkerInterface`. Same isolate or another machine, a DO call is *a
+request*. There is no same-isolate shortcut in the API or IO layers.
+
+And the reason is one line in `io-context.h`:
+
+> If `inputLock` is not provided, and this is an actor context, an input
+> lock will be obtained
+
+Each actor has its **own `IoContext`**, and entering it acquires **that
+actor's input gate**. Actors sharing an isolate share the heap and the
+compiled script; they do not share an execution context, and B's handler
+cannot be reached without crossing that boundary.
+
+So our fast path does not merely skip a round trip — it skips B's input
+gate, B's IoContext and B's request accounting. A `blockConcurrencyWhile`
+held by B would not hold off an inline call from A. That is a different
+semantic wearing an optimisation's clothes, and it is why the nesting
+showed up first: nesting was the *symptom* of bypassing the boundary, not
+the disease.
+
+**What to do instead.** The 2x is the cost of a request boundary that
+workerd also pays, so the work is to make ours cheap rather than to remove
+it. Deleting the pump already took out the thread hop. What remains per
+cell event is a `tokio::spawn`, a oneshot, and — the likely dominant term —
+a `v8::Locker` acquired *per turn*, where the old per-cell thread held the
+isolate entered across the whole event. A spawned drive can also be stolen
+by any worker, so an isolate's data no longer stays warm on one core.
+
+None of that has been measured against the others yet, and it should be
+before anything is optimised: the honest next step is a profile of
+`/c/hello`, not a rewrite.
 
 ### Where step 8 actually stands
 
