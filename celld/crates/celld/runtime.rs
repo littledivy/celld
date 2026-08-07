@@ -99,18 +99,24 @@ pub(crate) type AlarmReporter = Arc<dyn Fn(String, i64) + Send + Sync>;
 /// the dedupe the old watcher's diffing provided, kept by the cache. A
 /// scope without a handle was stopped mid-flight; its ActivityFinished
 /// report is gone with it, so a move for it says nothing and is dropped.
+///
+/// The observer is called under the registry lock, and `with_alarm` reads
+/// and reports under the same lock, so what reaches the core is monotone
+/// with the cache: a stale end-of-request read cannot land *after* a
+/// fresher report and unarm an alarm the core just learned about — the
+/// core overwrites on observation and deletes the wake entry on `None`,
+/// so that ordering loses the alarm outright. The observer only sends on
+/// an unbounded channel, so holding the lock across it cannot block.
 fn alarm_reporter(cells: &Arc<Mutex<CellRegistry>>, observe: &AlarmObserver) -> AlarmReporter {
     let cells_ = cells.clone();
     let observe_ = observe.clone();
     Arc::new(move |scope: String, at_ms: i64| {
-        let changed = {
-            let registry = cells_.lock().expect("cell registry poisoned");
-            registry
-                .published
-                .get(&scope)
-                .or_else(|| registry.starting.get(&scope))
-                .is_some_and(|handle| handle.next_alarm_ms.swap(at_ms, Ordering::AcqRel) != at_ms)
-        };
+        let registry = cells_.lock().expect("cell registry poisoned");
+        let changed = registry
+            .published
+            .get(&scope)
+            .or_else(|| registry.starting.get(&scope))
+            .is_some_and(|handle| handle.next_alarm_ms.swap(at_ms, Ordering::AcqRel) != at_ms);
         if changed {
             observe_(scope, (at_ms >= 0).then_some(at_ms));
         }
@@ -893,14 +899,22 @@ impl RuntimeManager {
     }
 
     pub fn alarm(&self, cell: &str) -> Option<i64> {
+        self.with_alarm(cell, |at_ms| at_ms)
+    }
+
+    /// Read the cell's alarm cache and call `f` before the registry lock is
+    /// released. The reporter sends under the same lock, so whatever `f`
+    /// sends is ordered with the reporter's sends: a read taken here cannot
+    /// reach the core after a fresher report (see `alarm_reporter`).
+    pub fn with_alarm<T>(&self, cell: &str, f: impl FnOnce(Option<i64>) -> T) -> T {
         let cells = self.cells.lock().expect("cell registry poisoned");
         let at_ms = cells
             .published
             .get(cell)
-            .or_else(|| cells.starting.get(cell))?
-            .next_alarm_ms
-            .load(Ordering::Acquire);
-        (at_ms >= 0).then_some(at_ms)
+            .or_else(|| cells.starting.get(cell))
+            .map(|handle| handle.next_alarm_ms.load(Ordering::Acquire))
+            .filter(|at_ms| *at_ms >= 0);
+        f(at_ms)
     }
 
     pub fn alarm_covered(&self, cell: &str, at_ms: Option<i64>) -> bool {

@@ -365,20 +365,25 @@ struct ActivityGuard {
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        let at_ms = self
-            .runtime
-            .as_ref()
-            .and_then(|runtime| runtime.alarm(&self.cell));
-        let covered = self
-            .runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.alarm_covered(&self.cell, at_ms));
-        let _ = self.tx.send(Message::ActivityFinished {
-            request: self.request,
-            cell: self.cell.clone(),
-            alarm_at_ms: at_ms,
-            alarm_covered: covered,
-        });
+        // Read and send under the registry lock (`with_alarm`), so this
+        // report cannot carry an alarm older than one the reporter already
+        // sent — a stale fold arriving later would unarm the core and
+        // delete the wake entry (`alarm_reporter` documents the ordering).
+        let send = |tx: &mpsc::UnboundedSender<Message>, at_ms, covered| {
+            let _ = tx.send(Message::ActivityFinished {
+                request: self.request,
+                cell: self.cell.clone(),
+                alarm_at_ms: at_ms,
+                alarm_covered: covered,
+            });
+        };
+        match &self.runtime {
+            Some(runtime) => runtime.with_alarm(&self.cell, |at_ms| {
+                let covered = runtime.alarm_covered(&self.cell, at_ms);
+                send(&self.tx, at_ms, covered);
+            }),
+            None => send(&self.tx, None, false),
+        }
     }
 }
 
