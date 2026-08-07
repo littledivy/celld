@@ -145,8 +145,7 @@ fn run(seed: u64, bug: Bug) -> Result<(bool, bool), String> {
                 }
                 // INV-ADMIT-WITH-HEADROOM. Real headroom, no real overload,
                 // and still waiting long past when a sample would have run.
-                if headroom && !node.overloaded && tick - arrived >= PROMPT_TICKS
-                {
+                if headroom && !node.overloaded && tick - arrived >= PROMPT_TICKS {
                     return Err(format!(
                         "INV-ADMIT-WITH-HEADROOM: seed {seed} starved a cell \
                          for {} ticks with {}/{} resident",
@@ -170,8 +169,8 @@ fn run(seed: u64, bug: Bug) -> Result<(bool, bool), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Bug;
     use super::run;
+    use super::Bug;
 
     const SEEDS: u64 = 20_000;
 
@@ -179,8 +178,7 @@ mod tests {
     fn admission_uses_capacity_that_exists_and_respects_the_ceiling() {
         let mut saw = (false, false);
         for seed in 0..SEEDS {
-            let cover = run(seed, Bug::None)
-                .unwrap_or_else(|error| panic!("{error}"));
+            let cover = run(seed, Bug::None).unwrap_or_else(|error| panic!("{error}"));
             saw.0 |= cover.0;
             saw.1 |= cover.1;
         }

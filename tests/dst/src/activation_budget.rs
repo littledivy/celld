@@ -98,7 +98,10 @@ fn a_slot_covers_the_complete_cold_route_not_only_ownership() {
         &mut state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false, alarm: None }),
+            result: Ok(RestoreOutcome {
+                restored: false,
+                alarm: None,
+            }),
         },
     ));
     assert!(matches!(start, Effect::StartRuntime { .. }));

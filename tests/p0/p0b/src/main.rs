@@ -12,7 +12,12 @@ fn rss_kb() -> u64 {
     let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in s.lines() {
         if let Some(v) = line.strip_prefix("VmRSS:") {
-            return v.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+            return v
+                .split_whitespace()
+                .next()
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
         }
     }
     0
@@ -65,7 +70,10 @@ fn dispose(mut isolate: v8::OwnedIsolate) {
 
 fn cmd_density(n: usize, heap_kb: usize, step: usize) {
     let base = rss_kb();
-    println!("{{\"phase\":\"density\",\"heap_kb\":{},\"base_rss_kb\":{}}}", heap_kb, base);
+    println!(
+        "{{\"phase\":\"density\",\"heap_kb\":{},\"base_rss_kb\":{}}}",
+        heap_kb, base
+    );
     let mut isolates: Vec<v8::OwnedIsolate> = Vec::with_capacity(n);
     for i in 1..=n {
         isolates.push(make_isolate(heap_kb));
@@ -94,14 +102,19 @@ fn cmd_density(n: usize, heap_kb: usize, step: usize) {
     }
     println!(
         "{{\"phase\":\"arbitrary_eviction\",\"evicted\":{},\"remaining\":{},\"rss_kb\":{}}}",
-        evicted, isolates.len(), rss_kb()
+        evicted,
+        isolates.len(),
+        rss_kb()
     );
-    while let Some(i) = isolates.pop() { dispose(i); }
+    while let Some(i) = isolates.pop() {
+        dispose(i);
+    }
 }
 
 /// Hibernate = drop the isolate (our documented contract); wake = recreate.
 fn cmd_cycle(resident: usize, cycles: usize, heap_kb: usize) {
-    let mut isolates: Vec<v8::OwnedIsolate> = (0..resident).map(|_| make_isolate(heap_kb)).collect();
+    let mut isolates: Vec<v8::OwnedIsolate> =
+        (0..resident).map(|_| make_isolate(heap_kb)).collect();
     let baseline = rss_kb();
     println!(
         "{{\"phase\":\"cycle\",\"resident\":{},\"cycles\":{},\"baseline_rss_kb\":{}}}",
@@ -116,7 +129,9 @@ fn cmd_cycle(resident: usize, cycles: usize, heap_kb: usize) {
             let rss = rss_kb();
             println!(
                 "{{\"cycle\":{},\"rss_kb\":{},\"pct_of_baseline\":{:.1}}}",
-                c, rss, rss as f64 / baseline as f64 * 100.0
+                c,
+                rss,
+                rss as f64 / baseline as f64 * 100.0
             );
         }
     }
@@ -127,7 +142,9 @@ fn cmd_cycle(resident: usize, cycles: usize, heap_kb: usize) {
         "{{\"phase\":\"cycle_result\",\"cycles\":{},\"final_rss_kb\":{},\"pct_of_baseline\":{:.1},\"us_per_wake\":{:.1},\"G0_6_pass\":{}}}",
         cycles, rss, pct, per_wake_us, pct <= 110.0
     );
-    while let Some(i) = isolates.pop() { dispose(i); }
+    while let Some(i) = isolates.pop() {
+        dispose(i);
+    }
 }
 
 /// Push until allocation fails — finds the pointer-cage / address-space wall.
@@ -137,16 +154,20 @@ fn cmd_wall(heap_kb: usize) {
     loop {
         let n = isolates.len() + 1;
         isolates.push(make_isolate(heap_kb));
-        if n % 50 == 0 {
+        if n.is_multiple_of(50) {
             let rss = rss_kb();
             println!(
                 "{{\"n\":{},\"rss_kb\":{},\"kb_per_isolate\":{:.1}}}",
-                n, rss, (rss.saturating_sub(base)) as f64 / n as f64
+                n,
+                rss,
+                (rss.saturating_sub(base)) as f64 / n as f64
             );
         }
         if n >= 5000 {
             println!("{{\"phase\":\"wall\",\"result\":\"reached 5000 without failing\"}}");
-            while let Some(i) = isolates.pop() { dispose(i); }
+            while let Some(i) = isolates.pop() {
+                dispose(i);
+            }
             return;
         }
     }
@@ -223,5 +244,3 @@ fn main() {
         _ => eprintln!("usage: p0b density|cycle|wall ..."),
     }
 }
-
-

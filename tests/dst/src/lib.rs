@@ -1,60 +1,60 @@
 #![allow(dead_code)]
 
 #[cfg(test)]
+mod activation_budget;
+#[cfg(test)]
 #[cfg(test)]
 mod admission;
-#[cfg(test)]
-mod wake_liveness;
-#[cfg(test)]
-mod input_gate;
-#[cfg(test)]
-mod isolate_pool;
 #[cfg(test)]
 mod alarm_units;
 #[cfg(test)]
 mod cache_units;
 #[cfg(test)]
-mod routing_units;
-#[cfg(test)]
-mod wake_units;
-#[cfg(test)]
-mod dead_node_reconciliation_units;
-#[cfg(test)]
-mod logic_predicates;
-#[cfg(test)]
-mod activation_budget;
-#[cfg(test)]
-mod lazy_node_lease;
-#[cfg(test)]
-mod lease_safety;
-#[cfg(test)]
-mod node_route_cache;
-#[cfg(test)]
-mod presence;
-#[cfg(test)]
-mod routing;
-#[cfg(test)]
-mod timed;
+mod capacity;
 #[cfg(test)]
 mod dead_node;
 #[cfg(test)]
 mod dead_node_reconciliation;
 #[cfg(test)]
+mod dead_node_reconciliation_units;
+#[cfg(test)]
+mod input_gate;
+#[cfg(test)]
+mod isolate_pool;
+#[cfg(test)]
+mod lazy_node_lease;
+#[cfg(test)]
+mod lease_safety;
+#[cfg(test)]
+mod logic_predicates;
+#[cfg(test)]
+mod node_route_cache;
+#[cfg(test)]
+mod presence;
+#[cfg(test)]
 mod pressure;
 #[cfg(test)]
 mod pressure_units;
+#[cfg(test)]
+mod routing;
+#[cfg(test)]
+mod routing_units;
+#[cfg(test)]
+mod timed;
 #[cfg(test)]
 mod timed_release;
 #[cfg(test)]
 mod timed_request;
 #[cfg(test)]
+mod twin_gate;
+#[cfg(test)]
+mod wake_liveness;
+#[cfg(test)]
+mod wake_units;
+#[cfg(test)]
 mod websocket_close;
 #[cfg(test)]
 mod worker_routing;
-#[cfg(test)]
-mod capacity;
-#[cfg(test)]
-mod twin_gate;
 
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
@@ -81,9 +81,10 @@ pub(crate) fn wake_entry_effects(effects: &[Effect]) -> Vec<(String, i64)> {
     effects
         .iter()
         .filter_map(|effect| match effect {
-            Effect::ReconcileWakeEntry { cell, next_alarm_ms } => {
-                Some((cell.clone(), *next_alarm_ms))
-            }
+            Effect::ReconcileWakeEntry {
+                cell,
+                next_alarm_ms,
+            } => Some((cell.clone(), *next_alarm_ms)),
             _ => None,
         })
         .collect()
@@ -271,7 +272,10 @@ fn drive_to_publish(state: &mut State, request: u64, cell: &str) -> Effect {
         state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false, alarm: None }),
+            result: Ok(RestoreOutcome {
+                restored: false,
+                alarm: None,
+            }),
         },
     ));
     one(on_event(
@@ -664,15 +668,10 @@ fn park_waiter(state: &mut State, request: u64, cell: &str) {
 /// `CasOwner` for the next waiter. The caller guarantees the capacity queue
 /// is non-empty — with no waiter there is no demand and the resident stays.
 #[cfg(test)]
-fn release_resident(
-    state: &mut State,
-    (cell, request): &(String, u64),
-) -> Vec<Effect> {
+fn release_resident(state: &mut State, (cell, request): &(String, u64)) -> Vec<Effect> {
     let request = *request;
     let durable = one(on_event(state, Event::ActivityFinished { request }));
-    assert!(
-        matches!(&durable, Effect::EnsureDurable { cell: c, .. } if c == cell)
-    );
+    assert!(matches!(&durable, Effect::EnsureDurable { cell: c, .. } if c == cell));
     let stop = one(on_event(
         state,
         Event::DurabilityChecked {
@@ -697,7 +696,10 @@ fn finish_admission(state: &mut State, acquire: &Effect, request: u64) {
         state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false, alarm: None }),
+            result: Ok(RestoreOutcome {
+                restored: false,
+                alarm: None,
+            }),
         },
     ));
     let publish = one(on_event(
@@ -731,10 +733,13 @@ fn finish_admission(state: &mut State, acquire: &Effect, request: u64) {
 /// fails; a late arrival joins the back rather than racing in.
 #[test]
 fn capacity_waiters_are_admitted_in_arrival_order_not_id_order() {
-    let mut state = State::new("n1", Config {
-        max_activations: 8,
-        ..config(1)
-    });
+    let mut state = State::new(
+        "n1",
+        Config {
+            max_activations: 8,
+            ..config(1)
+        },
+    );
     let publish = drive_to_publish(&mut state, 1, "r");
     on_event(
         &mut state,
@@ -749,9 +754,7 @@ fn capacity_waiters_are_admitted_in_arrival_order_not_id_order() {
     assert_eq!(state.waiting(), vec!["z", "m", "a"]);
 
     let admitted = one(release_resident(&mut state, &("r".into(), 1)));
-    assert!(
-        matches!(&admitted, Effect::CasOwner { cell, .. } if cell == "z")
-    );
+    assert!(matches!(&admitted, Effect::CasOwner { cell, .. } if cell == "z"));
     finish_admission(&mut state, &admitted, 2);
     // A continuous arrival: "q" is younger than every parked waiter and
     // must be served last, however early its id sorts.
@@ -774,7 +777,9 @@ fn capacity_waiters_are_admitted_in_arrival_order_not_id_order() {
     assert!(state.waiting().is_empty());
     assert!(on_event(
         &mut state,
-        Event::ActivityFinished { request: resident.1 },
+        Event::ActivityFinished {
+            request: resident.1
+        },
     )
     .is_empty());
     state.validate().unwrap();
@@ -789,10 +794,13 @@ fn capacity_waiters_are_admitted_in_arrival_order_not_id_order() {
 /// evictions for four admissions in the sticky conformance test.
 #[test]
 fn a_parked_waiter_sheds_one_victim_not_one_per_trigger() {
-    let mut state = State::new("n1", Config {
-        max_activations: 8,
-        ..config(2)
-    });
+    let mut state = State::new(
+        "n1",
+        Config {
+            max_activations: 8,
+            ..config(2)
+        },
+    );
     for (request, cell) in [(1_u64, "a"), (2, "b")] {
         let publish = drive_to_publish(&mut state, request, cell);
         on_event(
@@ -825,7 +833,9 @@ fn a_parked_waiter_sheds_one_victim_not_one_per_trigger() {
     // A redundant trigger while that eviction is in flight nominates nothing.
     let effects = on_event(&mut state, Event::ActivityFinished { request: 1 });
     assert!(
-        !effects.iter().any(|e| matches!(e, Effect::EnsureDurable { .. })),
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::EnsureDurable { .. })),
         "an in-flight eviction already covers the waiter: {effects:?}"
     );
     state.validate().unwrap();
@@ -841,10 +851,13 @@ fn a_parked_waiter_sheds_one_victim_not_one_per_trigger() {
 /// leaked permits, a wedged node.
 #[test]
 fn a_rescued_eviction_returns_its_permit() {
-    let mut state = State::new("n1", Config {
-        max_activations: 8,
-        ..config(2)
-    });
+    let mut state = State::new(
+        "n1",
+        Config {
+            max_activations: 8,
+            ..config(2)
+        },
+    );
     for (request, cell) in [(1_u64, "a"), (2, "b")] {
         let publish = drive_to_publish(&mut state, request, cell);
         on_event(
@@ -886,7 +899,10 @@ fn a_rescued_eviction_returns_its_permit() {
     assert!(
         effects.iter().any(|e| matches!(
             e,
-            Effect::Complete { request: 4, result: Ok(Route::Local) }
+            Effect::Complete {
+                request: 4,
+                result: Ok(Route::Local)
+            }
         )),
         "the rescued victim serves the request locally: {effects:?}"
     );
@@ -901,7 +917,9 @@ fn a_rescued_eviction_returns_its_permit() {
     );
     let effects = on_event(&mut state, Event::ActivityFinished { request: 4 });
     assert!(
-        effects.iter().any(|e| matches!(e, Effect::EnsureDurable { .. })),
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::EnsureDurable { .. })),
         "the freed trigger must nominate the other idle resident for the \
          still-parked waiter -- a leaked permit stands shedding down \
          forever: {effects:?}"
@@ -923,10 +941,13 @@ fn capacity_admission_never_reorders_arrivals() {
                 .wrapping_add(1442695040888963407);
             rng >> 16
         };
-        let mut state = State::new("n1", Config {
-            max_activations: 16,
-            ..config(1)
-        });
+        let mut state = State::new(
+            "n1",
+            Config {
+                max_activations: 16,
+                ..config(1)
+            },
+        );
         let publish = drive_to_publish(&mut state, 1, "c0");
         on_event(
             &mut state,
@@ -940,8 +961,7 @@ fn capacity_admission_never_reorders_arrivals() {
         let mut request = 1_u64;
         let mut cell_n = 0_u32;
         for _ in 0..40 {
-            let park = expected.len() < 12
-                && (expected.is_empty() || next() % 5 < 3);
+            let park = expected.len() < 12 && (expected.is_empty() || next() % 5 < 3);
             if park {
                 request += 1;
                 cell_n += 1;
@@ -1102,7 +1122,13 @@ fn a_settled_alarm_always_says_what_the_bucket_entry_should_be() {
     // alarm that had already fired and woke a cell with nothing to do.
     let mut state = State::new("n", config(4));
     let publish = drive_to_publish(&mut state, 1, "a");
-    on_event(&mut state, Event::Published { op: op(&publish), result: Ok(()) });
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
     on_event(&mut state, Event::ActivityFinished { request: 1 });
 
     // Arming says the entry should exist, at the due time.
@@ -1159,7 +1185,11 @@ fn a_settled_alarm_always_says_what_the_bucket_entry_should_be() {
         .unwrap_or_else(|| panic!("expected an alarm timer: {unchanged:?}"));
     let fire = one(on_event(
         &mut state,
-        Event::TimerFired { timer, now_ms: 1_500, now_mono_ms: 551 },
+        Event::TimerFired {
+            timer,
+            now_ms: 1_500,
+            now_mono_ms: 551,
+        },
     ));
     let consumed = on_event(
         &mut state,
@@ -1336,11 +1366,7 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
             result: Ok(()),
         },
     ));
-    assert!(on_event(
-        &mut state,
-        Event::RuntimeStopped { op: op(&stop) },
-    )
-    .is_empty());
+    assert!(on_event(&mut state, Event::RuntimeStopped { op: op(&stop) },).is_empty());
     assert_eq!(state.phase("a"), Some(&Phase::Dormant { epoch: 1 }));
 
     let wake = on_event(
@@ -1366,7 +1392,10 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
         &mut state,
         Event::RestoreCompleted {
             op: op(restore),
-            result: Ok(RestoreOutcome { restored: false, alarm: None }),
+            result: Ok(RestoreOutcome {
+                restored: false,
+                alarm: None,
+            }),
         },
     ));
     let republish = one(on_event(
@@ -1681,7 +1710,10 @@ fn a_runtime_started_after_fencing_is_compensated() {
         &mut state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false, alarm: None }),
+            result: Ok(RestoreOutcome {
+                restored: false,
+                alarm: None,
+            }),
         },
     ));
 
@@ -1822,7 +1854,10 @@ fn hung_renewal_cannot_block_the_monotonic_fence() {
     assert!(fenced
         .iter()
         .any(|effect| matches!(effect, Effect::StopRuntime { cell, .. } if cell == "a")));
-    assert!(fenced.contains(&Effect::Halt { code: 3, reason: celld_logic::HaltReason::NodeLeaseExpired }));
+    assert!(fenced.contains(&Effect::Halt {
+        code: 3,
+        reason: celld_logic::HaltReason::NodeLeaseExpired
+    }));
     assert!(on_event(
         &mut state,
         Event::NodeLeaseCasCompleted {
@@ -1946,7 +1981,10 @@ fn ambiguous_renewal_that_did_not_land_keeps_the_original_fence_deadline() {
             now_mono_ms: 91,
         },
     );
-    assert!(fenced.contains(&Effect::Halt { code: 3, reason: celld_logic::HaltReason::NodeLeaseExpired }));
+    assert!(fenced.contains(&Effect::Halt {
+        code: 3,
+        reason: celld_logic::HaltReason::NodeLeaseExpired
+    }));
 }
 
 struct Rng(u64);
@@ -2015,7 +2053,10 @@ fn resident_local(state: &mut State, request: u64, cell: &str) {
         state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: false, alarm: None }),
+            result: Ok(RestoreOutcome {
+                restored: false,
+                alarm: None,
+            }),
         },
     ));
     let publish = only_effect(on_event(
@@ -2541,7 +2582,10 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     result: if fail {
                         Err(Failure::Definite)
                     } else {
-                        Ok(RestoreOutcome { restored: false, alarm: None })
+                        Ok(RestoreOutcome {
+                            restored: false,
+                            alarm: None,
+                        })
                     },
                 }
             }

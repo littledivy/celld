@@ -179,16 +179,22 @@ fn make_isolate(mode: &Mode, ran: &mut usize) -> v8::OwnedIsolate {
 /// Lazy installation needs the mapping up front — that is the whole trade:
 /// you must know the names to defer the work behind them.
 const PRELUDE_GLOBALS: &[(&str, usize)] = &[
-    ("TextEncoder", 0), ("TextDecoder", 0),
+    ("TextEncoder", 0),
+    ("TextDecoder", 0),
     ("URLSearchParams", 1),
     ("URL", 2),
-    ("atob", 3), ("btoa", 3),
+    ("atob", 3),
+    ("btoa", 3),
     ("Headers", 4),
-    ("ReadableStream", 5), ("ReadableStreamDefaultReader", 5),
-    ("ByteLengthQueuingStrategy", 5), ("CountQueuingStrategy", 5),
-    ("WritableStream", 6), ("WritableStreamDefaultWriter", 6),
+    ("ReadableStream", 5),
+    ("ReadableStreamDefaultReader", 5),
+    ("ByteLengthQueuingStrategy", 5),
+    ("CountQueuingStrategy", 5),
+    ("WritableStream", 6),
+    ("WritableStreamDefaultWriter", 6),
     ("TransformStream", 6),
-    ("TextEncoderStream", 7), ("TextDecoderStream", 7),
+    ("TextEncoderStream", 7),
+    ("TextDecoderStream", 7),
 ];
 
 thread_local! {
@@ -247,9 +253,7 @@ fn lazy_getter(
 /// `celld/src/js/harness.js` probes with `!globalThis[n]`, which would defeat
 /// the whole thing.
 fn lazy_probe(prelude: &[(String, String)]) {
-    LAZY_SOURCES.with(|s| {
-        *s.borrow_mut() = prelude.iter().map(|(_, src)| src.clone()).collect()
-    });
+    LAZY_SOURCES.with(|s| *s.borrow_mut() = prelude.iter().map(|(_, src)| src.clone()).collect());
     let mut isolate = v8::Isolate::new(Default::default());
     v8::scope!(let hs, &mut isolate);
     let context = v8::Context::new(hs, Default::default());
@@ -270,7 +274,7 @@ fn lazy_probe(prelude: &[(String, String)]) {
             v8::SideEffectType::HasSideEffect,
         );
     }
-    let mut check = |what: &str, src: &str| {
+    let check = |what: &str, src: &str| {
         LAZY_FIRED.with(|c| c.set(0));
         let code = v8::String::new(scope, src).unwrap();
         let value = v8::Script::compile(scope, code, None).unwrap().run(scope);
@@ -278,13 +282,14 @@ fn lazy_probe(prelude: &[(String, String)]) {
         let result = value
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_else(|| "<threw>".into());
-        println!(
-            "{{\"probe\":\"{what}\",\"result\":\"{result}\",\"getters_fired\":{fired}}}"
-        );
+        println!("{{\"probe\":\"{what}\",\"result\":\"{result}\",\"getters_fired\":{fired}}}");
     };
     check("has_in", "'ReadableStream' in globalThis");
     check("own_keys", "Object.keys(globalThis).length");
-    check("get_own_property_names", "Object.getOwnPropertyNames(globalThis).length");
+    check(
+        "get_own_property_names",
+        "Object.getOwnPropertyNames(globalThis).length",
+    );
     check("harness_probe_today", "!globalThis['ReadableStream']");
     check("harness_probe_fixed", "!('WritableStream' in globalThis)");
     check("plain_read", "typeof URL");
@@ -300,8 +305,7 @@ fn density(label: &str, n: usize, step: usize, mode: Mode) {
         live.push(make_isolate(&mode, &mut ran));
         if i % step == 0 || i == n {
             let rss = rss_kb();
-            let marginal =
-                (rss - prev.1) as f64 / (i - prev.0) as f64;
+            let marginal = (rss - prev.1) as f64 / (i - prev.0) as f64;
             println!(
                 "{{\"n\":{},\"rss_kb\":{},\"kb_per_isolate\":{:.1},\
 \"marginal_kb\":{:.1},\"threads\":{}}}",
@@ -364,22 +368,42 @@ fn main() {
     let p = |i: usize, d: usize| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let n = p(2, 500);
     let step = p(3, 100);
-    let empty = Mode { heap_kb: 0, prelude: vec![], snapshot: None, lazy: false };
+    let empty = Mode {
+        heap_kb: 0,
+        prelude: vec![],
+        snapshot: None,
+        lazy: false,
+    };
     match cmd {
         "lazy" | "lazyprobe" => {
             let dir = a.get(4).cloned().unwrap_or_else(|| "prelude".into());
             let prelude = read_prelude(&dir);
-            LAZY_SOURCES.with(|s| {
-                *s.borrow_mut() =
-                    prelude.iter().map(|(_, src)| src.clone()).collect()
-            });
+            LAZY_SOURCES
+                .with(|s| *s.borrow_mut() = prelude.iter().map(|(_, src)| src.clone()).collect());
             if cmd == "lazyprobe" {
                 return lazy_probe(&prelude);
             }
-            density("lazy", n, step, Mode { prelude, lazy: true, ..empty })
+            density(
+                "lazy",
+                n,
+                step,
+                Mode {
+                    prelude,
+                    lazy: true,
+                    ..empty
+                },
+            )
         }
         "bare" => density("bare", n, step, empty),
-        "heap" => density("heap", n, step, Mode { heap_kb: p(4, 100), ..empty }),
+        "heap" => density(
+            "heap",
+            n,
+            step,
+            Mode {
+                heap_kb: p(4, 100),
+                ..empty
+            },
+        ),
         "prelude" => {
             let dir = a.get(4).cloned().unwrap_or_else(|| "prelude".into());
             let prelude = read_prelude(&dir);
@@ -389,7 +413,15 @@ fn main() {
             let dir = a.get(4).cloned().unwrap_or_else(|| "prelude".into());
             let prelude = read_prelude(&dir);
             let blob = build_snapshot(&prelude, cmd == "snapshot");
-            density(cmd, n, step, Mode { snapshot: Some(blob), ..empty })
+            density(
+                cmd,
+                n,
+                step,
+                Mode {
+                    snapshot: Some(blob),
+                    ..empty
+                },
+            )
         }
         _ => eprintln!(
             "usage: p0i bare|heap|prelude|snapshot|snapshot-clear|lazy|lazyprobe \

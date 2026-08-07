@@ -126,13 +126,14 @@ fn settle(state: &mut State, effects: Vec<Effect>) {
             },
             Effect::Restore { op, .. } => Event::RestoreCompleted {
                 op,
-                result: Ok(celld_logic::RestoreOutcome { restored: false, alarm: None }),
+                result: Ok(celld_logic::RestoreOutcome {
+                    restored: false,
+                    alarm: None,
+                }),
             },
             Effect::StartRuntime { op, .. } => Event::RuntimeStarted { op, result: Ok(()) },
             Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
-            Effect::EnsureDurable { op, .. } => {
-                Event::DurabilityChecked { op, result: Ok(()) }
-            }
+            Effect::EnsureDurable { op, .. } => Event::DurabilityChecked { op, result: Ok(()) },
             Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
             _ => continue,
         };
@@ -152,7 +153,13 @@ mod tests {
     fn a_quiet_sample_sheds_nothing() {
         let mut state = State::new("n1", shedding_config(4, 2));
         resident_and_idle(&mut state, 1, "a");
-        let effects = on_event(&mut state, Event::LoadSampled { load: load(1), now_mono_ms: 0 });
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: load(1),
+                now_mono_ms: 0,
+            },
+        );
         assert!(
             !effects
                 .iter()
@@ -203,15 +210,16 @@ mod tests {
     #[test]
     fn a_cut_that_does_not_move_rss_stops_the_walk_down() {
         let mut state = State::new("n1", shedding_config(1_000, 800));
-        for (request, cell) in
-            [(1_u64, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")]
-        {
+        for (request, cell) in [(1_u64, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] {
             resident_and_idle(&mut state, request, cell);
         }
         // Far over the ceiling: the first cut is legitimate.
         let effects = on_event(
             &mut state,
-            Event::LoadSampled { load: rss_load(5, 2_000), now_mono_ms: 0 },
+            Event::LoadSampled {
+                load: rss_load(5, 2_000),
+                now_mono_ms: 0,
+            },
         );
         assert!(
             effects
@@ -246,7 +254,10 @@ mod tests {
             after_first_cut,
             "an unsatisfiable ceiling must hold residency, not empty it"
         );
-        assert!(state.shedding(), "the node is still genuinely over its ceiling");
+        assert!(
+            state.shedding(),
+            "the node is still genuinely over its ceiling"
+        );
 
         // The picture changed -- RSS rose -- so the walk down re-arms.
         let occupied = state.occupied();
@@ -275,7 +286,13 @@ mod tests {
     fn a_shedding_node_refuses_new_residency() {
         let mut state = State::new("n1", shedding_config(4, 2));
         resident_and_idle(&mut state, 1, "a");
-        on_event(&mut state, Event::LoadSampled { load: rss_load(1, 4), now_mono_ms: 0 });
+        on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: rss_load(1, 4),
+                now_mono_ms: 0,
+            },
+        );
 
         let resolve = begin(&mut state, 2, "b");
         let effects = on_event(
@@ -305,11 +322,23 @@ mod tests {
     fn dropping_below_the_ceiling_is_not_yet_relief() {
         let mut state = State::new("n1", shedding_config(10, 5));
         resident_and_idle(&mut state, 1, "a");
-        on_event(&mut state, Event::LoadSampled { load: rss_load(1, 10), now_mono_ms: 0 });
+        on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: rss_load(1, 10),
+                now_mono_ms: 0,
+            },
+        );
 
         // Inside the hysteresis band: under the high mark (10), above the low
         // one (80% = 8).
-        on_event(&mut state, Event::LoadSampled { load: rss_load(1, 9), now_mono_ms: 0 });
+        on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: rss_load(1, 9),
+                now_mono_ms: 0,
+            },
+        );
         let resolve = begin(&mut state, 2, "b");
         assert!(
             on_event(
@@ -325,7 +354,13 @@ mod tests {
         );
 
         // At the low watermark the latch releases and the waiter proceeds.
-        let effects = on_event(&mut state, Event::LoadSampled { load: rss_load(1, 7), now_mono_ms: 0 });
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: rss_load(1, 7),
+                now_mono_ms: 0,
+            },
+        );
         assert!(
             effects
                 .iter()
@@ -350,7 +385,13 @@ mod tests {
         ));
         // Request 1 is still active: no ActivityFinished. RSS is over the
         // ceiling, so the walk down runs -- and finds nothing safe to take.
-        let effects = on_event(&mut state, Event::LoadSampled { load: rss_load(1, 2), now_mono_ms: 0 });
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: rss_load(1, 2),
+                now_mono_ms: 0,
+            },
+        );
         assert!(
             !effects
                 .iter()
@@ -392,7 +433,13 @@ mod tests {
         // candidates still exist -- the only thing that can stop another
         // eviction is relief itself.
         let relief = rss_load(state.occupied(), 7);
-        let effects = on_event(&mut state, Event::LoadSampled { load: relief, now_mono_ms: 0 });
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: relief,
+                now_mono_ms: 0,
+            },
+        );
         assert!(
             !effects
                 .iter()
@@ -899,12 +946,16 @@ mod tests {
         // A residency-only sample at the cap: no RSS, no CPU pressure.
         let effects = on_event(
             &mut state,
-            Event::LoadSampled { load: load(4), now_mono_ms: 0 },
+            Event::LoadSampled {
+                load: load(4),
+                now_mono_ms: 0,
+            },
         );
         assert!(
-            !effects.iter().any(|e| matches!(e, Effect::EnsureDurable { .. })),
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::EnsureDurable { .. })),
             "a node at its cap must not shed a resident it just admitted: {effects:?}"
         );
     }
-
 }

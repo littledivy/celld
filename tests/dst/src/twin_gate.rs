@@ -28,8 +28,7 @@ use std::path::PathBuf;
 /// instead of a JS promise chain — and shrank while doing so, because half of
 /// what was listed here (`park`, `waiting`, `may_deliver`) turned out to be a
 /// second copy of the cell job channel.
-const ALLOWED: &[&str] =
-    &[
+const ALLOWED: &[&str] = &[
     "is_fenced",
     "websocket_count",
     "activation_waiting",
@@ -124,9 +123,7 @@ fn every_logic_decision_the_dst_drives_is_production_code() {
         }
         let defs = mentions(&logic, &format!("fn {name}"), false);
         let internal = mentions(&logic, &name, true);
-        if mentions(&prod, &name, true) == 0
-            && mentions(&dst, &name, false) > 0
-            && internal <= defs
+        if mentions(&prod, &name, true) == 0 && mentions(&dst, &name, false) > 0 && internal <= defs
         {
             twins.push(name);
         }

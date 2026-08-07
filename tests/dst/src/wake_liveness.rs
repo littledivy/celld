@@ -283,8 +283,7 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
                             // the decision, which needs replication plus a
                             // flusher tick, so the later windows were
                             // unreachable by construction.
-                            arm_at[cell] =
-                                t + TICK_MS * (1 + (rng.below(14) as i64));
+                            arm_at[cell] = t + TICK_MS * (1 + (rng.below(14) as i64));
                         }
                     }
                 }
@@ -330,9 +329,8 @@ pub fn run(seed: u64, bug: Buggify) -> Obs {
             }
             // Land the deletes whose store round trip has completed.
             let landed: Vec<(String, String, i64)> = {
-                let (ready, keep): (Vec<_>, Vec<_>) =
-                    std::mem::take(&mut nodes[id].deleting)
-                        .into_iter()
+                let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut nodes[id].deleting)
+                    .into_iter()
                     .partition(|(_, _, land)| *land <= t);
                 nodes[id].deleting = keep;
                 ready
@@ -472,7 +470,10 @@ mod tests {
         }
         // Anti-vacuity: schedules really did fire alarms through the
         // entry-driven paths the invariant is about.
-        assert!(entry_wake, "no schedule fired an alarm on a non-arming process");
+        assert!(
+            entry_wake,
+            "no schedule fired an alarm on a non-arming process"
+        );
         assert!(hibernated_wake, "no schedule woke a hibernated cell");
     }
 
@@ -481,7 +482,10 @@ mod tests {
     #[test]
     fn skipping_the_arm_time_put_strands_alarms() {
         let caught = (0..3_000u64).any(|seed| run(seed, Buggify::NoArmTimePut).stranded > 0);
-        assert!(caught, "NoArmTimePut sabotage was never caught; invariant is vacuous");
+        assert!(
+            caught,
+            "NoArmTimePut sabotage was never caught; invariant is vacuous"
+        );
     }
 
     // Tooth: deleting the entry on the local consume, before the consuming
@@ -489,8 +493,10 @@ mod tests {
     // lost with its process.
     #[test]
     fn early_entry_delete_strands_refire_obligations() {
-        let caught =
-            (0..3_000u64).any(|seed| run(seed, Buggify::EarlyEntryDelete).stranded > 0);
-        assert!(caught, "EarlyEntryDelete sabotage was never caught; invariant is vacuous");
+        let caught = (0..3_000u64).any(|seed| run(seed, Buggify::EarlyEntryDelete).stranded > 0);
+        assert!(
+            caught,
+            "EarlyEntryDelete sabotage was never caught; invariant is vacuous"
+        );
     }
 }

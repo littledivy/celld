@@ -221,7 +221,10 @@ fn lifecycle_activity_is_a_replayable_projection_of_core_decisions() {
         &mut state,
         Event::RestoreCompleted {
             op: op(&restore),
-            result: Ok(RestoreOutcome { restored: true, alarm: None }),
+            result: Ok(RestoreOutcome {
+                restored: true,
+                alarm: None,
+            }),
         },
     ));
     assert_eq!(state.presence_snapshot().activity.restored, 1);

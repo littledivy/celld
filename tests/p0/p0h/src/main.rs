@@ -65,13 +65,18 @@ async fn upload_script(
     };
 
     // extract what celld actually needs to run this deployment
-    let main_module = meta.get("main_module").and_then(|v| v.as_str()).unwrap_or("");
+    let main_module = meta
+        .get("main_module")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let do_classes: Vec<&str> = meta
         .get("bindings")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
-                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("durable_object_namespace"))
+                .filter(|b| {
+                    b.get("type").and_then(|t| t.as_str()) == Some("durable_object_namespace")
+                })
                 .filter_map(|b| b.get("class_name").and_then(|c| c.as_str()))
                 .collect()
         })
@@ -101,7 +106,11 @@ async fn upload_script(
     for (fname, data) in &modules {
         let key = format!("{}/{}", prefix, fname);
         if let Err(e) = put_obj(&app, &key, data.clone()).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("put module: {e}")).into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("put module: {e}"),
+            )
+                .into_response();
         }
     }
     // a normalised manifest celld reads on activation
@@ -116,18 +125,32 @@ async fn upload_script(
     });
     let mkey = format!("{}/manifest.json", prefix);
     if let Err(e) = put_obj(&app, &mkey, serde_json::to_vec_pretty(&manifest).unwrap()).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, format!("put manifest: {e}")).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("put manifest: {e}"),
+        )
+            .into_response();
     }
     // CAS the pointer (create-or-overwrite; a real impl fences on the current etag)
     let pkey = "deploy/current.json";
     let pointer = json!({"version": version, "prefix": prefix, "rollout": {"percent": 100}});
-    if let Err(e) = put_obj(&app, &pkey, serde_json::to_vec_pretty(&pointer).unwrap()).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, format!("put pointer: {e}")).into_response();
+    if let Err(e) = put_obj(&app, pkey, serde_json::to_vec_pretty(&pointer).unwrap()).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("put pointer: {e}"),
+        )
+            .into_response();
     }
 
     eprintln!(
         "DEPLOYED {} version={} do_classes={:?} sqlite={:?} modules={} -> s3://{}/{}",
-        name, version, do_classes, sqlite_classes, modules.len(), app.bucket, prefix
+        name,
+        version,
+        do_classes,
+        sqlite_classes,
+        modules.len(),
+        app.bucket,
+        prefix
     );
 
     envelope(json!({
@@ -194,11 +217,21 @@ async fn get_service(Path((_a, name)): Path<(String, String)>) -> Json<Value> {
         "script": {"id": name, "tag": "t", "etag": "e", "handlers": ["fetch"],
         "migration_tag": "", "last_deployed_from": "api"}}}))
 }
-async fn list_scripts() -> Json<Value> { envelope(json!([])) }
-async fn empty_array() -> Json<Value> { envelope(json!([])) }
-async fn deployments() -> Json<Value> { envelope(json!({"deployments": []})) }
-async fn subdomain() -> Json<Value> { envelope(json!({"subdomain": "test"})) }
-async fn generic() -> Json<Value> { envelope(json!({})) }
+async fn list_scripts() -> Json<Value> {
+    envelope(json!([]))
+}
+async fn empty_array() -> Json<Value> {
+    envelope(json!([]))
+}
+async fn deployments() -> Json<Value> {
+    envelope(json!({"deployments": []}))
+}
+async fn subdomain() -> Json<Value> {
+    envelope(json!({"subdomain": "test"}))
+}
+async fn generic() -> Json<Value> {
+    envelope(json!({}))
+}
 async fn memberships() -> Json<Value> {
     envelope(json!([{"id": "m1", "account": {"id": "acct-test", "name": "test"}}]))
 }
@@ -210,22 +243,50 @@ async fn main() {
         .endpoint_url(&endpoint)
         .region(aws_config::Region::new("us-east-1"))
         .credentials_provider(aws_credential_types::Credentials::new(
-            "minioadmin", "minioadmin", None, None, "static"))
+            "minioadmin",
+            "minioadmin",
+            None,
+            None,
+            "static",
+        ))
         .load()
         .await;
-    let s3conf = aws_sdk_s3::config::Builder::from(&cfg).force_path_style(true).build();
-    let app = Arc::new(App { s3: Client::from_conf(s3conf), bucket: "cells".into() });
+    let s3conf = aws_sdk_s3::config::Builder::from(&cfg)
+        .force_path_style(true)
+        .build();
+    let app = Arc::new(App {
+        s3: Client::from_conf(s3conf),
+        bucket: "cells".into(),
+    });
 
     let r = Router::new()
         .route("/client/v4/memberships", get(memberships))
         .route("/client/v4/accounts/:a/workers/scripts", get(list_scripts))
-        .route("/client/v4/accounts/:a/workers/scripts/:n", put(upload_script))
-        .route("/client/v4/accounts/:a/workers/services/:n", get(get_service))
-        .route("/client/v4/accounts/:a/workers/scripts/:n/secrets", get(empty_array))
-        .route("/client/v4/accounts/:a/workers/scripts/:n/settings", get(generic))
-        .route("/client/v4/accounts/:a/workers/scripts/:n/deployments", get(deployments).post(generic))
+        .route(
+            "/client/v4/accounts/:a/workers/scripts/:n",
+            put(upload_script),
+        )
+        .route(
+            "/client/v4/accounts/:a/workers/services/:n",
+            get(get_service),
+        )
+        .route(
+            "/client/v4/accounts/:a/workers/scripts/:n/secrets",
+            get(empty_array),
+        )
+        .route(
+            "/client/v4/accounts/:a/workers/scripts/:n/settings",
+            get(generic),
+        )
+        .route(
+            "/client/v4/accounts/:a/workers/scripts/:n/deployments",
+            get(deployments).post(generic),
+        )
         .route("/client/v4/accounts/:a/workers/subdomain", get(subdomain))
-        .route("/client/v4/accounts/:a/workers/scripts/:n/subdomain", get(subdomain).post(subdomain))
+        .route(
+            "/client/v4/accounts/:a/workers/scripts/:n/subdomain",
+            get(subdomain).post(subdomain),
+        )
         .fallback(post(generic))
         .with_state(app);
 
@@ -233,4 +294,3 @@ async fn main() {
     eprintln!("p0h deploy receiver on :8787 -> {}", endpoint);
     axum::serve(l, r).await.unwrap();
 }
-

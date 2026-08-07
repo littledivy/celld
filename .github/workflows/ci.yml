@@ -83,7 +83,7 @@ jobs:
         with:
           deno-version: ${{ env.DENO_VERSION }}
       - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
       - uses: actions/cache@v5
         with:
           path: |
@@ -97,6 +97,9 @@ jobs:
       # alarm, hibernation, pressure) under fault injection. The anti-vacuity
       # teeth — each sabotage must still violate an invariant — live in the
       # mnexec tests, so a sim whose checks have gone vacuous fails here.
+      # The whole Rust tree is formatted as of 2026-08-07; the deferred
+      # tests/dst baseline reflow landed, so drift here is a regression.
+      - run: cargo fmt --manifest-path tests/dst/Cargo.toml --all --check
       - run: cargo test --locked --manifest-path tests/dst/Cargo.toml
       - run: cargo clippy --all-targets --locked --manifest-path tests/dst/Cargo.toml -- -D warnings
 

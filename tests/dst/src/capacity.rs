@@ -163,7 +163,13 @@ fn a_full_node_placing_an_unowned_cell_does_not_shed_a_resident() {
     let _timers = establish_node_lease(&mut state, 10_000);
     for (r, c) in [(1u64, "a"), (2u64, "b")] {
         let publish = crate::drive_to_publish(&mut state, r, c);
-        on_event(&mut state, Event::Published { op: op(&publish), result: Ok(()) });
+        on_event(
+            &mut state,
+            Event::Published {
+                op: op(&publish),
+                result: Ok(()),
+            },
+        );
         on_event(&mut state, Event::ActivityFinished { request: r });
     }
     assert_eq!(state.occupied(), 2, "filled to cap");
@@ -172,6 +178,9 @@ fn a_full_node_placing_an_unowned_cell_does_not_shed_a_resident() {
         !matches!(outcome, Effect::EnsureDurable { .. }),
         "a full node must route/refuse a placement, not shed a resident: {outcome:?}"
     );
-    assert_eq!(state.occupied(), 2, "residency unchanged by a declined placement");
+    assert_eq!(
+        state.occupied(),
+        2,
+        "residency unchanged by a declined placement"
+    );
 }
-

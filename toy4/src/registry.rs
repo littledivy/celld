@@ -45,7 +45,10 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(limits: PoolLimits) -> Self {
-        Registry { slots: Mutex::new(Vec::new()), limits }
+        Registry {
+            slots: Mutex::new(Vec::new()),
+            limits,
+        }
     }
 
     fn load(&self) -> PoolLoad {

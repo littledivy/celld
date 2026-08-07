@@ -110,8 +110,7 @@ impl Cover {
     }
 
     fn complete(&self) -> bool {
-        self.stale && self.transient && self.moved && self.ambiguous
-            && self.success
+        self.stale && self.transient && self.moved && self.ambiguous && self.success
     }
 }
 
@@ -157,9 +156,7 @@ fn run(seed: u64, bug: Bug) -> Result<Cover, String> {
             ));
         }
         let owner = store.owner;
-        let believed = *node_cache
-            .entry(owner)
-            .or_insert_with(|| store.addr[owner]);
+        let believed = *node_cache.entry(owner).or_insert_with(|| store.addr[owner]);
 
         let attempt = if move_left > 0 && nodes > 1 {
             // Ownership moves between resolving the owner and reaching it, so
@@ -217,11 +214,7 @@ fn run(seed: u64, bug: Bug) -> Result<Cover, String> {
 
 /// Drive the shipping decision, then apply this schedule's deviation from it.
 /// Returns `Some(forget_node)` to redispatch, `None` to fail the caller.
-fn decide(
-    dispatcher: &mut Dispatcher,
-    bug: Bug,
-    attempt: Attempt,
-) -> Option<bool> {
+fn decide(dispatcher: &mut Dispatcher, bug: Bug, attempt: Attempt) -> Option<bool> {
     let next = dispatcher.on_failure(attempt);
     match bug {
         Bug::NeverRedispatch => None,
@@ -240,9 +233,9 @@ fn decide(
 
 #[cfg(test)]
 mod tests {
+    use super::run;
     use super::Bug;
     use super::Cover;
-    use super::run;
 
     const SEEDS: u64 = 20_000;
 
@@ -250,9 +243,7 @@ mod tests {
     fn routing_runs_at_most_once_and_recovers_what_it_can() {
         let mut cover = Cover::default();
         for seed in 0..SEEDS {
-            cover.merge(run(seed, Bug::None).unwrap_or_else(|error| {
-                panic!("{error}")
-            }));
+            cover.merge(run(seed, Bug::None).unwrap_or_else(|error| panic!("{error}")));
         }
         assert!(
             cover.complete(),

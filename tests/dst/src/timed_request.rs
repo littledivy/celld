@@ -141,7 +141,9 @@ impl Sim {
         let Some(at) = [io_at, timer_at].into_iter().flatten().min() else {
             return false;
         };
-        self.now_ms = self.now_ms.saturating_add(at.saturating_sub(self.now_mono_ms));
+        self.now_ms = self
+            .now_ms
+            .saturating_add(at.saturating_sub(self.now_mono_ms));
         self.now_mono_ms = at;
 
         // A completion that lands on the same instant as its own deadline wins:
@@ -184,17 +186,19 @@ impl Sim {
                 &mut self.state,
                 Event::RestoreCompleted {
                     op,
-                    result: Ok(RestoreOutcome { restored: false, alarm: None }),
+                    result: Ok(RestoreOutcome {
+                        restored: false,
+                        alarm: None,
+                    }),
                 },
             ),
             Stall::StartRuntime => celld_logic::on_event(
                 &mut self.state,
                 Event::RuntimeStarted { op, result: Ok(()) },
             ),
-            Stall::Publish => celld_logic::on_event(
-                &mut self.state,
-                Event::Published { op, result: Ok(()) },
-            ),
+            Stall::Publish => {
+                celld_logic::on_event(&mut self.state, Event::Published { op, result: Ok(()) })
+            }
             Stall::StopRuntime => {
                 celld_logic::on_event(&mut self.state, Event::RuntimeStopped { op })
             }

@@ -24,25 +24,42 @@ mod tests {
     }
 
     fn pool(isolates: &[IsolateLoad]) -> PoolLoad {
-        PoolLoad { isolates: isolates.to_vec(), limits: limits() }
+        PoolLoad {
+            isolates: isolates.to_vec(),
+            limits: limits(),
+        }
     }
 
     /// An isolate carrying `turns` in flight.
     fn with(turns: usize, _unused: usize) -> IsolateLoad {
-        IsolateLoad { turns, requests: turns, ..IsolateLoad::default() }
+        IsolateLoad {
+            turns,
+            requests: turns,
+            ..IsolateLoad::default()
+        }
     }
 
     fn draining(turns: usize, cells: usize) -> IsolateLoad {
-        IsolateLoad { retiring: true, ..with(turns, cells) }
+        IsolateLoad {
+            retiring: true,
+            ..with(turns, cells)
+        }
     }
 
     fn stateless(turns: usize, requests: usize) -> IsolateLoad {
-        IsolateLoad { turns, requests, ..IsolateLoad::default() }
+        IsolateLoad {
+            turns,
+            requests,
+            ..IsolateLoad::default()
+        }
     }
 
     /// An isolate hosting `cells` realms, otherwise idle.
     fn hosting(cells: usize) -> IsolateLoad {
-        IsolateLoad { cells, ..IsolateLoad::default() }
+        IsolateLoad {
+            cells,
+            ..IsolateLoad::default()
+        }
     }
 
     // -- placing a request ---------------------------------------------------
@@ -66,7 +83,10 @@ mod tests {
 
     #[test]
     fn growth_waits_until_every_isolate_is_committed() {
-        assert_eq!(place(&pool(&[with(8, 0), with(7, 0)])), Placement::Existing(1));
+        assert_eq!(
+            place(&pool(&[with(8, 0), with(7, 0)])),
+            Placement::Existing(1)
+        );
         assert_eq!(place(&pool(&[with(8, 0), with(8, 0)])), Placement::Grow);
     }
 
@@ -88,7 +108,10 @@ mod tests {
 
     #[test]
     fn a_pool_that_is_entirely_draining_grows() {
-        assert_eq!(place(&pool(&[draining(1, 0), draining(0, 0)])), Placement::Grow);
+        assert_eq!(
+            place(&pool(&[draining(1, 0), draining(0, 0)])),
+            Placement::Grow
+        );
     }
 
     /// The ceiling counts live isolates. A draining one is on its way out and
@@ -98,19 +121,6 @@ mod tests {
         let load = pool(&[with(8, 0), with(8, 0), with(8, 0), draining(8, 0)]);
         assert_eq!(place(&load), Placement::Grow);
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     // -- placing a cell ------------------------------------------------------
 
@@ -157,7 +167,10 @@ mod tests {
         let mut limits = limits();
         limits.max_stateless = 1;
         limits.max_cell_isolates = 8;
-        let load = PoolLoad { isolates: vec![hosting(4)], limits };
+        let load = PoolLoad {
+            isolates: vec![hosting(4)],
+            limits,
+        };
         assert_eq!(place_cell(&load), Placement::Grow);
     }
 
@@ -223,7 +236,10 @@ mod tests {
     fn suspended_requests_do_not_make_an_isolate_look_busy() {
         let idle_but_resident = stateless(0, 500);
         let busy = stateless(6, 6);
-        let load = PoolLoad { isolates: vec![busy, idle_but_resident], limits: limits() };
+        let load = PoolLoad {
+            isolates: vec![busy, idle_but_resident],
+            limits: limits(),
+        };
         assert_eq!(place(&load), Placement::Existing(1));
     }
 
@@ -258,13 +274,19 @@ mod tests {
     // -- admission, which is placement's other half -------------------------
 
     fn bounded(max: usize) -> PoolLimits {
-        PoolLimits { max_requests: Some(max), ..limits() }
+        PoolLimits {
+            max_requests: Some(max),
+            ..limits()
+        }
     }
 
     #[test]
     fn an_idle_node_admits_and_says_where() {
         assert_eq!(admit(&pool(&[]), false), Ok(Placement::Grow));
-        assert_eq!(admit(&pool(&[stateless(0, 0)]), false), Ok(Placement::Existing(0)));
+        assert_eq!(
+            admit(&pool(&[stateless(0, 0)]), false),
+            Ok(Placement::Existing(0))
+        );
     }
 
     /// A latched node must keep answering. Its stateless entry is also the
@@ -277,7 +299,10 @@ mod tests {
     /// on the spare.
     #[test]
     fn a_shedding_node_still_serves_stateless_work() {
-        assert_eq!(admit(&pool(&[stateless(0, 0)]), true), Ok(Placement::Existing(0)));
+        assert_eq!(
+            admit(&pool(&[stateless(0, 0)]), true),
+            Ok(Placement::Existing(0))
+        );
     }
 
     /// What pressure actually buys: the node serves on the heaps it has and
@@ -304,7 +329,10 @@ mod tests {
     /// measures stateless memory, and it still refuses.
     #[test]
     fn the_request_ceiling_holds_under_pressure() {
-        let load = PoolLoad { isolates: vec![stateless(0, 4)], limits: bounded(4) };
+        let load = PoolLoad {
+            isolates: vec![stateless(0, 4)],
+            limits: bounded(4),
+        };
         assert_eq!(admit(&load, true), Err(Refusal::NodePressured));
     }
 
@@ -315,10 +343,16 @@ mod tests {
     #[test]
     fn the_request_ceiling_is_node_wide() {
         let spread = [stateless(0, 3), stateless(0, 3)];
-        let load = PoolLoad { isolates: spread.to_vec(), limits: bounded(6) };
+        let load = PoolLoad {
+            isolates: spread.to_vec(),
+            limits: bounded(6),
+        };
         assert_eq!(admit(&load, false), Err(Refusal::NodeFull));
 
-        let load = PoolLoad { isolates: spread.to_vec(), limits: bounded(7) };
+        let load = PoolLoad {
+            isolates: spread.to_vec(),
+            limits: bounded(7),
+        };
         assert!(admit(&load, false).is_ok());
     }
 
@@ -326,13 +360,19 @@ mod tests {
     /// own, a pressured one does not.
     #[test]
     fn pressure_is_reported_ahead_of_a_full_node() {
-        let load = PoolLoad { isolates: vec![stateless(0, 9)], limits: bounded(1) };
+        let load = PoolLoad {
+            isolates: vec![stateless(0, 9)],
+            limits: bounded(1),
+        };
         assert_eq!(admit(&load, true), Err(Refusal::NodePressured));
     }
 
     #[test]
     fn no_ceiling_admits_anything() {
-        let load = PoolLoad { isolates: vec![stateless(0, 10_000)], limits: limits() };
+        let load = PoolLoad {
+            isolates: vec![stateless(0, 10_000)],
+            limits: limits(),
+        };
         assert!(admit(&load, false).is_ok());
     }
 
@@ -346,7 +386,10 @@ mod tests {
 
         // Thirty sessions arrive.
         for _ in 0..30 {
-            match place(&PoolLoad { isolates: isolates.clone(), limits: limits() }) {
+            match place(&PoolLoad {
+                isolates: isolates.clone(),
+                limits: limits(),
+            }) {
                 Placement::Grow => isolates.push(with(1, 0)),
                 Placement::Existing(id) => {
                     isolates[id].turns += 1;
@@ -364,7 +407,10 @@ mod tests {
 
         // The pool gives everything back, one isolate at a time, and stops.
         let mut retirements = 0;
-        while let Some(id) = retire(&PoolLoad { isolates: isolates.clone(), limits: limits() }) {
+        while let Some(id) = retire(&PoolLoad {
+            isolates: isolates.clone(),
+            limits: limits(),
+        }) {
             isolates.remove(id);
             retirements += 1;
             assert!(retirements <= 4, "retirement must terminate");

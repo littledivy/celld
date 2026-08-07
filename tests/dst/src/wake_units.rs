@@ -82,12 +82,10 @@ mod tests {
         let mut plan = core.reconcile_plan(cell, next_alarm_ms, consume_durable);
         while let Some(step) = plan.next(core) {
             match step {
-                Step::Put { key, due_ms, body } => {
-                    match store.put(&key, body.as_bytes()) {
-                        Ok(()) => plan.put_done(core, key, due_ms),
-                        Err(()) => plan.put_failed(),
-                    }
-                }
+                Step::Put { key, due_ms, body } => match store.put(&key, body.as_bytes()) {
+                    Ok(()) => plan.put_done(core, key, due_ms),
+                    Err(()) => plan.put_failed(),
+                },
                 Step::Delete { key } => {
                     let _ = store.delete(&key);
                     plan.delete_done(core, &key);

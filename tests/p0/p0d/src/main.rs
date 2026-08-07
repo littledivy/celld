@@ -25,7 +25,10 @@ struct Own {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 struct Stats {
@@ -48,7 +51,11 @@ async fn try_acquire(
     match head {
         Err(SdkError::ServiceError(e)) if e.err().is_no_such_key() => {
             // create-if-absent
-            let own = Own { node: node.into(), epoch: 1, lease_expires_ms: now_ms() + ttl_ms };
+            let own = Own {
+                node: node.into(),
+                epoch: 1,
+                lease_expires_ms: now_ms() + ttl_ms,
+            };
             st.cas_calls.fetch_add(1, Ordering::Relaxed);
             let r = c
                 .put_object()
@@ -107,11 +114,17 @@ async fn client(endpoint: &str) -> Client {
         .endpoint_url(endpoint)
         .region(aws_config::Region::new("us-east-1"))
         .credentials_provider(aws_credential_types::Credentials::new(
-            "minioadmin", "minioadmin", None, None, "static",
+            "minioadmin",
+            "minioadmin",
+            None,
+            None,
+            "static",
         ))
         .load()
         .await;
-    let s3 = aws_sdk_s3::config::Builder::from(&cfg).force_path_style(true).build();
+    let s3 = aws_sdk_s3::config::Builder::from(&cfg)
+        .force_path_style(true)
+        .build();
     Client::from_conf(s3)
 }
 
@@ -128,8 +141,10 @@ async fn cmd_selffence(ttl_ms: u64, renew_ms: u64, run_s: u64) {
     let c = client(&endpoint).await;
     let key = format!("p0d/fence-{}/own.json", now_ms());
     let st = Stats {
-        acquired: AtomicU64::new(0), lost_race: AtomicU64::new(0),
-        other_err: AtomicU64::new(0), cas_calls: AtomicU64::new(0),
+        acquired: AtomicU64::new(0),
+        lost_race: AtomicU64::new(0),
+        other_err: AtomicU64::new(0),
+        cas_calls: AtomicU64::new(0),
     };
     let epoch = try_acquire(&c, "cells", &key, "nodeA", ttl_ms, &st).await;
     println!("{{\"event\":\"acquired\",\"epoch\":{:?}}}", epoch);
@@ -146,7 +161,9 @@ async fn cmd_selffence(ttl_ms: u64, renew_ms: u64, run_s: u64) {
         let (se, fz) = (side_effects.clone(), fenced.clone());
         tokio::spawn(async move {
             loop {
-                if fz.load(Ordering::Relaxed) != 0 { break; }
+                if fz.load(Ordering::Relaxed) != 0 {
+                    break;
+                }
                 se.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -156,41 +173,56 @@ async fn cmd_selffence(ttl_ms: u64, renew_ms: u64, run_s: u64) {
     let mut first_failure: Option<Instant> = None;
     loop {
         tokio::time::sleep(Duration::from_millis(renew_ms)).await;
-        if started.elapsed().as_secs() > run_s { break; }
+        if started.elapsed().as_secs() > run_s {
+            break;
+        }
 
         // attempt renewal
         let r = async {
             let g = c.get_object().bucket("cells").key(&key).send().await.ok()?;
             let t = g.e_tag()?.to_string();
-            let own = Own { node: "nodeA".into(), epoch: epoch.unwrap_or(1),
-                            lease_expires_ms: now_ms() + ttl_ms };
-            c.put_object().bucket("cells").key(&key)
+            let own = Own {
+                node: "nodeA".into(),
+                epoch: epoch.unwrap_or(1),
+                lease_expires_ms: now_ms() + ttl_ms,
+            };
+            c.put_object()
+                .bucket("cells")
+                .key(&key)
                 .if_match(&t)
                 .body(ByteStream::from(serde_json::to_vec(&own).unwrap()))
-                .send().await.ok()?;
+                .send()
+                .await
+                .ok()?;
             Some(t)
-        }.await;
+        }
+        .await;
 
         match r {
             Some(t) => {
                 etag = Some(t);
-                last_ok = Instant::now();          // monotonic
+                last_ok = Instant::now(); // monotonic
                 if first_failure.take().is_some() {
-                    println!("{{\"event\":\"renewal_recovered\",\"t_s\":{:.1}}}",
-                             started.elapsed().as_secs_f64());
+                    println!(
+                        "{{\"event\":\"renewal_recovered\",\"t_s\":{:.1}}}",
+                        started.elapsed().as_secs_f64()
+                    );
                 }
             }
             None => {
                 if first_failure.is_none() {
                     first_failure = Some(Instant::now());
-                    println!("{{\"event\":\"renewal_failing\",\"t_s\":{:.1}}}",
-                             started.elapsed().as_secs_f64());
+                    println!(
+                        "{{\"event\":\"renewal_failing\",\"t_s\":{:.1}}}",
+                        started.elapsed().as_secs_f64()
+                    );
                 }
             }
         }
 
         // THE FENCE — monotonic elapsed only; no wall clock, no agreement needed
-        if last_ok.elapsed() > Duration::from_millis(ttl_ms) && fenced.load(Ordering::Relaxed) == 0 {
+        if last_ok.elapsed() > Duration::from_millis(ttl_ms) && fenced.load(Ordering::Relaxed) == 0
+        {
             let detect_ms = first_failure.map(|f| f.elapsed().as_millis()).unwrap_or(0);
             fenced.store(1, Ordering::Relaxed);
             println!(
@@ -205,7 +237,8 @@ async fn cmd_selffence(ttl_ms: u64, renew_ms: u64, run_s: u64) {
     let _ = etag;
     println!(
         "{{\"result\":\"done\",\"fenced\":{},\"total_side_effects\":{}}}",
-        fenced.load(Ordering::Relaxed) == 1, side_effects.load(Ordering::Relaxed)
+        fenced.load(Ordering::Relaxed) == 1,
+        side_effects.load(Ordering::Relaxed)
     );
 }
 
@@ -239,7 +272,9 @@ async fn main() {
                     let node = format!("node{}", n);
                     hs.push(tokio::spawn(async move {
                         // ttl 0 => lease is already expired, everyone contends
-                        try_acquire(&c, "cells", &key, &node, 0, &st).await.map(|e| (e, node))
+                        try_acquire(&c, "cells", &key, &node, 0, &st)
+                            .await
+                            .map(|e| (e, node))
                     }));
                 }
                 for h in hs {
@@ -255,8 +290,11 @@ async fn main() {
             let el = t0.elapsed();
             let mut epochs: Vec<_> = epoch_winners.keys().copied().collect();
             epochs.sort();
-            let dupes: Vec<_> =
-                epoch_winners.iter().filter(|(_, v)| v.len() > 1).map(|(k, v)| (*k, v.len())).collect();
+            let dupes: Vec<_> = epoch_winners
+                .iter()
+                .filter(|(_, v)| v.len() > 1)
+                .map(|(k, v)| (*k, v.len()))
+                .collect();
             let monotonic = epochs.windows(2).all(|w| w[1] == w[0] + 1);
             println!(
                 "{{\"test\":\"race\",\"racers\":{},\"rounds\":{},\"total_attempts\":{},\
@@ -264,7 +302,9 @@ async fn main() {
                  \"distinct_epochs\":{},\"max_epoch\":{},\
                  \"I1_one_winner_per_epoch\":{},\"I2_epochs_monotonic\":{},\
                  \"elapsed_s\":{:.1},\"cas_per_s\":{:.0}}}",
-                racers, rounds, racers * rounds,
+                racers,
+                rounds,
+                racers * rounds,
                 st.acquired.load(Ordering::Relaxed),
                 st.lost_race.load(Ordering::Relaxed),
                 st.other_err.load(Ordering::Relaxed),
@@ -277,7 +317,10 @@ async fn main() {
                 st.cas_calls.load(Ordering::Relaxed) as f64 / el.as_secs_f64()
             );
             if !dupes.is_empty() {
-                println!("{{\"VIOLATION\":\"epoch with >1 winner\",\"detail\":{:?}}}", dupes);
+                println!(
+                    "{{\"VIOLATION\":\"epoch with >1 winner\",\"detail\":{:?}}}",
+                    dupes
+                );
             }
         }
         // Steady-state cost: how many CAS ops/sec can one node sustain?
@@ -308,5 +351,3 @@ async fn main() {
     }
     let _ = Duration::from_secs(0);
 }
-
-

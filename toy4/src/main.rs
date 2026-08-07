@@ -133,7 +133,11 @@ fn begin(isolate: &mut v8::Isolate) -> (v8::Global<v8::Promise>, Vec<(u64, u64)>
 
 /// Deliver one completed op and run the microtasks it unblocks. Returns the
 /// response body once the promise has settled.
-fn deliver(isolate: &mut v8::Isolate, op: u64, promise: &v8::Global<v8::Promise>) -> Option<String> {
+fn deliver(
+    isolate: &mut v8::Isolate,
+    op: u64,
+    promise: &v8::Global<v8::Promise>,
+) -> Option<String> {
     {
         let context_g = isolate.get_slot::<Ctx>().unwrap().0.clone();
         let resolver = {
@@ -173,7 +177,10 @@ fn turn(isolate: &mut v8::Isolate) -> String {
     let function = global.get(scope, name.into()).unwrap();
     let function = v8::Local::<v8::Function>::try_from(function).unwrap();
     let undefined = v8::undefined(scope).into();
-    function.call(scope, undefined, &[]).unwrap().to_rust_string_lossy(scope)
+    function
+        .call(scope, undefined, &[])
+        .unwrap()
+        .to_rust_string_lossy(scope)
 }
 
 static SERVED: AtomicU64 = AtomicU64::new(0);
@@ -298,7 +305,9 @@ mod design {
             let address: SocketAddr = ([0, 0, 0, 0], port).into();
             let listener = tokio::net::TcpListener::bind(address).await.unwrap();
             loop {
-                let Ok((stream, _)) = listener.accept().await else { continue };
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
                 tokio::spawn(serve(stream, registry));
             }
         });

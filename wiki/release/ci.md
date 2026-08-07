@@ -87,9 +87,10 @@ test source readable to that code.
 This is the green baseline, not the finished Tier 1 design. MinIO and real-store
 bucket conformance do not yet have a single release-gate harness. A static musl
 build also remains an unproved target; the initial Linux release artifacts are
-native GNU builds on Ubuntu 22.04 runners. `rustfmt --check` is deferred until
-the existing Rust tree receives one mechanical baseline-format commit; enabling
-it today would fail on pre-existing formatting rather than regressions.
+native GNU builds on Ubuntu 22.04 runners. `rustfmt --check` gates `celld/`
+in the engine job and `tests/dst/` in the simulator job. The mechanical
+baseline-format commit landed on 2026-08-07, so a formatting failure is a
+regression, never pre-existing state.
 
 ## The governing rule
 

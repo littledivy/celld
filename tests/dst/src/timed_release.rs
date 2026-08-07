@@ -113,18 +113,17 @@ impl Sim {
                     op,
                     result: Ok(CasOutcome::Applied),
                 }),
-                Effect::Restore { op, .. } => {
-                    self.answer(Event::RestoreCompleted {
-                        op,
-                        result: Ok(RestoreOutcome { restored: false, alarm: None }),
-                    })
-                }
+                Effect::Restore { op, .. } => self.answer(Event::RestoreCompleted {
+                    op,
+                    result: Ok(RestoreOutcome {
+                        restored: false,
+                        alarm: None,
+                    }),
+                }),
                 Effect::StartRuntime { op, .. } => {
                     self.answer(Event::RuntimeStarted { op, result: Ok(()) })
                 }
-                Effect::Publish { op, .. } => {
-                    self.answer(Event::Published { op, result: Ok(()) })
-                }
+                Effect::Publish { op, .. } => self.answer(Event::Published { op, result: Ok(()) }),
                 Effect::StopRuntime { op, .. } => self.answer(Event::RuntimeStopped { op }),
                 Effect::EnsureDurable { op, .. } => {
                     self.durability_calls += 1;
@@ -160,7 +159,9 @@ impl Sim {
         let Some(at) = [io_at, timer_at].into_iter().flatten().min() else {
             return false;
         };
-        self.now_ms = self.now_ms.saturating_add(at.saturating_sub(self.now_mono_ms));
+        self.now_ms = self
+            .now_ms
+            .saturating_add(at.saturating_sub(self.now_mono_ms));
         self.now_mono_ms = at;
 
         // A completion landing on its own deadline wins: the answer arrived.

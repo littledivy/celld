@@ -251,7 +251,11 @@ impl Sim {
         self.now_mono_ms = at;
 
         let timer_due = self.timers.keys().next().is_some_and(|(t, _)| *t == at);
-        let io_due = self.completions.keys().next().is_some_and(|(t, _)| *t == at)
+        let io_due = self
+            .completions
+            .keys()
+            .next()
+            .is_some_and(|(t, _)| *t == at)
             || self.failures.keys().next().is_some_and(|(t, _)| *t == at);
         let take_timer = match (timer_due, io_due) {
             (true, true) => self.order == Order::TimerFirst,
@@ -269,7 +273,12 @@ impl Sim {
                     now_mono_ms: self.now_mono_ms,
                 },
             )
-        } else if self.completions.keys().next().is_some_and(|(t, _)| *t == at) {
+        } else if self
+            .completions
+            .keys()
+            .next()
+            .is_some_and(|(t, _)| *t == at)
+        {
             let key = *self.completions.keys().next().expect("completion due");
             let pending = self.completions.remove(&key).expect("completion present");
             self.deliver(pending)
@@ -533,7 +542,10 @@ mod tests {
         for order in ORDERS {
             let mut sim = Sim::held(TTL_MS, order, Bug::None);
             sim.run_until(TTL_MS * 10);
-            assert!(!sim.state.is_fenced(), "{order:?}: renewals were succeeding");
+            assert!(
+                !sim.state.is_fenced(),
+                "{order:?}: renewals were succeeding"
+            );
             assert!(sim.state.node_authoritative());
             assert!(!sim.halted(), "{order:?}: nothing should have halted");
         }
