@@ -1,6 +1,0 @@
-# Link the archive the sibling rusty_v8 checkout already built, instead of
-# rebuilding V8 from source. It is a release-configured V8 and contains the
-# Locker symbols. Paths are relative to this crate's directory.
-[env]
-RUSTY_V8_ARCHIVE = { value = "../../rusty_v8/target/release/gn_out/obj/librusty_v8.a", relative = true }
-RUSTY_V8_SRC_BINDING_PATH = { value = "../../rusty_v8/target/release/gn_out/src_binding.rs", relative = true }

@@ -593,9 +593,11 @@ aggravate it. Neither guess should be trusted; flip the flag and measure.
 
 ## What to verify, not assume
 
-- **A suspended request holds no isolate.** The toy4 measurement is the
-  template: with N isolates and a d-second handler delay, throughput above
+- **A suspended request holds no isolate.** The shape of the check is
+  toy4's: with N isolates and a d-second handler delay, throughput above
   `N/d` proves interleaving. Assert it, do not infer it from the code.
+  `/c/slow` is the live version — 64 concurrent requests to one cell
+  sleeping 50ms run at 1,206 rps, where serialised delivery would give 20.
 - **`waitUntil` still binds to the right dispatch.** The conformance
   corpus pins this against workerd and it is the thing hazard 3 breaks.
 - **Cell requests overlap.** Two requests for one cell must be able to be

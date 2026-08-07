@@ -267,7 +267,7 @@ replacement is smaller than the thing it replaces:
   demultiplex.
 - **`InFlight` becomes request-local** instead of an entry in a per-thread
   vector.
-- **`turn()` splits into two**, exactly as toy4 models: `begin` runs the
+- **`turn()` splits into two**, exactly as toy4 modelled: `begin` runs the
   handler and returns the response promise plus the ops it started;
   `deliver` re-enters the isolate with one completion, drains microtasks,
   and reports whether the promise has settled.
@@ -276,10 +276,15 @@ replacement is smaller than the thing it replaces:
   release. The gate is taken per turn and never held across an await.
 - **The worker threads and the jobs channel go away** with the pump.
 
-toy4 is the rehearsal for this and demonstrates the property that matters:
-12,905 rps with four isolates and a 1ms delay per request, where holding
-the isolate across the await would cap it at 4,000. Requests demonstrably
-interleave inside shared isolates.
+toy4 was the rehearsal for this, and it demonstrated the property that
+matters: 12,905 rps with four isolates and a 1ms delay per request, where
+holding the isolate across the await would cap it at 4,000. The prototype
+is deleted — the engine does this now — and it is in the history at
+`b8a1eab0` if the model is ever worth re-reading.
+
+The shipped engine shows the same property and is what to measure against
+now: 64 concurrent requests to a *single* cell whose handler sleeps 50ms
+run at 1,206 rps. Serialised they would manage 20.
 
 ## What must be proven before this ships
 
