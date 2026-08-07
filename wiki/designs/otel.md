@@ -1,6 +1,7 @@
 # OTel: how Deno does it, and what celld would take
 
-**Status: RESEARCH (2026-08-07).** Deno's built-in OpenTelemetry is the
+**Status: research complete, roadmap below (2026-08-07).** Deno's
+built-in OpenTelemetry is the
 reference implementation to study before celld grows one — the same
 role workerd played for `isolate-threading.md`. Read against the local
 checkout `~/src/deno` at `bb751c74a3`; file references below are into
@@ -294,5 +295,102 @@ its access patterns kept away from the bucket that holds the
 databases. Same config shape as the main bucket, one extra optional
 value, no behavior change when unset.
 
-Not in scope here: when to build any of this. The decision that
-*is* recorded: the lab charts do not wait for it.
+## Roadmap: foundations first
+
+Principles, before phases. Every phase ends buildable and green.
+`celld-logic` stays sans-IO — telemetry observes effects, it never
+becomes one the core must know about. Off is today's behavior
+exactly: no sink constructed, no context entered, nothing allocated.
+And every hot-path claim gets a lab measurement before it gets a
+default; the tax is a chart, not an estimate.
+
+**Phase 0 — substrate and schema. No behavior change.**
+
+1. **The wide-event schema.** Formalize what the timing events
+   already say — `worker_fetch_timing`, `cell_isolate_startup_timing`
+   — into named Rust types: the request event (queue wait, turns,
+   isolate, gate waits, durability position), the cell lifecycle
+   event (activation phases, epoch, placement), the decision event
+   (which effect, for which cell, why). Field names are the contract
+   every consumer inherits — JSONL, Parquet, OTLP, and the
+   `launch/lab-charts.md` renderers all read this one schema. Getting
+   the names right here is most of phase 0.
+2. **The config surface.** Master switch, per-signal switches, mode
+   (host-only / full), sink selection, telemetry-bucket override,
+   sampling, flush cadence — parsed in the shell the way
+   `pool_limits` is, absent from the core.
+3. **The telemetry runtime.** One dedicated thread (the Deno
+   pattern), a bounded channel from the hot path, and a drop counter
+   when the channel is full — dropped telemetry is itself telemetry,
+   never backpressure. A batch-writer trait with sinks behind it.
+   Nothing here may ever block a tokio worker or hold a turn.
+
+**Phase 1 — host-only tracing. The ~1-2% product.**
+
+4. **Request wide-events**: `RequestId` maps to a trace id, the entry
+   carries the context, and the gate story becomes attributes —
+   output-gate wait and proved position, input-gate wait and holder,
+   admission and placement outcome. Mostly formalizing what
+   `FetchTiming` and the gates already compute.
+5. **Decision events**: a shell-side observer where effects are
+   performed, translating the core's Event->Effect stream into
+   decision records tagged with cell and epoch. The core is not
+   touched.
+6. **Bucket sink v0**: JSONL.zst, time-partitioned
+   (`telemetry/<signal>/<node>/<yyyy/mm/dd/hh>/<ulid>.jsonl.zst`),
+   own prefix, optional separate bucket. The layout is the API —
+   Parquet inherits it — so it is chosen here, once.
+7. **`celld traces` CLI v0**: cat and filter over the layout, id
+   lookup with a time hint. Deliberately dumb.
+8. **The lab gate**: worker-probe A/B, off vs host-only. The
+   observability-tax chart joins the catalog, and host-only earns
+   default-on only under an agreed budget (~2%).
+
+**Phase 2 — Parquet and query.**
+
+9. **Schema freeze, then the Parquet writer**: zstd, bloom filters on
+   trace ids, same layout. The arrow/parquet crates are a real
+   binary-size hit — measure the delta against `binary-size.md`
+   before committing, feature-gate if ugly.
+10. **`celld traces query`**: drive DuckDB, do not embed it — emit
+    the view definitions and SQL, shell out when a duckdb binary is
+    present. Embedding a second database engine in celld is a
+    binary-size decision nobody has made.
+
+**Phase 3 — guest tracing. The opt-in 10-20%.**
+
+11. **The CPED substrate — available today, verified.** The rusty_v8
+    checkout celld builds against already binds
+    `get/set_continuation_preserved_embedder_data` on scopes
+    (`src/scope.rs:640`), and V8 ships the flag on by default
+    (`v8/BUILD.gn:417`). Unlike Locker, no upstream work gates this
+    phase. Port the `AsyncVariable` pattern into the harness; capture
+    the snapshot at `asyncrt::enqueue`, restore at `turn_deliver` —
+    and audit every crossing the way the thread-local audit did:
+    judged by where readers run.
+12. **Built-in spans**: a SERVER span per entry (the serve analog),
+    CLIENT spans on fetch and on cell dispatch, `traceparent` carried
+    over the peer protocol — fleet-wide distributed traces where
+    every hop is celld.
+13. **Node parity**: `AsyncLocalStorage` over the same substrate;
+    console capture in Deno's ignore/capture/replace shape.
+14. **OTLP sink**: http/protobuf first, reusing the phase-0 batch
+    pipeline. This is where the collector-to-ClickHouse path lights
+    up.
+15. **The lab gate again**: off / host-only / full, and the honest
+    number goes in the chart footer.
+
+**Phase 4 — recorded, not scheduled.** Trace-linked point-in-time
+restore (`celld debug <trace-id>`), production event-log replay into
+the DST, tail cells fed host events, and the npm-slot decision —
+which stays open until phase 3 forces it.
+
+The sequencing argument, compressed: schema before sink because the
+layout is the API; host-only before guest because it is most of the
+value at a twentieth of the cost; JSONL before Parquet because the
+schema should settle before the binary pays for arrow; and the CPED
+check was done first because it was the one item that could have
+needed upstream lead time — it does not.
+
+The decision that *is* recorded: the lab charts do not wait for any
+of this.
