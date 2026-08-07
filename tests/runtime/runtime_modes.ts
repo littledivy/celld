@@ -90,15 +90,22 @@ function requiresDebugBuild(name: string): boolean {
 // before trusting it again.
 //
 // `actorFetchCyclesRemainReentrant` fails five runs out of five on an idle
-// M-series laptop. Nested cell dispatch is quadratic in concurrency: the same
-// 10-hop waterfall on a debug build takes 1.6s at 32 concurrent, 6.3s at 64,
-// 28.5s at 128 and 185s at 256, so doubling the width roughly quadruples the
-// wall time. Nothing deadlocks — every request completes if you wait, and
-// `/health` answers in under 2ms throughout, so ingress is not the bottleneck.
-// The test asks for 256 and allows 30s, which is simply where the curve
-// crosses. Raising the deadline would hide the curve, so it stays where it is.
+// M-series laptop, and it fails against the invariant checker rather than
+// against the engine. `celld_logic::on_event` runs `State::validate()` — a
+// walk over every cell — on every event, under `cfg!(debug_assertions)`.
+// Creating N cells is therefore N walks over a map growing towards N. The
+// gate builds this binary without `--release`, so the check is compiled in.
 //
-// Tracked in wiki/designs/nested-dispatch-scaling.md. Flip to run.
+// Cold cell creation, same probe, debug versus release: 128 cells 503ms vs
+// 144ms, 512 cells 6.8s vs 535ms, 1024 cells 36.7s vs 1.2s. Release is flat
+// at ~900 cells/sec; debug is quadratic. The test asks for 256 concurrent
+// and allows 30s, which is where the debug curve crosses.
+//
+// So raising the deadline would hide a real O(N^2), and lowering the fan-out
+// would stop exercising what the test is for. Both stay until someone picks
+// one of the four options in the design note.
+//
+// Tracked in wiki/designs/validate-is-quadratic-in-debug.md. Flip to run.
 const SKIP_FLAKY_UNDER_LOAD = true;
 function skipFlakyUnderLoad(name: string): boolean {
   if (SKIP_FLAKY_UNDER_LOAD) {
