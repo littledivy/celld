@@ -2906,18 +2906,26 @@ async function socketFramesStayOrderedPerSocket(): Promise<void> {
     });
   try {
     await waitForBody(port, "ready", "/health");
-    const started = Date.now();
-    const [first, second] = await Promise.all([echoes(), echoes()]);
-    const elapsed = Date.now() - started;
     const expected = Array.from({ length: FRAMES }, (_, seq) => String(seq));
-    assert.deepEqual(first, expected, "socket 1 must echo in send order");
-    assert.deepEqual(second, expected, "socket 2 must echo in send order");
-    // One socket costs sum((8-seq)*25) = 900ms. Two sockets that did not
-    // overlap would cost 1800ms, so 1400ms fails only on serialisation.
-    assert.ok(
-      elapsed < 1400,
-      `two sockets on one cell must overlap: ${elapsed}ms`,
-    );
+    // Three rounds, not one. Ordered delivery of a cell's events was
+    // asserted once, passed, and was wrong about two runs in three; this is
+    // the same kind of guarantee and deserves more than one look. It has
+    // held over 78 sockets by hand, which is what you would expect of a
+    // guarantee that is structural rather than raced — one read loop per
+    // socket, which does not pull the next frame until this one is done.
+    for (let round = 0; round < 3; round++) {
+      const started = Date.now();
+      const [first, second] = await Promise.all([echoes(), echoes()]);
+      const elapsed = Date.now() - started;
+      assert.deepEqual(first, expected, "socket 1 must echo in send order");
+      assert.deepEqual(second, expected, "socket 2 must echo in send order");
+      // One socket costs sum((8-seq)*25) = 900ms. Two sockets that did not
+      // overlap would cost 1800ms, so 1400ms fails only on serialisation.
+      assert.ok(
+        elapsed < 1400,
+        `two sockets on one cell must overlap: ${elapsed}ms`,
+      );
+    }
   } finally {
     await stop([child], [bucket.server], [runtime]);
   }
