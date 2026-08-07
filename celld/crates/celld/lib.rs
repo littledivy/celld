@@ -32,6 +32,7 @@ pub mod replication;
 pub mod runtime;
 pub mod startup;
 pub mod storage;
+pub mod telemetry;
 pub mod wake;
 pub mod ws_client;
 

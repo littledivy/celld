@@ -21,22 +21,7 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 incremental = true
-
-# Cryptographic primitives are optimized even in debug builds. They are
-# deliberately expensive -- scrypt's whole purpose is to be slow -- and
-# unoptimized they dominate the test suite rather than the code under test:
-# the conformance corpus went from 12.7 s to 62.8 s when encrypted PKCS#8
-# landed, and back to roughly 13 s with these. Debuggability of celld's own
-# code is unaffected; these are dependencies nobody steps through.
-[profile.dev.package.scrypt]
-opt-level = 3
-[profile.dev.package.salsa20]
-opt-level = 3
-[profile.dev.package.pbkdf2]
-opt-level = 3
 [profile.dev.package.sha2]
-opt-level = 3
-[profile.dev.package.num-bigint-dig]
 opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
@@ -71,6 +56,10 @@ libc = "0.2"
 lz4_flex = { version = "0.11", features = ["frame"] }
 md-5 = "0.10"
 object_store = { version = "0.11", default-features = false }
+# The native column-writer API only: no `arrow` feature, so the arrow
+# crate stack stays out of the binary. Revisit only if the telemetry
+# schema ever grows nested columns (wiki/designs/otel.md).
+parquet = { version = "59.2.0", default-features = false, features = ["zstd"] }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 # The other NIST curves the Workers key surface accepts. Parsing and JWK
 # only -- signing stays on P-256, so neither needs `ecdsa`. Versions follow

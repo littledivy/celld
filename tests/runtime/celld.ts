@@ -2016,6 +2016,70 @@ Deno.test("celld serves a response from the production V8 adapter", async () => 
   }
 });
 
+Deno.test("celld writes telemetry Parquet into the bucket when asked", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/hello.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-otel-" });
+  const { child, origin } = await start({
+    ...s3Environment(s3, "node-otel"),
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_OTEL: "1",
+    CELLD_OTEL_FLUSH_MS: "100",
+  });
+  try {
+    assertEquals(await (await fetch(`${origin}/js`)).text(), "hello world");
+    const deadline = Date.now() + 5_000;
+    let key: string | undefined;
+    while (Date.now() < deadline) {
+      key = [...s3.objects.keys()].find((candidate) =>
+        candidate.startsWith("telemetry/traces/node-otel/") &&
+        candidate.endsWith(".parquet")
+      );
+      if (key) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert(key, "no telemetry object appeared in the bucket");
+    // The key is time-partitioned under the node: telemetry/traces/
+    // node-otel/yyyy/mm/dd/hh/<start_us>-<tag>.parquet.
+    assertEquals(key!.split("/").length, 8);
+    const body = s3.objects.get(key!)!.body;
+    // A Parquet file begins and ends with the PAR1 magic.
+    assertEquals(new TextDecoder().decode(body.slice(0, 4)), "PAR1");
+    assertEquals(new TextDecoder().decode(body.slice(-4)), "PAR1");
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld refuses telemetry without a bucket to sink it", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/hello.js", import.meta.url).pathname,
+  );
+  const port = freePort();
+  const child = new Deno.Command(binary, {
+    env: {
+      ...Deno.env.toObject(),
+      CELLD_ADDR: `127.0.0.1:${port}`,
+      CELLD_TEST_SCRIPT_PATH: scriptPath,
+      CELLD_OTEL: "1",
+    },
+    stdout: "null",
+    stderr: "piped",
+  }).spawn();
+  const status = await child.status;
+  const stderr = await new Response(child.stderr).text();
+  assert(!status.success, "telemetry with no bucket must fail startup");
+  assert(
+    stderr.includes("CELLD_OTEL is on but this node has no bucket"),
+    stderr,
+  );
+});
+
 Deno.test("celld serves full ICU from V8's builtin data", async () => {
   // celld embeds no icudtl.dat: the rusty_v8 prebuilt links the complete
   // data. If a v8 bump reduces it, this fails and the engine must re-embed

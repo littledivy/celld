@@ -409,7 +409,18 @@ and full guest auto-tracing.
    saturated" has an answer in every incident for the cost of
    reading atomics.
 
-**Phase 1 — building v1.**
+**Phase 1 — building v1.** First slice landed 2026-08-07: config
+surface (`CELLD_OTEL`, sink/bucket/retention/sampler/flush knobs, off
+by default and structurally absent), the pipeline (bounded channel,
+drop counter, encode on `spawn_blocking`, PUT on the shared runtime),
+head sampling at trace creation, the Parquet sink with bloom filters
+and the retention policy stamped in object metadata, spans for the
+stateless request path and cell startup, and two black-box tests: a
+request produces a well-formed Parquet object under the partitioned
+key, and telemetry without a bucket refuses startup. Still to come
+from the v1 list: cell fetch and alarm spans, outbound fetch CLIENT
+spans, correlated console, the retention sweep, the OTLP sink, and
+the lab tax measurement.
 
 4. **Request and alarm spans**: `RequestId` maps to a trace id, the
    entry carries the context; SERVER span per incoming fetch (Worker
@@ -427,10 +438,12 @@ and full guest auto-tracing.
    product and must be DuckDB-readable from day one. zstd, bloom
    filters on trace ids, time-partitioned
    (`telemetry/<signal>/<node>/<yyyy/mm/dd/hh>/<ulid>.parquet`), own
-   prefix, optional separate bucket. The arrow/parquet binary-size
-   delta is measured against `binary-size.md` before this lands;
-   JSONL.zst in the same layout is the recorded fallback only if
-   that number is unacceptable.
+   prefix, optional separate bucket. **Measured, landed**: the
+   `parquet` crate's *native* column-writer API, no `arrow` feature
+   (ry's catch — the arrow stack was only ever needed for the
+   ergonomic API, and a flat schema doesn't need ergonomics), costs
+   **+614 KiB, +1.2%** release binary (51,793,744 vs 51,164,768).
+   JSONL fallback not needed.
 8. **The OTLP sink**: http/protobuf, flag-selected instead of the
    bucket, same batch pipeline behind the same trait. This is the
    collector-to-ClickHouse path.

@@ -1219,6 +1219,9 @@ struct FetchTiming {
     isolate: usize,
     admitted: Instant,
     emitted: bool,
+    /// Sampled at creation: `None` is off or unsampled, and nothing more
+    /// is ever built for this request (wiki/designs/otel.md).
+    trace: Option<crate::telemetry::TraceIds>,
 }
 
 impl FetchTiming {
@@ -1239,6 +1242,7 @@ impl FetchTiming {
             isolate,
             admitted: Instant::now(),
             emitted: false,
+            trace: crate::telemetry::start_trace(),
         }
     }
 
@@ -1253,6 +1257,18 @@ impl FetchTiming {
     }
 
     fn emit(&self) {
+        if let Some(ids) = self.trace {
+            let total_us = self.queued_at.elapsed().as_micros() as i64;
+            let mut span =
+                crate::telemetry::Span::new(ids, "celld.fetch", crate::telemetry::KIND_SERVER);
+            span.start_unix_us = crate::telemetry::now_unix_us() - total_us;
+            span.duration_us = total_us;
+            span.request_id = self.request_id.map(js::request_id_string);
+            span.isolate = Some(self.isolate as u64);
+            span.queue_wait_us =
+                Some(self.admitted.duration_since(self.queued_at).as_micros() as i64);
+            crate::telemetry::record(span);
+        }
         // An info!-per-request costs real throughput on the hot path, so the
         // `enabled!` guard skips the elapsed math and the formatting when the
         // target is off. The lab turns it on with RUST_LOG=info,timing=debug.
@@ -1400,6 +1416,20 @@ struct CellIsolateStartupTiming {
 impl CellIsolateStartupTiming {
     fn emit(&self, outcome: &str, failure_phase: &str) -> u64 {
         let total_us = self.started.elapsed().as_micros() as u64;
+        if let Some(ids) = crate::telemetry::start_trace() {
+            let mut span = crate::telemetry::Span::new(
+                ids,
+                "celld.cell_startup",
+                crate::telemetry::KIND_INTERNAL,
+            );
+            span.start_unix_us = crate::telemetry::now_unix_us() - total_us as i64;
+            span.duration_us = total_us as i64;
+            span.ok = outcome == "ready";
+            span.error = (!span.ok).then(|| failure_phase.to_string());
+            span.cell = Some(self.scope.clone());
+            span.epoch = Some(self.epoch);
+            crate::telemetry::record(span);
+        }
         tracing::info!(
             event = "cell_isolate_startup_timing",
             outcome,

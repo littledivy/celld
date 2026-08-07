@@ -4706,6 +4706,9 @@ async fn async_main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld-{}", std::process::id())));
+    // Parsed before anything is built so a bad value fails startup, not
+    // the first flush. `None` is the default and the only zero-cost state.
+    let telemetry_config = celld::telemetry::Config::from_env()?;
     let mut deploy_agent = None;
     let (runtime, ownership, peer_key, wake_scan, assets, asset_script) =
         if let Some(bucket) = settings.bucket.clone().filter(|_| settings.load_deployment) {
@@ -4954,6 +4957,24 @@ async fn async_main() -> anyhow::Result<()> {
                 None,
             )
         };
+    if let Some(config) = &telemetry_config {
+        let Some(bucket) = settings.bucket.clone() else {
+            anyhow::bail!(
+                "CELLD_OTEL is on but this node has no bucket; the bucket \
+                 sink needs one (CELLD_BUCKET)"
+            );
+        };
+        // Its own client even for the fleet bucket: each open is its own
+        // transport (bucket.rs), so telemetry PUT bursts never share a
+        // connection pool with ownership traffic.
+        let sink = fleet::s3_client_with_credentials(
+            config.bucket_override.as_deref().unwrap_or(&bucket),
+            settings.endpoint.as_deref(),
+            &settings.region,
+            managed_storage.as_ref(),
+        )?;
+        celld::telemetry::init(config, sink, node.clone(), settings.region.clone());
+    }
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     let actor = Actor::from_environment(
         AdmissionLimits {
