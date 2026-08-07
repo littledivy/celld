@@ -4526,9 +4526,7 @@ fn op_fetch(
     // The child's ids are minted before the request leaves so the
     // traceparent header carries them: whatever this fetch reaches can
     // join the trace celld is part of.
-    let child = trace
-        .as_ref()
-        .map(crate::telemetry::child_ids);
+    let child = trace.as_ref().map(crate::telemetry::child_ids);
     if let Some(child) = child.as_ref() {
         if !headers
             .iter()
