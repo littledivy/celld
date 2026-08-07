@@ -1036,12 +1036,34 @@ still runs in JS call order), carried on the `CellJob`, and released by
 handler that waits must not hold up the next call, or cell events stop
 interleaving and the Durable Object contract goes with them.
 
-It is a chain of oneshots and not a counter, which is what makes every
-failure path free. Each call leaves behind the receiver its successor waits
-on and takes its predecessor's; a call that never reaches a cell drops its
-sender, the channel closes, and the call behind it stops waiting. There is
-no release to forget and no counter to leave stuck. The chain's tail is
-removed when the last link drops, so the map holds only calls in flight.
+It is a chain of oneshots and not a counter. Each call leaves behind the
+receiver its successor waits on and takes its predecessor's, so there is no
+release to forget and no counter to leave stuck, and the chain's tail is
+removed when its last link drops.
+
+Two things about it were wrong when first written, and both were found by
+looking at the failure paths rather than the working one:
+
+- **The chain was a process-wide map** keyed by `(context, cell)`, so every
+  Durable Object call in the node took one global lock to record something
+  only its own caller could ever read. It lives on the `IoContext` now. No
+  benchmark here shows the difference — a laptop has too few cores to make
+  an uncontended mutex hurt — which is the argument for taking it on
+  reasoning rather than waiting for a measurement this machine cannot make.
+- **A call that died released its successor.** "Every failure path is free"
+  was true of stranding and false of overtaking: with three calls in a
+  chain, a middle one that fails before delivery lets the third reach the
+  cell ahead of a first still in flight. Rare, since it needs a failure
+  between two successes, and silent, since all three still answer. A dead
+  call now hands the one behind it its own unfinished place rather than its
+  release, so the survivor waits for what the dead call was waiting for.
+  Runs of deaths collapse instead of nesting, because the handoff walks the
+  chain.
+
+`tests/p0/runtime/call_order.rs` drives the type directly for both, plus
+the stranding cases and the tail bookkeeping. The two overtaking tests were
+run against a build with the handoff removed and fail there, which is the
+only reason to believe they test anything.
 
 Delivery within one caller is local-only: a call routed to another node
 crosses HTTP, where the place has nowhere to ride, and is dropped there.
