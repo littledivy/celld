@@ -360,8 +360,11 @@ default; the tax is a chart, not an estimate.
    (`telemetry/<signal>/<node>/<yyyy/mm/dd/hh>/<ulid>.jsonl.zst`),
    own prefix, optional separate bucket. The layout is the API —
    Parquet inherits it — so it is chosen here, once.
-7. **`celld traces` CLI v0**: cat and filter over the layout, id
-   lookup with a time hint. Deliberately dumb.
+7. **`celld traces tail`**: stream recent telemetry objects,
+   decompress, filter, JSONL to stdout for `jq`. Exists so phase 1
+   is usable before Parquet, and so "is telemetry flowing" is one
+   command. Deliberately dumb; built on the bucket client celld
+   already has.
 8. **The lab gate**: worker-probe A/B, off vs host-only. The
    observability-tax chart joins the catalog, and host-only earns
    default-on only under an agreed budget (~2%).
@@ -372,10 +375,16 @@ default; the tax is a chart, not an estimate.
    trace ids, same layout. The arrow/parquet crates are a real
    binary-size hit — measure the delta against `binary-size.md`
    before committing, feature-gate if ugly.
-10. **`celld traces query`**: drive DuckDB, do not embed it — emit
-    the view definitions and SQL, shell out when a duckdb binary is
-    present. Embedding a second database engine in celld is a
-    binary-size decision nobody has made.
+10. **`celld traces sql`**: the user opens DuckDB themselves (ry) —
+    celld ships no query engine and never shells out to one. The
+    command prints the bootstrap only celld can write: the S3 secret
+    from the fleet's own config, views over the layout with hive
+    partitioning, and schema macros (`trace(id)`, `slow(ms)`,
+    `gated()`) that double as the schema's documentation. Usage is
+    `duckdb -init <(celld traces sql)`; from there the user is fully
+    in DuckDB. The reserved exception is phase 4's
+    `celld debug <trace-id>`, which is a celld operation — restoring
+    the snapshot a trace saw — not a query.
 
 **Phase 3 — guest tracing. The opt-in 10-20%.**
 
