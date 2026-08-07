@@ -85,17 +85,24 @@ function requiresDebugBuild(name: string): boolean {
   return false;
 }
 
-// A few tests stress high-concurrency reentrant dispatch and cross-cell response
-// streaming/cancellation over the HTTP boundary. They are flaky on constrained
-// CI runners — the slowest of hundreds of concurrent cold activations exceeds
-// its deadline, and the reader-cancellation race returns a wrong body — which
-// crashes the whole deno run as an uncaught rejection and makes the deep gate
-// unusable. Disabled until the load-sensitivity is fixed (de-stress the fan-out;
-// the cross-cell stream-cancellation race). Tracked in wiki/history/log.md. Flip to run.
+// These are not flaky, and the cause is not the CI runner. This comment said
+// both for months, behind a pointer to a log that was retired — so measure
+// before trusting it again.
+//
+// `actorFetchCyclesRemainReentrant` fails five runs out of five on an idle
+// M-series laptop. Nested cell dispatch is quadratic in concurrency: the same
+// 10-hop waterfall on a debug build takes 1.6s at 32 concurrent, 6.3s at 64,
+// 28.5s at 128 and 185s at 256, so doubling the width roughly quadruples the
+// wall time. Nothing deadlocks — every request completes if you wait, and
+// `/health` answers in under 2ms throughout, so ingress is not the bottleneck.
+// The test asks for 256 and allows 30s, which is simply where the curve
+// crosses. Raising the deadline would hide the curve, so it stays where it is.
+//
+// Tracked in wiki/designs/nested-dispatch-scaling.md. Flip to run.
 const SKIP_FLAKY_UNDER_LOAD = true;
 function skipFlakyUnderLoad(name: string): boolean {
   if (SKIP_FLAKY_UNDER_LOAD) {
-    console.log(`skip ${name}: flaky under load on constrained CI (see wiki/history/log.md)`);
+    console.log(`skip ${name}: nested dispatch is quadratic in concurrency`);
     return true;
   }
   return false;
