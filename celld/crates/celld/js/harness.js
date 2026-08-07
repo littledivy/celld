@@ -1098,10 +1098,19 @@ class DurableObjectState {
     const next = (async () => {
       // The op answers a string; the gate keys events by number.
       const event = Number(await acquired);
+      // A critical section that fails resets the actor, so whatever queued
+      // behind its gate must be refused rather than handed to the reset
+      // one — it was sent to a cell whose state no longer exists. The
+      // failure rides with the release for that: waiters are woken with it
+      // instead of merely woken.
+      let failure = null;
       try {
         return await this._runConcurrencyBlock(f);
+      } catch (error) {
+        failure = String((error && error.message) || error);
+        throw error;
       } finally {
-        __gate_release(this._scope, event);
+        __gate_release(this._scope, event, failure);
       }
     })();
     // `_ready()` awaits this. The host gate stops *other* events, but a

@@ -1560,11 +1560,19 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
 ///   queued behind it, with the block's own error. All three are now pinned
 ///   by `cellEventOrderingSurvivesConcurrency` in `runtime_modes.ts`.
 ///
-///   So the fault is above all of that, in the RPC stub layer: `stub` here
-///   is an `RpcTarget` the actor returned, not the actor, and a stub held
-///   over a broken actor is what fails to reject. That is the same layer as
-///   the visible fault, which is consistent with there being one bug rather
-///   than two.
+///   A fourth explanation was tried and is also wrong, but it found a real
+///   bug on the way: a call *queued on the cell's input gate* when a
+///   critical section failed used to be released to run against the reset
+///   cell instead of refused. That is fixed — the failure now rides with
+///   the gate release and its waiters are refused with it — and
+///   `cellEventOrderingSurvivesConcurrency` pins it. `portAbortCall` did
+///   not move, which is the useful part of the result: the RPC stub call
+///   never queues on the cell's gate, so whatever refuses it is not that
+///   mechanism.
+///
+///   What is left, and now by elimination rather than by guess: `stub` here
+///   is an `RpcTarget` the actor returned, not the actor itself, and a stub
+///   held over a broken actor is what fails to reject.
 ///
 ///
 /// - `connectBinding` — it cannot open a `connect()` TCP socket through a

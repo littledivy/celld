@@ -1057,8 +1057,11 @@ fn cell_gates() -> &'static Mutex<HashMap<String, celld_logic::gate::InputGate>>
     CELL_GATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-static GATE_WAITERS: OnceLock<Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<()>>>>> =
-    OnceLock::new();
+/// What a waiting event is told when the gate finally opens: nothing, or
+/// the reason the holder failed.
+type GateWake = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+static GATE_WAITERS: OnceLock<Mutex<HashMap<String, Vec<GateWake>>>> = OnceLock::new();
 
 /// Events waiting for a cell's input gate to open, in arrival order.
 ///
@@ -1072,7 +1075,7 @@ static GATE_WAITERS: OnceLock<Mutex<HashMap<String, Vec<tokio::sync::oneshot::Se
 /// In the shell rather than in `celld_logic::gate`, because what waits is a
 /// tokio task and the core is sans-IO. The core still owns the decision —
 /// `is_open` — and this owns only the waking.
-fn gate_waiters() -> &'static Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<()>>>> {
+fn gate_waiters() -> &'static Mutex<HashMap<String, Vec<GateWake>>> {
     GATE_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1082,7 +1085,7 @@ fn gate_waiters() -> &'static Mutex<HashMap<String, Vec<tokio::sync::oneshot::Se
 /// The gate's lock is held across the check and the enqueue, so a release
 /// that lands between the two cannot leave an event waiting on a gate that
 /// is already open.
-pub fn cell_gate_wait(cell: &str) -> Option<tokio::sync::oneshot::Receiver<()>> {
+pub fn cell_gate_wait(cell: &str) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
     let gates = cell_gates().lock().unwrap();
     if gates.get(cell).is_none_or(|gate| gate.is_open()) {
         return None;
@@ -1101,10 +1104,10 @@ pub fn cell_gate_wait(cell: &str) -> Option<tokio::sync::oneshot::Receiver<()>> 
 /// Wake everything waiting on `cell`'s gate. Each re-checks and re-queues if
 /// another block took the gate first, so waking all of them is correct and
 /// the order they resume in is theirs to lose, not this function's to keep.
-fn wake_gate_waiters(cell: &str) {
+fn wake_gate_waiters(cell: &str, outcome: Result<(), String>) {
     let waiters = gate_waiters().lock().unwrap().remove(cell);
     for wake in waiters.into_iter().flatten() {
-        let _ = wake.send(());
+        let _ = wake.send(outcome.clone());
     }
 }
 
@@ -1117,7 +1120,12 @@ fn cell_gate_abandon(scope: &str) {
     if let Some(gate) = cell_gates().lock().unwrap().get_mut(scope) {
         gate.abandon();
     }
-    wake_gate_waiters(scope);
+    // The holder died without running its `finally`, so nobody can say why.
+    // Refuse the waiters anyway: the cell it queued behind is gone.
+    wake_gate_waiters(
+        scope,
+        Err("the cell's critical section ended without releasing".to_string()),
+    );
 }
 
 /// JS promise resolvers awaiting an async op, keyed by the op's id.
@@ -4683,11 +4691,15 @@ fn op_gate_acquire(
                 return Ok(event.to_string());
             }
             match waiting {
-                Some(open) => {
-                    if open.await.is_err() {
-                        return Err("cell stopped while waiting for its input gate".to_string());
+                Some(open) => match open.await {
+                    Ok(Ok(())) => {}
+                    // The block ahead of this one failed and reset the cell,
+                    // so this block has nothing left to guard.
+                    Ok(Err(failure)) => return Err(failure),
+                    Err(_) => {
+                        return Err("cell stopped while waiting for its input gate".to_string())
                     }
-                }
+                },
                 // The gate was open when we asked and shut before we took
                 // it: another block won the race. Yield rather than spin —
                 // this runs on a tokio worker, and a bare `continue` here
@@ -4708,10 +4720,19 @@ fn op_gate_release(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let event = args.get(1).number_value(scope).unwrap_or_default() as celld_logic::gate::EventId;
+    // A third argument means the block failed and the actor was reset, so
+    // what queued behind it is refused with that reason rather than
+    // delivered to a cell whose state is gone.
+    let failure = args.get(2);
+    let outcome = if failure.is_null_or_undefined() {
+        Ok(())
+    } else {
+        Err(failure.to_rust_string_lossy(scope))
+    };
     if let Some(gate) = cell_gates().lock().unwrap().get_mut(&cell) {
         gate.release(event);
     }
-    wake_gate_waiters(&cell);
+    wake_gate_waiters(&cell, outcome);
 }
 
 fn op_timer_alloc(

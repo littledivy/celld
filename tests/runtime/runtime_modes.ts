@@ -2534,16 +2534,10 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
 /// - **A critical section holds off what follows it**, so a call issued
 ///   after one that enters `blockConcurrencyWhile` observes the block's
 ///   writes rather than racing them.
-/// - **A failed critical section rejects the call that entered it.**
-///
-/// A fourth property is *not* asserted, because it does not hold: a call
-/// queued on the gate when a critical section fails is released to run
-/// against the reset actor rather than rejected. Workerd fails the gate's
-/// waiters with the block's own exception — `InputGate::onBroken` carries
-/// it — and celld's `abandon` only wakes them. That is the same gap as
-/// `portAbortCall` in the js-rpc suite, and carrying the error through the
-/// gate is design work rather than a tweak. Recorded here so the omission
-/// is deliberate and visible instead of merely absent.
+/// - **A failed critical section rejects both the call that entered it and
+///   the call queued behind it**, with the block's own error. Delivering
+///   the queued one would run it against a cell whose state the reset threw
+///   away.
 async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
   const source = `
     export class TestObject {
@@ -2667,11 +2661,13 @@ async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
         "a call issued after one entering a critical section must not race it",
       );
       const broken = JSON.parse(await get("/broke", `brk${round}`));
-      assert.match(
-        broken[0],
-        /broken critical section/,
-        `a failed critical section must reject the call that entered it: ${broken[0]}`,
-      );
+      for (const [index, outcome] of broken.entries()) {
+        assert.match(
+          outcome,
+          /broken critical section/,
+          `a failed critical section must reject call ${index}: ${outcome}`,
+        );
+      }
     }
   } finally {
     await stop([child], [bucket.server], [runtime]);

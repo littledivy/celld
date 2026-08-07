@@ -1527,14 +1527,25 @@ pub(crate) async fn drive_cell(
             .await;
         match taken {
             Some(taken) => break taken,
-            None => {
-                // The cell stopped while this event waited for its gate.
-                if let Some(open) = waiting {
-                    if open.await.is_err() {
+            None => match waiting {
+                None => {}
+                Some(open) => match open.await {
+                    // The gate opened normally; try for the isolate again.
+                    Ok(Ok(())) => {}
+                    // The critical section this event queued behind failed,
+                    // which reset the cell. Delivering now would run against
+                    // state that no longer exists, so refuse instead and say
+                    // why the caller is being refused.
+                    Ok(Err(failure)) => {
+                        if let Some(job) = pending.take() {
+                            job.fail(anyhow!(failure));
+                        }
                         return;
                     }
-                }
-            }
+                    // The cell stopped while this event waited.
+                    Err(_) => return,
+                },
+            },
         }
     };
     adopt(&mut ops, started);
