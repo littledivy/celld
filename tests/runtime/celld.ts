@@ -2018,10 +2018,25 @@ Deno.test("celld serves a response from the production V8 adapter", async () => 
 
 Deno.test("celld writes telemetry Parquet into the bucket when asked", async () => {
   const s3 = new S3Fixture();
-  const scriptPath = decodeURIComponent(
-    new URL("../fixtures/celld/hello.js", import.meta.url).pathname,
-  );
   const dataDir = await Deno.makeTempDir({ prefix: "celld-otel-" });
+  // The script logs (correlated via CPED after an await) and makes an
+  // outbound fetch (a CLIENT span carrying the url), so both signals
+  // must land in the bucket.
+  const scriptPath = `${dataDir}/otel.js`;
+  await Deno.writeTextFile(
+    scriptPath,
+    `export default {
+      async fetch(request) {
+        if (new URL(request.url).pathname === "/work") {
+          await Promise.resolve();
+          console.log("otel-e2e-log-line");
+          await fetch("${s3.origin()}/otel-e2e-probe").catch(() => {});
+          return new Response("worked");
+        }
+        return new Response("hello world");
+      }
+    };`,
+  );
   const { child, origin } = await start({
     ...s3Environment(s3, "node-otel"),
     CELLD_TEST_SCRIPT_PATH: scriptPath,
@@ -2031,24 +2046,50 @@ Deno.test("celld writes telemetry Parquet into the bucket when asked", async () 
   });
   try {
     assertEquals(await (await fetch(`${origin}/js`)).text(), "hello world");
-    const deadline = Date.now() + 5_000;
-    let key: string | undefined;
-    while (Date.now() < deadline) {
-      key = [...s3.objects.keys()].find((candidate) =>
-        candidate.startsWith("telemetry/traces/node-otel/") &&
-        candidate.endsWith(".parquet")
+    assertEquals(await (await fetch(`${origin}/work`)).text(), "worked");
+    const decoder = new TextDecoder();
+    // Column statistics in the footer carry min/max values in the clear,
+    // so content is assertable without a Parquet reader: the CLIENT
+    // span's url and the captured console line. Spans and logs may land
+    // across several flushes, so every object under the prefix counts.
+    const gathered = (prefix: string) => {
+      const keys = [...s3.objects.keys()].filter((candidate) =>
+        candidate.startsWith(`${prefix}/node-otel/`) && candidate.endsWith(".parquet")
       );
-      if (key) break;
+      return {
+        keys,
+        text: keys.map((key) => decoder.decode(s3.objects.get(key)!.body)).join(""),
+      };
+    };
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      if (
+        gathered("telemetry/traces").text.includes("otel-e2e-probe") &&
+        gathered("telemetry/logs").text.includes("otel-e2e-log-line")
+      ) break;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    assert(key, "no telemetry object appeared in the bucket");
-    // The key is time-partitioned under the node: telemetry/traces/
-    // node-otel/yyyy/mm/dd/hh/<start_us>-<tag>.parquet.
-    assertEquals(key!.split("/").length, 8);
-    const body = s3.objects.get(key!)!.body;
-    // A Parquet file begins and ends with the PAR1 magic.
-    assertEquals(new TextDecoder().decode(body.slice(0, 4)), "PAR1");
-    assertEquals(new TextDecoder().decode(body.slice(-4)), "PAR1");
+    const traces = gathered("telemetry/traces");
+    const logs = gathered("telemetry/logs");
+    assert(traces.keys.length > 0, "no traces object appeared in the bucket");
+    assert(logs.keys.length > 0, "no logs object appeared in the bucket");
+    // Time-partitioned under the node:
+    // telemetry/<signal>/node-otel/yyyy/mm/dd/hh/<flush_us>-<tag>.parquet.
+    assertEquals(traces.keys[0].split("/").length, 8);
+    for (const key of [...traces.keys, ...logs.keys]) {
+      const body = s3.objects.get(key)!.body;
+      // A Parquet file begins and ends with the PAR1 magic.
+      assertEquals(decoder.decode(body.slice(0, 4)), "PAR1");
+      assertEquals(decoder.decode(body.slice(-4)), "PAR1");
+    }
+    assert(
+      traces.text.includes("otel-e2e-probe"),
+      "the outbound fetch span's url must reach the traces objects",
+    );
+    assert(
+      logs.text.includes("otel-e2e-log-line"),
+      "the console line must reach the logs objects",
+    );
   } finally {
     await stop(child, origin);
     await s3.server.shutdown();

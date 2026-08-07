@@ -2124,6 +2124,10 @@ pub struct InFlight {
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
+    /// The sampled trace this entry records into, `None` when telemetry
+    /// is off or the trace was not sampled. Installed into the isolate's
+    /// CPED slot for every turn, so promise continuations carry it.
+    trace: Option<crate::telemetry::TraceIds>,
 }
 
 impl InFlight {
@@ -2309,6 +2313,73 @@ impl InFlight {
     }
 }
 
+/// Install a trace context into the isolate's CPED slot for one turn.
+///
+/// V8 snapshots continuation-preserved embedder data when a promise
+/// reaction is registered and restores it while the reaction runs. That
+/// is the exactness `console.log` correlation needs: a continuation
+/// belonging to a *different* entry that runs during this turn's
+/// microtask checkpoint carries its own context, not this turn's
+/// (wiki/designs/otel.md). The layout is 16 trace-id bytes then 8
+/// span-id bytes in one 24-byte ArrayBuffer, fresh per turn — cheap at
+/// sampled rates, and nothing outlives V8's own snapshots.
+///
+/// Returns the previous slot value *only when something was installed*;
+/// the caller restores it before releasing the isolate. An untraced
+/// turn touches CPED not at all — every traced turn restores what it
+/// found, so the ambient slot between turns is always empty, and "off
+/// is structural" stays true at the V8 boundary too (the -13% the
+/// always-read version cost at 1% sampling was measured, not guessed).
+fn install_trace<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    trace: Option<&crate::telemetry::TraceIds>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let ids = trace?;
+    let previous = scope.get_continuation_preserved_embedder_data();
+    let buffer = v8::ArrayBuffer::new(scope, 24);
+    let data = buffer.get_backing_store().data()?;
+    let bytes = data.as_ptr() as *mut u8;
+    // SAFETY: a freshly created 24-byte buffer, written before any JS
+    // can see it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(ids.trace_id.as_ptr(), bytes, 16);
+        std::ptr::copy_nonoverlapping(ids.span_id.as_ptr(), bytes.add(16), 8);
+    }
+    scope.set_continuation_preserved_embedder_data(buffer.into());
+    Some(previous)
+}
+
+fn restore_trace(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
+    if let Some(previous) = previous {
+        scope.set_continuation_preserved_embedder_data(previous);
+    }
+}
+
+/// The trace context current at this exact point of JS execution, read
+/// from CPED — the running turn's, or the running continuation's if V8
+/// restored one. `None` when telemetry is off, the trace was unsampled,
+/// or execution is outside any entry.
+pub(crate) fn current_trace_ids(scope: &mut v8::PinScope) -> Option<crate::telemetry::TraceIds> {
+    if !crate::telemetry::active() {
+        return None;
+    }
+    let data = scope.get_continuation_preserved_embedder_data();
+    let buffer = v8::Local::<v8::ArrayBuffer>::try_from(data).ok()?;
+    if buffer.byte_length() != 24 {
+        return None;
+    }
+    let data = buffer.get_backing_store().data()?;
+    let bytes = data.as_ptr() as *const u8;
+    let mut trace_id = [0u8; 16];
+    let mut span_id = [0u8; 8];
+    // SAFETY: length checked; the buffer is alive for this scope.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes, trace_id.as_mut_ptr(), 16);
+        std::ptr::copy_nonoverlapping(bytes.add(16), span_id.as_mut_ptr(), 8);
+    }
+    Some(crate::telemetry::TraceIds { trace_id, span_id })
+}
+
 /// The isolate, entered for one turn. Everything a request does to a shared
 /// isolate goes through one of these, and none of them may be held across an
 /// await: the caller takes the pool's async permit first, runs a turn, and
@@ -2319,7 +2390,11 @@ impl Worker {
     /// Returns what is now in flight — `None` when nothing is, the reply
     /// already carrying the error — and the ops the handler enqueued, which
     /// the caller awaits with no isolate held.
-    pub fn turn_begin(&mut self, job: crate::WorkerJob) -> (Option<InFlight>, Vec<Op>) {
+    pub fn turn_begin(
+        &mut self,
+        job: crate::WorkerJob,
+        trace: Option<crate::telemetry::TraceIds>,
+    ) -> (Option<InFlight>, Vec<Op>) {
         let Some(inner) = self.inner.as_mut() else {
             return (None, Vec::new());
         };
@@ -2331,8 +2406,10 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
-        match begin(tc, realm.fetch, job) {
+        let previous = install_trace(tc, trace.as_ref());
+        let out = match begin(tc, realm.fetch, job) {
             Begun::Running(mut entry) => {
+                entry.trace = trace;
                 // A handler that returned an already-resolved promise is
                 // finished before it ever suspends, and must not wait for an
                 // op it will never start.
@@ -2344,7 +2421,9 @@ impl Worker {
                 (None, Vec::new())
             }
             Begun::Nothing => (None, Vec::new()),
-        }
+        };
+        restore_trace(tc, previous);
+        out
     }
 
     /// Enter the isolate solely to end a request whose client has hung up.
@@ -2364,8 +2443,11 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
+        let previous = install_trace(tc, entry.trace.as_ref());
         cancel(tc, entry);
-        finish_turn(tc, entry)
+        let ops = finish_turn(tc, entry);
+        restore_trace(tc, previous);
+        ops
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
@@ -2387,9 +2469,12 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
+        let previous = install_trace(tc, entry.trace.as_ref());
         deliver(tc, entry, op, res);
         cancelled(tc, entry);
-        finish_turn(tc, entry)
+        let ops = finish_turn(tc, entry);
+        restore_trace(tc, previous);
+        ops
     }
 }
 
@@ -2515,6 +2600,7 @@ fn begin<'s>(
                 ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
+                trace: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -2579,6 +2665,7 @@ fn begin_entrypoint_rpc(
                 ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
+                trace: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -2714,6 +2801,7 @@ fn start_cell_event<'s>(
                 ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
+                trace: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -3385,7 +3473,11 @@ impl Worker {
     ///
     /// The cell counterpart of `turn_begin`: it hands back what is now in
     /// flight for `runtime::drive_cell` to pump.
-    pub fn turn_begin_cell(&mut self, job: CellJob) -> (Option<InFlight>, Vec<Op>) {
+    pub fn turn_begin_cell(
+        &mut self,
+        job: CellJob,
+        trace: Option<crate::telemetry::TraceIds>,
+    ) -> (Option<InFlight>, Vec<Op>) {
         let Some(inner) = self.inner.as_mut() else {
             return (None, Vec::new());
         };
@@ -3397,8 +3489,10 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
-        match begin_cell(tc, job) {
+        let previous = install_trace(tc, trace.as_ref());
+        let out = match begin_cell(tc, job) {
             Begun::Running(mut entry) => {
+                entry.trace = trace;
                 let ops = finish_turn(tc, &mut entry);
                 (Some(*entry), ops)
             }
@@ -3407,7 +3501,9 @@ impl Worker {
                 (None, Vec::new())
             }
             Begun::Nothing => (None, Vec::new()),
-        }
+        };
+        restore_trace(tc, previous);
+        out
     }
 
     /// Enter the isolate solely to see whether another event settled this
@@ -3429,7 +3525,10 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
-        finish_turn(tc, entry)
+        let previous = install_trace(tc, entry.trace.as_ref());
+        let ops = finish_turn(tc, entry);
+        restore_trace(tc, previous);
+        ops
     }
 
     /// Enter the isolate solely to record how a claimed alarm ended.
@@ -4368,12 +4467,39 @@ fn op_fetch(
     } else {
         HTTP.with(|client| client.clone())
     };
+    // The creating context, read here while JS is still running: the op
+    // future resolves on whatever worker polls it, far from any CPED.
+    let trace = current_trace_ids(scope);
+    let span_url = trace.as_ref().map(|_| url.clone());
     // Whatever this handler has written must be durable before the request
     // leaves: a third party that has acted on a write celld then loses cannot
     // be told to un-act.
     let gate = egress_gate_pending();
     let id = asyncrt::enqueue(async move {
-        await_egress_gate(gate).await?;
+        let span_started = trace.as_ref().map(|_| crate::telemetry::now_unix_us());
+        let mut span = trace.as_ref().map(|parent| {
+            let mut span = crate::telemetry::Span::new(
+                crate::telemetry::child_ids(parent),
+                "fetch",
+                crate::telemetry::KIND_CLIENT,
+            );
+            span.parent_span_id = Some(parent.span_id);
+            span.url = span_url;
+            span
+        });
+        let mut finish = |ok: bool, status: Option<u16>, error: Option<String>| {
+            if let Some(mut span) = span.take() {
+                span.start_unix_us = span_started.unwrap_or_default();
+                span.duration_us = crate::telemetry::now_unix_us() - span.start_unix_us;
+                span.ok = ok;
+                span.http_status = status;
+                span.error = error;
+                crate::telemetry::record(span);
+            }
+        };
+        await_egress_gate(gate).await.inspect_err(|error| {
+            finish(false, None, Some(error.clone()));
+        })?;
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
@@ -4394,6 +4520,7 @@ fn op_fetch(
         match rb.send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                finish(true, Some(status), None);
                 let headers = resp
                     .headers()
                     .iter()
@@ -4411,7 +4538,10 @@ fn op_fetch(
                 })
                 .to_string())
             }
-            Err(e) => Err(format!("fetch: {e}")),
+            Err(e) => {
+                finish(false, None, Some(format!("fetch: {e}")));
+                Err(format!("fetch: {e}"))
+            }
         }
     });
     let p = promise_for(scope, id);
@@ -5775,7 +5905,20 @@ fn op_log(
     let msg: Vec<String> = (0..args.length())
         .map(|i| args.get(i).to_rust_string_lossy(scope))
         .collect();
-    tracing::info!(target: "cell_console", "{}", msg.join(" "));
+    let body = msg.join(" ");
+    // Correlated by CPED, so a continuation logging after an await — or
+    // another entry's continuation running in this turn's checkpoint —
+    // lands on the trace that owns it, not on whoever holds the isolate.
+    if crate::telemetry::active() {
+        let ids = current_trace_ids(scope);
+        crate::telemetry::record_log(crate::telemetry::Log {
+            trace_id: ids.as_ref().map(|ids| ids.trace_id),
+            span_id: ids.as_ref().map(|ids| ids.span_id),
+            time_unix_us: crate::telemetry::now_unix_us(),
+            body: body.clone(),
+        });
+    }
+    tracing::info!(target: "cell_console", "{}", body);
 }
 fn op_heap_limit_excessively_exceeded(
     scope: &mut v8::PinScope,

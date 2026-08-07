@@ -417,10 +417,39 @@ head sampling at trace creation, the Parquet sink with bloom filters
 and the retention policy stamped in object metadata, spans for the
 stateless request path and cell startup, and two black-box tests: a
 request produces a well-formed Parquet object under the partitioned
-key, and telemetry without a bucket refuses startup. Still to come
-from the v1 list: cell fetch and alarm spans, outbound fetch CLIENT
-spans, correlated console, the retention sweep, the OTLP sink, and
-the lab tax measurement.
+key, and telemetry without a bucket refuses startup.
+
+**Second slice landed the same day — the CPED consumers.** The
+substrate: a 24-byte ArrayBuffer (trace id, span id) installed into
+the isolate's CPED slot for every traced turn and restored after, so
+V8 carries the context across promise continuations natively; an
+untraced turn touches CPED *not at all* (see the benchmark below for
+why that sentence is load-bearing). On it: outbound `op_fetch`
+CLIENT spans carrying url and status, parented under the creating
+context; `console.log` capture into the logs signal
+(`telemetry/logs/`, own Parquet schema, 8 KiB body cap, trace and
+span ids read from CPED at call time — exact even for a continuation
+running in another entry's turn); cell event spans
+(`celld.cell_fetch`, `celld.alarm`, `celld.rpc`, `celld.ws_*`) from
+`drive_cell`. Black-box: the e2e pins a console line logged *after
+an await* landing correlated in the logs object, and the outbound
+fetch's url landing in the traces object, both read from Parquet
+footer statistics.
+
+**The tax, measured locally** (M-series laptop, wrk co-located,
+`-t4 -c64`, 3x10s per config, hello-world noop; fleet A/B remains
+the authoritative gate): off, sampled-1.0, and traceidratio-0.01
+are **indistinguishable within the ±3% run-order noise** (~86-90k
+rps all three). At full sampling the pipeline flushed ~70k spans/s
+in 8192-row batches without denting serving; overflow sheds and is
+counted. The benchmark caught one real regression before it landed:
+the first CPED wiring read-and-restored the slot on *untraced* turns
+too, costing ~13% at 1% sampling — the fix is that untraced turns
+never touch CPED, and the number after it is the noise-band result
+above.
+
+Still to come from the v1 list: the retention sweep, the OTLP sink,
+and the fleet tax measurement for the chart.
 
 4. **Request and alarm spans**: `RequestId` maps to a trace id, the
    entry carries the context; SERVER span per incoming fetch (Worker

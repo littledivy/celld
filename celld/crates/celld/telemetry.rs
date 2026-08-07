@@ -27,6 +27,12 @@ use std::time::UNIX_EPOCH;
 
 /// Where telemetry objects live, under the sink bucket.
 pub const TRACES_PREFIX: &str = "telemetry/traces";
+pub const LOGS_PREFIX: &str = "telemetry/logs";
+
+/// A `console.log` body larger than this is truncated: log records are
+/// telemetry, not blob storage, and one runaway line must not dominate a
+/// batch.
+const LOG_BODY_CAP: usize = 8 * 1024;
 
 /// The schema is not frozen. Stamped on every object so a reader knows
 /// what contract the columns follow; the DuckDB page documents it.
@@ -169,6 +175,17 @@ pub struct Span {
     pub epoch: Option<u64>,
     pub isolate: Option<u64>,
     pub queue_wait_us: Option<i64>,
+    pub url: Option<String>,
+    pub http_status: Option<u16>,
+}
+
+/// One captured console line, correlated to the trace whose turn (or
+/// whose promise continuation — that is what CPED buys) produced it.
+pub struct Log {
+    pub trace_id: Option<[u8; 16]>,
+    pub span_id: Option<[u8; 8]>,
+    pub time_unix_us: i64,
+    pub body: String,
 }
 
 impl Span {
@@ -187,12 +204,19 @@ impl Span {
             epoch: None,
             isolate: None,
             queue_wait_us: None,
+            url: None,
+            http_status: None,
         }
     }
 }
 
+enum Event {
+    Span(Span),
+    Log(Log),
+}
+
 struct Telemetry {
-    tx: tokio::sync::mpsc::Sender<Span>,
+    tx: tokio::sync::mpsc::Sender<Event>,
     dropped: AtomicU64,
     /// `sample_ratio` scaled to u64: a trace records when the first eight
     /// bytes of its random id land at or under this.
@@ -220,13 +244,43 @@ pub fn start_trace() -> Option<TraceIds> {
     })
 }
 
+/// A child's identity inside an already-sampled trace: same trace, fresh
+/// span id. The parent's existence *is* the sampling decision.
+pub fn child_ids(parent: &TraceIds) -> TraceIds {
+    TraceIds {
+        trace_id: parent.trace_id,
+        span_id: rand::random(),
+    }
+}
+
 /// Queue a finished span. Never blocks: a full channel counts a drop —
 /// telemetry sheds, requests do not.
 pub fn record(span: Span) {
+    send(Event::Span(span));
+}
+
+/// Queue a captured console line, truncated to the cap.
+pub fn record_log(mut log: Log) {
+    cap_body(&mut log.body);
+    send(Event::Log(log));
+}
+
+fn cap_body(body: &mut String) {
+    if body.len() <= LOG_BODY_CAP {
+        return;
+    }
+    let mut end = LOG_BODY_CAP;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body.truncate(end);
+}
+
+fn send(event: Event) {
     let Some(telemetry) = TELEMETRY.get() else {
         return;
     };
-    if telemetry.tx.try_send(span).is_err() {
+    if telemetry.tx.try_send(event).is_err() {
         telemetry.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -266,10 +320,11 @@ pub fn init(config: &Config, bucket: Bucket, node: String, region: String) {
     ));
 }
 
-/// Drain the channel into Parquet objects, one per flush interval with
-/// traffic. Encode on the blocking pool; PUT as ordinary async I/O.
+/// Drain the channel into Parquet objects — one per signal per flush
+/// interval with traffic. Encode on the blocking pool; PUT as ordinary
+/// async I/O.
 async fn pump(
-    mut rx: tokio::sync::mpsc::Receiver<Span>,
+    mut rx: tokio::sync::mpsc::Receiver<Event>,
     bucket: Bucket,
     node: String,
     region: String,
@@ -277,13 +332,13 @@ async fn pump(
     flush: Duration,
 ) {
     let retention_label = retention.label();
-    let mut batch: Vec<Span> = Vec::new();
+    let mut batch: Vec<Event> = Vec::new();
     loop {
         let deadline = tokio::time::Instant::now() + flush;
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(span)) => {
-                    batch.push(span);
+                Ok(Some(event)) => {
+                    batch.push(event);
                     if batch.len() >= CHANNEL_CAPACITY {
                         break;
                     }
@@ -295,12 +350,27 @@ async fn pump(
         if batch.is_empty() {
             continue;
         }
-        let spans = std::mem::take(&mut batch);
+        let mut spans = Vec::new();
+        let mut logs = Vec::new();
+        for event in batch.drain(..) {
+            match event {
+                Event::Span(span) => spans.push(span),
+                Event::Log(log) => logs.push(log),
+            }
+        }
         let node_ = node.clone();
         let region_ = region.clone();
-        let encoded =
-            tokio::task::spawn_blocking(move || encode_parquet(&spans, &node_, &region_)).await;
-        let bytes = match encoded {
+        let encoded = tokio::task::spawn_blocking(move || {
+            let spans = (!spans.is_empty())
+                .then(|| encode_spans(&spans, &node_, &region_))
+                .transpose()?;
+            let logs = (!logs.is_empty())
+                .then(|| encode_logs(&logs, &node_, &region_))
+                .transpose()?;
+            anyhow::Ok((spans, logs))
+        })
+        .await;
+        let (span_bytes, log_bytes) = match encoded {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => {
                 tracing::warn!(%error, "telemetry batch lost: encode failed");
@@ -311,19 +381,16 @@ async fn pump(
                 continue;
             }
         };
-        let key = object_key(&node, now_unix_us());
-        if let Err(error) = bucket
-            .put_with_meta(
-                &key,
-                bytes,
-                &[
-                    ("celld-retention", retention_label.as_str()),
-                    ("celld-schema", SCHEMA_VERSION),
-                ],
-            )
-            .await
-        {
-            tracing::warn!(%error, key, "telemetry batch lost: put failed");
+        let meta = [
+            ("celld-retention", retention_label.as_str()),
+            ("celld-schema", SCHEMA_VERSION),
+        ];
+        for (prefix, bytes) in [(TRACES_PREFIX, span_bytes), (LOGS_PREFIX, log_bytes)] {
+            let Some(bytes) = bytes else { continue };
+            let key = object_key(prefix, &node, now_unix_us());
+            if let Err(error) = bucket.put_with_meta(&key, bytes, &meta).await {
+                tracing::warn!(%error, key, "telemetry batch lost: put failed");
+            }
         }
         let dropped = TELEMETRY
             .get()
@@ -335,15 +402,15 @@ async fn pump(
     }
 }
 
-/// `telemetry/traces/<node>/<yyyy/mm/dd/hh>/<start_us>-<rand>.parquet`.
+/// `<prefix>/<node>/<yyyy/mm/dd/hh>/<flush_us>-<rand>.parquet`.
 /// Partitioned by arrival at the flush, which is what retention prunes
-/// by; span timestamps stay exact inside the file.
-fn object_key(node: &str, unix_us: i64) -> String {
+/// by; event timestamps stay exact inside the file.
+fn object_key(prefix: &str, node: &str, unix_us: i64) -> String {
     let seconds = unix_us / 1_000_000;
     let (y, m, d) = civil_from_days(seconds.div_euclid(86_400));
     let hour = seconds.rem_euclid(86_400) / 3_600;
     let tag: u32 = rand::random();
-    format!("{TRACES_PREFIX}/{node}/{y:04}/{m:02}/{d:02}/{hour:02}/{unix_us}-{tag:08x}.parquet")
+    format!("{prefix}/{node}/{y:04}/{m:02}/{d:02}/{hour:02}/{unix_us}-{tag:08x}.parquet")
 }
 
 /// Days since the Unix epoch to a civil date (Howard Hinnant's
@@ -390,12 +457,26 @@ message celld_span {
   optional int64 epoch;
   optional int64 isolate;
   optional int64 queue_wait_us;
+  optional binary url (STRING);
+  optional int32 http_status (INTEGER(16,false));
+}";
+
+/// The logs signal: one row per captured console line, joined to traces
+/// on `trace_id`.
+const LOG_MESSAGE_TYPE: &str = "
+message celld_log {
+  required binary node (STRING);
+  required binary region (STRING);
+  optional binary trace_id (STRING);
+  optional binary span_id (STRING);
+  required int64 time_unix_us;
+  required binary body (STRING);
 }";
 
 /// The native column-writer API rather than the arrow one: the schema is
 /// flat primitives, and skipping the `arrow` feature keeps the whole
 /// arrow crate stack out of the binary.
-fn encode_parquet(spans: &[Span], node: &str, region: &str) -> anyhow::Result<Vec<u8>> {
+fn encode_spans(spans: &[Span], node: &str, region: &str) -> anyhow::Result<Vec<u8>> {
     use parquet::basic::Compression;
     use parquet::basic::ZstdLevel;
     use parquet::data_type::BoolType;
@@ -462,6 +543,62 @@ fn encode_parquet(spans: &[Span], node: &str, region: &str) -> anyhow::Result<Ve
     column!(Int64Type, opt each.clone().map(|s| s.epoch.map(|v| v as i64)).collect::<Vec<_>>());
     column!(Int64Type, opt each.clone().map(|s| s.isolate.map(|v| v as i64)).collect::<Vec<_>>());
     column!(Int64Type, opt each.clone().map(|s| s.queue_wait_us).collect::<Vec<_>>());
+    column!(ByteArrayType, opt each.clone().map(|s| s.url.as_deref().map(text)).collect::<Vec<_>>());
+    column!(Int32Type, opt each.clone().map(|s| s.http_status.map(|v| v as i32)).collect::<Vec<_>>());
+
+    group.close()?;
+    Ok(writer.into_inner()?)
+}
+
+fn encode_logs(logs: &[Log], node: &str, region: &str) -> anyhow::Result<Vec<u8>> {
+    use parquet::basic::Compression;
+    use parquet::basic::ZstdLevel;
+    use parquet::data_type::ByteArray;
+    use parquet::data_type::ByteArrayType;
+    use parquet::data_type::Int64Type;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::ColumnPath;
+    use std::sync::Arc;
+
+    let schema = Arc::new(parse_message_type(LOG_MESSAGE_TYPE)?);
+    let properties = Arc::new(
+        WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_column_bloom_filter_enabled(ColumnPath::from("trace_id"), true)
+            .build(),
+    );
+    let mut writer = SerializedFileWriter::new(Vec::new(), schema, properties)?;
+    let mut group = writer.next_row_group()?;
+
+    macro_rules! column {
+        ($type:ty, req $values:expr) => {{
+            let mut column = group.next_column()?.expect("schema column");
+            let values = $values;
+            column.typed::<$type>().write_batch(&values, None, None)?;
+            column.close()?;
+        }};
+        ($type:ty, opt $values:expr) => {{
+            let mut column = group.next_column()?.expect("schema column");
+            let options = $values;
+            let levels: Vec<i16> = options.iter().map(|value| value.is_some() as i16).collect();
+            let values: Vec<_> = options.into_iter().flatten().collect();
+            column
+                .typed::<$type>()
+                .write_batch(&values, Some(&levels), None)?;
+            column.close()?;
+        }};
+    }
+    let text = |value: &str| ByteArray::from(value.as_bytes().to_vec());
+    let each = logs.iter();
+
+    column!(ByteArrayType, req each.clone().map(|_| text(node)).collect::<Vec<_>>());
+    column!(ByteArrayType, req each.clone().map(|_| text(region)).collect::<Vec<_>>());
+    column!(ByteArrayType, opt each.clone().map(|l| l.trace_id.map(|id| text(&hex(&id)))).collect::<Vec<_>>());
+    column!(ByteArrayType, opt each.clone().map(|l| l.span_id.map(|id| text(&hex(&id)))).collect::<Vec<_>>());
+    column!(Int64Type, req each.clone().map(|l| l.time_unix_us).collect::<Vec<_>>());
+    column!(ByteArrayType, req each.clone().map(|l| text(&l.body)).collect::<Vec<_>>());
 
     group.close()?;
     Ok(writer.into_inner()?)
@@ -542,7 +679,7 @@ mod tests {
         span.duration_us = 1_234;
         span.request_id = Some("r-1".into());
         span.queue_wait_us = Some(56);
-        let bytes = encode_parquet(&[span], "n1", "lab").unwrap();
+        let bytes = encode_spans(&[span], "n1", "lab").unwrap();
 
         let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
         assert_eq!(reader.metadata().file_metadata().num_rows(), 1);
@@ -559,9 +696,47 @@ mod tests {
     }
 
     #[test]
+    fn logs_roundtrip_with_trace_correlation() {
+        use parquet::file::reader::FileReader;
+        use parquet::file::reader::SerializedFileReader;
+
+        let log = Log {
+            trace_id: Some([0xab; 16]),
+            span_id: None,
+            time_unix_us: 42,
+            body: "otel-log-line".into(),
+        };
+        let bytes = encode_logs(&[log], "n1", "lab").unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
+        let rows: Vec<_> = reader
+            .get_row_iter(None)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row = rows[0].to_string();
+        assert!(row.contains("otel-log-line"), "{row}");
+        assert!(row.contains(&"ab".repeat(16)), "{row}");
+        assert!(row.contains("span_id: null"), "{row}");
+    }
+
+    #[test]
+    fn log_bodies_are_capped_on_a_char_boundary() {
+        let mut body = "x".repeat(LOG_BODY_CAP + 100);
+        cap_body(&mut body);
+        assert_eq!(body.len(), LOG_BODY_CAP);
+        // A multi-byte char straddling the cap truncates short, not split.
+        let mut multibyte = "x".repeat(LOG_BODY_CAP - 1);
+        multibyte.push('é');
+        multibyte.push_str(&"y".repeat(50));
+        cap_body(&mut multibyte);
+        assert!(multibyte.len() < LOG_BODY_CAP);
+        assert!(multibyte.is_char_boundary(multibyte.len()));
+    }
+
+    #[test]
     fn object_keys_partition_by_hour() {
         // 2026-08-07T14:00:07Z, in microseconds.
-        let key = object_key("n1", 1_786_111_207_000_000);
+        let key = object_key(TRACES_PREFIX, "n1", 1_786_111_207_000_000);
         assert!(
             key.starts_with("telemetry/traces/n1/2026/08/07/14/"),
             "{key}"

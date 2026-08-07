@@ -1090,14 +1090,17 @@ async fn drive(
     node: Arc<str>,
     region: Arc<str>,
 ) {
-    let mut timing = FetchTiming::start(&job, slot.id, node, region);
+    // One sampling decision per request, shared by the SERVER span and
+    // the turn context the handler's console/fetch children inherit.
+    let trace = crate::telemetry::start_trace();
+    let mut timing = FetchTiming::start(&job, slot.id, node, region, trace);
     // Held for the request's whole life, suspended or running: its promise
     // lives in this isolate's heap and every later turn must come back here.
     let _affiliation = slot.affiliate();
     let budget = js::handler_budget();
     let mut ops = Ops::new();
 
-    let (begun, started) = slot.turn(|worker| worker.turn_begin(job)).await;
+    let (begun, started) = slot.turn(|worker| worker.turn_begin(job, trace)).await;
     adopt(&mut ops, started);
     // Nothing is in flight; the reply already carries the error.
     let Some(mut entry) = begun else {
@@ -1225,7 +1228,13 @@ struct FetchTiming {
 }
 
 impl FetchTiming {
-    fn start(job: &crate::WorkerJob, isolate: usize, node: Arc<str>, region: Arc<str>) -> Self {
+    fn start(
+        job: &crate::WorkerJob,
+        isolate: usize,
+        node: Arc<str>,
+        region: Arc<str>,
+        trace: Option<crate::telemetry::TraceIds>,
+    ) -> Self {
         let (queued_at, request_id) = match job {
             crate::WorkerJob::Fetch {
                 queued_at,
@@ -1242,7 +1251,7 @@ impl FetchTiming {
             isolate,
             admitted: Instant::now(),
             emitted: false,
-            trace: crate::telemetry::start_trace(),
+            trace,
         }
     }
 
@@ -1472,9 +1481,11 @@ fn load_cell_isolate(config: Arc<WorkerConfig>) -> anyhow::Result<Worker> {
 /// this request must run *here*, because the cell it will route to lives
 /// here and routing to it in-isolate is the point.
 async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJob) {
+    let trace = crate::telemetry::start_trace();
+    let span_started = trace.map(|_| (Instant::now(), crate::telemetry::now_unix_us()));
     let budget = js::handler_budget();
     let mut ops = Ops::new();
-    let (begun, started) = slot.turn(|worker| worker.turn_begin(job)).await;
+    let (begun, started) = slot.turn(|worker| worker.turn_begin(job, trace)).await;
     adopt(&mut ops, started);
     let Some(mut entry) = begun else {
         return;
@@ -1497,6 +1508,14 @@ async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJo
             Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
         };
         adopt(&mut ops, started);
+    }
+    if let (Some(ids), Some((started, start_unix))) = (trace, span_started) {
+        let mut span =
+            crate::telemetry::Span::new(ids, "celld.fetch", crate::telemetry::KIND_SERVER);
+        span.start_unix_us = start_unix;
+        span.duration_us = started.elapsed().as_micros() as i64;
+        span.ok = entry.finished();
+        crate::telemetry::record(span);
     }
     entry.abandon();
 }
@@ -1540,6 +1559,25 @@ pub(crate) async fn drive_cell(
     if let Some(order) = order.as_mut() {
         order.wait().await;
     }
+    // One sampling decision per cell event; the seed captured before the
+    // job moves, recorded once the entry settles.
+    let trace = crate::telemetry::start_trace();
+    let span_seed = trace.map(|_| {
+        let name = match &job {
+            CellJob::Fetch { .. } => "celld.cell_fetch",
+            CellJob::Alarm { .. } => "celld.alarm",
+            CellJob::Rpc { .. } => "celld.rpc",
+            CellJob::WsOpen { .. } => "celld.ws_open",
+            CellJob::WsMessage { .. } => "celld.ws_message",
+            CellJob::WsClosed { .. } => "celld.ws_close",
+        };
+        (
+            name,
+            job.scope().to_string(),
+            Instant::now(),
+            crate::telemetry::now_unix_us(),
+        )
+    });
     let budget = js::handler_budget();
     let mut ops = Ops::new();
     // `blockConcurrencyWhile` shuts the cell's gate, and a shut gate means no
@@ -1567,7 +1605,7 @@ pub(crate) async fn drive_cell(
                     pending = Some(job);
                     return None;
                 }
-                let (begun, started) = worker.turn_begin_cell(job);
+                let (begun, started) = worker.turn_begin_cell(job, trace);
                 Some((begun, started, worker.take_alarm_moves()))
             })
             .await;
@@ -1655,6 +1693,19 @@ pub(crate) async fn drive_cell(
             })
             .await;
         report_alarm_moves(&report, moves);
+    }
+    if let (Some(ids), Some((name, cell, started, start_unix))) = (trace, span_seed) {
+        let kind = if name == "celld.cell_fetch" {
+            crate::telemetry::KIND_SERVER
+        } else {
+            crate::telemetry::KIND_INTERNAL
+        };
+        let mut span = crate::telemetry::Span::new(ids, name, kind);
+        span.start_unix_us = start_unix;
+        span.duration_us = started.elapsed().as_micros() as i64;
+        span.ok = entry.finished();
+        span.cell = Some(cell);
+        crate::telemetry::record(span);
     }
     entry.abandon();
 }
