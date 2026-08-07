@@ -1565,6 +1565,9 @@ pub(crate) async fn drive_cell(
         }
     };
     // Delivered. Whatever the caller sent next may go.
+    if let Some(order) = order.as_mut() {
+        order.delivered();
+    }
     drop(order);
     adopt(&mut ops, started);
     report_alarm_moves(&report, moves);

@@ -14,6 +14,7 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_REPLICATION_TESTS: `${runtimeRoot}/p0/runtime/epoch_seal.rs`,
   CELLD_CONFORMANCE_OWNERSHIP_TESTS: `${runtimeRoot}/p0/perf/capacity_lookup.rs`,
   CELLD_CONFORMANCE_WEBSOCKET_REGISTRY_TESTS: `${runtimeRoot}/p0/runtime/websocket_registration.rs`,
+  CELLD_CONFORMANCE_CALL_ORDER_TESTS: `${runtimeRoot}/p0/runtime/call_order.rs`,
 };
 
 // The corpus gate is a private --cfg, not a Cargo feature, so the public

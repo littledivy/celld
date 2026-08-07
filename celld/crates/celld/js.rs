@@ -61,15 +61,14 @@ static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = Onc
 /// true, synchronously in `op_do_call_impl`, and carried to the one place
 /// that decides when an event is delivered.
 ///
-/// A chain rather than a counter: each call leaves behind the receiver its
-/// successor waits on and takes its predecessor's. That makes every failure
-/// path safe without a single line to handle it — a call that never reaches
-/// a cell drops its sender, the channel closes, and the call behind it stops
-/// waiting.
+/// It is a chain, not a counter: each call leaves behind the receiver its
+/// successor waits on, and takes its predecessor's.
 ///
-/// Keyed by the calling context and not by the cell alone. Ordering
-/// unrelated callers against each other would put each of them behind the
-/// others' stragglers, and workerd promises no such thing.
+/// **The chain lives on the caller.** It was a process-wide map keyed by
+/// `(context, cell)`, which made every Durable Object call in the node take
+/// one global lock to record something only its own caller could ever read.
+/// A shared mutex on a per-request path is a scalability cliff that a small
+/// machine cannot show you, and the state was never shared to begin with.
 ///
 /// **Local delivery only.** A call routed to another node crosses HTTP,
 /// where this order has nowhere to ride, so it is dropped there. Workerd
@@ -77,65 +76,96 @@ static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = Onc
 /// reorders under both.
 pub struct CallOrder {
     /// The call before this one, or `None` if this is the first.
-    ahead: Option<tokio::sync::oneshot::Receiver<()>>,
-    /// Held until this event is delivered; dropping it releases the next.
-    _behind: CallOrderSlot,
+    ahead: Option<tokio::sync::oneshot::Receiver<Place>>,
+    /// What the call behind this one waits on.
+    release: Option<tokio::sync::oneshot::Sender<Place>>,
+    /// The caller that owns the chain, and this call's place in it.
+    caller: Arc<IoContext>,
+    cell: String,
+    seq: u64,
+    delivered: bool,
 }
+
+/// What a call hands to the one behind it.
+///
+/// `None` once this call has been delivered: the queue has moved on. `Some`
+/// when it died on the way to a cell and never took its turn, and then it
+/// is this call's own unfinished place — so the call behind waits for what
+/// this one was waiting for instead of jumping the queue.
+///
+/// Without the handoff a failed call releases its successor immediately,
+/// and a third call can be delivered ahead of a first that is still in
+/// flight. Rare, since it needs a call to fail between two that do not, and
+/// silent, since every call involved still gets an answer.
+struct Place(Option<Box<tokio::sync::oneshot::Receiver<Place>>>);
 
 impl CallOrder {
-    /// Wait for the call before this one to be delivered.
+    /// Wait for every call before this one to be delivered.
+    ///
+    /// A loop rather than one await because a call that died hands back
+    /// what *it* was waiting for. `Err` is the chain ahead going away
+    /// entirely, which is nothing left to wait for.
     pub async fn wait(&mut self) {
-        if let Some(ahead) = self.ahead.take() {
-            let _ = ahead.await;
+        let mut ahead = self.ahead.take();
+        while let Some(place) = ahead {
+            ahead = match place.await {
+                Ok(Place(forward)) => forward.map(|boxed| *boxed),
+                Err(_) => None,
+            };
         }
+    }
+
+    /// This call has been delivered; the one behind it may go.
+    pub fn delivered(&mut self) {
+        self.delivered = true;
     }
 }
 
-/// The chain's tail for one `(caller, cell)`, removed when nothing follows.
-struct CallOrderSlot {
-    key: (u64, String),
-    seq: u64,
-    _release: tokio::sync::oneshot::Sender<()>,
-}
-
-impl Drop for CallOrderSlot {
+impl Drop for CallOrder {
     fn drop(&mut self) {
-        let mut orders = call_orders().lock().unwrap();
-        if orders
-            .get(&self.key)
-            .is_some_and(|(seq, _)| *seq == self.seq)
-        {
-            orders.remove(&self.key);
+        // Nothing followed this call, so the chain is empty and its tail is
+        // only a leak. A caller's chains outlive its calls otherwise, and a
+        // cell isolate's default caller outlives everything.
+        let mut chains = self.caller.call_chains.lock().unwrap();
+        if chains.tails.get(&self.cell).is_some_and(|(seq, _)| *seq == self.seq) {
+            chains.tails.remove(&self.cell);
+        }
+        drop(chains);
+        if let Some(release) = self.release.take() {
+            let forward = (!self.delivered).then(|| self.ahead.take()).flatten();
+            let _ = release.send(Place(forward.map(Box::new)));
         }
     }
 }
 
-type CallOrders = HashMap<(u64, String), (u64, tokio::sync::oneshot::Receiver<()>)>;
-static CALL_ORDERS: OnceLock<Mutex<CallOrders>> = OnceLock::new();
-static NEXT_CALL_ORDER: AtomicU64 = AtomicU64::new(0);
-
-fn call_orders() -> &'static Mutex<CallOrders> {
-    CALL_ORDERS.get_or_init(|| Mutex::new(HashMap::new()))
+/// One caller's chains, one per cell it has called.
+#[derive(Default)]
+struct CallChains {
+    next_seq: u64,
+    tails: HashMap<String, (u64, tokio::sync::oneshot::Receiver<Place>)>,
 }
 
-/// Take this call's place in its caller's order for `cell`. Synchronous, so
+/// Take this call's place in its caller's chain for `cell`. Synchronous, so
 /// the places are taken in the order the script made the calls.
-fn enter_call_order(cell: &str) -> CallOrder {
-    let key = (current_context().id, cell.to_string());
-    let seq = NEXT_CALL_ORDER.fetch_add(1, Ordering::Relaxed);
+fn enter_call_order(caller: Arc<IoContext>, cell: &str) -> CallOrder {
     let (release, next) = tokio::sync::oneshot::channel();
-    let ahead = call_orders()
-        .lock()
-        .unwrap()
-        .insert(key.clone(), (seq, next))
-        .map(|(_, ahead)| ahead);
+    let (seq, ahead) = {
+        let mut chains = caller.call_chains.lock().unwrap();
+        chains.next_seq += 1;
+        let seq = chains.next_seq;
+        let ahead = chains
+            .tails
+            .insert(cell.to_string(), (seq, next))
+            .map(|(_, ahead)| ahead);
+        (seq, ahead)
+    };
     CallOrder {
         ahead,
-        _behind: CallOrderSlot {
-            key,
-            seq,
-            _release: release,
-        },
+        release: Some(release),
+        caller,
+        cell: cell.to_string(),
+        seq,
+        delivered: false,
     }
 }
 
@@ -4204,7 +4234,7 @@ fn op_do_call_impl(
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Taken here and nowhere later: this is the last point that still runs
     // in the order the script made the calls.
-    let order = Some(enter_call_order(&cell));
+    let order = Some(enter_call_order(current_context(), &cell));
     let (request_id, cancel, cancel_guard) = if cancellable {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
@@ -7211,6 +7241,11 @@ fn op_ws_attachment_set(
 mod websocket_registry_private {
     include!(env!("CELLD_CONFORMANCE_WEBSOCKET_REGISTRY_TESTS"));
 }
+
+#[cfg(all(test, celld_internal_tests))]
+mod call_order_private {
+    include!(env!("CELLD_CONFORMANCE_CALL_ORDER_TESTS"));
+}
 fn op_storage_get(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -8183,10 +8218,10 @@ fn op_atob(
 /// construction, because only the isolate's holder can reach a context, and
 /// they are taken about twice per request.
 pub struct IoContext {
-    /// Identity, for things keyed by "which caller is this" —
-    /// `enter_call_order` is the only one. The `Arc`'s address would do
-    /// until an address is reused.
-    id: u64,
+    /// This caller's delivery order for each cell it has called. See
+    /// `CallOrder` — it is here rather than in a process-wide map because
+    /// nothing outside this caller ever reads it.
+    call_chains: Mutex<CallChains>,
     /// Event frames, innermost last. A frame collects the `waitUntil`
     /// promises registered while it is the innermost one.
     ///
@@ -8224,12 +8259,10 @@ pub struct IoContext {
     egress: Mutex<Vec<(String, u64)>>,
 }
 
-static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(0);
-
 impl IoContext {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            call_chains: Mutex::new(CallChains::default()),
             events: Mutex::new(Vec::new()),
             sockets: Mutex::new(Vec::new()),
             pending_sockets: Mutex::new(Vec::new()),
