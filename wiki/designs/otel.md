@@ -149,12 +149,17 @@ trace ids for testing. DST thinking inside an otel implementation.
 - **Open question — the npm registration slot.** In Deno the hijack
   is unambiguous: the process belongs to one user, so code binding
   `@opentelemetry/api` *should* land in the process's pipeline. celld
-  is multi-tenant: a Worker bundling the otel API raises questions
-  Deno never faces — whose pipeline do tenant spans enter, the node
-  operator's or the app developer's; per-deployment OTLP endpoints;
-  what a tenant may see of host spans. The mechanism is trivial to
-  copy; the tenancy model it implies is not, and adopting it without
-  answering those questions would be a mistake. Undecided (ry).
+  is single-tenant too — the operator and the app developer are the
+  same party — so the ownership half of Deno's assumption carries.
+  What stays open is narrower and still real: **platform parity** — a
+  Worker that bundles `@opentelemetry/api` does not get a live global
+  provider on Cloudflare, so populating the slot makes the same code
+  observably behave differently on celld, and the compat surface is
+  supposed to be workerd's; and **attribution** — cells of many
+  classes share isolates and one script serves many cells, so what
+  the instrumentation scope and resource say per span needs a design,
+  where Deno has exactly one script per process. Mechanism trivial,
+  meaning undecided (ry).
 
 Not in scope here: when to build any of this. The decision that
 *is* recorded: the lab charts do not wait for it.
