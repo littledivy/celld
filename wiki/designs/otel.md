@@ -455,7 +455,13 @@ keep-it-out-of-the-binary trade the Parquet sink made by skipping
 arrow; standard `OTEL_EXPORTER_OTLP_{ENDPOINT,HEADERS,TIMEOUT}` and
 `OTEL_SERVICE_NAME`; boots with no bucket at all, black-box-tested
 against a fake collector receiving both signals with the resource
-attached — and the retention sweep: a task beside the pump listing
+attached, and manually verified against the real otelcol (v0.158.0,
+debug exporter): zero decode errors, the resource and log body
+decode, and an injected traceparent came back out of the collector's
+own parser as the adopted trace id, the caller's span as the SERVER
+span's parent, and the outbound CLIENT span parented under it with
+url.full — the whole tree through a third-party decoder. A repeatable
+version of that check belongs in full-tests.yml, not the fast tier — and the retention sweep: a task beside the pump listing
 day partitions across *all* nodes' prefixes (a dead node's telemetry
 expires too), deleting only keys the layout proves are dated
 telemetry, enforcing the current configuration with the per-object
@@ -464,6 +470,18 @@ dead nodes, watches them vanish on a 200ms test cadence, and pins
 that undated keys and fresh objects survive. What v1 still owes is
 exactly one thing, and it is a measurement, not a feature: the fleet
 observability-tax run for the lab chart.
+
+**The query story, verified live (2026-08-07).** celld writing to a
+real minio, DuckDB querying the bucket over S3 with the design's own
+bootstrap (httpfs, secret, views, `trace()`/`slow()` macros): span
+aggregation by name and kind, `url.full`/status on outbound fetches,
+cell spans with the Worker->DO parent visible as
+`parent_remote = false` — and the join the schema exists for,
+`logs JOIN traces ON (trace_id, span_id)`, landing every console line
+inside its owning span, the DO's line inside `celld.cell_fetch`. One
+footnote the docs page must carry: S3-compatible endpoints (minio,
+and likely others) need `URL_STYLE 'path'` and `USE_SSL false` in the
+DuckDB secret — the defaults assume AWS virtual-hosted style.
 
 **Trace context across boundaries (landed 2026-08-07, except the
 peer hop).** celld is one component in a larger system (ry), so

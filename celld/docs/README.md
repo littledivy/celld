@@ -72,6 +72,7 @@ A cell fits a workload that divides into named, stateful units:
 - [Ownership and fencing](fencing.md)
 - [limitations](limitations.md)
 - [Security](security.md)
+- [Telemetry](telemetry.md)
 - [Testing](testing.md)
 
 ## Install
