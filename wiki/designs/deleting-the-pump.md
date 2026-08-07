@@ -778,8 +778,8 @@ model is still blocking.
    shell keeps the waking.*
 4. **Drive cell events**, deleting `service_reentrant`, the deferral queue
    and `CELLS_IN_FLIGHT` together — they are one mechanism and removing
-   them piecemeal leaves a half-guarded stack. *Written, corpus green, one
-   end-to-end failure left. See "Where step 8 actually stands" below.*
+   them piecemeal leaves a half-guarded stack. *Done on a branch, private
+   suite green. See "Where step 8 actually stands" below.*
 5. **Cells join the stateless pool**; `CellIsolates` goes, `place_cell` and
    `Residency` return.
 6. **Re-enable the in-isolate fast path** and measure it against the 2x in
@@ -792,10 +792,10 @@ Steps 0-3 are on `main`. Step 4 lives on
 conformance corpus is green there: 209 of 210, zero failures**, up from 189
 when the branch was first written. It is clippy-clean and formatted.
 
-One thing blocks landing, and it is not in the corpus — see "The one
-blocker" below. The other thing that blocks landing is the shape of the
-branch itself: three WIP commits, one of them 2,300 lines, is neither
-reviewable nor bisectable.
+The **private suite is green end to end**, twice consecutively —
+conformance, DST, clippy, and the black-box binary suites. What blocks
+landing is now only the shape of the branch: three WIP commits, one of them
+2,300 lines, is neither reviewable nor bisectable.
 
 #### The corpus routes cells through the reentrancy this deletes
 
@@ -872,29 +872,29 @@ became an entry, and each was named by a test rather than by reading:
   WORKER-NEVER-NESTED is structural now. The DST `twin_gate` caught it the
   first time the corpus ran green — tested by the simulator, run by nobody.
 
-#### The one blocker
+#### The blocker that was not one
 
-`tests/runtime/celld.ts`, "celld drives the existing chatroom alarm through
-a core timer", hangs. It passes on `main` in 2 s.
+An earlier revision of this page recorded a blocker here: `celld.ts`'s
+"celld drives the existing chatroom alarm through a core timer" hung, and
+the evidence said the core's message loop had stopped serving — `/evict`
+never reached `stop_cell`, and every tokio worker was parked.
 
-What is known, measured rather than guessed:
+**The private suite is green end to end, twice in a row.** The hang does
+not reproduce, and most of it was self-inflicted: the probe added to
+diagnose it printed on *every* cell request, into a stderr pipe the test
+does not drain until it finishes, and that test polls every 20 ms for three
+seconds. celld blocked in `write(2)`. That accounts for all of it — the
+parked workers, the core that stopped serving, and `stop_cell`'s probe
+never printing, because its own print was the thing blocking.
 
-- The alarm **does** fire. The test gets past its assertion and hangs on
-  the `/evict/<cell>` request that follows.
-- `/evict` sends `Message::Evict` to the core's message loop and awaits the
-  reply, so **the core loop has stopped serving**. It never reaches
-  `stop_cell` — a probe there never prints.
-- Every tokio worker is parked (`sample`: all `__psynch_cvwait`). The
-  runtime is idle, so this is a **lost wakeup, not a stall**.
-- `drain_arm_gates` is not it: it returns early because the cell has no
-  wake-entry gates.
-- It needs the test's own `CELLD_MAX_RESIDENT_CELLS=1` to appear, which
-  points at the residency and eviction path rather than at the drives.
+Two things are worth keeping rather than deleting:
 
-The next probe belongs in the core's effect loop in `main.rs` — which
-effect is in flight when it stops. The corpus cannot see this because the
-corpus never runs the core; only the black-box binary does, which is the
-lesson worth keeping from it.
+- **The first occurrence predates those probes**, so this is not a closed
+  root cause. If it returns, the shape to suspect first is output
+  backpressure from a piped stderr nothing reads, not a scheduling bug.
+- **Instrumentation on a per-request path is not free** when the harness
+  pipes stderr. A probe there has to be rate-limited or written somewhere
+  the test drains.
 
 #### How it should land
 
@@ -919,13 +919,13 @@ neither is reachable until events are entries.
 
 **Order of work from here**
 
-1. Find the core-loop stall and fix it, so the private suite is green end
-   to end. Nothing else can be trusted until then: the corpus does not run
-   the core.
-2. Re-cut the branch as the four commits above, each green.
-3. Then steps 5 and 6 — cells join the stateless pool, and the in-isolate
-   fast path comes back and is measured against the 2x in
-   `engine/load-under-pressure.md`.
+1. Re-cut the branch as the four commits above, each green, and land it.
+2. Then step 5 — cells join the stateless pool, `CellIsolates` goes, and
+   `place_cell` and `Residency` come back.
+3. Then step 6 — the in-isolate fast path returns and is measured against
+   the 2x in `engine/load-under-pressure.md`. That measurement is the
+   point of the whole exercise: the fast path was disabled because `A -> B`
+   ran B nested inside A, and nothing nests now.
 
 ### What to verify, not assume
 
