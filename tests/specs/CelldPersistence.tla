@@ -51,10 +51,19 @@ CONSTANTS
     ResetOnFailedProof,       \* C3: a durability proof that fails discards the
                               \* cell's unreplicated state instead of leaving it
                               \* resident and readable
-    VerifyOwnershipBeforeReveal \* C1: after the replica proves a position
+    VerifyOwnershipBeforeReveal, \* C1: after the replica proves a position
                               \* durable under THIS epoch's prefix, re-read
                               \* own.json and require it still names this node
                               \* at this epoch before revealing anything.
+    SealOnRestore             \* local extension past a5443ef8 (2026-08-06):
+                              \* the first bucket restore of a prefix seals it
+                              \* at the content it read, and every later
+                              \* restore of that prefix loads the sealed cut
+                              \* rather than the prefix's current content —
+                              \* LtxRepl::read_or_seal. The cut is RECORDED in
+                              \* both modes; this switch decides whether
+                              \* restore USES it, so the unsealed model still
+                              \* knows which stale uploads landed post-seal.
 
 ASSUME NoNode \notin Nodes
 
@@ -80,6 +89,13 @@ VARIABLES
     prefix,         \* [Epochs -> SUBSET Writes]  cells/<c>/ltx/e<epoch>/
                     \* {} means the prefix holds no LTX at all
 
+    (* ---- bucket, local extension: the restore-source seal ---- *)
+    sealHas,        \* [Epochs -> BOOLEAN]  cells/<c>/ltx/e<n>.seal.json exists
+    sealCut,        \* [Epochs -> SUBSET Writes]  the content the sealer read
+    staleAfterSeal, \* writes a non-resident owner uploaded into an already-
+                    \* sealed prefix and nobody ever acked — exactly what a
+                    \* later restore must never serve
+
     (* ---- local disk, survives a crash ---- *)
     snap,           \* [Nodes -> [Epochs -> SUBSET Writes]]  <e>/db.sqlite.hibernated
     snapHas,        \* [Nodes -> [Epochs -> BOOLEAN]]
@@ -96,13 +112,17 @@ VARIABLES
     escaped         \* writes the cell's state already included when an outbound
                     \* side effect left the process -- an unretractable fact
 
-vars == << own, prefix, snap, snapHas, resident, mem, memEpoch, acked, issued, escaped, failed >>
+vars == << own, prefix, sealHas, sealCut, staleAfterSeal, snap, snapHas,
+           resident, mem, memEpoch, acked, issued, escaped, failed >>
 
 NullOwn == [present |-> FALSE, node |-> NoNode, epoch |-> 0, ver |-> 0]
 
 Init ==
     /\ own = NullOwn
     /\ prefix = [e \in Epochs |-> {}]
+    /\ sealHas = [e \in Epochs |-> FALSE]
+    /\ sealCut = [e \in Epochs |-> {}]
+    /\ staleAfterSeal = {}
     /\ snap = [n \in Nodes |-> [e \in Epochs |-> {}]]
     /\ snapHas = [n \in Nodes |-> [e \in Epochs |-> FALSE]]
     /\ resident = [n \in Nodes |-> FALSE]
@@ -134,6 +154,13 @@ OwnSnapshots(n) == {e \in Epochs : snapHas[n][e]}
 NewestOwnSnapshot(n) ==
     CHOOSE e \in OwnSnapshots(n) : \A f \in OwnSnapshots(n) : f <= e
 
+\* What the bucket branch loads: the sealed cut when the prefix has been
+\* restored before and sealing is on, else the prefix's current content
+\* (which is also what the first restorer seals it at).
+BucketRestore ==
+    LET e == HighestNonempty
+    IN IF SealOnRestore /\ sealHas[e] THEN sealCut[e] ELSE prefix[e]
+
 RestoreSource(n, epoch, fresh, tookOver) ==
     IF fresh
     THEN {}
@@ -144,8 +171,16 @@ RestoreSource(n, epoch, fresh, tookOver) ==
     ELSE IF PreviousReusable(epoch, tookOver) /\ snapHas[n][epoch - 1]
     THEN snap[n][epoch - 1]
     ELSE IF NonemptyEpochs # {}
-    THEN prefix[HighestNonempty]
+    THEN BucketRestore
     ELSE {}
+
+\* Does this activation take the bucket branch (and therefore seal)?
+UsesBucket(n, epoch, fresh, tookOver) ==
+    /\ ~fresh
+    /\ ~(BreakReuseAnySnapshot /\ OwnSnapshots(n) # {})
+    /\ ~snapHas[n][epoch]
+    /\ ~(PreviousReusable(epoch, tookOver) /\ snapHas[n][epoch - 1])
+    /\ NonemptyEpochs # {}
 
 (***************************************************************************)
 (* Activation.                                                              *)
@@ -167,8 +202,16 @@ Activate(n) ==
                      epoch |-> epoch, ver |-> own.ver + 1]
           /\ mem' = [mem EXCEPT ![n] = RestoreSource(n, epoch, fresh, tookOver)]
           /\ memEpoch' = [memEpoch EXCEPT ![n] = epoch]
+          \* read_or_seal: the first bucket restore of a prefix records the
+          \* cut it read, before reading a byte. Recorded in both modes so
+          \* the unsealed model still knows what landed post-seal.
+          /\ IF UsesBucket(n, epoch, fresh, tookOver) /\ ~sealHas[HighestNonempty]
+             THEN /\ sealHas' = [sealHas EXCEPT ![HighestNonempty] = TRUE]
+                  /\ sealCut' = [sealCut EXCEPT ![HighestNonempty] = prefix[HighestNonempty]]
+             ELSE UNCHANGED << sealHas, sealCut >>
     /\ resident' = [resident EXCEPT ![n] = TRUE]
-    /\ UNCHANGED << prefix, snap, snapHas, acked, issued, escaped, failed >>
+    /\ UNCHANGED << prefix, snap, snapHas, acked, issued, escaped, failed,
+                    staleAfterSeal >>
 
 (***************************************************************************)
 (* Serving.                                                                 *)
@@ -178,7 +221,8 @@ Write(n) ==
     /\ \E w \in Writes \ issued :
         /\ mem' = [mem EXCEPT ![n] = mem[n] \cup {w}]
         /\ issued' = issued \cup {w}
-    /\ UNCHANGED << own, prefix, snap, snapHas, resident, memEpoch, acked, escaped, failed >>
+    /\ UNCHANGED << own, prefix, snap, snapHas, resident, memEpoch, acked,
+                    escaped, failed, sealHas, sealCut, staleAfterSeal >>
 
 \* Replica::sync -- the whole current database becomes durable under THIS
 \* epoch's prefix.
@@ -187,7 +231,8 @@ Sync(n) ==
     /\ prefix' = [prefix EXCEPT
                     ![IF BreakEpochPrefixFence /\ own.epoch \in Epochs
                       THEN own.epoch ELSE memEpoch[n]] = mem[n]]
-    /\ UNCHANGED << own, snap, snapHas, resident, mem, memEpoch, acked, issued, escaped, failed >>
+    /\ UNCHANGED << own, snap, snapHas, resident, mem, memEpoch, acked,
+                    issued, escaped, failed, sealHas, sealCut, staleAfterSeal >>
 
 \* What this node may safely reveal.
 \*
@@ -218,7 +263,8 @@ Ack(n) ==
     /\ \E w \in (mem[n] \ acked) :
         /\ "response" \notin GatedChannels \/ w \in Revealable(n)
         /\ acked' = acked \cup {w}
-    /\ UNCHANGED << own, prefix, snap, snapHas, resident, mem, memEpoch, issued, escaped, failed >>
+    /\ UNCHANGED << own, prefix, snap, snapHas, resident, mem, memEpoch,
+                    issued, escaped, failed, sealHas, sealCut, staleAfterSeal >>
 
 \* An OUTBOUND side effect: `fetch()` to a third party, a frame on a socket the
 \* isolate opened itself, an RPC to another service. Once it leaves the
@@ -236,7 +282,7 @@ ExternalEffect(n) ==
         channel \in GatedChannels => mem[n] \subseteq Revealable(n)
     /\ escaped' = escaped \cup mem[n]
     /\ UNCHANGED << own, prefix, snap, snapHas, resident, mem, memEpoch,
-                    acked, issued, failed >>
+                    acked, issued, failed, sealHas, sealCut, staleAfterSeal >>
 
 \* C3. The durability proof came back negative -- the replica could not prove
 \* the write, or C1's ownership check failed. celld today releases the response
@@ -260,7 +306,8 @@ FailedProof(n) ==
        THEN /\ resident' = [resident EXCEPT ![n] = FALSE]
             /\ snapHas' = [snapHas EXCEPT ![n][memEpoch[n]] = FALSE]
        ELSE UNCHANGED << resident, snapHas >>
-    /\ UNCHANGED << own, prefix, snap, mem, memEpoch, acked, issued, escaped >>
+    /\ UNCHANGED << own, prefix, snap, mem, memEpoch, acked, issued,
+                    escaped, sealHas, sealCut, staleAfterSeal >>
 
 (***************************************************************************)
 (* Leaving.                                                                 *)
@@ -275,7 +322,8 @@ HibernateSticky(n) ==
     /\ snap' = [snap EXCEPT ![n][memEpoch[n]] = mem[n]]
     /\ snapHas' = [snapHas EXCEPT ![n][memEpoch[n]] = TRUE]
     /\ resident' = [resident EXCEPT ![n] = FALSE]
-    /\ UNCHANGED << own, mem, memEpoch, acked, issued, escaped, failed >>
+    /\ UNCHANGED << own, mem, memEpoch, acked, issued, escaped, failed,
+                    sealHas, sealCut, staleAfterSeal >>
 
 \* Rebalancing eviction: hand the cell to the fleet. The record is released and
 \* the local database is NOT preserved.
@@ -284,7 +332,8 @@ HibernateRelease(n) ==
     /\ prefix' = [prefix EXCEPT ![memEpoch[n]] = mem[n]]
     /\ own' = [own EXCEPT !.node = NoNode, !.ver = own.ver + 1]
     /\ resident' = [resident EXCEPT ![n] = FALSE]
-    /\ UNCHANGED << snap, snapHas, mem, memEpoch, acked, issued, escaped, failed >>
+    /\ UNCHANGED << snap, snapHas, mem, memEpoch, acked, issued, escaped,
+                    failed, sealHas, sealCut, staleAfterSeal >>
 
 \* Losing the cell without a clean handoff: SIGKILL, or fence_node stopping
 \* the runtime because the node lease expired. Nothing is flushed and no local
@@ -293,7 +342,8 @@ HibernateRelease(n) ==
 Crash(n) ==
     /\ resident[n]
     /\ resident' = [resident EXCEPT ![n] = FALSE]
-    /\ UNCHANGED << own, prefix, snap, snapHas, mem, memEpoch, acked, issued, escaped, failed >>
+    /\ UNCHANGED << own, prefix, snap, snapHas, mem, memEpoch, acked,
+                    issued, escaped, failed, sealHas, sealCut, staleAfterSeal >>
 
 \* THE CONTROL-PLANE / DATA-PLANE RACE.
 \*
@@ -309,10 +359,20 @@ Crash(n) ==
 StaleSync(n) ==
     /\ ~resident[n]
     /\ memEpoch[n] \in Epochs
-    /\ prefix' = [prefix EXCEPT
-                    ![IF BreakEpochPrefixFence /\ own.epoch \in Epochs
-                      THEN own.epoch ELSE memEpoch[n]] = mem[n]]
-    /\ UNCHANGED << own, snap, snapHas, resident, mem, memEpoch, acked, issued, escaped, failed >>
+    /\ LET target == IF BreakEpochPrefixFence /\ own.epoch \in Epochs
+                      THEN own.epoch ELSE memEpoch[n]
+       IN /\ prefix' = [prefix EXCEPT ![target] = mem[n]]
+          \* A late upload into a prefix somebody already restored-and-sealed:
+          \* the never-acked writes it introduces BEYOND the sealed cut are
+          \* what the seal exists to keep dead. Content at or below the cut
+          \* is restorable no matter who re-uploads it — in the real system
+          \* those are TXIDs the seal already covers.
+          /\ staleAfterSeal' = IF sealHas[target]
+                               THEN staleAfterSeal \cup
+                                        ((mem[n] \ acked) \ sealCut[target])
+                               ELSE staleAfterSeal
+    /\ UNCHANGED << own, snap, snapHas, resident, mem, memEpoch, acked, issued,
+                    escaped, failed, sealHas, sealCut >>
 
 Next ==
     \E n \in Nodes :
@@ -379,5 +439,15 @@ NodeSymmetry == Permutations(Nodes)
 TypeOK ==
     /\ resident \in [Nodes -> BOOLEAN]
     /\ acked \subseteq Writes
+
+\* Local extension: what the seal claims, exactly. A write a non-resident
+\* owner uploaded into an ALREADY-SEALED prefix, and that nobody ever acked,
+\* never reaches a resident cell. It says nothing about stale uploads that
+\* land BEFORE the first restore seals the prefix — those are
+\* indistinguishable inside the prefix, and closing them is the per-commit
+\* head CAS (wiki/designs/write-ack-fencing.md), not the seal.
+NoResurrectionPastSeal ==
+    \A n \in Nodes :
+        resident[n] => (mem[n] \cap staleAfterSeal) \subseteq acked
 
 ===============================================================================

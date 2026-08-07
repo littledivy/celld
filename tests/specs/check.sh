@@ -43,6 +43,8 @@ FAST_SET=(
   "BrokenRestorePicksLowest.cfg  CelldPersistence.tla fail"
   "BrokenReuseAnySnapshot.cfg    CelldPersistence.tla fail"
   "BrokenPreviousEpochReuse.cfg  CelldPersistence.tla fail" # fails on the base pre-fix config, not the break — see README
+  "SealedRestore.cfg             CelldPersistence.tla pass" # the epoch seal: post-seal stale uploads never resurrect
+  "UnsealedRestore.cfg           CelldPersistence.tla fail" # same protocol without the seal: the empty-epoch resurrection
 )
 FULL_SET=(
   "CelldLeaseFixed.cfg       CelldLease.tla          pass"
