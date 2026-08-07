@@ -46,6 +46,15 @@ Entrypoint property surface:
 
 ## Implementation notes
 
+- A stub op waits on the input gate of the cell that minted the stub.
+  It is the only delivery point inside the isolate — every other one is
+  a drive, which asks in Rust before it begins a turn — so it asks
+  through `__gate_wait` in `harness.js` instead. A stub minted while a
+  critical section runs carries that section and re-enters it rather
+  than queueing behind it (Workerd's `IoContext::makeReentryCallback`),
+  which is what lets `doCallbackBlockingConcurrency` receive its
+  callback. Without the wait, `blockConcurrencyWhile` held back
+  everything except calls on the actor's own exported stubs.
 - Wire envelope: the first byte tags the payload. `0xff` (the clone
   version header) = plain clone decoded as-is — the common case pays one
   byte-compare; `0x01` = clone of a lifted tree with capability (stub)

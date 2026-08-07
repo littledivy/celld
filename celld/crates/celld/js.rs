@@ -3540,6 +3540,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__op_timer" => op_timer,
         "__timer_alloc" => op_timer_alloc,
         "__gate_acquire" => op_gate_acquire,
+        "__gate_wait" => op_gate_wait,
         "__gate_release" => op_gate_release,
         "__timer_cancel" => op_timer_cancel,
         "__crypto_operation" => op_crypto_operation,
@@ -4631,19 +4632,6 @@ fn op_timer(
     rv.set(p);
 }
 
-/// `__gate_acquire(scope)` -> this block's event id. **Synchronous.**
-///
-/// Not a promise, and that is the entire point. An asynchronous acquire
-/// leaves a window between a block starting and the gate shutting, and a
-/// cell that delivers an event in that window deadlocks: the new event waits
-/// on a gate held by an event suspended beneath it on the stack, which
-/// nothing can release. Shutting the gate in the same JS call that asks
-/// removes the window.
-///
-/// It cannot fail. A block runs inside an event, an event runs because a
-/// delivery point found the gate open, so no second event is running to
-/// acquire second. `celld_logic::gate::InputGate::acquire` panics if that is
-/// ever untrue.
 /// `__gate_acquire(scope)` — take the cell's input gate for a
 /// `blockConcurrencyWhile`, waiting if another block holds it.
 ///
@@ -4705,6 +4693,40 @@ fn op_gate_acquire(
                 // this runs on a tokio worker, and a bare `continue` here
                 // starved the runtime.
                 None => tokio::task::yield_now().await,
+            }
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// `__gate_wait(scope)` — settle when the cell's input gate is open.
+///
+/// The gate's other side. `op_gate_acquire` is for something that wants to
+/// *hold* the gate; this is for something that only has to arrive after it,
+/// which is every event the gate exists to hold back. A drive does this in
+/// Rust before it begins a turn; an RPC stub op does it here, because it is
+/// dispatched inside the isolate and never becomes a drive.
+///
+/// Rejecting matters as much as resolving: a critical section that failed
+/// reset the cell, so what waited behind it is refused with the reason
+/// rather than run against state that no longer exists.
+fn op_gate_wait(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let id = asyncrt::enqueue(async move {
+        loop {
+            match cell_gate_wait(&cell) {
+                None => return Ok(String::new()),
+                Some(open) => match open.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(failure)) => return Err(failure),
+                    Err(_) => {
+                        return Err("cell stopped while waiting for its input gate".to_string())
+                    }
+                },
             }
         }
     });

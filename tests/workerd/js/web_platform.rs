@@ -624,7 +624,7 @@ fn run_suite_with(
         suite_databases.push((actor_scope, actor_path));
     }
 
-    let names: Vec<String> = serde_json::from_str(
+    let mut names: Vec<String> = serde_json::from_str(
         &suite
             .as_ref()
             .unwrap()
@@ -632,6 +632,14 @@ fn run_suite_with(
             .expect("list suite groups"),
     )
     .expect("group list is JSON");
+
+    // A debugging convenience, not a gate: `CELLD_SUITE_ONLY=name,name` runs
+    // those groups alone. A filtered run always ends in a panic carrying the
+    // results, so it reports what happened and can never be read as green.
+    let only = std::env::var("CELLD_SUITE_ONLY").ok();
+    if let Some(only) = &only {
+        names.retain(|name| only.split(',').any(|want| want == name));
+    }
 
     // One dispatch per group. A group that stalls or aborts the actor would
     // otherwise take the whole suite with it and hide which one failed; on
@@ -697,6 +705,9 @@ fn run_suite_with(
     let _ = std::fs::remove_file(format!("{path}-wal"));
     let _ = std::fs::remove_file(format!("{path}-shm"));
 
+    if only.is_some() {
+        panic!("CELLD_SUITE_ONLY run:\n{results:#?}");
+    }
     results
 }
 
@@ -1532,48 +1543,7 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
     check_suite(&results, JS_RPC_KNOWN_FAILURES);
 }
 
-/// 26/29 groups pass. What an application loses:
-///
-/// - `portAbortCall` — two separate faults stacked, ledgered together
-///   because the first hides the second.
-///
-///   The visible one is ours and predates the turn model: `stub.ping()`
-///   answers a node over a *local* value session, so calling it walks the
-///   resolved value and throws `TypeError: The RPC value is not callable`.
-///   Workerd pipelines the same call to the peer, where the broken actor
-///   rejects it with the actor's own error. `assert.rejects` calls a
-///   callable before it awaits a thenable — correctly, and Node does the
-///   same — and every RPC node is a Proxy over a function, so it takes that
-///   path. The node must stay callable: `proxiedRpcTarget` does
-///   `env.MyService.identity(...)()` and depends on it.
-///
-///   Behind it: a call issued in the same tick as a throwing
-///   `blockConcurrencyWhile` resolves where it should reject.
-///
-///   Three explanations for that have been tested against the live binary
-///   and **all three are wrong** — recorded so nobody spends another
-///   afternoon on them. Cell delivery *is* ordered: two calls issued
-///   back-to-back on one stub arrive in that order, twelve runs out of
-///   twelve. The input gate *does* hold: a call issued after one entering a
-///   critical section observes its writes rather than racing them. And a
-///   *throwing* critical section *does* break the actor and reject the call
-///   queued behind it, with the block's own error. All three are now pinned
-///   by `cellEventOrderingSurvivesConcurrency` in `runtime_modes.ts`.
-///
-///   A fourth explanation was tried and is also wrong, but it found a real
-///   bug on the way: a call *queued on the cell's input gate* when a
-///   critical section failed used to be released to run against the reset
-///   cell instead of refused. That is fixed — the failure now rides with
-///   the gate release and its waiters are refused with it — and
-///   `cellEventOrderingSurvivesConcurrency` pins it. `portAbortCall` did
-///   not move, which is the useful part of the result: the RPC stub call
-///   never queues on the cell's gate, so whatever refuses it is not that
-///   mechanism.
-///
-///   What is left, and now by elimination rather than by guess: `stub` here
-///   is an `RpcTarget` the actor returned, not the actor itself, and a stub
-///   held over a broken actor is what fails to reject.
-///
+/// 27/29 groups pass. What an application loses:
 ///
 /// - `connectBinding` — it cannot open a `connect()` TCP socket through a
 ///   service binding.
@@ -1587,7 +1557,7 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
 ///
 /// See `js-rpc-cases.md` for the per-failure ledger.
 const JS_RPC_KNOWN_FAILURES: &[&str] =
-    &["connectBinding", "namedServiceBinding", "portAbortCall"];
+    &["connectBinding", "namedServiceBinding"];
 
 #[test]
 fn workerd_stub_storage_suite_runs_through_raw_v8() {

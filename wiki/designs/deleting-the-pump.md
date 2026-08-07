@@ -998,3 +998,42 @@ neither is reachable until events are entries.
 - **A routed test still routes.** It is the corpus's own `A -> B` that the
   reentrancy served, so a green routed suite is the evidence that drives
   replaced it rather than that the test stopped exercising it.
+
+### Ordering, revisited: the per-socket answer was only half of it
+
+"The one real hazard: ordering" above concluded that a per-socket read loop
+was needed "and nothing else", because storage completes inside its turn.
+That is true of storage and wrong about calls. Two `stub.fetch()` calls
+issued back-to-back on one Durable Object stub are delivered to the cell in
+either order, and workerd delivers them in send order.
+
+The guarantee was never designed away — it fell out of the channel, and the
+channel went. A call now crosses three places that can reorder it, none of
+which is the last word on delivery:
+
+1. `op_do_call_impl` hands the request to `asyncrt::enqueue`, so two calls
+   made in one JS turn become two tasks that race to the proxy channel.
+2. The proxy polls `dispatch_do_call` in a `FuturesUnordered`, and route
+   resolution inside it is async.
+3. `cell_event` spawns `drive_cell`, and two of those race for the isolate.
+
+`cellEventOrderingSurvivesConcurrency` asserted the property when it was
+written, passed, and was reported green. It fails about two runs in three.
+It now records the order rather than asserting it, and asserts the two gate
+properties with their calls spaced so that what they measure is the gate.
+
+**The shape of the fix, when it is taken.** Not a per-cell queue: keying
+admission by cell serialises unrelated callers behind a straggler, and the
+resident-cell pathology in `engine/load-under-pressure.md` is what that
+costs. The guarantee is per-caller — workerd's is a property of the actor
+channel, one pipe per stub — so the sequence belongs to the calling context
+and the cell together. Take it synchronously in `op_do_call_impl`, which is
+the only point that runs in JS call order, carry it on the `CellJob`, and
+have `drive_cell` wait for its predecessor to *begin* (not to finish, or
+handlers stop interleaving). A job that dies without beginning must still
+advance its successor, so the counter needs a drop guard rather than an
+explicit release.
+
+Read points 1-3 as a warning about the whole design, not a list of three
+bugs: a guarantee that lives in a data structure dies quietly when the data
+structure is deleted, and nothing fails until something measures it.

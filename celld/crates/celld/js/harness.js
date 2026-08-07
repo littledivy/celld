@@ -1049,6 +1049,30 @@ const __durableObjectRoutingError = (error) => {
     return new DurableObjectRoutingError();
   }
 };
+// A cell's input gate as the isolate sees it, for the one delivery
+// point that is inside the isolate rather than in front of it: an
+// RPC stub op. `shut` counts the blocks that have asked for the gate
+// and is raised synchronously, so no window exists in which a block
+// has started and the isolate still thinks the cell is open.
+// `holder` names the block actually running — a second block that is
+// still queued has raised `shut` but holds nothing.
+//
+// A stub minted while a block runs carries that block's token and
+// re-enters it instead of queueing behind it. That is Workerd's
+// `IoContext::makeReentryCallback`, and without it a callback the
+// block itself sent out could never come back.
+const __cellBlocks = new Map();
+const __blockEnter = (scope) => {
+  const block = __cellBlocks.get(scope);
+  if (block !== undefined) return (block.shut++, block);
+  const fresh = { shut: 1, holder: null };
+  __cellBlocks.set(scope, fresh);
+  return fresh;
+};
+const __blockLeave = (scope, block) => {
+  block.holder = null;
+  if (--block.shut === 0) __cellBlocks.delete(scope);
+};
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;
@@ -1094,23 +1118,31 @@ class DurableObjectState {
     // queue behind the first. Calling this inside the async body instead
     // costs one microtask, and an event delivered in that window walks
     // straight into the critical section.
+    const block = __blockEnter(this._scope);
     const acquired = __gate_acquire(this._scope);
     const next = (async () => {
-      // The op answers a string; the gate keys events by number.
-      const event = Number(await acquired);
-      // A critical section that fails resets the actor, so whatever queued
-      // behind its gate must be refused rather than handed to the reset
-      // one — it was sent to a cell whose state no longer exists. The
-      // failure rides with the release for that: waiters are woken with it
-      // instead of merely woken.
-      let failure = null;
       try {
-        return await this._runConcurrencyBlock(f);
-      } catch (error) {
-        failure = String((error && error.message) || error);
-        throw error;
+        // The op answers a string; the gate keys events by number.
+        const event = Number(await acquired);
+        block.holder = event;
+        // A critical section that fails resets the actor, so whatever queued
+        // behind its gate must be refused rather than handed to the reset
+        // one — it was sent to a cell whose state no longer exists. The
+        // failure rides with the release for that: waiters are woken with it
+        // instead of merely woken.
+        let failure = null;
+        try {
+          return await this._runConcurrencyBlock(f);
+        } catch (error) {
+          failure = String((error && error.message) || error);
+          throw error;
+        } finally {
+          __gate_release(this._scope, event, failure);
+        }
       } finally {
-        __gate_release(this._scope, event, failure);
+        // Also on a rejected `acquired`: the block ahead failed, this one
+        // never ran, and the cell must not stay shut on its behalf.
+        __blockLeave(this._scope, block);
       }
     })();
     // `_ready()` awaits this. The host gate stops *other* events, but a
@@ -1758,10 +1790,14 @@ const __stubIsolate = Math.random().toString(36).slice(2);
 const __newEntry = (target) => {
   // `scope` records the actor event that minted the entry (top of
   // the event stack at lift time), so an actor breakage can find
-  // and abort the contexts hosting its exported stubs.
+  // and abort the contexts hosting its exported stubs, and an op on
+  // the stub can queue on that cell's input gate. `section` is the
+  // critical section running at lift time, if any — an op on this
+  // stub re-enters it rather than queueing behind it.
+  const scope = __actorEventStack[__actorEventStack.length - 1];
   const entry = {
-    id: __nextStubId++, target, refs: 1, ctx: __ctxNow(),
-    scope: __actorEventStack[__actorEventStack.length - 1],
+    id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
+    section: __cellBlocks.get(scope)?.holder ?? null,
   };
   __stubEntries.set(entry.id, entry);
   return entry;
@@ -2324,6 +2360,19 @@ const __stubOp = (meta, path, args) => {
     // with the reason, not the post-abort message). Bodies queue
     // in call order, so e-order holds.
     await null;
+    // The cell that minted this stub gates it like any other event.
+    // The op is dispatched inside the isolate and never becomes a
+    // drive, so it is the one delivery point that has to ask here
+    // rather than in Rust. A stub carrying the running critical
+    // section re-enters it; everything else queues, and a section
+    // that failed refuses what queued.
+    const cell = entry.scope;
+    if (cell !== undefined) {
+      const block = __cellBlocks.get(cell);
+      if (block !== undefined && (entry.section === null ||
+          entry.section !== block.holder))
+        await __gate_wait(cell);
+    }
     const reply = await __ctxRun(entry.ctx,
       () => __rpcRun(async () => {
         const decoded =
