@@ -3657,11 +3657,18 @@ if (!globalThis.DOMException) {
   }
 }
 if (!globalThis.AbortSignal) {
+  const __abortBrand = Symbol("abortSignal");
   globalThis.AbortSignal = class AbortSignal extends EventTarget {
     // The Headers/Blob clone-poisoning brand: V8's structured
     // clone throws on functions, so a live signal reaches the
     // RPC lift instead of silently flattening to plain data.
     constructor() {
+      // Per spec AbortSignal has no constructor: it is only reachable
+      // through AbortController, AbortSignal.abort/timeout/any. The internal
+      // paths pass the brand to get past this.
+      if (arguments[0] !== __abortBrand) {
+        throw new TypeError("Illegal constructor");
+      }
       super();
       this.aborted = false;
       this.reason = undefined;
@@ -3688,7 +3695,7 @@ if (!globalThis.AbortSignal) {
     }
   };
   globalThis.AbortController = class AbortController {
-    constructor() { this.signal = new AbortSignal(); }
+    constructor() { this.signal = new AbortSignal(__abortBrand); }
     abort(reason = new DOMException("This operation was aborted", "AbortError")) {
       __abortSignal(this.signal, reason);
     }

@@ -1210,6 +1210,16 @@ const FIXTURE_SOURCES: &[(&str, &str)] = &[
     ("x448_public.pem", include_str!("fixtures/x448_public.pem")),
 ];
 
+/// `TextEncoderStream` / `TextDecoderStream`. `cloudflare-compat.md` claims
+/// these outright; nothing had run the suite. No bindings upstream.
+#[test]
+fn workerd_encoding_streams_suite_runs_through_raw_v8() {
+    let results = run_suite(include_str!("encoding-streams-test.js"));
+    check_suite(&results, ENCODING_STREAMS_KNOWN_FAILURES);
+}
+
+const ENCODING_STREAMS_KNOWN_FAILURES: &[&str] = &[];
+
 /// The last two WebCrypto sources `PORT-CHECKLIST.md:642` named and nobody
 /// ported. Neither `.wd-test` binds anything, so both run as vendored.
 #[test]
