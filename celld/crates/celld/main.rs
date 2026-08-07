@@ -1048,8 +1048,11 @@ impl Actor {
                 self.drive(Event::WorkerRequest { request }, in_flight);
             }
             Message::SampleLoad => {
+                // Counted once: it is a walk of every cell, and the latch and
+                // the number peers rank this node by must agree anyway.
+                let occupied = self.state.occupied();
                 let load = celld_logic::pressure::Load {
-                    resident_cells: self.state.occupied(),
+                    resident_cells: occupied,
                     rss_bytes: resident_memory_bytes(),
                     cpu_percent_x100: self.load_sampler.sample_cpu_percent_x100(),
                 };
@@ -1060,8 +1063,7 @@ impl Actor {
                 // latch just saw: a node that reports last tick's residency
                 // attracts work it has already refused.
                 if let Some(live) = &self.live_load {
-                    live.resident_cells
-                        .store(self.state.occupied(), Ordering::Relaxed);
+                    live.resident_cells.store(occupied, Ordering::Relaxed);
                     live.host_websockets
                         .store(self.state.host_websockets(), Ordering::Relaxed);
                     live.pressured

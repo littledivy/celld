@@ -131,6 +131,55 @@ self.node_lease_dependency_count()` reads like a field access. Per-request
 paths deserve a profile at a realistic cell count, because a node serving
 one cell and a node serving a thousand were not the same system.
 
+## The same shape again, in `occupied()`
+
+Found by profiling cold placement rather than warm requests, which is why
+it survived the pass above.
+
+`State::occupied()` walks every cell and counts the ones whose phase holds
+capacity. `validate()` runs it after every event of every executor, and
+`has_capacity()` runs it on every admission, both to compare it against
+`Config::max_resident` — which is `usize::MAX` unless an operator sets a
+ceiling. So the default configuration walked every cell on every event to
+answer a question whose answer was already known.
+
+The fix is a bound rather than a count. A cell that holds capacity is still
+a cell, so `occupied()` can never exceed `cells.len()`, and a `BTreeMap`
+knows its length. `occupied_below(ceiling)` returns true immediately when
+`cells.len() < ceiling`, so only a node with as many cells as its ceiling
+pays for the walk.
+
+Cold placement, 64 concurrent, every request naming a cell nobody has
+touched:
+
+| cells placed | before | after |
+| --- | --- | --- |
+| 2 000 | 990/s | 1 010/s |
+| 6 000 | 939/s | 972/s |
+| 12 000 | 832/s, p99 172ms | 929/s, p99 131ms |
+
+The interesting column is the slope, not the row: 2 000 to 12 000 cost 16%
+before and 8% after, and the `BTreeMap` iterator went from the fourth
+entry in the profile to below the noise. Twelve thousand cells is where a
+laptop runs out of patience, not where the curve ends.
+
+Twice now the same shape: a per-event exact count of something the caller
+only wanted a yes-or-no about. The tell is a `.count()` or a `.len()` fed
+straight into a comparison, and it is worth grepping for on sight.
+
+## What the cold path actually costs
+
+With the walk gone, cold placement is filesystem work and almost nothing
+else. Profiling 12 000 cold placements, excluding idle: `mkdir` 46%,
+`open` 18%, `pwrite` 11%, `fsync` 6%.
+
+`mkdir` dominates because a new cell creates three directory levels —
+`<data>/<cell>/ltx/e<epoch>/` — and `create_dir_all` probes downward before
+it builds upward, so a fresh cell costs about five `mkdir` calls. Flattening
+the layout would remove two of them. That is an on-disk format change with
+an upgrade path to think about, so it is recorded here rather than taken:
+the measurement says what it would be worth, and no more.
+
 ## Pathology 1: refusal has no middle gear
 
 `CELLD_MAX_REQUESTS=32`, offered load 64 concurrent 50 ms requests:

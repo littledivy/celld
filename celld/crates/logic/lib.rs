@@ -1251,6 +1251,22 @@ impl State {
             .count()
     }
 
+    /// Are fewer than `ceiling` cells occupying capacity?
+    ///
+    /// The same answer as `occupied() < ceiling` without the walk, because
+    /// a cell that occupies capacity is still a cell: `occupied()` can
+    /// never exceed `cells.len()`, which a `BTreeMap` knows. Below the
+    /// ceiling the count cannot matter, and only a node that has as many
+    /// cells as its ceiling pays to find out.
+    ///
+    /// Worth having because the ceiling is `usize::MAX` unless an operator
+    /// sets one, so the walk was unbounded work to answer a question with
+    /// a constant answer — and `validate` and `has_capacity` between them
+    /// asked it on every event, of every executor.
+    fn occupied_below(&self, ceiling: usize) -> bool {
+        self.cells.len() < ceiling || self.occupied() < ceiling
+    }
+
     pub fn residents(&self) -> Vec<CellId> {
         self.cells
             .iter()
@@ -1303,7 +1319,7 @@ impl State {
 
     /// Cheap internal consistency gate run by both executors after every event.
     pub fn validate(&self) -> Result<(), String> {
-        if self.occupied() > self.config.max_resident {
+        if !self.occupied_below(self.config.max_resident.saturating_add(1)) {
             return Err(format!(
                 "occupied {} exceeds ceiling {}",
                 self.occupied(),
@@ -1464,7 +1480,7 @@ impl State {
         // then place again elsewhere. The only sampled fact that refuses
         // admission is genuine resource pressure (RSS/CPU), which a cell count
         // cannot see.
-        self.occupied() < self.config.max_resident && !self.shedding
+        self.occupied_below(self.config.max_resident) && !self.shedding
     }
 
     pub fn is_active(&self, id: &str) -> bool {
