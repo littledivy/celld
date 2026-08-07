@@ -246,9 +246,13 @@ is item 2 rendered for one experiment.
 
 ## Decided shape (ry, 2026-08-07)
 
+**Off by default.** It goes without saying and is said anyway:
+telemetry is opt-in, and off means structurally absent — no sink
+constructed, no context entered, nothing allocated — not skipped.
+
 **Both sinks.** The bucket-Parquet store is the zero-configuration
-default: telemetry exists the moment a fleet does, queryable from a
-laptop, no vendor. The traditional path — OTLP to a collector,
+default *once telemetry is on*: telemetry exists the moment the
+switch flips, queryable from a laptop, no vendor. The traditional path — OTLP to a collector,
 most likely feeding ClickHouse — is the configured upgrade for teams
 that want live dashboards, streaming alerting, and sub-second query
 serving. The write path commits to the neutral at-rest format; every
@@ -284,6 +288,20 @@ at span creation, host-only vs full mode, sink selection (bucket /
 OTLP / both), and batch/flush cadence. Boot-time env configuration
 is enough for v0; runtime toggling is a later luxury.
 
+**Retention is celld's job eventually — not v1 (ry).** An S3
+lifecycle rule needs bucket-level permissions
+(`PutLifecycleConfiguration`) that celld's deliberately
+object-scoped credentials must not require, so lifecycle is an
+optimization for operators who manage their own buckets, never the
+mechanism. The eventual mechanism: the maintenance loop — which
+already runs dead-node GC and local cache pruning — lists
+day-partitions older than the cutoff and issues batched
+`DeleteObjects`; cheap, idempotent, safe to race between nodes.
+Default 30 days, configurable, sentinel for "never delete, my
+lifecycle rules own this." Until it lands, the docs say plainly:
+telemetry accumulates until you delete it or your lifecycle rules
+do.
+
 **The telemetry bucket is its own knob, defaulting to the main one.**
 Zero configuration means telemetry lands in the fleet bucket under
 its own prefix — but the destination is overridable, because the two
@@ -303,6 +321,38 @@ becomes one the core must know about. Off is today's behavior
 exactly: no sink constructed, no context entered, nothing allocated.
 And every hot-path claim gets a lab measurement before it gets a
 default; the tax is a chart, not an estimate.
+
+### V1, decided (ry, 2026-08-07)
+
+- **Off by default.** On is a flag; off is structural absence.
+- **Parquet into the main bucket, one flag.** One extra flag chooses
+  an OTLP collector *instead*; one extra flag points the Parquet at
+  a different bucket. Both sinks are v1; sink selection is
+  configuration, not a phase.
+- **Runtime-level instrumentation**: a SERVER span per incoming
+  fetch (Worker entry and cell dispatch), CLIENT spans on outbound
+  fetch, alarm events — the boundaries the shell already brackets,
+  no guest cooperation needed. The celld extras ride as attributes
+  on these spans where they are free: gate waits, proved durability
+  position, admission and placement outcome, isolate id, turn count.
+- **Head sampling** (ry: "maybe sampling" — yes, load-bearing): at
+  fleet throughput, every-request-is-a-span is a Parquet firehose
+  and most of the tax. Decided at entry creation so an unsampled
+  request never builds the event; standard `OTEL_TRACES_SAMPLER` /
+  `OTEL_TRACES_SAMPLER_ARG` names. A traces knob only.
+- **Custom spans**: some way for user code to open and close spans
+  that parent correctly under the request span. The mechanism is
+  v1's one open design item — a small platform API versus
+  `@opentelemetry/api` compat (the parity question above) — but
+  parenting across `await` needs async context either way, so a thin
+  slice of the CPED substrate (the `AsyncVariable` port and the
+  enqueue/deliver capture-restore) moves into v1. Full guest
+  auto-tracing does not.
+
+**Not v1**, explicitly: the retention sweep (documented gap until it
+lands), the `celld traces` CLI, `AsyncLocalStorage` parity, console
+capture, `traceparent` propagation across peers, and full guest
+auto-tracing.
 
 **Phase 0 — substrate and schema. No behavior change.**
 
@@ -345,80 +395,72 @@ default; the tax is a chart, not an estimate.
    saturated" has an answer in every incident for the cost of
    reading atomics.
 
-**Phase 1 — host-only tracing. The ~1-2% product.**
+**Phase 1 — building v1.**
 
-4. **Request wide-events**: `RequestId` maps to a trace id, the entry
-   carries the context, and the gate story becomes attributes —
-   output-gate wait and proved position, input-gate wait and holder,
-   admission and placement outcome. Mostly formalizing what
-   `FetchTiming` and the gates already compute.
-5. **Decision events**: a shell-side observer where effects are
-   performed, translating the core's Event->Effect stream into
-   decision records tagged with cell and epoch. The core is not
-   touched.
-6. **Bucket sink v0**: JSONL.zst, time-partitioned
-   (`telemetry/<signal>/<node>/<yyyy/mm/dd/hh>/<ulid>.jsonl.zst`),
-   own prefix, optional separate bucket. The layout is the API —
-   Parquet inherits it — so it is chosen here, once.
-7. **`celld traces tail`**: stream recent telemetry objects,
-   decompress, filter, JSONL to stdout for `jq`. Exists so phase 1
-   is usable before Parquet, and so "is telemetry flowing" is one
-   command. Deliberately dumb; built on the bucket client celld
-   already has.
-8. **The lab gate**: worker-probe A/B, off vs host-only. The
-   observability-tax chart joins the catalog, and host-only earns
-   default-on only under an agreed budget (~2%).
+4. **Request and alarm spans**: `RequestId` maps to a trace id, the
+   entry carries the context; SERVER span per incoming fetch (Worker
+   entry and cell dispatch), alarm events, and the gate story as
+   attributes — output-gate wait and proved position, input-gate
+   wait and holder, admission and placement outcome, isolate, turn
+   count. Mostly formalizing what `FetchTiming` and the gates
+   already compute.
+5. **Outbound fetch spans**: CLIENT span around `op_fetch`, recorded
+   at the op boundary the shell already owns.
+6. **Head sampling**: decided at entry creation; an unsampled
+   request never builds the event. Standard sampler env names.
+7. **The Parquet bucket sink.** Straight to Parquet, no JSONL
+   stepping stone — the bucket's files are the entire v1 query
+   product and must be DuckDB-readable from day one. zstd, bloom
+   filters on trace ids, time-partitioned
+   (`telemetry/<signal>/<node>/<yyyy/mm/dd/hh>/<ulid>.parquet`), own
+   prefix, optional separate bucket. The arrow/parquet binary-size
+   delta is measured against `binary-size.md` before this lands;
+   JSONL.zst in the same layout is the recorded fallback only if
+   that number is unacceptable.
+8. **The OTLP sink**: http/protobuf, flag-selected instead of the
+   bucket, same batch pipeline behind the same trait. This is the
+   collector-to-ClickHouse path.
+9. **The CPED slice for custom spans.** Substrate verified available
+   today: the rusty_v8 checkout binds
+   `get/set_continuation_preserved_embedder_data` on scopes
+   (`src/scope.rs:640`), V8 flag on by default (`v8/BUILD.gn:417`) —
+   unlike Locker, nothing upstream gates it. Port the
+   `AsyncVariable` pattern into the harness, capture at
+   `asyncrt::enqueue`, restore at `turn_deliver`, audited the way
+   the thread-local audit was: by where readers run. On top, the
+   custom-span hook — API shape (small platform API vs
+   `@opentelemetry/api` compat) is v1's one open design item.
+10. **The DuckDB bootstrap is documentation, not a command.** The
+    layout-and-schema page carries the copy-paste snippet — S3
+    secret, views with hive partitioning,
+    `trace(id)`/`slow(ms)`/`gated()` macros — and the user opens
+    DuckDB themselves. The snippet is the schema's living
+    documentation and the compatibility contract: changing a column
+    means changing that page.
+11. **The lab gate**: worker-probe A/B — off, on-unsampled,
+    on-sampled — and the observability-tax chart joins the catalog
+    with the honest number in the footer.
 
-**Phase 2 — Parquet and query.**
+**Phase 2 — after v1.** The retention sweep in the maintenance loop
+(the documented gap closes). `traceparent` over the peer protocol —
+fleet-wide distributed traces where every hop is celld.
+`AsyncLocalStorage` parity on the same substrate. Console capture in
+Deno's ignore/capture/replace shape. Full guest auto-tracing, priced
+by the lab before it earns any default.
 
-9. **Schema freeze, then the Parquet writer**: zstd, bloom filters on
-   trace ids, same layout. The arrow/parquet crates are a real
-   binary-size hit — measure the delta against `binary-size.md`
-   before committing, feature-gate if ugly.
-10. **`celld traces sql`**: the user opens DuckDB themselves (ry) —
-    celld ships no query engine and never shells out to one. The
-    command prints the bootstrap only celld can write: the S3 secret
-    from the fleet's own config, views over the layout with hive
-    partitioning, and schema macros (`trace(id)`, `slow(ms)`,
-    `gated()`) that double as the schema's documentation. Usage is
-    `duckdb -init <(celld traces sql)`; from there the user is fully
-    in DuckDB. The reserved exception is phase 4's
-    `celld debug <trace-id>`, which is a celld operation — restoring
-    the snapshot a trace saw — not a query.
-
-**Phase 3 — guest tracing. The opt-in 10-20%.**
-
-11. **The CPED substrate — available today, verified.** The rusty_v8
-    checkout celld builds against already binds
-    `get/set_continuation_preserved_embedder_data` on scopes
-    (`src/scope.rs:640`), and V8 ships the flag on by default
-    (`v8/BUILD.gn:417`). Unlike Locker, no upstream work gates this
-    phase. Port the `AsyncVariable` pattern into the harness; capture
-    the snapshot at `asyncrt::enqueue`, restore at `turn_deliver` —
-    and audit every crossing the way the thread-local audit did:
-    judged by where readers run.
-12. **Built-in spans**: a SERVER span per entry (the serve analog),
-    CLIENT spans on fetch and on cell dispatch, `traceparent` carried
-    over the peer protocol — fleet-wide distributed traces where
-    every hop is celld.
-13. **Node parity**: `AsyncLocalStorage` over the same substrate;
-    console capture in Deno's ignore/capture/replace shape.
-14. **OTLP sink**: http/protobuf first, reusing the phase-0 batch
-    pipeline. This is where the collector-to-ClickHouse path lights
-    up.
-15. **The lab gate again**: off / host-only / full, and the honest
-    number goes in the chart footer.
-
-**Phase 4 — recorded, not scheduled.** Trace-linked point-in-time
-restore (`celld debug <trace-id>`), production event-log replay into
-the DST, tail cells fed host events, and the npm-slot decision —
-which stays open until phase 3 forces it.
+**Phase 3 — recorded, not scheduled.** The `celld traces` CLI ideas
+(`sql` printing the fleet's DuckDB bootstrap, `tail` for
+is-it-flowing checks) — liked, not v1 (ry). Trace-linked
+point-in-time restore (`celld debug <trace-id>`), production
+event-log replay into the DST, tail cells fed host events, and the
+npm-slot decision — which the custom-span API shape may force
+earlier.
 
 The sequencing argument, compressed: schema before sink because the
-layout is the API; host-only before guest because it is most of the
-value at a twentieth of the cost; JSONL before Parquet because the
-schema should settle before the binary pays for arrow; and the CPED
-check was done first because it was the one item that could have
+layout is the API; runtime-level spans before guest tracing because
+the shell already brackets every boundary v1 names; Parquet from day
+one because the bucket's files are the entire v1 query product; and
+the CPED check ran first because it was the one item that could have
 needed upstream lead time — it does not.
 
 The decision that *is* recorded: the lab charts do not wait for any
