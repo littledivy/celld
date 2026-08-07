@@ -2522,6 +2522,162 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
   }
 }
 
+/// Three properties of a cell's event ordering, none of which had a test.
+///
+/// They were checked by hand while chasing `portAbortCall` and all three
+/// held, which is worth pinning precisely because the investigation kept
+/// guessing they were broken:
+///
+/// - **Delivery is ordered.** Two calls issued back-to-back on one stub
+///   reach the cell in that order, even though their handlers then
+///   interleave. Completion order is free; delivery order is not.
+/// - **A critical section holds off what follows it**, so a call issued
+///   after one that enters `blockConcurrencyWhile` observes the block's
+///   writes rather than racing them.
+/// - **A failed critical section rejects the call that entered it.**
+///
+/// A fourth property is *not* asserted, because it does not hold: a call
+/// queued on the gate when a critical section fails is released to run
+/// against the reset actor rather than rejected. Workerd fails the gate's
+/// waiters with the block's own exception — `InputGate::onBroken` carries
+/// it — and celld's `abandon` only wakes them. That is the same gap as
+/// `portAbortCall` in the js-rpc suite, and carrying the error through the
+/// gate is design work rather than a tweak. Recorded here so the omission
+/// is deliberate and visible instead of merely absent.
+async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; this.marks = []; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/marks") {
+          const marks = this.marks.join(",");
+          this.marks = [];
+          return new Response(marks);
+        }
+        if (url.pathname === "/mark") {
+          const n = url.searchParams.get("n");
+          this.marks.push("enter" + n);
+          // The first sleeps so the second can overtake it if delivery is
+          // unordered; overtaking on *completion* is expected and fine.
+          if (n === "1") await new Promise((r) => setTimeout(r, 25));
+          this.marks.push("exit" + n);
+          return new Response("ok");
+        }
+        if (url.pathname === "/block") {
+          await this.state.blockConcurrencyWhile(async () => {
+            await new Promise((r) => setTimeout(r, 30));
+            this.passed = true;
+          });
+          return new Response("blocked");
+        }
+        if (url.pathname === "/break") {
+          await this.state.blockConcurrencyWhile(async () => {
+            await new Promise((r) => setTimeout(r, 30));
+            throw new Error("broken critical section");
+          });
+          return new Response("unreachable");
+        }
+        return new Response(this.passed ? "after" : "BEFORE");
+      }
+    }
+    export default {
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") return new Response("ready");
+        const cell = env.OBJECT.getByName(url.searchParams.get("cell"));
+        if (url.pathname === "/order") {
+          const first = cell.fetch(new Request("http://c/mark?n=1"));
+          const second = cell.fetch(new Request("http://c/mark?n=2"));
+          await Promise.all([first, second]);
+          return await cell.fetch(new Request("http://c/marks"));
+        }
+        if (url.pathname === "/gated") {
+          const blocking = cell.fetch(new Request("http://c/block"));
+          const racer = cell.fetch(new Request("http://c/probe"));
+          const [, seen] = await Promise.all([blocking, racer]);
+          return new Response(await seen.text());
+        }
+        const blocking = cell.fetch(new Request("http://c/break"));
+        const racer = cell.fetch(new Request("http://c/probe"));
+        const settled = await Promise.allSettled([blocking, racer]);
+        return Response.json(settled.map((r) =>
+          r.status === "fulfilled" ? "ok" : String(r.reason && r.reason.message)
+        ));
+      },
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "celld-event-order-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_NODE: "event-order",
+      CELLD_WORKERS: "4",
+      CELLD_ACTIVATIONS: "4",
+      CELLD_TTL_MS: "3000",
+      CELLD_IDLE_EVICT_S: "60",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  const get = async (path: string, cell: string) => {
+    const response = await fetch(`http://127.0.0.1:${port}${path}?cell=${cell}`, {
+      signal: AbortSignal.timeout(20_000),
+    });
+    return await response.text();
+  };
+  try {
+    await waitForBody(port, "ready", "/health");
+    // Repeated because an ordering bug here would be a race, not a constant.
+    for (let round = 0; round < 6; round++) {
+      assert.equal(
+        await get("/order", `ord${round}`),
+        "enter1,enter2,exit2,exit1",
+        "delivery must follow send order, and handlers must still interleave",
+      );
+      assert.equal(
+        await get("/gated", `gate${round}`),
+        "after",
+        "a call issued after one entering a critical section must not race it",
+      );
+      const broken = JSON.parse(await get("/broke", `brk${round}`));
+      assert.match(
+        broken[0],
+        /broken critical section/,
+        `a failed critical section must reject the call that entered it: ${broken[0]}`,
+      );
+    }
+  } finally {
+    await stop([child], [bucket.server], [runtime]);
+  }
+}
+
 async function concurrentBlockConcurrencyWhileStaysAtomic(): Promise<void> {
   const source = `
     export class TestObject {
@@ -8956,6 +9112,7 @@ if (selectedSuite === "pressure-sticky") {
 } else if (selectedSuite === "reentrant") {
   await actorFetchCyclesRemainReentrant();
   await concurrentBlockConcurrencyWhileStaysAtomic();
+  await cellEventOrderingSurvivesConcurrency();
   await cellsOfOneClassShareModuleScope();
   await socketFramesStayOrderedPerSocket();
 } else if (selectedSuite === "explorer") {
@@ -9063,6 +9220,7 @@ if (selectedSuite === "all") {
   await liveOwnerRoutingDoesNotCauseTakeover();
   await actorFetchCyclesRemainReentrant();
   await concurrentBlockConcurrencyWhileStaysAtomic();
+  await cellEventOrderingSurvivesConcurrency();
   await cellsOfOneClassShareModuleScope();
   await socketFramesStayOrderedPerSocket();
   await concurrentCapacityHandoffsReserveBeforeActivation();

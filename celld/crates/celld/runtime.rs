@@ -1494,23 +1494,49 @@ pub(crate) async fn drive_cell(
     job: CellJob,
     report: Option<AlarmReporter>,
 ) {
-    // `blockConcurrencyWhile` shuts the cell's gate, and a shut gate means
-    // no event reaches that cell until it opens. The blocking loop left a
-    // refused job on the channel; there is no channel now, so the event
-    // waits here.
-    while let Some(open) = js::cell_gate_wait(job.scope()) {
-        if open.await.is_err() {
-            break;
-        }
-    }
     let budget = js::handler_budget();
     let mut ops = Ops::new();
-    let (begun, started, moves) = slot
-        .turn(|worker| {
-            let (begun, started) = worker.turn_begin_cell(job);
-            (begun, started, worker.take_alarm_moves())
-        })
-        .await;
+    // `blockConcurrencyWhile` shuts the cell's gate, and a shut gate means no
+    // event reaches that cell until it opens. The blocking loop left a
+    // refused job on the channel; there is no channel now, so the event waits
+    // here.
+    //
+    // Asked *inside* the turn, which is the whole of it. A handler shuts the
+    // gate while holding the isolate, so a check made before taking the
+    // isolate can pass and then queue behind the very block it should have
+    // waited for. On an idle machine the blocking event always won that race
+    // and the bug was invisible; under load it is not.
+    //
+    // `cell_gate_wait` tests and enqueues under the gate's own lock, so the
+    // ticket cannot be missed by a release landing between the two. Only the
+    // waiting happens out here, because a turn may not await.
+    let mut pending = Some(job);
+    let (begun, started, moves) = loop {
+        let mut waiting = None;
+        let taken = slot
+            .turn(|worker| {
+                let job = pending.take().expect("one job per attempt");
+                if let Some(open) = js::cell_gate_wait(job.scope()) {
+                    waiting = Some(open);
+                    pending = Some(job);
+                    return None;
+                }
+                let (begun, started) = worker.turn_begin_cell(job);
+                Some((begun, started, worker.take_alarm_moves()))
+            })
+            .await;
+        match taken {
+            Some(taken) => break taken,
+            None => {
+                // The cell stopped while this event waited for its gate.
+                if let Some(open) = waiting {
+                    if open.await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
     adopt(&mut ops, started);
     report_alarm_moves(&report, moves);
     // Nothing is in flight; the reply already carries the error.

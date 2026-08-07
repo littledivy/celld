@@ -1548,12 +1548,23 @@ fn workerd_js_rpc_suite_runs_through_raw_v8() {
 ///   `env.MyService.identity(...)()` and depends on it.
 ///
 ///   Behind it: a call issued in the same tick as a throwing
-///   `blockConcurrencyWhile` resolves where it should reject. The actor
-///   still breaks — `failed_concurrency_blocks_reset_only_in_memory_actor_state`
-///   and `stalled_concurrency_block_times_out_and_resets_the_actor` cover
-///   that — and blocks still exclude each other, which
-///   `concurrentBlockConcurrencyWhileStaysAtomic` pins. What is unverified
-///   is only the rejection ordering for one racing call.
+///   `blockConcurrencyWhile` resolves where it should reject.
+///
+///   Three explanations for that have been tested against the live binary
+///   and **all three are wrong** — recorded so nobody spends another
+///   afternoon on them. Cell delivery *is* ordered: two calls issued
+///   back-to-back on one stub arrive in that order, twelve runs out of
+///   twelve. The input gate *does* hold: a call issued after one entering a
+///   critical section observes its writes rather than racing them. And a
+///   *throwing* critical section *does* break the actor and reject the call
+///   queued behind it, with the block's own error. All three are now pinned
+///   by `cellEventOrderingSurvivesConcurrency` in `runtime_modes.ts`.
+///
+///   So the fault is above all of that, in the RPC stub layer: `stub` here
+///   is an `RpcTarget` the actor returned, not the actor, and a stub held
+///   over a broken actor is what fails to reject. That is the same layer as
+///   the visible fault, which is consistent with there being one bug rather
+///   than two.
 ///
 ///
 /// - `connectBinding` — it cannot open a `connect()` TCP socket through a
