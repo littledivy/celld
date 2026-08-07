@@ -44,96 +44,65 @@ async function run(
   if (!status.success) Deno.exit(status.code);
 }
 
-async function conformance() {
-  await run(
-    "cargo",
-    ["test", "-p", "celld", "--locked"],
-    { cwd: celldRepo, env: conformanceBuildEnv },
-  );
-  // The DST harness drives the real sans-IO core (`celld-logic`) as an ordinary
-  // crate dependency — no corpus cfg, private to tests/.
-  const dstManifest = `${runtimeRoot}/dst/Cargo.toml`;
-  await run("cargo", ["test", "--manifest-path", dstManifest, "--locked"]);
-  await run("cargo", [
-    "clippy",
-    "--manifest-path",
-    dstManifest,
-    "--all-targets",
-    "--locked",
-    "--",
-    "-D",
-    "warnings",
-  ]);
-  await run(
-    "cargo",
-    [
-      "clippy",
-      "-p",
-      "celld",
-      "--all-targets",
-      "--locked",
-      // No -A: the crate is clippy-clean and uses Clippy's standard thresholds.
-      "--",
-      "-D",
-      "warnings",
-    ],
-    { cwd: celldRepo, env: conformanceBuildEnv },
-  );
-  await run("cargo", ["build", "-p", "celld", "--locked"], {
+const dstManifest = `${runtimeRoot}/dst/Cargo.toml`;
+const celld = `${celldRepo}/target/debug/celld`;
+
+/** Run one of the private runtime harnesses against the built binary. */
+const harness = (name: string) =>
+  run("deno", ["run", "-A", `${runtimeRoot}/runtime/${name}.ts`, celld], {
     cwd: celldRepo,
     env: privateTestEnv,
   });
-  await run(
-    "deno",
-    [
-      "test",
-      "-A",
-      `${runtimeRoot}/runtime/celld.ts`,
-      "--",
-      `${celldRepo}/target/debug/celld`,
-    ],
-    { cwd: celldRepo, env: privateTestEnv },
-  );
-  await run(
-    "deno",
-    [
-      "run",
-      "-A",
-      `${runtimeRoot}/runtime/assets_runtime.ts`,
-      `${celldRepo}/target/debug/celld`,
-    ],
-    { cwd: celldRepo, env: privateTestEnv },
-  );
-  await run(
-    "deno",
-    [
-      "run",
-      "-A",
-      `${runtimeRoot}/runtime/runtime_modes.ts`,
-      `${celldRepo}/target/debug/celld`,
-    ],
-    { cwd: celldRepo, env: privateTestEnv },
-  );
-  await run(
-    "deno",
-    [
-      "run",
-      "-A",
-      `${runtimeRoot}/runtime/native_deploy.ts`,
-      `${celldRepo}/target/debug/celld`,
-    ],
-    { cwd: celldRepo, env: privateTestEnv },
-  );
-}
+
+// The DST harness subsumed the p0f simulator: it drives the real `celld-logic`
+// core under the same fault model, reproduces every anti-vacuity tooth
+// (`mnexec`), and holds the lazy-lease-shadow oracle (`lazy_shadow`).
+// `tests/p0/p0f` was deleted; nothing was lost.
+//
+// The stages run in this order under `all`, and each one also runs alone by
+// name, because the whole gate takes longer than some callers can wait.
+const stages: Record<string, () => Promise<void>> = {
+  async test() {
+    await run("cargo", ["test", "-p", "celld", "--locked"], {
+      cwd: celldRepo,
+      env: conformanceBuildEnv,
+    });
+    // The DST harness takes `celld-logic` as an ordinary crate dependency —
+    // no corpus cfg, private to tests/.
+    await run("cargo", ["test", "--manifest-path", dstManifest, "--locked"]);
+  },
+  async lint() {
+    const flags = ["--all-targets", "--locked", "--", "-D", "warnings"];
+    await run("cargo", ["clippy", "--manifest-path", dstManifest, ...flags]);
+    // No -A: the crate is clippy-clean and uses Clippy's standard thresholds.
+    await run("cargo", ["clippy", "-p", "celld", ...flags], {
+      cwd: celldRepo,
+      env: conformanceBuildEnv,
+    });
+  },
+  build: () =>
+    run("cargo", ["build", "-p", "celld", "--locked"], {
+      cwd: celldRepo,
+      env: privateTestEnv,
+    }),
+  celld: () =>
+    run("deno", ["test", "-A", `${runtimeRoot}/runtime/celld.ts`, "--", celld], {
+      cwd: celldRepo,
+      env: privateTestEnv,
+    }),
+  assets: () => harness("assets_runtime"),
+  modes: () => harness("runtime_modes"),
+  deploy: () => harness("native_deploy"),
+};
 
 const mode = Deno.args[0] ?? "all";
-if (mode === "conformance" || mode === "all") {
-  // The DST harness (run inside `conformance`) subsumed the p0f simulator: it
-  // drives the real `celld-logic` core under the same fault model, reproduces
-  // every anti-vacuity tooth (`mnexec`), and holds the lazy-lease-shadow oracle
-  // (`lazy_shadow`). `tests/p0/p0f` was deleted; nothing was lost.
-  await conformance();
-} else {
-  console.error(`unknown runtime-test mode: ${mode}`);
-  Deno.exit(2);
+const wanted = mode === "all" || mode === "conformance" ? Object.keys(stages) : [mode];
+for (const name of wanted) {
+  const stage = stages[name];
+  if (!stage) {
+    console.error(`unknown stage: ${name}`);
+    console.error(`stages: ${Object.keys(stages).join(", ")}, all`);
+    Deno.exit(2);
+  }
+  await stage();
 }
