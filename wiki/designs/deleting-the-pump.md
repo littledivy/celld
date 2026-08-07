@@ -389,18 +389,21 @@ build must not.
    `deliver`, `cancelled`, `cancel`, `settle`, `finish_turn` and `adopt` is
    what `drive` calls; `finish_turn` owns the ordering, including the
    second microtask checkpoint that step 4 discovered was needed.
-3. **Give `WorkerIsolate` a context per cell** — **done, then found
-   unnecessary and left inert.** The `realms` map exists and is keyed by
-   cell, but only `DEFAULT_REALM` is ever populated and `realm()` falls
-   back to it.
-
-   That is correct, and the step was built on a wrong premise. A cell does
+3. **Give `WorkerIsolate` a context per cell** — **done, found unnecessary,
+   and now reversed.** The step was built on a wrong premise. A cell does
    not need a realm: the harness already keys instances by scope
    (`__cell.instances[scope]`), and Durable Objects **share** a context per
    script rather than getting one each. A context per cell would also
    duplicate the compiled module per cell, defeating most of the memory
-   saving that sharing an isolate is for. The map should collapse to one
-   context per isolate — a deletion nobody has done yet.
+   saving that sharing an isolate is for.
+
+   So `realms: Mutex<HashMap<String, Realm>>` is one `realm: Realm`, and
+   `realm()` no longer takes a cell to look up or a lock to take. Nothing
+   had ever put a second entry in the map. It cost no throughput either —
+   an uncontended mutex over a one-entry map is close to free — so this is
+   a simplification and not an optimisation, and it is worth saying which:
+   26 lines gone, and a reader no longer has to work out which realm a turn
+   enters when the answer was always the same one.
 4. **Route stateless requests through the pool** — **done**, replacing
    `fetch_worker_pool`'s send-and-await with the per-request loop.
 

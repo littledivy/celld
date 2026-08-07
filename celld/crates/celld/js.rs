@@ -1836,17 +1836,16 @@ pub struct WorkerIsolate {
     /// first, so the lock is uncontended by construction; a `lock()` reached
     /// without that permit would be a blocking call on a tokio worker.
     isolate: v8::SharedIsolate,
-    /// One realm per cell, plus the default one every entry path uses.
+    /// The one realm this isolate has: its context, and the entry `fetch`
+    /// that lives in it.
     ///
-    /// A cell owns a realm, not an isolate: what is shared is the isolate,
-    /// its heap and the compiled script, and what is separate is the globals
-    /// and object graph the script builds. That separation is the whole
-    /// isolation requirement (`wiki/designs/isolate-threading.md`).
-    ///
-    /// Behind a `Mutex` rather than owned outright because `SharedIsolate::lock`
-    /// borrows the isolate shared, so a call site that wants to open a realm
-    /// while entered cannot also hold `&mut self`.
-    realms: Mutex<HashMap<String, Realm>>,
+    /// It was a `HashMap` keyed by cell, on the premise that a cell needs a
+    /// realm of its own. It does not, and nothing ever put a second one in.
+    /// The harness already keys instances by scope (`__cell.instances`), and
+    /// Durable Objects **share** a context per script rather than getting one
+    /// each — a context per cell would also duplicate the compiled module per
+    /// cell, which is most of what sharing an isolate saves.
+    realm: Realm,
     original_heap_limit: usize,
     runtime_state: Arc<ActorRuntimeState>,
     /// The storage of the cells this isolate hosts.
@@ -1857,15 +1856,10 @@ pub struct WorkerIsolate {
     cells: storage::Cells,
 }
 
-/// The key of the realm every non-cell path runs in: the stateless Worker
-/// entry, entrypoint RPC, and the Worker entry when it runs on a cell isolate.
-const DEFAULT_REALM: &str = "";
-
-/// One cell's slice of a shared isolate.
+/// An isolate's context and the entry `fetch` that lives in it.
 ///
-/// `fetch` lives here rather than beside the isolate because a function is a
-/// value in the realm that created it — one entry per context, not one per
-/// isolate.
+/// `fetch` is here rather than beside the isolate because a function is a
+/// value in the realm that created it.
 struct Realm {
     context: v8::Global<v8::Context>,
     fetch: v8::Global<v8::Function>,
@@ -1884,7 +1878,7 @@ impl WorkerIsolate {
         (self.isolate.lock(), self.cells.install())
     }
 
-    /// Localise this cell's realm, falling back to the default one.
+    /// Localise the realm for one turn.
     ///
     /// **Taking the scope is the point.** Reaching a realm means touching
     /// `Global` handles, which on a shared isolate is only legal while its
@@ -1894,18 +1888,10 @@ impl WorkerIsolate {
     /// forgot cloned two `Global`s a line too early; the panic happened
     /// inside a spawned request task, where tokio swallowed it and it
     /// surfaced only as a poisoned mutex on every later request.
-    ///
-    /// Returning `Local`s also costs nothing: the map's lock is released
-    /// here rather than held across the turn, and no handle is cloned.
-    fn realm<'s>(&self, hs: &mut v8::PinScope<'s, '_, ()>, cell: &str) -> Entered<'s> {
-        let realms = self.realms.lock().unwrap();
-        let realm = realms
-            .get(cell)
-            .or_else(|| realms.get(DEFAULT_REALM))
-            .expect("worker isolate has no default realm");
+    fn realm<'s>(&self, hs: &mut v8::PinScope<'s, '_, ()>) -> Entered<'s> {
         Entered {
-            context: v8::Local::new(hs, &realm.context),
-            fetch: v8::Local::new(hs, &realm.fetch),
+            context: v8::Local::new(hs, &self.realm.context),
+            fetch: v8::Local::new(hs, &self.realm.fetch),
         }
     }
 }
@@ -2079,9 +2065,8 @@ pub struct InFlight {
     context: Arc<IoContext>,
     /// The cell this event belongs to, and `None` for stateless work.
     ///
-    /// It decides which realm a later turn enters, and it is what the
-    /// storage-shaped parts of settling — the durability position, a fatal
-    /// SQL error — are read against.
+    /// It is what the storage-shaped parts of settling — the durability
+    /// position, a fatal SQL error — are read against.
     scope: Option<String>,
     /// The cell's committed-write position before the handler ran.
     ///
@@ -2218,12 +2203,6 @@ impl InFlight {
         }
     }
 
-    /// The realm this entry's turns run in: its cell's, or the default one
-    /// every stateless path shares.
-    fn realm(&self) -> &str {
-        self.scope.as_deref().unwrap_or(DEFAULT_REALM)
-    }
-
     /// Whether a claimed alarm's outcome is still unrecorded. True only
     /// where the event ended without ever entering the isolate again.
     pub fn owes_alarm(&self) -> bool {
@@ -2309,7 +2288,7 @@ impl Worker {
         };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = inner.realm(hs, DEFAULT_REALM);
+        let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -2342,7 +2321,7 @@ impl Worker {
         };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = inner.realm(hs, entry.realm());
+        let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -2365,7 +2344,7 @@ impl Worker {
         };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = inner.realm(hs, entry.realm());
+        let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -3280,10 +3259,7 @@ impl Worker {
                 // Nothing else is attached, and the assertion fails the build
                 // if a slot type ever stops being thread-safe.
                 isolate: unsafe { isolate.into_shared() },
-                realms: Mutex::new(HashMap::from([(
-                    DEFAULT_REALM.to_string(),
-                    Realm { context, fetch },
-                )])),
+                realm: Realm { context, fetch },
                 original_heap_limit,
                 runtime_state,
                 cells: storage::Cells::default(),
@@ -3335,7 +3311,7 @@ impl Worker {
     ) -> Result<Option<i64>> {
         let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, DEFAULT_REALM);
+        let realm = self.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -3361,7 +3337,7 @@ impl Worker {
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
         let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, scope);
+        let realm = self.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -3370,17 +3346,15 @@ impl Worker {
 
     /// Start a cell event's first turn.
     ///
-    /// The cell counterpart of `turn_begin`: it enters the realm the event's
-    /// cell owns rather than the default one, and hands back what is now in
+    /// The cell counterpart of `turn_begin`: it hands back what is now in
     /// flight for `runtime::drive_cell` to pump.
     pub fn turn_begin_cell(&mut self, job: CellJob) -> (Option<InFlight>, Vec<Op>) {
-        let cell = job.scope().to_string();
         let Some(inner) = self.inner.as_mut() else {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = inner.realm(hs, &cell);
+        let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -3412,7 +3386,7 @@ impl Worker {
         };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = inner.realm(hs, entry.realm());
+        let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -3446,7 +3420,7 @@ impl Worker {
     ) -> Result<Vec<u8>> {
         let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, DEFAULT_REALM);
+        let realm = self.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
@@ -3513,7 +3487,7 @@ impl Worker {
     ) {
         let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs, DEFAULT_REALM);
+        let realm = self.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
