@@ -688,3 +688,213 @@ export async function waitForExit(
     if (timeout !== undefined) clearTimeout(timeout);
   }
 }
+
+// The isolate-startup barrier and failure-injection hooks are
+// #[cfg(debug_assertions)], so they are absent from release binaries. Tests
+// that drive them can only run against a debug build; the black-box release
+// verification (scripts/release.sh promote) tests the release binary and skips
+// them via requiresDebugBuild().
+const isDebugBuild = new TextDecoder()
+  .decode(
+    (await new Deno.Command(binary, { args: ["--version"] }).output()).stdout,
+  )
+  .includes("(debug)");
+
+export function requiresDebugBuild(name: string): boolean {
+  if (isDebugBuild) return true;
+  console.log(`skip ${name}: requires a debug build (isolate startup hooks)`);
+  return false;
+}
+
+// The `<ArrayBuffer>` argument is load-bearing: a bare `Uint8Array` widens to
+// `Uint8Array<ArrayBufferLike>`, which `crypto.subtle.importKey` rejects
+// because a SharedArrayBuffer is not a BufferSource.
+export function bytesFromHex(value: string): Uint8Array<ArrayBuffer> {
+  assert.equal(value.length % 2, 0);
+  const bytes = new Uint8Array(value.length / 2);
+  for (let index = 0; index < bytes.length; index++) {
+    bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+export function hexFromBytes(value: ArrayBuffer | Uint8Array): string {
+  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function signedPeerHeaders(options: {
+  key: string;
+  source: string;
+  target: string;
+  method: string;
+  path: string;
+  body?: string;
+  nonce?: string;
+  timestamp?: number;
+}): Promise<Headers> {
+  const body = new TextEncoder().encode(options.body ?? "");
+  const bodyHash = hexFromBytes(await crypto.subtle.digest("SHA-256", body));
+  const nonce = options.nonce ?? hexFromBytes(crypto.getRandomValues(new Uint8Array(16)));
+  const timestamp = options.timestamp ?? Date.now();
+  const canonical = [
+    "cells-peer-request-v1",
+    PEER_PROTOCOL_VERSION_TEXT,
+    options.method,
+    options.path,
+    bodyHash,
+    options.source,
+    options.target,
+    String(timestamp),
+    nonce,
+  ].join("\n");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    bytesFromHex(options.key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(canonical),
+  );
+  return new Headers({
+    "x-cells-peer-version": PEER_PROTOCOL_VERSION_TEXT,
+    "x-cells-peer-source": options.source,
+    "x-cells-peer-target": options.target,
+    "x-cells-peer-timestamp": String(timestamp),
+    "x-cells-peer-nonce": nonce,
+    "x-cells-peer-body-sha256": bodyHash,
+    "x-cells-peer-signature": hexFromBytes(signature),
+  });
+}
+
+export async function waitForManagedNodes(expectedBody: string, count: number): Promise<number[]> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const ports = (
+      await Promise.all(
+        Array.from({ length: 100 }, async (_, offset) => {
+          const port = 8080 + offset;
+          try {
+            const response = await fetch(`http://127.0.0.1:${port}/`, {
+              signal: AbortSignal.timeout(100),
+            });
+            return await response.text() === expectedBody ? port : null;
+          } catch {
+            return null;
+          }
+        }),
+      )
+    ).filter((port): port is number => port !== null);
+    if (ports.length >= count) return ports;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`only found ${count - 1} or fewer managed nodes before timeout`);
+}
+
+export async function assertCounterSequence(port: number, name: string): Promise<void> {
+  for (const expected of ["1", "2"]) {
+    await assertCounterValue(port, name, expected);
+  }
+}
+
+export async function assertCounterValue(
+  port: number,
+  name: string,
+  expected: string,
+): Promise<void> {
+  const response = await fetch(
+    `http://127.0.0.1:${port}/counter?name=${encodeURIComponent(name)}`,
+    { signal: AbortSignal.timeout(5_000) },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(
+    await response.text(),
+    expected,
+    `${name} must retain Durable Object storage`,
+  );
+}
+
+export async function assertAlarmValue(
+  port: number,
+  name: string,
+  expected: string,
+): Promise<void> {
+  const response = await fetch(
+    `http://127.0.0.1:${port}/alarm-status?name=${encodeURIComponent(name)}`,
+    { signal: AbortSignal.timeout(5_000) },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(
+    await response.text(),
+    expected,
+    `${name} must retain the committed alarm update`,
+  );
+}
+
+export async function assertAlarmFires(port: number, name: string): Promise<void> {
+  const query = `name=${encodeURIComponent(name)}`;
+  const armed = await fetch(`http://127.0.0.1:${port}/arm?${query}`, {
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(armed.status, 200);
+  assert.equal(await armed.text(), "armed");
+
+  // The resident scheduler checks alarms on its 500 ms idle receive timeout.
+  // Do not keep the actor busy with status requests and starve that boundary.
+  await new Promise((resolve) => setTimeout(resolve, 750));
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const status = await fetch(`http://127.0.0.1:${port}/alarm-status?${query}`, {
+      signal: AbortSignal.timeout(1_000),
+    });
+    if (await status.text() === "1") return;
+    await new Promise((resolve) => setTimeout(resolve, 550));
+  }
+  throw new Error(`${name} alarm did not commit its storage update`);
+}
+
+export async function assertCrossNodeWebSocketBroadcast(
+  ownerPort: number,
+  ingressPort: number,
+): Promise<void> {
+  const open = async (port: number, name: string): Promise<WebSocket> => {
+    const socket = new WebSocket(
+      `ws://127.0.0.1:${port}/ws?name=${encodeURIComponent(name)}`,
+    );
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`${name} did not open`)), 5_000);
+      socket.addEventListener("open", () => {
+        clearTimeout(timeout);
+        resolve();
+      }, { once: true });
+      socket.addEventListener("error", () => {
+        clearTimeout(timeout);
+        reject(new Error(`${name} failed to open`));
+      }, { once: true });
+    });
+    return socket;
+  };
+  const receiver = await open(ingressPort, "cross-node-broadcast-receiver");
+  const sender = await open(ownerPort, "cross-node-broadcast-sender");
+  try {
+    const received = new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("cross-node server push did not arrive")),
+        5_000,
+      );
+      receiver.addEventListener("message", (event) => {
+        clearTimeout(timeout);
+        resolve(String(event.data));
+      }, { once: true });
+    });
+    sender.send("broadcast");
+    assert.equal(await received, "echo:broadcast");
+  } finally {
+    receiver.close(1000, "broadcast complete");
+    sender.close(1000, "broadcast complete");
+  }
+}
