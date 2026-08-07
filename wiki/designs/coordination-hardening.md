@@ -1,10 +1,16 @@
 # Coordination hardening — tracker
 
-**Live tracker.** Two external reviews of celld's coordination layer
-arrived within days of each other and largely found the same things by
-different methods. This page consolidates their findings with our own
-follow-ups, maps the overlap, and tracks status. Update statuses here;
-the source analyses stay frozen.
+**Tracker; work list complete as of 2026-08-06.** Two external reviews
+of celld's coordination layer arrived the same day and largely found
+the same things by different methods. This page consolidates their
+findings, maps the overlap, and holds the per-item status — every
+item is landed or deliberately recorded; what remains open is named
+in the residuals below (pre-seal stale uploads and release-time read
+authority both resolve at the head CAS of
+[`write-ack-fencing.md`](write-ack-fencing.md); C1 and the alarm
+proof should migrate from the shell into the core; a C2 black-box
+egress case and the ~1-in-6 truncated-peer-redispatch flake are still
+owed). Update statuses here; the source analyses stay frozen.
 
 Inputs:
 
@@ -126,8 +132,6 @@ counterexample), which meets the house rule that a checker earns its
 place by failing when the mechanism breaks.
 
 ## Work items
-
-Tracked in the session task list; statuses maintained here.
 
 | # | Item | Source | Status |
 | --- | --- | --- | --- |
