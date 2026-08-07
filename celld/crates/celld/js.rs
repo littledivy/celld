@@ -127,7 +127,11 @@ impl Drop for CallOrder {
         // only a leak. A caller's chains outlive its calls otherwise, and a
         // cell isolate's default caller outlives everything.
         let mut chains = self.caller.call_chains.lock().unwrap();
-        if chains.tails.get(&self.cell).is_some_and(|(seq, _)| *seq == self.seq) {
+        if chains
+            .tails
+            .get(&self.cell)
+            .is_some_and(|(seq, _)| *seq == self.seq)
+        {
             chains.tails.remove(&self.cell);
         }
         drop(chains);
