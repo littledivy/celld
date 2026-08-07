@@ -1508,6 +1508,7 @@ async function activationWaitsForIsolateStartup(): Promise<void> {
     await Deno.writeTextFile(barrier, "continue");
     const fetched = await response;
     if (fetched.error) throw fetched.error;
+    assert.ok(fetched.value, "a fetch with no error must carry a response");
     assert.equal(await fetched.value.text(), "startup-barrier-ready");
     const startupLine = await within(startupObserved, "isolate startup timing was not emitted");
     const routeLine = await within(routeObserved, "activation timing was not emitted");
@@ -2276,7 +2277,7 @@ async function replicationGateHoldsConsumeDelete(
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",
       AWS_EC2_METADATA_DISABLED: "true",
-      RUST_LOG: sync === "unregistered" ? "celld=info" : "celld=warn",
+      RUST_LOG: "celld=warn",
     },
     stdout: "piped",
     stderr: "piped",
