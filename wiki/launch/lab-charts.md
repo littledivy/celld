@@ -91,6 +91,31 @@ deno run -A tests/lab/chart/scaling.ts \
   tests/lab/chart/data/scaling.json wiki/launch/charts/02-isolate-scaling.svg
 ```
 
+### A resident cell costs 284 KB, and the cost stays flat
+
+![Resident cells against process RSS](charts/03-density.svg)
+
+The slope is the claim, and it holds to 4,000 cells on one 4-core node:
+26 MB with nothing resident, 1.16 GB with 4,000 cells live.
+
+Marginal cost is not quite constant, and the chart shows it rather than
+hiding it — the measured line sits above the constant-cost fit early on.
+The first 500 cells cost 335 KB each, and the marginal cost settles
+between 266 and 278 KB from about 1,500 on — isolate overhead amortising
+across the 32 cells each one holds. The 284 KB headline is the overall
+slope from zero, so it sits slightly above the settled marginal cost;
+both are stated rather than picking the flattering one.
+
+This is a memory measurement taken over loopback, so the shared-vCPU
+throttling that makes these nodes useless for throughput does not affect
+it.
+
+```sh
+deno run -A tests/lab/chart/collect-density.ts http://127.0.0.1:8080 /root/celld.pid 500 8
+deno run -A tests/lab/chart/density.ts \
+  tests/lab/chart/data/density.json wiki/launch/charts/03-density.svg
+```
+
 ## Still catalog
 **Load shedding (pressure runs; `engine/load-under-pressure.md`).**
 The brownout chart: time on x, stacked areas of admitted vs shed,

@@ -1,0 +1,16 @@
+{
+  "collected": "2026-08-08T07:42:14.663Z",
+  "step": 500,
+  "samples": [
+    { "cells": 0, "rssBytes": 26005504, "created": 0 },
+    { "cells": 500, "rssBytes": 197709824, "created": 500 },
+    { "cells": 1000, "rssBytes": 350715904, "created": 500 },
+    { "cells": 1500, "rssBytes": 491094016, "created": 500 },
+    { "cells": 2000, "rssBytes": 627277824, "created": 500 },
+    { "cells": 2500, "rssBytes": 767557632, "created": 500 },
+    { "cells": 3000, "rssBytes": 906477568, "created": 500 },
+    { "cells": 3500, "rssBytes": 1048756224, "created": 500 },
+    { "cells": 4000, "rssBytes": 1191149568, "created": 500 }
+  ],
+  "perCellBytes": 291286.016
+}
