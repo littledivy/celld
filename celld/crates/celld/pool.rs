@@ -197,9 +197,23 @@ impl Pool {
     /// The isolate is constructed before the lock is taken: loading a script
     /// runs JS and can take milliseconds, and holding the pool lock across it
     /// would stall every other placement on the node.
-    fn grow(&self) -> Result<Arc<Slot>> {
+    /// Build an isolate, unless the pool reached `cap` while this one was
+    /// being built.
+    ///
+    /// `cap` is re-checked under the write lock because admission decides
+    /// against a snapshot it does not hold. Without the re-check every
+    /// request that saw the same pre-growth snapshot grows, so a cap of two
+    /// produced sixteen isolates under load — the breach scaled with offered
+    /// concurrency, and the configured limit was met only when serialised.
+    fn grow(&self, cap: usize) -> Result<Arc<Slot>> {
         let worker = (self.build)()?;
         let mut slots = self.slots.write().expect("pool poisoned");
+        let live = slots.iter().filter(|slot| !slot.is_retiring()).count();
+        if live >= cap {
+            if let Some(slot) = slots.iter().find(|slot| !slot.is_retiring()) {
+                return Ok(slot.clone());
+            }
+        }
         let id = slots.len();
         let slot = Arc::new(Slot {
             id,
@@ -214,10 +228,10 @@ impl Pool {
         Ok(slot)
     }
 
-    fn resolve(&self, placement: Placement) -> Result<Arc<Slot>> {
+    fn resolve(&self, placement: Placement, cap: usize) -> Result<Arc<Slot>> {
         match placement {
             Placement::Existing(id) => Ok(self.get(id)),
-            Placement::Grow => self.grow(),
+            Placement::Grow => self.grow(cap),
         }
     }
 
@@ -230,7 +244,7 @@ impl Pool {
     /// inside the first request adds its whole cost to that request's latency,
     /// which a startup probe reads as a node that never came up.
     pub fn warm(&self) -> Result<()> {
-        self.grow()?;
+        self.grow(self.limits.max_stateless)?;
         Ok(())
     }
 
@@ -240,7 +254,8 @@ impl Pool {
     /// decision, so the node cannot admit a request it then fails to place.
     pub fn admit(&self, shedding: bool) -> Result<Arc<Slot>, AdmitError> {
         let placement = celld_logic::isolate::admit(&self.load(), shedding)?;
-        self.resolve(placement).map_err(AdmitError::Build)
+        self.resolve(placement, self.limits.max_stateless)
+            .map_err(AdmitError::Build)
     }
 
     /// Give a cell a home, building an isolate if every one is full.
@@ -251,7 +266,7 @@ impl Pool {
     /// it, so `celld_logic::isolate::place_cell` always answers.
     pub fn place_cell(&self) -> Result<Residency> {
         let placement = celld_logic::isolate::place_cell(&self.load());
-        Ok(self.resolve(placement)?.house())
+        Ok(self.resolve(placement, self.limits.max_cell_isolates)?.house())
     }
 
     /// One maintenance pass: give back an isolate the pool no longer needs,

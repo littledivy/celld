@@ -4132,6 +4132,14 @@ async fn async_main() -> anyhow::Result<()> {
                 let app = app.clone();
                 let shutdown = shutdown_tx.clone();
                 connections.push(Box::pin(async move {
+                    // Serve on the runtime, not on this task. `main` drives
+                    // this loop with `block_on`, which polls it on the main
+                    // thread, so serving here put every request of every
+                    // connection on one core: that thread pegged at 100% while
+                    // the other fifteen idled. Spawning moves the work to the
+                    // workers; awaiting the handle keeps this future alive for
+                    // the connection's life, so shutdown tracking is unchanged.
+                    let served = tokio::spawn(async move {
                     let service = service_fn(move |request| {
                         handle(request, app.clone(), shutdown.clone())
                     });
@@ -4142,6 +4150,8 @@ async fn async_main() -> anyhow::Result<()> {
                     {
                         eprintln!("celld connection failed: {error}");
                     }
+                    });
+                    let _ = served.await;
                 }));
             }
             Some(()) = connections.next(), if !connections.is_empty() => {}
