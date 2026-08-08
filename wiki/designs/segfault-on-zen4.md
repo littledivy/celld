@@ -112,9 +112,35 @@ box against the same archive, so the trigger is something D1 does that
 the minimal case does not — the bootstrap, the isolate slots, the heap
 limit callback, or the volume of compiled JS.
 
-That is the open question. The reproduction is cheap now: the Genoa
-box has the toolchain, both v8 archives and a two-minute
-build-and-test loop, so candidates can be tested directly.
+### The minimal case will not reproduce it
+
+A standalone program was built up to match celld one property at a
+time. It survives every one, 500 cross-thread calls each, on the same
+box against the same archive:
+
+| matched property | result |
+|---|---|
+| share an isolate, call a `Global<Function>` cross-thread | survives |
+| 2,000 compiled functions and 200k live objects | survives |
+| isolate created on a spawned worker, not the main thread | survives |
+| 2 MB stacks on both the creating and entering threads | survives |
+| explicit `heap_limits(0, 128 MB)`, as celld sets | survives |
+| an ES module compiled, instantiated and evaluated | survives |
+
+Meanwhile celld crashes on `/health` — one isolate, one request, a
+handler that returns a string. So the trigger is not any single one of
+these, and building upward has stopped paying.
+
+The remaining approach is to reduce celld downward instead: take
+`d1a35abc`, the first crashing commit, and remove parts of D1 until it
+survives. The build-and-test loop is two minutes, and the Genoa box
+already has the toolchain and both v8 archives.
+
+Untested celld-side candidates, in rough order of suspicion: the
+`near_heap_limit` callback, which is registered with a raw pointer into
+`HeapLimitState`; the `host_import_module_dynamically` callback; and
+the interaction between the stateless pool and cell isolates, since
+celld holds several shared isolates at once and the repro holds one.
 
 ## Reproducing
 
