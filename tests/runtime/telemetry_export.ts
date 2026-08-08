@@ -30,9 +30,11 @@ const toolCache = `${runtimeRoot}/../.cache/tools`;
 const DUCKDB_VERSION = "1.5.5";
 const OTELCOL_VERSION = "0.158.0";
 
+// A throw, not Deno.exit: exit skips the legs' finally blocks, and every
+// failed leg then leaks its celld and otelcol until they load the machine
+// enough to fail the next run's deadlines too.
 function fail(message: string): never {
-  console.error(`telemetry-export: ${message}`);
-  Deno.exit(1);
+  throw new Error(`telemetry-export: ${message}`);
 }
 
 async function inPath(name: string): Promise<string | null> {
@@ -340,8 +342,21 @@ service:
     OTEL_SERVICE_NAME: "celld-export-test",
   });
   try {
-    // The collector needs a moment to bind before celld's first flush.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // Wait for the collector to actually accept connections before driving:
+    // celld sheds telemetry it cannot deliver, so spans flushed against an
+    // unbound port are gone forever, not late. A fixed sleep missed exactly
+    // that under load.
+    const bindDeadline = Date.now() + 10_000;
+    while (true) {
+      try {
+        const probe = await Deno.connect({ hostname: "127.0.0.1", port: otlpPort });
+        probe.close();
+        break;
+      } catch {
+        if (Date.now() > bindDeadline) fail("otelcol never bound its OTLP port");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
     await drive(origin);
     const deadline = Date.now() + 10_000;
     let text = "";
