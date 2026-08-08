@@ -22,6 +22,7 @@ fn websocket_registration_cannot_strand_a_concurrent_frame() {
                 tags: Vec::new(),
                 attachment: None,
                 pending: vec![WsOut::Text("ready".into())],
+                auto_response_at: None,
             },
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

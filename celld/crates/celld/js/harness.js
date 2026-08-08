@@ -1244,6 +1244,45 @@ class DurableObjectState {
       this.getWebSockets().find((ws) => ws._id === id) ||
       __wsStub(id);
   }
+  // Workerd actor-state.c++ setWebSocketAutoResponse: no pair unsets, and
+  // each side is capped at 2048 UTF-8 bytes. The pair itself lives in the
+  // shell — a matched message is answered without waking this cell.
+  setWebSocketAutoResponse(pair) {
+    if (pair === undefined || pair === null) {
+      __ws_auto_response_set(this._scope, null, null);
+      return;
+    }
+    if (!(pair instanceof WebSocketRequestResponsePair))
+      throw new TypeError(
+        "Failed to execute 'setWebSocketAutoResponse' on " +
+        "'DurableObjectState': parameter 1 is not of type " +
+        "'WebSocketRequestResponsePair'.",
+      );
+    const max = 2048;
+    const bytes = (s) => new TextEncoder().encode(s).length;
+    const requestSize = bytes(pair.request);
+    if (requestSize > max)
+      throw new RangeError(
+        `Request cannot be larger than ${max} bytes. ` +
+        `A request of size ${requestSize} was provided.`,
+      );
+    const responseSize = bytes(pair.response);
+    if (responseSize > max)
+      throw new RangeError(
+        `Response cannot be larger than ${max} bytes. ` +
+        `A response of size ${responseSize} was provided.`,
+      );
+    __ws_auto_response_set(this._scope, pair.request, pair.response);
+  }
+  getWebSocketAutoResponse() {
+    const pair = JSON.parse(__ws_auto_response_get(this._scope));
+    if (pair === null) return null;
+    return new WebSocketRequestResponsePair(pair[0], pair[1]);
+  }
+  getWebSocketAutoResponseTimestamp(ws) {
+    const ms = __ws_auto_response_ts(ws._id);
+    return ms === null ? null : new Date(ms);
+  }
   waitUntil(promise) {
     globalThis.__registerWaitUntil(promise);
   }
@@ -4440,6 +4479,19 @@ globalThis.__socketFromRow = (row) => {
   }
   return ws;
 };
+// Workerd's api::WebSocketRequestResponsePair (websocket.h): an immutable
+// request/response pair for state.setWebSocketAutoResponse.
+globalThis.WebSocketRequestResponsePair =
+  class WebSocketRequestResponsePair {
+    #request;
+    #response;
+    constructor(request, response) {
+      this.#request = String(request);
+      this.#response = String(response);
+    }
+    get request() { return this.#request; }
+    get response() { return this.#response; }
+  };
 globalThis.WebSocketPair = function WebSocketPair() {
   const id = __ws_alloc();
   const client = __makeSocket(id);

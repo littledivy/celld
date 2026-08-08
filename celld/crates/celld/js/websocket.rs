@@ -147,6 +147,10 @@ struct WsMeta {
     /// anything cloneable, so Date, Map and Set must survive a round trip.
     attachment: Option<Vec<u8>>,
     pending: Vec<WsOut>,
+    /// When the shell last answered this socket with the cell's auto-response,
+    /// unix ms. Lives here rather than in the isolate because the reply is
+    /// sent while the cell may not be resident at all.
+    auto_response_at: Option<f64>,
 }
 #[derive(Default)]
 struct WsRegistry {
@@ -215,6 +219,47 @@ pub fn has_regular_websocket(scope: &str) -> bool {
         .get(scope)
         .is_some_and(|count| *count > 0)
 }
+/// The auto-response pair per cell scope, set by
+/// `state.setWebSocketAutoResponse`. Shell state, like the socket registry:
+/// the whole point of the feature is answering a matched message while the
+/// cell is not resident, so the isolate cannot hold it.
+static WS_AUTO_RESPONSE: OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> =
+    OnceLock::new();
+
+fn ws_auto_responses() -> &'static std::sync::Mutex<HashMap<String, (String, String)>> {
+    WS_AUTO_RESPONSE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The shell's read path asks here before dispatching a text frame. A match
+/// returns the response to send on the same socket and stamps the socket's
+/// timestamp; the frame then never reaches the cell — no dispatch, no wake.
+/// Only hibernatable sockets participate, as in workerd, where matching
+/// lives in the hibernation manager's read loop.
+pub fn ws_auto_response(scope: &str, id: u64, text: &str) -> Option<String> {
+    let response = {
+        let pairs = ws_auto_responses().lock().unwrap();
+        let (request, response) = pairs.get(scope)?;
+        if request != text {
+            return None;
+        }
+        response.clone()
+    };
+    let mut registry = ws_registry().lock().unwrap();
+    let meta = registry.metadata.get_mut(&id)?;
+    if !meta.hibernatable {
+        return None;
+    }
+    meta.auto_response_at = Some(unix_ms());
+    Some(response)
+}
+
+fn unix_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64
+}
+
 pub fn ws_hibernatable(id: u64) -> Option<bool> {
     ws_registry()
         .lock()
@@ -239,6 +284,7 @@ pub fn ws_register_outbound(id: u64, scope: &str) {
                 tags: Vec::new(),
                 attachment: None,
                 pending: Vec::new(),
+                auto_response_at: None,
             });
             true
         } else {
@@ -392,6 +438,9 @@ pub fn ws_emit_batch(frames: Vec<(u64, WsOut)>) {
 /// close every socket the cell owns rather than let a client keep a connection
 /// whose acknowledged effects may not have persisted (a reset DO).
 pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
+    // A reset cell is a new actor; workerd's hibernation manager dies with
+    // the old one and takes the auto-response pair with it.
+    ws_auto_responses().lock().unwrap().remove(scope);
     let mut registry = ws_registry().lock().unwrap();
     let ids: Vec<u64> = registry
         .metadata
@@ -643,6 +692,7 @@ pub(super) fn op_ws_accept(
                 tags,
                 attachment: None,
                 pending: Vec::new(),
+                auto_response_at: None,
             });
         replaced_regular_scope
     };
@@ -672,6 +722,7 @@ pub(super) fn op_ws_accept_regular(
                 tags: Vec::new(),
                 attachment: None,
                 pending: Vec::new(),
+                auto_response_at: None,
             });
             true
         } else {
@@ -734,6 +785,59 @@ pub(super) fn op_ws_attachment_set(
     };
     if let Some(meta) = ws_registry().lock().unwrap().metadata.get_mut(&id) {
         meta.attachment = Some(attachment.to_vec());
+    }
+}
+
+pub(super) fn op_ws_auto_response_set(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let request = args.get(1);
+    if request.is_null() || request.is_undefined() {
+        ws_auto_responses().lock().unwrap().remove(&cell);
+        return;
+    }
+    let request = request.to_rust_string_lossy(scope);
+    let response = args.get(2).to_rust_string_lossy(scope);
+    ws_auto_responses()
+        .lock()
+        .unwrap()
+        .insert(cell, (request, response));
+}
+pub(super) fn op_ws_auto_response_get(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let pair = ws_auto_responses().lock().unwrap().get(&cell).cloned();
+    let json = match pair {
+        Some((request, response)) => serde_json::to_string(&[request, response]).unwrap(),
+        None => "null".to_string(),
+    };
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+pub(super) fn op_ws_auto_response_ts(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    let stamped = ws_registry()
+        .lock()
+        .unwrap()
+        .metadata
+        .get(&id)
+        .and_then(|meta| meta.auto_response_at);
+    match stamped {
+        Some(ms) => rv.set(v8::Number::new(scope, ms).into()),
+        None => rv.set(v8::null(scope).into()),
     }
 }
 

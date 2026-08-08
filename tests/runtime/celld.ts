@@ -2383,6 +2383,138 @@ Deno.test("celld reactivates a hibernated chatroom from a WebSocket frame", asyn
   }
 });
 
+Deno.test("celld answers an auto-response match without waking the cell", async () => {
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-ws-auto-response-" });
+  const scriptPath = `${dataDir}/auto.js`;
+  await Deno.writeTextFile(
+    scriptPath,
+    `export class Probe {
+      constructor(ctx) {
+        this.ctx = ctx;
+        this.ctx.setWebSocketAutoResponse(
+          new WebSocketRequestResponsePair("ping", "pong"),
+        );
+      }
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/ws") {
+          const pair = new WebSocketPair();
+          this.ctx.acceptWebSocket(pair[1]);
+          return new Response(null, { status: 101, webSocket: pair[0] });
+        }
+        if (path === "/report") {
+          const sockets = this.ctx.getWebSockets();
+          const stamp = sockets.length
+            ? this.ctx.getWebSocketAutoResponseTimestamp(sockets[0])
+            : null;
+          const pair = this.ctx.getWebSocketAutoResponse();
+          return Response.json({
+            dispatched: (await this.ctx.storage.get("dispatched")) ?? 0,
+            pair: pair ? [pair.request, pair.response] : null,
+            stamp: stamp ? stamp.getTime() : null,
+          });
+        }
+        if (path === "/unset") {
+          this.ctx.setWebSocketAutoResponse();
+          return new Response("unset");
+        }
+        if (path === "/oversize") {
+          try {
+            this.ctx.setWebSocketAutoResponse(
+              new WebSocketRequestResponsePair("x".repeat(2049), "ok"),
+            );
+            return new Response("no error");
+          } catch (error) {
+            return new Response(error.constructor.name + ": " + error.message);
+          }
+        }
+        return new Response("probe");
+      }
+      async webSocketMessage(ws, message) {
+        const count = ((await this.ctx.storage.get("dispatched")) ?? 0) + 1;
+        await this.ctx.storage.put("dispatched", count);
+        ws.send("echo:" + message);
+      }
+    }
+    export default {
+      fetch(request, env) {
+        return env.PROBE.get(env.PROBE.idFromName("only")).fetch(request);
+      },
+    };`,
+  );
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Probe",
+    CELLD_TEST_DO_BINDINGS: "PROBE=Probe",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  const socket = new WebSocket(`${origin.replace("http://", "ws://")}/ws`);
+  try {
+    await socketEvent(socket, "open");
+
+    // Before any match: the pair reads back, the timestamp is unset.
+    let report = (await json(origin, "/report")).body;
+    assertEquals(report.pair, ["ping", "pong"]);
+    assertEquals(report.stamp, null);
+    assertEquals(report.dispatched, 0);
+
+    // A matched message is answered in the shell: the reply arrives, the
+    // handler never runs, and the socket's timestamp is stamped.
+    const before = Date.now();
+    let reply = socketEvent(socket, "message");
+    socket.send("ping");
+    assertEquals(String(((await reply) as MessageEvent).data), "pong");
+    report = (await json(origin, "/report")).body;
+    assertEquals(report.dispatched, 0);
+    assert(report.stamp !== null && report.stamp >= before - 1_000);
+
+    // A non-matching message dispatches normally.
+    reply = socketEvent(socket, "message");
+    socket.send("hello");
+    assertEquals(String(((await reply) as MessageEvent).data), "echo:hello");
+    assertEquals((await json(origin, "/report")).body.dispatched, 1);
+
+    // The killer property: evict the cell, match again, and the cell stays
+    // out. The pong comes from the shell while occupied remains zero.
+    const resident = (await json(origin, "/state")).body.residents[0];
+    assert(String(resident).startsWith("Probe:"));
+    assert((await fetch(`${origin}/evict/${resident}`)).ok);
+    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    reply = socketEvent(socket, "message");
+    socket.send("ping");
+    assertEquals(String(((await reply) as MessageEvent).data), "pong");
+    assertEquals((await json(origin, "/state")).body.occupied, 0);
+
+    // A non-match still wakes it, exactly as before.
+    reply = socketEvent(socket, "message");
+    socket.send("hello");
+    assertEquals(String(((await reply) as MessageEvent).data), "echo:hello");
+    assertEquals((await json(origin, "/state")).body.occupied, 1);
+
+    // Unset: the former request now reaches webSocketMessage.
+    assertEquals(await (await fetch(`${origin}/unset`)).text(), "unset");
+    assertEquals((await json(origin, "/report")).body.pair, null);
+    reply = socketEvent(socket, "message");
+    socket.send("ping");
+    assertEquals(String(((await reply) as MessageEvent).data), "echo:ping");
+
+    // Workerd's size cap, byte for byte.
+    assertEquals(
+      await (await fetch(`${origin}/oversize`)).text(),
+      "RangeError: Request cannot be larger than 2048 bytes. " +
+        "A request of size 2049 was provided.",
+    );
+
+    const closed = socketEvent(socket, "close");
+    socket.close(1000, "test complete");
+    await closed;
+  } finally {
+    if (socket.readyState < WebSocket.CLOSING) socket.close();
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld delivers a writing connect handler's frames, gated", async () => {
   // A connect handler that writes and then sends a ready frame produces the
   // one frame whose flush must outlive the dispatch: the frame is held for

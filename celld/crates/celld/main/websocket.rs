@@ -15,6 +15,16 @@ async fn dispatch_ws_message(
     ws_id: u64,
     data: celld::js::WsIn,
 ) -> anyhow::Result<()> {
+    // The auto-response short circuit: a matched text frame is answered here
+    // in the shell and never becomes a `webSocketMessage`. No routing, no
+    // activity, no wake — a hibernated cell stays hibernated, which is the
+    // feature.
+    if let celld::js::WsIn::Text(text) = &data {
+        if let Some(response) = celld::js::ws_auto_response(scope, ws_id, text) {
+            celld::js::ws_emit_batch(vec![(ws_id, celld::js::WsOut::Text(response))]);
+            return Ok(());
+        }
+    }
     let Routed { request, route } = app
         .request(scope.to_string())
         .await
