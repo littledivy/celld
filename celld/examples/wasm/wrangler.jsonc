@@ -1,6 +1,5 @@
 {
-  // Build first: `worker-build --release` (needs `rustup target add
-  // wasm32-unknown-unknown` and `cargo install worker-build`).
+  // Build first: `worker-build --release` (see README.md).
   "name": "counter-demo-rs",
   "main": "build/worker/shim.mjs",
   "compatibility_date": "2026-01-01",
