@@ -24,7 +24,7 @@ here yet.
 
 ## Rendered
 
-### #1 — A durable cell adds about 0.1 ms of service time per request
+### A durable cell adds about 0.1 ms of service time per request
 
 ![Knee chart: stateless vs cell throughput and latency](charts/01-knee.svg)
 
@@ -57,7 +57,7 @@ deno run -A tests/lab/chart/knee.ts \
   tests/lab/chart/data/knee.json wiki/launch/charts/01-knee.svg
 ```
 
-### #2 — Isolates scale linearly to 4x, then the cores run out
+### Isolates scale linearly to 4x, then the cores run out
 
 ![Isolate scaling bars against linear ideal](charts/02-isolate-scaling.svg)
 
@@ -155,9 +155,10 @@ average.
   honesty signal there is.
 - **Annotate events on the plot**, not in the tweet text. The image
   must survive being screenshotted away from its caption.
-- **One visual system** across all charts — same theme, footer
-  layout, and numbering ("celld lab notes #N") — so the series is
-  recognizable before the account is.
+- **One visual system** across all charts — same theme, same
+  CONDITIONS block, same axis treatment — so the series is recognizable
+  before the account is. No serial numbering: a counter in the corner
+  carries no information a reader can use.
 - **Post a negative result occasionally.** The disabled-fast-path 2x
   cell cost, a knee that arrived early. Credibility is bought there,
   and it sets up the follow-up image when the fix lands.

@@ -67,7 +67,6 @@ await Deno.writeTextFile(
     title: "Isolates scale linearly to 4x, then the cores run out",
     subtitle:
       "Every request runs a 60,000-iteration integer mix, so throughput is bound by JS execution and not by I/O",
-    note: 2,
     version: version ?? "celld 0.2",
     date: data.collected.slice(0, 10),
     conditions: [

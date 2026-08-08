@@ -117,7 +117,6 @@ await Deno.writeTextFile(
       title: "A durable cell adds about 0.1 ms of service time per request",
       subtitle:
         "Cells are pre-created, so this is dispatch and not cold start; the gap closes at saturation",
-      note: 1,
       version: version ?? "celld 0.2",
       date: data.collected.slice(0, 10),
       conditions: [

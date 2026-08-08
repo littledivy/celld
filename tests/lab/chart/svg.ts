@@ -227,7 +227,6 @@ export interface Meta {
   /** A falsifiable sentence, not a topic. */
   title: string;
   subtitle?: string;
-  note: number;
   /** The release the figure belongs to. Never a commit — this tree is private. */
   version: string;
   date: string;
@@ -260,7 +259,7 @@ function fit(what: string, text: string, size: number, room: number) {
 
 export function document(frame: Frame, meta: Meta, body: string, legend = ""): string {
   const w = frame.width, h = frame.height;
-  fit("title", meta.title, 19, w - 80 - `celld lab note #${meta.note}`.length * 7.5);
+  fit("title", meta.title, 19, w - 80);
   if (meta.subtitle) fit("subtitle", meta.subtitle, 12, w - 80);
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" ` +
     `height="${h}" font-family="${THEME.font}">` +
@@ -270,8 +269,6 @@ export function document(frame: Frame, meta: Meta, body: string, legend = ""): s
     (meta.subtitle
       ? `<text x="40" y="62" font-size="12" fill="${THEME.mute}">${esc(meta.subtitle)}</text>`
       : "") +
-    `<text x="${w - 40}" y="40" text-anchor="end" font-size="12" fill="${THEME.mute}">` +
-    `celld lab note #${meta.note}</text>` +
     body + legend + conditions(meta, w, h) +
     `</svg>`;
 }
