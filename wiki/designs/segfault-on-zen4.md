@@ -136,11 +136,24 @@ The remaining approach is to reduce celld downward instead: take
 survives. The build-and-test loop is two minutes, and the Genoa box
 already has the toolchain and both v8 archives.
 
-Untested celld-side candidates, in rough order of suspicion: the
-`near_heap_limit` callback, which is registered with a raw pointer into
-`HeapLimitState`; the `host_import_module_dynamically` callback; and
-the interaction between the stateless pool and cell isolates, since
-celld holds several shared isolates at once and the repro holds one.
+### Reducing celld downward
+
+- **The `near_heap_limit` callback is not it.** Removing both the
+  registration and the matching removal in `Drop` still crashes.
+- **The heap limit value is not it.** 128 MB, 512 MB and 2 GB all
+  crash identically, so nothing is running out of heap.
+
+A trap for the next person: removing only the registration and leaving
+`remove_near_heap_limit_callback` in `Drop` turns the crash into a V8
+`UNREACHABLE` — "Fatal error: unreachable code". That is V8 objecting
+to the removal of a callback that was never added, not a new symptom.
+It looked briefly like a signal and was an artifact of a half-applied
+patch.
+
+Still untested celld-side: the `host_import_module_dynamically`
+callback, the isolate slots, and holding several shared isolates at
+once — celld runs a stateless pool alongside cell isolates where the
+repro holds exactly one.
 
 ## Reproducing
 
