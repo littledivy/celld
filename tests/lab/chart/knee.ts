@@ -30,7 +30,7 @@ const latMin = Math.min(...all.map((s) => s.p50));
 const latMax = Math.max(...all.map((s) => s.p99));
 
 const W = FRAME.width;
-const H = 720;
+const H = 830;
 const xAxis = {
   label: "concurrent connections",
   scale: "log" as const,
@@ -42,7 +42,7 @@ const xAxis = {
 
 // Top panel: achieved throughput.
 const top = new Plot(
-  { width: W, height: H, pad: { top: 96, right: 40, bottom: 420, left: 88 } },
+  { width: W, height: H, pad: { top: 96, right: 40, bottom: 530, left: 88 } },
   xAxis,
   {
     label: "achieved rps (verified 200s)",
@@ -53,7 +53,7 @@ const top = new Plot(
 );
 // Bottom panel: served latency, log scale.
 const bottom = new Plot(
-  { width: W, height: H, pad: { top: 400, right: 40, bottom: 96, left: 88 } },
+  { width: W, height: H, pad: { top: 400, right: 40, bottom: 206, left: 88 } },
   xAxis,
   {
     label: "served latency (ms)",
@@ -119,10 +119,30 @@ await Deno.writeTextFile(
         "Cells are pre-created, so this is dispatch and not cold start; the gap closes at saturation",
       note: 1,
       version: version ?? "celld 0.2",
-      fleet: `single host · ${data.host.cores} cores · ${data.host.platform}`,
-      generator: `closed loop, ${data.stepMs / 1000}s per step, verified 200s only`,
       date: data.collected.slice(0, 10),
-      config: `CELLD_WORKERS=8`,
+      conditions: [
+        [
+          "host",
+          `${data.host.cores}-core ${data.host.platform}; celld and the load ` +
+          `generator share this machine`,
+        ],
+        [
+          "generator",
+          "tests/lab/chart/load.ts, a closed-loop Deno driver (not oha or wrk): " +
+          "one request in flight per connection",
+        ],
+        [
+          "request",
+          "stateless: GET /w/noop returns a small JSON object. " +
+          "cell: the same, dispatched through env.CELL.getByName(id).fetch()",
+        ],
+        [
+          "sampling",
+          `${data.stepMs / 1000} s per step; only 200s with the expected body are ` +
+          `counted, non-200s and transport errors are reported separately`,
+        ],
+        ["celld", "release build, CELLD_WORKERS=8, 997 cells created before timing starts"],
+      ],
     },
     body,
     key,

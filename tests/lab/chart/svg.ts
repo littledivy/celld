@@ -230,11 +230,15 @@ export interface Meta {
   note: number;
   /** The release the figure belongs to. Never a commit — this tree is private. */
   version: string;
-  /** What it ran on, and what drove it. */
-  fleet: string;
-  generator: string;
   date: string;
-  config: string;
+  /**
+   * Test conditions, as label/value rows.
+   *
+   * A datasheet states the conditions a figure was taken under, because a
+   * number without them is not a measurement. At minimum: what it ran on,
+   * what drove the load, and what the request actually did.
+   */
+  conditions: [string, string][];
 }
 
 /**
@@ -268,15 +272,25 @@ export function document(frame: Frame, meta: Meta, body: string, legend = ""): s
       : "") +
     `<text x="${w - 40}" y="40" text-anchor="end" font-size="12" fill="${THEME.mute}">` +
     `celld lab note #${meta.note}</text>` +
-    body + legend +
-    `<line x1="40" y1="${h - 46}" x2="${w - 40}" y2="${h - 46}" stroke="${THEME.hair}"/>` +
-    `<text x="40" y="${h - 30}" font-size="10.5" fill="${THEME.mute}">` +
-    `${esc(meta.fleet)} · ${esc(meta.config)}</text>` +
-    `<text x="40" y="${h - 16}" font-size="10.5" fill="${THEME.mute}">` +
-    `load: ${esc(meta.generator)}</text>` +
-    `<text x="${w - 40}" y="${h - 30}" text-anchor="end" font-size="10.5" fill="${THEME.mute}">` +
-    `${esc(meta.version)} · ${esc(meta.date)}</text>` +
+    body + legend + conditions(meta, w, h) +
     `</svg>`;
+}
+
+/** The conditions block: a labelled rule, then one row per condition. */
+function conditions(meta: Meta, w: number, h: number): string {
+  const top = h - 24 - meta.conditions.length * 14;
+  const rows = meta.conditions.map(([label, value], i) => {
+    const y = top + 14 + i * 14;
+    return `<text x="40" y="${y}" font-size="10" fill="${THEME.mute}">${esc(label)}</text>` +
+      `<text x="112" y="${y}" font-size="10" fill="${THEME.ink}">${esc(value)}</text>`;
+  }).join("");
+  return `<line x1="40" y1="${top - 12}" x2="${w - 40}" y2="${top - 12}" ` +
+    `stroke="${THEME.hair}"/>` +
+    `<text x="40" y="${top - 1}" font-size="10" font-weight="600" fill="${THEME.ink}">` +
+    `CONDITIONS</text>` +
+    `<text x="${w - 40}" y="${top - 1}" text-anchor="end" font-size="10.5" ` +
+    `fill="${THEME.mute}">${esc(meta.version)} · ${esc(meta.date)}</text>` +
+    rows;
 }
 
 export function legend(

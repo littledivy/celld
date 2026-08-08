@@ -7,11 +7,18 @@ renderer that turns that JSON into a themed SVG — so a chart cannot
 show a number nobody measured, and re-running the collector re-renders
 the image.
 
-Every footer carries what the figure ran on, what drove the load, and
-the release it belongs to — never a commit, since this tree is private.
-Single-host charts say so in their own footer: a laptop is not a fleet,
-and that belongs on the image rather than in a caption that can be
-cropped away. Fleet charts — fault injection,
+Every image carries a CONDITIONS block, the way a component datasheet
+states the conditions a figure was taken under: the host, the load
+generator by name, what the request actually does, how it was sampled,
+and how celld was configured. A number without those is not a
+measurement.
+
+The two charts below are **preliminary**, and their conditions block
+says why: celld and the load generator share one laptop. That is the
+largest confound in both figures — the generator competes for the same
+cores it is measuring — so treat them as a floor rather than a
+capacity claim. The fleet run replaces them with a driver on a separate
+machine. Fleet charts — fault injection,
 cutover, cross-node broadcast, RPO — need the Vultr run and are not
 here yet.
 

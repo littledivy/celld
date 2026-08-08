@@ -29,9 +29,9 @@ const measured = (n: number) => data.samples[String(n)].rps;
 const peak = Math.max(...counts.map(measured));
 
 const W = FRAME.width;
-const H = 580;
+const H = 690;
 const plot = new Plot(
-  { width: W, height: H, pad: { top: 92, right: 40, bottom: 104, left: 92 } },
+  { width: W, height: H, pad: { top: 92, right: 40, bottom: 214, left: 92 } },
   { label: "isolates (CELLD_MAX_STATELESS_ISOLATES)", min: 0, max: counts.length },
   {
     label: "achieved rps",
@@ -69,12 +69,29 @@ await Deno.writeTextFile(
       "Every request runs a 60,000-iteration integer mix, so throughput is bound by JS execution and not by I/O",
     note: 2,
     version: version ?? "celld 0.2",
-    fleet: `single host · ${data.host.cores} cores · ${esc(data.host.platform)}`,
-    generator:
-      `closed loop, ${data.concurrency} connections, ${data.durationMs / 1000}s per step, ` +
-      `verified 200s only`,
     date: data.collected.slice(0, 10),
-    config: `multiplier is against one isolate`,
+    conditions: [
+      [
+        "host",
+        `${data.host.cores}-core ${esc(data.host.platform)}; celld and the load ` +
+        `generator share this machine, which is why the top two bars flatten`,
+      ],
+      [
+        "generator",
+        `tests/lab/chart/load.ts, a closed-loop Deno driver (not oha or wrk): ` +
+        `${data.concurrency} connections, one request in flight each`,
+      ],
+      [
+        "request",
+        `GET /w/cpu runs a ${data.iterations.toLocaleString("en-US")}-iteration integer ` +
+        `mix in JS and returns a small JSON object`,
+      ],
+      [
+        "sampling",
+        `${data.durationMs / 1000} s per step; only 200s with the expected body are counted`,
+      ],
+      ["celld", "release build, CELLD_WORKERS=16; multiplier is against one isolate"],
+    ],
   }, body.join("")),
 );
 console.error(`wrote ${output}`);
