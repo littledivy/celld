@@ -1158,7 +1158,11 @@ provision_reaper() {
     echo "provision-reaper is only supported for Vultr" >&2
     return 2
   fi
-  provider_check 1
+  # Not 1: the staircase guard in provider_check compares the existing
+  # tagged fleet against this number, and the reaper is not a fleet node —
+  # it carries its own prefix. Passing 1 refused to arm a reaper whenever
+  # more than one node was already up, which is exactly when it is wanted.
+  provider_check "$LAB_NODE_COUNT"
   load_vultr_credentials
   local plans availability plan
   plans=$(vultr_api GET "/plans?per_page=500")

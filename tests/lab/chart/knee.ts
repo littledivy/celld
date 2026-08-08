@@ -109,12 +109,34 @@ const key = legend(
   bottom.y1 + 24,
 );
 
+// The headline is derived, never asserted. An earlier revision hard-coded a
+// claim that outlived the data behind it and then contradicted this chart's
+// own subtitle, so every number in the title now comes from `data`.
+const peakOf = (name: string) => Math.max(...(data.series[name] ?? []).map((s) => s.rps));
+const atOne = (name: string) => (data.series[name] ?? []).find((s) => s.concurrency === 1)?.p50;
+const statelessPeak = peakOf("stateless");
+const cellPeak = peakOf("cell");
+const throughputCost = Math.round((1 - cellPeak / statelessPeak) * 100);
+const statelessOne = atOne("stateless");
+const cellOne = atOne("cell");
+const perRequestUs = statelessOne !== undefined && cellOne !== undefined
+  ? Math.round((cellOne - statelessOne) * 1000)
+  : undefined;
+// The c=1 latency delta is only quotable when it clears run-to-run noise.
+// The two series are swept at different times, so a small or negative delta
+// means the measurement cannot resolve a per-request cost — and a chart must
+// not report a difference it did not measure.
+const kneeTitle = perRequestUs !== undefined && perRequestUs >= 50
+  ? `A durable cell costs ${throughputCost}% of peak throughput and ` +
+    `${perRequestUs} us per request`
+  : `A durable cell costs ${throughputCost}% of peak throughput`;
+
 await Deno.writeTextFile(
   output,
   document(
     { width: W, height: H, pad: FRAME.pad },
     {
-      title: "A durable cell costs 0.8 ms and 56% of peak throughput over a network",
+      title: kneeTitle,
       subtitle:
         "celld and the load generator on separate machines. Cells are pre-created, so this is dispatch, not cold start",
       version: version ?? "celld 0.2",
@@ -123,7 +145,8 @@ await Deno.writeTextFile(
         [
           "host",
           `celld on one ${data.host.cores}-core Vultr node, load generator on ` +
-          `a second; both ${data.host.platform}, same region, over a private overlay`,
+          `a second; both ${data.host.platform}, same Vultr region, over the ` +
+          `provider network with the port firewalled to the generator`,
         ],
         [
           "generator",
