@@ -135,6 +135,38 @@ deno run -A tests/lab/chart/coldstart.ts \
   tests/lab/chart/data/coldstart.json wiki/launch/charts/04-coldstart.svg
 ```
 
+### Killing 1 of 10 nodes costs 4 seconds, not the fleet
+
+![Fault injection timeline](charts/05-fault.svg)
+
+`pkill -9 celld` on one node of ten, under ~515 rps, with no warning
+and no drain. 122 requests fail out of 45,802 — **0.3%** — throughput
+dips about 10% for three seconds, and steady state is back by t=35s.
+
+The first two versions of this experiment produced dramatic results
+that were **entirely my measurement**, and both are worth recording
+because the chart would have been a lie:
+
+1. **A shared connection pool across all nodes.** When the victim died,
+   every worker that dialled it parked until the 5-second timeout, so
+   within two seconds the whole pool was stuck on one dead node and the
+   graph showed a total fleet outage. The gap width was my timeout, not
+   celld's recovery. Fixed with one pool per node and a 1-second
+   timeout.
+2. **Every pool walking the same cell-name sequence.** All ten pools
+   then asked for the same cell at the same instant, so when its owner
+   went away they all failed together — a fleet-wide outage that was
+   really one cell. Fixed by giving each worker its own slice of the
+   5,000-cell space.
+
+Only after both fixes does the measurement answer the question it was
+supposed to: what happens to the nine nodes that are still alive.
+
+```sh
+deno run -A tests/lab/chart/fault.ts \
+  tests/lab/chart/data/fault.json wiki/launch/charts/05-fault.svg
+```
+
 ## Still catalog
 **Load shedding (pressure runs; `engine/load-under-pressure.md`).**
 The brownout chart: time on x, stacked areas of admitted vs shed,
