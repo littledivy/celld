@@ -48,3 +48,44 @@ network path between the two instances, or both.
 Until then there is no isolate-scaling claim to make. `knee.svg` is
 unaffected: it measures a request-level cost ratio between two series
 collected through the same harness, so a shared client bound cancels.
+
+## Re-measured with wrk over a private network (2026-08-08)
+
+The Deno driver was replaced with `wrk -t16` and the public path with a
+Vultr VPC (`10.42.0.3`), after ry pointed out both. The curve changes
+substantially, so the earlier "2.2x at four isolates" figure was mostly
+harness:
+
+| isolates | 1 | 2 | 4 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| rps | 9,523 | 19,235 | 36,861 | 34,573 | 37,007 | 35,332 |
+| vs 1 | 1.00x | 2.02x | **3.87x** | 3.63x | 3.89x | 3.71x |
+| server busy | 9% | 18% | 34% | 34% | 38% | 36% |
+
+Scaling is now near-linear to four isolates — 3.87x, against 2.2x
+before — and then flat. Each step of the harness moved the number:
+Deno one process 20k rps, Deno four processes 26.5k, wrk over the
+public path 30k, wrk over the VPC 37k.
+
+**The plateau is still not explained, and no claim should be made about
+it.** At every point past four isolates the server sits near 35% busy
+and the generator near 4%, so neither machine is the limit.
+
+Ruled out by measurement:
+
+- **Pool growth.** Twelve and sixteen isolates really start.
+- **Generator capacity.** wrk uses 4% of the generator; four parallel
+  Deno drivers earlier reached only 26.5k, wrk alone reaches 37k.
+- **Offered load.** Throughput is flat from c=64 to c=1024 on the
+  public path and falls at the top, which is queueing, not starvation.
+- **The public network.** The VPC added roughly 20%, so it was a real
+  cost but not the ceiling.
+- **Thread migration under `Locker`.** The `SharedIsolate` docs warn
+  that lock cost scales with how often the entering thread changes, so
+  `CELLD_WORKERS`/`CELLD_TOKIO_THREADS` were swept 4, 8, 16, 32 at
+  sixteen isolates: 37.9k, 37.2k, 36.7k, 40.6k. Migration is not the
+  dominant cost.
+
+What remains is a roughly 6 ms per-request latency that persists while
+the machine is 60% idle. That is where the next investigation goes:
+find what the request waits on when no core is busy.
