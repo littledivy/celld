@@ -1,17 +1,67 @@
 # Lab charts: one tweetable image per experiment
 
-**Status: catalog, pre-tooling (2026-08-07).** The lab
-(`tests/lab/README.md`) produces runs worth showing publicly —
-hello-world throughput, shedding, WebSocket broadcast, density,
-faults, cutover, durability, alarms, cold start. Each flavor needs a
-different picture, and the picture should fall out of the run rather
-than be hand-built per tweet. This page holds the chart design per
-workload and the craft rules shared by all of them. The standing
-modesty rule applies throughout: no public artifact outruns v0.0.1
-maturity, and the footnote is the evidence vehicle.
+**Status: two charts rendered from real runs (2026-08-08); the rest is
+still catalog.** The renderer lives in `tests/lab/chart/`. Each chart is
+produced by a collector that runs the workload and writes JSON, and a
+renderer that turns that JSON into a themed SVG — so a chart cannot
+show a number nobody measured, and re-running the collector re-renders
+the image.
 
-## The catalog
+Single-host charts are marked as such in their own footers. They are
+honest about what they are: a laptop is not a fleet, and the footer
+says so rather than the caption. Fleet charts — fault injection,
+cutover, cross-node broadcast, RPO — need the Vultr run and are not
+here yet.
 
+## Rendered
+
+### #1 — Cell dispatch costs 15% of peak throughput, not a multiple
+
+![Knee chart: stateless vs cell throughput and latency](charts/01-knee.svg)
+
+The load generator is closed loop and counts only verified 200s, which
+matters more than it sounds: `oha` reports a 100% success rate against
+a wall of 500s, so an ungated figure here would be fiction.
+
+Stateless peaks at 47.9k rps (c=64, p99 2.8ms); through a durable cell,
+40.9k rps (c=128, p99 5.6ms). Past the knee, added concurrency buys
+latency and nothing else — which is the falsifiable part, and the
+reason the curve is shown rather than the peak alone.
+
+Collect and render:
+
+```sh
+deno run -A tests/lab/chart/collect-knee.ts celld/target/release/celld
+deno run -A tests/lab/chart/knee.ts \
+  tests/lab/chart/data/knee.json wiki/launch/charts/01-knee.svg "$(git rev-parse --short HEAD)"
+```
+
+### #2 — Isolates scale linearly to 4x, then the cores run out
+
+![Isolate scaling bars against linear ideal](charts/02-isolate-scaling.svg)
+
+This is validation item 1 of `designs/isolate-threading.md`, so the
+tweet and the engineering gate are the same artifact.
+
+The first attempt at this chart was flat — 45.9k rps at one isolate and
+46.4k at eight — because the workload was a no-op. Nothing was
+contended, so nothing could scale, and the chart would have reported a
+failure that was really a badly chosen fixture. Against CPU-bound JS,
+where `v8::Locker` admits one thread per isolate at a time, it is 2.01x
+at two isolates and 4.06x at four. The roll-off past that is the twelve
+cores being shared with the load generator; the ghost bars keep it
+visible instead of cropping the axis.
+
+Collect and render:
+
+```sh
+deno run -A tests/lab/chart/collect-scaling.ts celld/target/release/celld
+deno run -A tests/lab/chart/scaling.ts \
+  tests/lab/chart/data/scaling.json wiki/launch/charts/02-isolate-scaling.svg \
+  "$(git rev-parse --short HEAD)"
+```
+
+## Still catalog
 **Hello-world throughput (`worker-probe.ts`).** The knee chart, not a
 big number: offered load on x, served p99 latency on log-y, achieved
 rps as a second line. The vertical annotation at the knee is the
