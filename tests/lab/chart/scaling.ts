@@ -136,12 +136,13 @@ await Deno.writeTextFile(
       ],
       [
         "sampling",
-        `${data.durationMs / 1000} s and a fresh celld per step; zero ` +
-        `non-2xx anywhere; busy % is /proc/stat over the middle 8 s`,
+        `each bar is one ${data.durationMs / 1000} s run; every response ` +
+        `was a 200 with the expected body`,
       ],
       [
         "celld",
-        "release build, CELLD_WORKERS=16; multiplier is against one isolate",
+        "release build; CELLD_WORKERS=16 worker threads held fixed across " +
+        "the sweep, so the isolate ceiling is the only knob that moves",
       ],
     ],
   }, body.join("")),
