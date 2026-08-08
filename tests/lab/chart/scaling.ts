@@ -1,15 +1,11 @@
-// Isolate scaling as two stacked bar panels over the same 1..16 sweep: a
-// compute-bound request on top, hello world beneath. One bar per
-// CELLD_MAX_STATELESS_ISOLATES setting, its speedup over one isolate on
-// top, and the measured server CPU busy % underneath. The busy rows are
-// what let the captions say why each curve bends: compute bends when the
-// machine pins, and hello world bends while cores are still idle — which
-// is the interesting part.
-//
-// Deliberately plain otherwise: an earlier version drew a linear-ideal
-// outline behind every bar and the numbers stopped being the first thing
-// read.
-import { chrome, document, FRAME, Plot, SERIES, THEME } from "./svg.ts";
+// Isolate scaling as two series on one plot over the same 1..16 sweep: a
+// stateless compute-bound request in red, stateless hello world in blue.
+// One point per CELLD_MAX_STATELESS_ISOLATES setting, and the measured
+// server CPU busy % for both series beneath the axis. The busy rows are
+// what let the annotations say why each curve bends: compute bends when
+// the machine pins, and where hello world flattens the busy row shows
+// what the machine had left.
+import { chrome, document, FRAME, legend, Plot, SERIES, THEME } from "./svg.ts";
 
 interface FleetSample {
   isolates: number;
@@ -45,6 +41,8 @@ const data: Scaling = JSON.parse(await Deno.readTextFile(input));
 const byIsolates = (w: Workload) => [...w.samples].sort((a, b) => a.isolates - b.isolates);
 const cpu = byIsolates(data.workloads.find((w) => w.name === "cpu")!);
 const noop = byIsolates(data.workloads.find((w) => w.name === "noop")!);
+const RED = SERIES[1];
+const BLUE = SERIES[0];
 
 // The knee, derived rather than asserted: the last step whose marginal gain
 // is still at least half an isolate's worth and whose total is still 80% of
@@ -70,84 +68,71 @@ const kneeA = kneeOf(cpu);
 const multA = (kneeA.rps / cpu[0].rps).toFixed(1);
 const peakB = noop.reduce((a, b) => (b.rps > a.rps ? b : a), noop[0]);
 const peakBk = Math.round(peakB.rps / 1000);
-const title = `Compute scales ${multA}x to ${kneeA.isolates} isolates; ` +
-  `hello world tops out at ${peakBk}k rps`;
+const title = `Stateless compute scales ${multA}x to ${kneeA.isolates} ` +
+  `isolates; hello world tops out at ${peakBk}k rps`;
 
 const W = FRAME.width;
-const H = 1150;
-const panels: [FleetSample[], number, number, string][] = [
-  [
-    cpu,
-    92,
-    452,
-    `compute mix — ${multA}x at ${kneeA.isolates} isolates, ` +
-    (kneeA.serverBusyPct >= 90
-      ? `then the ${data.host.cores} cores run out`
-      : "then gains stop before the cores do"),
-  ],
-  [
-    noop,
-    522,
-    882,
-    `hello world — peaks at ${peakBk}k rps with the server at ` +
-    `${peakB.serverBusyPct}% busy`,
-  ],
-];
+const H = 690;
+const peak = Math.max(...[...cpu, ...noop].map((s) => s.rps));
+const plot = new Plot(
+  { width: W, height: H, pad: { top: 92, right: 40, bottom: 198, left: 92 } },
+  { label: "", min: 0.5, max: cpu.length + 0.5, ticks: cpu.map((s) => s.isolates) },
+  {
+    label: "achieved rps",
+    min: 0,
+    max: Math.ceil((peak * 1.07) / 10_000) * 10_000,
+    format: (v) => `${(v / 1000).toFixed(0)}k`,
+  },
+);
 
-const body: string[] = [];
-for (const [samples, top, bottom, caption] of panels) {
-  const peak = Math.max(...samples.map((s) => s.rps));
-  const plot = new Plot(
-    { width: W, height: H, pad: { top, right: 40, bottom: H - bottom, left: 92 } },
-    { label: "", min: 0, max: samples.length },
-    {
-      label: "achieved rps",
-      min: 0,
-      // 7% of headroom above the tallest bar, so its multiplier label sits
-      // inside the frame instead of straddling the top edge.
-      max: Math.ceil((peak * 1.07) / 10_000) * 10_000,
-      format: (v) => `${(v / 1000).toFixed(0)}k`,
-    },
-  );
-  // Categorical x: labels sit under each slot, so drop the numeric ticks.
-  plot.xa.ticks = [];
-  const slot = (plot.x1 - plot.x0) / samples.length;
-  const barW = slot * 0.56;
-  const base = samples[0].rps;
+const pts = (samples: FleetSample[]): [number, number][] => samples.map((s) => [s.isolates, s.rps]);
+plot.line(pts(noop), BLUE);
+plot.dots(pts(noop), BLUE, 3);
+plot.line(pts(cpu), RED);
+plot.dots(pts(cpu), RED, 3);
 
-  body.push(chrome(plot, true));
-  samples.forEach((s, i) => {
-    const cx = plot.x0 + slot * (i + 0.5);
-    const y = plot.py(s.rps);
-    body.push(
-      `<rect x="${(cx - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" ` +
-        `width="${barW.toFixed(1)}" height="${(plot.y0 - y).toFixed(1)}" ` +
-        `fill="${SERIES[0]}"/>`,
-      `<text x="${cx.toFixed(1)}" y="${(y - 8).toFixed(1)}" ` +
-        `text-anchor="middle" font-size="11" font-weight="600" ` +
-        `fill="${THEME.ink}">${(s.rps / base).toFixed(1)}x</text>`,
-      `<text x="${cx.toFixed(1)}" y="${(plot.y0 + 19).toFixed(1)}" ` +
-        `text-anchor="middle" font-size="12" fill="${THEME.ink}">` +
-        `${s.isolates}</text>`,
-      `<text x="${cx.toFixed(1)}" y="${(plot.y0 + 36).toFixed(1)}" ` +
-        `text-anchor="middle" font-size="10" fill="${THEME.mute}">` +
-        `${s.serverBusyPct}%</text>`,
-    );
-  });
-  body.push(
-    `<text x="${plot.x0 - 9}" y="${plot.y0 + 36}" text-anchor="end" ` +
-      `font-size="10" fill="${THEME.mute}">cpu busy</text>`,
-    // Above the frame, not inside it, so a tall bar's label can never
-    // collide with it.
-    `<text x="${plot.x0}" y="${plot.y1 - 8}" font-size="12" ` +
-      `font-weight="600" fill="${THEME.ink}">${caption}</text>`,
-  );
-}
+const body: string[] = [chrome(plot), ...plot.parts];
+
+// Annotate each curve where its own story turns: the compute knee, and the
+// hello-world peak. Both are derived above, never asserted.
 body.push(
-  `<text x="${(92 + (W - 40 - 92) / 2).toFixed(1)}" y="${882 + 58}" ` +
+  `<text x="${(plot.px(kneeA.isolates) + 8).toFixed(1)}" ` +
+    `y="${(plot.py(kneeA.rps) + 16).toFixed(1)}" font-size="11.5" ` +
+    `font-weight="600" fill="${RED}">${multA}x at ${kneeA.isolates}, ` +
+    `server ${kneeA.serverBusyPct}% busy</text>`,
+  `<text x="${plot.px(peakB.isolates).toFixed(1)}" ` +
+    `y="${(plot.py(peakB.rps) - 10).toFixed(1)}" text-anchor="middle" ` +
+    `font-size="11.5" font-weight="600" fill="${BLUE}">` +
+    `${peakBk}k rps, server ${peakB.serverBusyPct}% busy</text>`,
+);
+
+// Per-series busy rows under the axis: the numbers that justify the
+// annotations, one row per curve in its colour.
+const busyRow = (samples: FleetSample[], y: number, colour: string, label: string) => {
+  body.push(
+    `<text x="${plot.x0 - 9}" y="${y}" text-anchor="end" font-size="10" ` +
+      `fill="${colour}">${label}</text>`,
+    ...samples.map((s) =>
+      `<text x="${plot.px(s.isolates).toFixed(1)}" y="${y}" ` +
+      `text-anchor="middle" font-size="10" fill="${THEME.mute}">` +
+      `${s.serverBusyPct}</text>`
+    ),
+  );
+};
+busyRow(noop, plot.y0 + 34, BLUE, "hello world");
+busyRow(cpu, plot.y0 + 48, RED, "compute");
+body.push(
+  `<text x="${((plot.x0 + plot.x1) / 2).toFixed(1)}" y="${plot.y0 + 70}" ` +
     `text-anchor="middle" font-size="12" fill="${THEME.ink}">` +
-    `isolates (CELLD_MAX_STATELESS_ISOLATES), ` +
-    `measured server CPU busy beneath</text>`,
+    `isolates (CELLD_MAX_STATELESS_ISOLATES), server CPU busy % beneath</text>`,
+  legend(
+    [
+      { name: "stateless, hello world (noop handler)", colour: BLUE },
+      { name: "stateless, compute bound (60,000-iteration mix)", colour: RED },
+    ],
+    plot.x0 + 16,
+    plot.y1 + 22,
+  ),
 );
 
 // EPYC-Genoa is the Zen 4 core; the qemu model name does not say so.
@@ -161,8 +146,8 @@ await Deno.writeTextFile(
   output,
   document({ width: W, height: H, pad: FRAME.pad }, {
     title,
-    subtitle: "The same 1..16 sweep run twice; one bar per isolate-ceiling " +
-      "setting, its speedup over one isolate on top",
+    subtitle: "The same 1..16 sweep run twice; one point per " +
+      "isolate-ceiling setting, server CPU busy % for both runs beneath",
     version: version ?? "celld 0.2",
     date: data.collected.slice(0, 10),
     conditions: [
@@ -177,19 +162,19 @@ await Deno.writeTextFile(
         `public hop in the path, and it never passed ${genMax}% busy`,
       ],
       [
-        "top",
+        "compute",
         `an HTTP GET; the JS handler runs a ${
           data.iterations.toLocaleString("en-US")
         }-iteration integer mix and returns a small JSON body`,
       ],
       [
-        "bottom",
+        "hello world",
         "the same GET with a handler that does no work and returns the " +
         "same JSON body",
       ],
       [
         "sampling",
-        `each bar is one ${data.durationMs / 1000} s run; every response ` +
+        `each point is one ${data.durationMs / 1000} s run; every response ` +
         `was a 200 with the expected body`,
       ],
       [

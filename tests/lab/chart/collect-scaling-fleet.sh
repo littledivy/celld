@@ -21,7 +21,7 @@ OUT=${5:-"$(dirname "$0")/data/scaling.json"}
 PORT=8080
 ITERATIONS=60000
 DURATION=12
-CONNS=256
+CONNS=768
 THREADS=16
 CAPS=($(seq 1 16))
 SSH=(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes)

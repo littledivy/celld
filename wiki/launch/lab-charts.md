@@ -64,27 +64,27 @@ deno run -A tests/lab/chart/knee.ts \
   tests/lab/chart/data/knee.json wiki/launch/charts/01-knee.svg
 ```
 
-### Compute scales ~11x to 13 isolates; hello world tops out at 145k rps
+### Stateless compute scales 10.4x to 12 isolates; hello world tops out at 170k rps
 
-![Isolate scaling, compute and hello world panels](charts/02-isolate-scaling.svg)
+![Isolate scaling, compute and hello world series](charts/02-isolate-scaling.svg)
 
 This is validation item 1 of `designs/isolate-threading.md`, so the
-tweet and the engineering gate are the same artifact. Two panels over
-the same sweep: one bar per `CELLD_MAX_STATELESS_ISOLATES` setting, 1
-through 16, each a fresh celld under `wrk -t16 -c256` from a second
-identical node over the VPC. The measured server CPU sits under each
-bar, and it is what lets each caption say *why* its curve bends.
+tweet and the engineering gate are the same artifact. Two series on
+one plot over the same sweep: one point per
+`CELLD_MAX_STATELESS_ISOLATES` setting, 1 through 16, each a fresh
+celld under `wrk -t16 -c768` from a second identical node over the
+VPC. The measured server CPU for both runs sits under the axis, and
+it is what lets each annotation say *why* its curve bends.
 
-The compute panel bends where the machine pins: 95–98% busy at the
-knee, 99% at the end. The ceiling is the cores, not the runtime. The
-hello-world panel is the honest complement, and it bends differently:
-one isolate does 31k rps (so even a do-nothing handler spends ~32 µs
-serialized inside an isolate), it scales to 145k at seven, and then it
-goes flat with the server at **85–86% busy and the generator at 22%**.
-Two cores of headroom that cannot be bought is the per-request
-overhead path serializing somewhere, and that open investigation —
-the ~113 µs·core noop floor — is what the follow-up chart will show
-when it lands.
+The compute curve bends where the machine pins: 96% busy at the knee,
+98% from thirteen up. The ceiling is the cores, not the runtime. The
+hello-world curve is the honest complement: one isolate does 31k rps
+(so even a do-nothing handler spends ~32 µs serialized inside an
+isolate), and it climbs to 170k rps at nine isolates with the server
+at 92–93% busy and the generator at 27%. At that plateau a request
+costs roughly 87 µs of CPU with a handler that does nothing — that
+overhead, not isolate count, is hello world's ceiling, and shrinking
+it is open work.
 
 Every previous version of this chart was wrong, and the history is
 worth keeping because each wrongness was invisible from inside the
@@ -106,13 +106,19 @@ run that produced it:
    sixteen isolates. Both fixes landed as `aa013e35`, and the p50
    halving cleanly from 31.3 ms at one isolate to 15.7 at two is the
    cap visibly binding.
+5. **A fixed 256 connections** — wrk is closed loop, so it cannot
+   exceed connections ÷ latency. At p50 1.8 ms that is 145k rps,
+   and an earlier version of this chart presented exactly that number
+   as a celld plateau, "two idle cores that could not be bought." At
+   c=768 they could: hello world rose from 145k to 170k and the
+   compute tail stopped regressing. The generator's own busy% is now
+   recorded per step so this class of lie has a witness in the data.
 
-What remains is near-linear for compute: 10.9x at 13 isolates (84% of
-ideal), and a slight regression past the peak as the last idle core
-disappears — celld's own dispatch work shares the cores the isolates
-run on, which is why the knee arrives at thirteen and not sixteen.
-(Run-to-run the knee lands at 12 or 13; the renderer derives it from
-the data rather than asserting it.)
+What remains is near-linear for compute: 10.4x at 12 isolates (87% of
+ideal), monotonic to 91k at sixteen — celld's own dispatch work
+shares the cores the isolates run on, which is why the knee arrives
+before sixteen. (Run-to-run the knee lands at 12 or 13; the renderer
+derives it from the data rather than asserting it.)
 
 Collect and render:
 
