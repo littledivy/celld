@@ -1,7 +1,14 @@
 # celld segfaults on AMD Zen 4 with v8 152.1.0, and not on Intel
 
-**Status: BISECTED (2026-08-08). Cause not yet assigned; a from-source
-build of the same tag is the outstanding test.**
+**Status: BISECTED to a celld commit (2026-08-08). Root cause not yet
+found.**
+
+**This note first blamed the published v8 archive. That was wrong** — it
+compared two different celld versions and read the difference as a v8
+difference. v8 is exonerated: the same celld crashes against the
+released tag, against a from-source build of that tag, and against the
+pre-merge branch, and the V8 revision is byte-identical across all
+three (`c4ca1ecc`). The bisect below is the corrected result.
 
 celld built against the published v8 152.1.0 Linux archive dies with
 SIGSEGV on the first request it serves, on AMD EPYC-Genoa. The same
@@ -67,26 +74,40 @@ Each ruled out by measurement, not argument:
   `--no-short-builtin-calls`, `--single-threaded` and `--predictable`
   all still crash.
 
+## Where it starts
+
+Bisected on a Genoa box, every candidate built against the same v8 so
+celld is the only variable:
+
+| celld commit | result |
+|---|---|
+| `b8a1eab0^` — the commit before D1 | 50/50 requests, stays up |
+| `d1a35abc` — first buildable D1 commit | 0/50, segfault |
+
+`b8a1eab0` is *D1 — one runtime, isolates reached by v8::Locker*: the
+move from an isolate per thread to a shared isolate entered under a
+`Locker` from whichever tokio worker is driving. The crash arrives with
+it and has been there since.
+
+So this is celld's bug. It is latent on Intel and fatal on Zen 4, which
+is why four days of Linux-free development and a green macOS gate never
+saw it.
+
 ## What it is
 
 **`--jitless` survives.** It is the only flag that does. So the fault
 is in generated code rather than in the runtime, the GC, or threading.
 
-Combined with the CPU split, that leaves two candidates:
+So D1 produces, or provokes, generated code that is wrong on Zen 4 and
+survivable on Skylake. A minimal program that shares an isolate and
+calls a `Global<Function>` from another thread runs clean on the same
+box against the same archive, so the trigger is something D1 does that
+the minimal case does not — the bootstrap, the isolate slots, the heap
+limit callback, or the volume of compiled JS.
 
-1. The published Linux archive is built in a way that produces bad
-   code on Zen 4 — a release-job problem, fixed by republishing.
-2. A genuine V8 regression on Zen 4 in the V8 revision 152.1.0 carries
-   — fixed upstream in V8.
-
-Two facts favour the first. Deno 2.9.5, which embeds a different
-rusty_v8 build, runs JS fine on the same Genoa box. And the pre-merge
-branch, built from source, ran fine there too. The published 152.1.0
-archive is the only thing that has ever crashed on this CPU.
-
-**The outstanding test** is a from-source release build of the
-`v152.1.0` tag on a Genoa box, linked into celld. Source build works →
-candidate 1. Source build crashes → candidate 2.
+That is the open question. The reproduction is cheap now: the Genoa
+box has the toolchain, both v8 archives and a two-minute
+build-and-test loop, so candidates can be tested directly.
 
 ## Reproducing
 
