@@ -2,7 +2,7 @@
 // live cell costs. A fitted line is drawn through the measured points so any
 // curvature — the point where cost per cell stops being constant — shows as
 // the points leaving the line.
-import { chrome, document, esc, FRAME, legend, Plot, SERIES, THEME } from "./svg.ts";
+import { chrome, document, FRAME, legend, Plot, SERIES, THEME } from "./svg.ts";
 
 interface Density {
   collected: string;
