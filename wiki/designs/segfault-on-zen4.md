@@ -38,15 +38,22 @@ object's type field through a bad pointer. The fault address sits about
 
 | celld | v8 | CPU | result |
 |---|---|---|---|
-| Aug 3 CI build | pre-merge branch | EPYC-Genoa | serves, stays up |
-| `5e2f00d8` (pre-session) | released 152.1.0 | EPYC-Genoa | segfault |
-| `25e8dff9` (the v8 bump) | released 152.1.0 | EPYC-Genoa | segfault |
+| `5e2f00d8` | pre-merge branch | EPYC-Genoa | segfault |
+| `5e2f00d8` | released 152.1.0 | EPYC-Genoa | segfault |
+| `5e2f00d8` | tag, built from source | EPYC-Genoa | segfault |
 | `10425f3d` (HEAD) | released 152.1.0 | EPYC-Genoa | segfault |
 | `10425f3d` (HEAD) | released 152.1.0 | Intel Skylake | 2,500/2,500 ok |
 
-The second row is the important one: celld code from before any of this
-week's engine work crashes just as reliably once the released v8 is
-swapped in. **It is not celld code.**
+Hold celld fixed and vary v8 across three builds — the branch, the
+released tag, and a from-source build of that tag — and the crash does
+not move. Hold v8 fixed and change the CPU and it vanishes. v8 is not
+the variable.
+
+The trap that produced the first, wrong conclusion: an Aug 3 CI binary
+ran fine on Genoa, and it was read as "the branch works". It is celld
+`0.0.2` at a local temp commit that is not an ancestor of anything
+here, so it differed in celld *and* in v8. Two variables, one
+inference.
 
 ## What it is not
 
