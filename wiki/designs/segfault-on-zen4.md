@@ -1,16 +1,102 @@
-# celld segfaults on AMD Zen 4 with v8 152.1.0, and not on Intel
+# A thread created before V8 initialises cannot read V8's pointer tables
 
-**Status: open (2026-08-08). The faulting instruction is now
-identified: a `JSDispatchTable` lookup indexing an entry the table has
-not committed. The address is a valid table base plus a well-formed
-handle index, not a garbage pointer. Why the handle out-runs the table
-is still open.**
+**Status: ROOT CAUSE FOUND (2026-08-08). Reproduced in 60 lines with no
+celld. The crash is a memory-protection-key violation, not a bad
+pointer, not a missing mapping, and not AMD Zen 4.**
 
-**The title of this note is probably wrong.** Whether an uncommitted
-read lands on a mapped page depends on address-space layout, not on the
-processor, so "Zen 4" may be a proxy for a memory-map difference. The
-Intel box may have been reading a mapped page and silently taking a
-wrong parameter count. Do not treat the CPU as established.
+**The old title was wrong and is kept only so links resolve.** The
+variable is not the processor. It is whether the CPU supports
+protection keys at all — and, given that, the order in which threads
+and V8 are created.
+
+## Root cause
+
+V8 protects its pointer tables with a **memory protection key**. The
+`PKRU` register that grants access to a key is **per-thread**, and a
+new thread **inherits it from its creator at creation time**. So a
+thread created *before* V8 allocates its key never receives access, and
+faults on its first read of a protected table.
+
+The kernel says so directly. At the fault:
+
+```
+si_code = 4                        -> SEGV_PKUERR
+faulting thread PKRU = 0x55555554  -> key 1 access DISABLED
+every other thread   = 0x55555558  -> key 1 access enabled
+```
+
+`si_code` 4 is `SEGV_PKUERR`, the kernel's protection-key violation.
+The faulting address sits inside a mapping that `info proc mappings`
+reports as present and readable:
+
+```
+0x7fff78000000-0x7fff78010000  r--p  [anon:v8-pointer-table]
+0x7fff78010000-0x7fff78020000  rw-p  [anon:v8-pointer-table]  <- fault here
+0x7fff78020000-0x7fff88000000  ---p  [anon:v8-pointer-table]
+```
+
+A plain read cannot fault on a mapped `rw-p` page. Protection keys are
+enforced by the MMU and do not appear in the mapping flags at all,
+which is why every earlier reading of this crash was wrong.
+
+celld hits it because it builds its tokio runtime **before** V8
+initialises. Those worker threads inherit the default `PKRU`. The main
+thread creates and bootstraps the isolate successfully — it is the
+thread that allocated the key — and then the first request enters the
+isolate from a tokio worker, which traps on the first `JSDispatchTable`
+read.
+
+### The 60-line reproduction
+
+No celld. One isolate. Two threads calling the same
+`Global<Function>`, differing only in when they were created:
+
+```
+thread created AFTER v8 init: OK
+thread created BEFORE v8 init: <SIGSEGV, si_code 4, PKRU 0x55555554>
+```
+
+Kept at `/root/repro/src/main.rs` on the bench box. This is the
+artifact for an upstream report: `v8::Locker` / `SharedIsolate` entry
+does not grant the entering thread access to the pointer-table
+protection key, so correctness depends on thread creation order — which
+no API contract states.
+
+### Why every earlier theory failed
+
+- **Why Intel "worked".** The Vultr Skylake nodes do not expose
+  `ospke`, so the key is never allocated and nothing is protected.
+  Genoa exposes `pku` and `ospke`. The variable is protection-key
+  support, not the vendor and not codegen.
+- **Why `--jitless` survived.** It avoids the leaptiering dispatch path
+  and so never reads the protected table.
+- **Why rusty_v8's 292 tests pass**, including all 21 `shared_isolate`
+  tests: they spawn their threads *after* V8 initialises, so those
+  threads inherit access.
+- **Why nine hand-built repros survived.** Every one spawned its thread
+  after V8 init. Matching celld's isolate configuration was never going
+  to matter; the one property that mattered was never varied.
+- **Why no DCHECK, heap verifier, zapping or `v8_enable_v8_checks` ever
+  fired.** There is nothing corrupt for them to find. The data is
+  correct and the read is legal; only this thread may not perform it.
+
+### Fixes
+
+Immediate, in celld: initialise V8 before creating the tokio runtime,
+so every worker inherits a `PKRU` that grants the key. Upstream: entry
+under `Locker` should grant the entering thread access rather than
+relying on inheritance.
+
+A caution for whoever takes this upstream. The entry at index 5432 was
+**always valid** — correct code pointer, `formal_parameter_count: 5`,
+matching the callee, an arrow function in celld's own bootstrap:
+
+```
+(url, method, body, headersJson) =>
+  __makeRequest(url, method, body, headersJson, undefined, true)
+```
+
+Nothing was ever wrong with the table, the handle, or the isolate.
 
 **This note first blamed the published v8 archive. That was wrong** — it
 compared two different celld versions and read the difference as a v8

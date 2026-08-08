@@ -339,8 +339,7 @@ impl RuntimeManager {
         if workers == 0 {
             return Err(anyhow!("stateless runtime requires at least one worker"));
         }
-        static V8_INIT: Once = Once::new();
-        V8_INIT.call_once(js::Engine::init);
+        init_v8();
 
         let node: Arc<str> = Arc::from(node);
         let region: Arc<str> = Arc::from(region);
@@ -1345,6 +1344,20 @@ impl FetchTiming {
             "stateless Worker fetch completed"
         );
     }
+}
+
+/// Initialise V8, at most once.
+///
+/// **Must run before any thread that will enter an isolate is created.**
+/// V8 protects its pointer tables with a memory protection key, and the
+/// `PKRU` register granting access to that key is per-thread and inherited
+/// at thread creation. A thread created before this runs never receives
+/// access, so its first read of a dispatch table traps with `SEGV_PKUERR`
+/// on any CPU that supports protection keys. See
+/// `wiki/designs/segfault-on-zen4.md`.
+pub fn init_v8() {
+    static V8_INIT: Once = Once::new();
+    V8_INIT.call_once(js::Engine::init);
 }
 
 impl StatelessRuntime {

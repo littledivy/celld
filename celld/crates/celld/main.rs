@@ -3468,6 +3468,9 @@ fn main() -> anyhow::Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
+    // Before the runtime exists, so every worker thread inherits a PKRU that
+    // grants access to V8's pointer-table protection key.
+    celld::runtime::init_v8();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     if let Some(workers) = std::env::var("CELLD_TOKIO_THREADS")
