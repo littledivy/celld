@@ -59,12 +59,24 @@ async function withServer<T>(
   }
 }
 
+/** The seed space the fixture spreads over, and therefore the cell count. */
+const SEEDS = 997;
+
 async function sweep(path: string, label: string): Promise<Sample[]> {
   return await withServer({ CELLD_WORKERS: "8" }, async (port) => {
+    // Create every cell before timing anything. Without this the early part of
+    // each step pays cell creation, and the curve reports that as dispatch —
+    // which is a different claim, measured by a different chart.
+    await drive(
+      (i) => `http://127.0.0.1:${port}${path}?seed=${i % SEEDS}`,
+      32,
+      3_000,
+      async (r) => (await r.json().catch(() => null))?.ok === true,
+    );
     const out: Sample[] = [];
     for (const concurrency of steps) {
       const sample = await drive(
-        (i) => `http://127.0.0.1:${port}${path}?seed=${i % 997}`,
+        (i) => `http://127.0.0.1:${port}${path}?seed=${i % SEEDS}`,
         concurrency,
         stepMs,
         async (r) => {

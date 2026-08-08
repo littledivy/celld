@@ -17,18 +17,30 @@ here yet.
 
 ## Rendered
 
-### #1 — Cell dispatch costs 15% of peak throughput, not a multiple
+### #1 — A durable cell adds about 0.1 ms of service time per request
 
 ![Knee chart: stateless vs cell throughput and latency](charts/01-knee.svg)
 
-The load generator is closed loop and counts only verified 200s, which
-matters more than it sounds: `oha` reports a 100% success rate against
-a wall of 500s, so an ungated figure here would be fiction.
+The load generator is closed loop — the x axis is what `oha -c` means,
+one request in flight per connection — and it counts only verified
+200s. That matters more than it sounds: `oha` reports a 100% success
+rate against a wall of 500s, so an ungated figure here would be
+fiction.
 
-Stateless peaks at 47.9k rps (c=64, p99 2.8ms); through a durable cell,
-40.9k rps (c=128, p99 5.6ms). Past the knee, added concurrency buys
-latency and nothing else — which is the falsifiable part, and the
-reason the curve is shown rather than the peak alone.
+At one connection a stateless request costs 79us and a cell request
+176us, so routing through a cell adds about 0.1 ms. That fixed cost is
+what the title claims and it is readable straight off the latency
+panel. As the host saturates it stops mattering: stateless peaks at
+49.0k rps and the cell path at 41.4k, which is 84%.
+
+Two corrections are baked into this figure. An earlier version titled
+itself "cell dispatch costs 15% of peak throughput, not a multiple",
+which was taken from the peak-to-peak ratio alone and contradicted by
+the left half of its own plot — at one connection the gap was 3.5x. And
+the fixture spread requests over 997 cells created on demand, so the
+early part of every step was paying cell creation and the curve
+reported that as dispatch. Cells are now created before timing starts,
+which is why the low-concurrency gap fell from 3.5x to 2.2x.
 
 Collect and render:
 

@@ -163,11 +163,12 @@ const fmt = (a: Axis, v: number): string =>
 /**
  * The frame: grid, inward ticks on four sides, axis labels.
  *
- * `bare` drops the x tick labels and the x axis title, for the upper panel of
- * a stack that shares one load axis — labelling it twice invites the reader to
- * check whether the two axes agree, which is not the question.
+ * `sharedX` drops the x axis *title* but keeps its tick labels, for the upper
+ * panel of a stack. Both panels need readable ticks — the top one is far
+ * enough from the bottom axis that tracing a value down the figure is real
+ * work — but the title only needs saying once.
  */
-export function chrome(p: Plot, bare = false): string {
+export function chrome(p: Plot, sharedX = false): string {
   const out: string[] = [];
   const xs = axisTicks(p.xa);
   const ys = axisTicks(p.ya);
@@ -190,9 +191,9 @@ export function chrome(p: Plot, bare = false): string {
     out.push(
       `<line x1="${x}" y1="${p.y0}" x2="${x}" y2="${p.y0 - 5}" stroke="${THEME.ink}"/>` +
         `<line x1="${x}" y1="${p.y1}" x2="${x}" y2="${p.y1 + 5}" stroke="${THEME.ink}"/>` +
-        (bare ? "" : `<text x="${x}" y="${p.y0 + 18}" text-anchor="middle" ` +
-          `font-family="${THEME.font}" font-size="11" fill="${THEME.ink}">` +
-          `${esc(fmt(p.xa, t))}</text>`),
+        `<text x="${x}" y="${p.y0 + 18}" text-anchor="middle" ` +
+        `font-family="${THEME.font}" font-size="11" fill="${THEME.ink}">` +
+        `${esc(fmt(p.xa, t))}</text>`,
     );
   }
   for (const t of ys) {
@@ -207,7 +208,7 @@ export function chrome(p: Plot, bare = false): string {
     );
   }
   const cx = ((p.x0 + p.x1) / 2).toFixed(2);
-  if (!bare) {
+  if (!sharedX) {
     out.push(
       `<text x="${cx}" y="${p.y0 + 40}" text-anchor="middle" font-family="${THEME.font}" ` +
         `font-size="12" fill="${THEME.ink}">${esc(p.xa.label)}</text>`,
@@ -236,8 +237,27 @@ export interface Meta {
   config: string;
 }
 
+/**
+ * Refuse to emit text that will run off the page.
+ *
+ * Monospace makes the width predictable, so an overlong title or subtitle is
+ * catchable here rather than discovered in a rasterised screenshot after it
+ * has been published.
+ */
+function fit(what: string, text: string, size: number, room: number) {
+  const width = text.length * size * 0.6;
+  if (width > room) {
+    throw new Error(
+      `${what} is ${Math.ceil(width)}px wide but only ${room}px is free: ` +
+        `shorten it by about ${Math.ceil((width - room) / (size * 0.6))} characters`,
+    );
+  }
+}
+
 export function document(frame: Frame, meta: Meta, body: string, legend = ""): string {
   const w = frame.width, h = frame.height;
+  fit("title", meta.title, 19, w - 80 - `celld lab note #${meta.note}`.length * 7.5);
+  if (meta.subtitle) fit("subtitle", meta.subtitle, 12, w - 80);
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" ` +
     `height="${h}" font-family="${THEME.font}">` +
     `<rect width="${w}" height="${h}" fill="${THEME.paper}"/>` +

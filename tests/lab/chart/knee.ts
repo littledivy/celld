@@ -32,7 +32,7 @@ const latMax = Math.max(...all.map((s) => s.p99));
 const W = FRAME.width;
 const H = 720;
 const xAxis = {
-  label: "offered concurrency (closed loop)",
+  label: "concurrent connections",
   scale: "log" as const,
   min: xMin,
   max: xMax,
@@ -81,12 +81,20 @@ names.forEach((name, i) => {
 const peak = data.series[names[0]].reduce((a, b) => (b.rps > a.rps ? b : a));
 top.event(peak.concurrency, `knee c=${peak.concurrency}`, THEME.mute);
 
-const peaks = names
-  .map((n) => {
-    const p = data.series[n].reduce((a, b) => (b.rps > a.rps ? b : a));
-    return `${n} ${(p.rps / 1000).toFixed(1)}k rps @ c=${p.concurrency}, p99 ${p.p99.toFixed(1)}ms`;
-  })
-  .join("   ·   ");
+// Both ends of the curve, because the ratio between them is not constant:
+// quoting only the peak hides that a single connection sees a wider gap.
+const summarise = (n: string) => {
+  const s = data.series[n];
+  const peak = s.reduce((a, b) => (b.rps > a.rps ? b : a));
+  const one = s[0];
+  return { n, peak, one, serviceUs: (1 / one.rps) * 1e6 };
+};
+const [a, b] = names.map(summarise);
+const peaks = `${a.n} ${(a.peak.rps / 1000).toFixed(1)}k rps peak, ` +
+  `${a.serviceUs.toFixed(0)}us at c=1   ·   ` +
+  `${b.n} ${(b.peak.rps / 1000).toFixed(1)}k rps peak ` +
+  `(${((b.peak.rps / a.peak.rps) * 100).toFixed(0)}% of ${a.n}), ` +
+  `${b.serviceUs.toFixed(0)}us at c=1`;
 
 const body = chrome(top, true) + top.parts.join("") + chrome(bottom) +
   bottom.parts.join("") +
@@ -106,9 +114,9 @@ await Deno.writeTextFile(
   document(
     { width: W, height: H, pad: FRAME.pad },
     {
-      title: "Cell dispatch costs 15% of peak throughput, not a multiple",
+      title: "A durable cell adds about 0.1 ms of service time per request",
       subtitle:
-        "Stateless Worker path vs a request routed through a durable cell, same generator, same host",
+        "Cells are pre-created, so this is dispatch and not cold start; the gap closes at saturation",
       note: 1,
       version: version ?? "celld 0.2",
       fleet: `single host · ${data.host.cores} cores · ${data.host.platform}`,
