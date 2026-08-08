@@ -19,7 +19,6 @@ interface FleetSample {
 interface Scaling {
   collected: string;
   generator: string;
-  network: string;
   concurrency: number;
   iterations: number;
   durationMs: number;
@@ -65,7 +64,9 @@ const plot = new Plot(
   {
     label: "achieved rps",
     min: 0,
-    max: Math.ceil(peak / 10_000) * 10_000,
+    // 7% of headroom above the tallest bar, so its multiplier label sits
+    // inside the frame instead of straddling the top edge.
+    max: Math.ceil((peak * 1.07) / 10_000) * 10_000,
     format: (v) => `${(v / 1000).toFixed(0)}k`,
   },
 );
@@ -124,8 +125,8 @@ await Deno.writeTextFile(
       ],
       [
         "generator",
-        `${data.generator} on a second identical node (EPYC-Milan), over ` +
-        `${data.network} — no public hop in the path`,
+        `${data.generator} on a second ${data.host.cores}-core node — ` +
+        `no public hop in the path`,
       ],
       [
         "request",
