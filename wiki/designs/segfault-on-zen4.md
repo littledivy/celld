@@ -266,21 +266,105 @@ handles keep their old values instead of being poisoned. Beyond that,
 the faulting code is a generated builtin, which carries no DCHECKs at
 all. "No DCHECK fired" is therefore much weaker evidence than it looked.
 
+### The handle is deterministic, and one isolate is enough
+
+Two results close off the cross-isolate theory this note floated.
+
+**A single isolate still crashes.** celld built two isolates before the
+first request only because of a separate bug (below). With that fixed
+the pool grows nothing, serves the request from the warmed isolate, and
+**still segfaults**.
+
+**The fault is bit-for-bit reproducible.** Across every run, with one
+isolate or two, the handle is `0x153800`, the index is 5432, and the
+argument count is 5. Only the table base moves, and only by ASLR. A
+racing or corrupted handle would not land on the same index every time,
+so this is a deterministic disagreement about one specific callee, not
+memory corruption.
+
+So the question narrows again: entry 5432 is asked for every single
+time, and this isolate's table never has it. Either the handle is
+minted with an index this table never allocated, or the table the
+builtin reads is not the table the handle was minted against — with one
+isolate, that would mean the base in `r13` is not this isolate's.
+
+### An armed debug V8 still says nothing
+
+The earlier "no DCHECK fired" result was run against a V8 with the
+handle checks compiled out. Rebuilt properly, it still finds nothing:
+
+| build | result |
+|---|---|
+| `v8_enable_handle_zapping = true` | segfault, no diagnostic |
+| plus `v8_enable_v8_checks = true` | segfault, no diagnostic |
+
+A trap worth recording. `v8_enable_v8_checks` **cannot** be set from
+rusty_v8's `.gn` — `build.rs` overwrites it from a cargo feature:
+
+```rust
+gn_args.push(format!(
+  "v8_enable_v8_checks={}",
+  env::var("CARGO_FEATURE_V8_ENABLE_V8_CHECKS").is_ok()
+));
+```
+
+Editing `.gn` and rebuilding produces a build that still says
+`v8_enable_v8_checks = false` in `args.gn`, and the ten minutes are
+wasted. It needs `cargo build --features v8_enable_v8_checks`.
+`v8_enable_handle_zapping` has no such override and does work from
+`.gn`. Always confirm the flag in the generated `args.gn` before
+trusting a negative result.
+
+## A real bug found on the way: the reaper eats the warm isolate
+
+Independent of the segfault, and worth fixing regardless.
+
+`StatelessRuntime::start` warms one isolate so that a script that does
+not load fails at startup, and so the first request does not pay for
+compiling it. It then spawns a reaper on a 30-second interval. But
+`tokio::time::interval` **fires its first tick immediately**, so the
+reaper runs at t=0 and retires the isolate `warm()` has just built.
+
+Instrumenting the placement decision shows it plainly, before any
+request and 30 seconds before the reaper was meant to run at all:
+
+```
+[trace] GROW; slots=1 [id0 retiring=true worker=false]
+```
+
+So every start-up throws away the warm isolate, and the first request
+builds a new one and pays the compile cost that `warm()` exists to
+avoid. The fix is one call:
+
+```rust
+let mut tick = tokio::time::interval_at(
+    tokio::time::Instant::now() + REAP_INTERVAL,
+    REAP_INTERVAL,
+);
+```
+
+With it, the pool grows nothing and serves the first request from the
+warmed isolate. This is what made the single-isolate test above
+possible.
+
 ### What this does not yet show
 
-celld creates two isolates before the first request, each from the one
-site in `load_config_owned`, and each owns its own `Realm { context,
-fetch }` and `runtime_state`. A handle minted in one isolate and used
-in the other would produce exactly this fault, but that path has not
-been demonstrated. `CELLD_MAX_STATELESS_ISOLATES=1` still yields two
-isolates and still crashes, so the second isolate does not come from
-the stateless pool growing.
+**The cross-isolate theory is dead.** It was that a handle minted in
+one isolate was being used in another, which would produce exactly this
+fault. One isolate reproduces it identically, so it is not that.
 
-An attempt to print each isolate's table base from Rust read a stack
-address instead of the C++ `Isolate*`, so it produced nothing usable.
-Getting that pointer correctly is the next step: if the two isolates
-hold different table bases, and the faulting base belongs to the
-isolate that did *not* mint the handle, the cause is proven.
+An intermediate result on the way there was invalid and is recorded so
+nobody repeats it. Forcing `Placement::Grow` to reuse slot 0 made celld
+"survive", which looked like a confirmation. It was not: the run
+panicked with `entered isolate 0 after it was freed` before reaching
+JS, so it proved only that a panic pre-empts a segfault. Any "survived"
+result here must be checked for a 200 and for evidence that JS ran.
+
+An attempt to print each isolate's table base from Rust also failed —
+it read a stack address rather than the C++ `Isolate*`. Getting that
+pointer correctly is still the open instrument, and with one isolate
+the question it answers is sharper: is the base in `r13` at the fault
+this isolate's dispatch table at all?
 
 ## The hand-off is always cross-thread
 

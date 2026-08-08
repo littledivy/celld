@@ -1366,7 +1366,13 @@ impl StatelessRuntime {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let reaping = isolates.clone();
             handle.spawn(async move {
-                let mut tick = tokio::time::interval(REAP_INTERVAL);
+                // `interval` fires its first tick immediately, which
+                // reaped the isolate `warm` had just built and handed the
+                // first request the compile cost warming exists to avoid.
+                let mut tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + REAP_INTERVAL,
+                    REAP_INTERVAL,
+                );
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tick.tick().await;
