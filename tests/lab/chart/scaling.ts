@@ -61,10 +61,21 @@ counts.forEach((n, i) => {
   );
 });
 
+// Derived, never asserted. The previous headline claimed linear scaling to
+// 4x and blamed the plateau on running out of cores; the measured curve is
+// sub-linear from the first step and plateaus far below the core count, so
+// the claim outlived its data. Stating the shape is the renderer's job.
+const ordered = [...data.samples].sort((a, b) => a.isolates - b.isolates);
+const baseline = ordered[0];
+const best = ordered.reduce((a, b) => (b.rps > a.rps ? b : a), ordered[0]);
+const multiple = (best.rps / baseline.rps).toFixed(1);
+const scalingTitle =
+  `Throughput reaches ${multiple}x at ${best.isolates} isolates, then stops improving`;
+
 await Deno.writeTextFile(
   output,
   document({ width: W, height: H, pad: FRAME.pad }, {
-    title: "Isolates scale linearly to 4x, then the cores run out",
+    title: scalingTitle,
     subtitle:
       "Every request runs a 60,000-iteration integer mix, so throughput is bound by JS execution and not by I/O",
     version: version ?? "celld 0.2",
@@ -72,8 +83,9 @@ await Deno.writeTextFile(
     conditions: [
       [
         "host",
-        `${data.host.cores}-core ${esc(data.host.platform)}; celld and the load ` +
-        `generator share this machine, which is why the top two bars flatten`,
+        `celld on one ${data.host.cores}-core ${esc(data.host.platform)} node, ` +
+        `load generator on a second in the same region, so the plateau is ` +
+        `celld's and not the generator competing for cores`,
       ],
       [
         "generator",
