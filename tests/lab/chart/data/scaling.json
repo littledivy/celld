@@ -2,7 +2,7 @@
   "collected": "2026-08-08T21:40:39Z",
   "commit": "aa013e35",
   "generator": "wrk -t16 -c256",
-  "network": "vultr vpc, private addresses",
+  "network": "private VPC addresses",
   "concurrency": 256,
   "iterations": 60000,
   "durationMs": 12000,

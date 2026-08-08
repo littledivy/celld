@@ -96,7 +96,7 @@ commit=$(git -C "$(dirname "$0")" rev-parse --short HEAD)
 printf '%s\n' "${samples[@]}" | jq -s \
   --arg collected "$(date -u +%FT%TZ)" \
   --arg generator "wrk -t$THREADS -c$CONNS" \
-  --arg network "vultr vpc, private addresses" \
+  --arg network "private VPC addresses" \
   --arg plan "$PLAN" \
   --arg commit "$commit" \
   --argjson host "$host_json" \

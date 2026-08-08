@@ -23,7 +23,7 @@ interface Scaling {
   concurrency: number;
   iterations: number;
   durationMs: number;
-  host: { cpu: string; cores: number; memGb: number; plan: string };
+  host: { cpu: string; cores: number; memGb: number };
   samples: FleetSample[];
 }
 
@@ -119,13 +119,13 @@ await Deno.writeTextFile(
     conditions: [
       [
         "host",
-        `celld on one Vultr ${data.host.plan} node: ${cpu}, ` +
-        `${data.host.cores} vCPU, ${data.host.memGb} GB`,
+        `celld on one ${cpu} node: ${data.host.cores} vCPU, ` +
+        `${data.host.memGb} GB`,
       ],
       [
         "generator",
         `${data.generator} on a second identical node (EPYC-Milan), over ` +
-        `the ${data.network} — no public hop in the path`,
+        `${data.network} — no public hop in the path`,
       ],
       [
         "request",
