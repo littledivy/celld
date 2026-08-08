@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Isolate-scaling sweep with celld and wrk on separate fleet nodes.
+# Isolate-scaling sweep with celld and wrk on separate fleet nodes: the
+# compute workload and hello world, each at every isolate ceiling 1..16.
 #
 # This replaces the Deno-driver scaling arm of remote.sh: one Deno process
 # caps near 20k rps and the public network costs another 20%, so that
 # harness measured itself (wiki/designs/isolate-scaling-harness-bound.md).
-# wrk over the VPC private network uses ~4% of the generator at peak.
 #
 # Usage: collect-scaling-fleet.sh <target-ssh> <target-vpc-ip> <driver-ssh>
 #          [plan] [output.json]
@@ -25,7 +25,6 @@ CONNS=256
 THREADS=16
 CAPS=($(seq 1 16))
 SSH=(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes)
-URL="http://$TARGET_IP:$PORT/w/cpu?iterations=$ITERATIONS&seed=1"
 
 start_celld() {
   "${SSH[@]}" "root@$TARGET_SSH" "
@@ -47,8 +46,11 @@ start_celld() {
 trap '"${SSH[@]}" "root@$TARGET_SSH" "pkill -x celld" </dev/null || true' EXIT
 
 # Busy percentage from /proc/stat deltas: top's first sample averages since
-# boot, which reads as idle no matter the load.
-"${SSH[@]}" "root@$TARGET_SSH" 'cat > /root/cpubusy.sh <<"EOF"
+# boot, which reads as idle no matter the load. Installed on both nodes —
+# the generator's busy% is recorded so a flat step can be told apart from a
+# generator that ran out of steam.
+for node in "$TARGET_SSH" "$DRIVER_SSH"; do
+  "${SSH[@]}" "root@$node" 'cat > /root/cpubusy.sh <<"EOF"
 #!/bin/bash
 read -r _ a b c d rest < /proc/stat; i1=$d; t1=$((a+b+c+d))
 sleep "${1:-4}"
@@ -56,6 +58,7 @@ read -r _ a b c d rest < /proc/stat; i2=$d; t2=$((a+b+c+d))
 echo "$(( 100 - (100 * (i2-i1) / (t2-t1)) ))"
 EOF
 chmod +x /root/cpubusy.sh' </dev/null
+done
 
 # The host block is measured, not transcribed. The plan name is provisioning
 # metadata, so it is the one argument the box cannot answer.
@@ -66,35 +69,52 @@ host_json=$("${SSH[@]}" "root@$TARGET_SSH" '
     "$cpu" "$ghz" "$(nproc)" "$(free -g | awk "NR==2{print \$2+1}")" \
     "$(uname -m)-$(uname -s | tr A-Z a-z)"' </dev/null)
 
-samples=()
-for cap in "${CAPS[@]}"; do
-  start_celld "$cap"
-  # /proc/stat busy% over the middle of the wrk window, so ramp-up and
-  # teardown are not in the sample.
-  "${SSH[@]}" "root@$TARGET_SSH" \
-    'sleep 2; /root/cpubusy.sh 8 > /root/busy.out' </dev/null &
-  busypid=$!
-  out=$("${SSH[@]}" "root@$DRIVER_SSH" \
-    "wrk -t$THREADS -c$CONNS -d${DURATION}s --latency '$URL' 2>&1" </dev/null)
-  wait "$busypid"
-  rps=$(awk '/^Requests\/sec:/ {print $2}' <<<"$out")
-  p50=$(awk '/^ *50%/ {sub(/ms$/,"",$2); print $2}' <<<"$out")
-  bad=$(awk '/Non-2xx/ {print $NF}' <<<"$out")
-  busy=$("${SSH[@]}" "root@$TARGET_SSH" 'cat /root/busy.out' </dev/null)
-  # wrk gates on status alone, so verify the body once per step: a wall of
-  # 200s with the wrong payload must not count as a measurement.
-  body_ok=$("${SSH[@]}" "root@$DRIVER_SSH" \
-    "curl -sf -m 2 '$URL' | grep -c '\"ok\":true'" </dev/null)
-  if [[ -n "$bad" || "$body_ok" != 1 ]]; then
-    echo "step $cap not clean: non2xx=${bad:-0} body_ok=$body_ok" >&2
-    exit 1
-  fi
-  echo "isolates=$cap rps=$rps p50=${p50}ms busy=${busy}%" >&2
-  samples+=("{\"isolates\":$cap,\"rps\":$rps,\"p50\":$p50,\"serverBusyPct\":$busy}")
-done
+# measure <name> <url> — one full 1..16 sweep, samples into $samples.
+measure() {
+  local name=$1 url=$2
+  samples=()
+  for cap in "${CAPS[@]}"; do
+    start_celld "$cap"
+    # /proc/stat busy% over the middle of the wrk window, on both nodes, so
+    # ramp-up and teardown are not in the sample.
+    "${SSH[@]}" "root@$TARGET_SSH" \
+      'sleep 2; /root/cpubusy.sh 8 > /root/busy.out' </dev/null &
+    local srvpid=$!
+    "${SSH[@]}" "root@$DRIVER_SSH" \
+      'sleep 2; /root/cpubusy.sh 8 > /root/busy.out' </dev/null &
+    local genpid=$!
+    local out
+    out=$("${SSH[@]}" "root@$DRIVER_SSH" \
+      "wrk -t$THREADS -c$CONNS -d${DURATION}s --latency '$url' 2>&1" </dev/null)
+    wait "$srvpid" "$genpid"
+    local rps p50 bad busy genbusy body_ok
+    rps=$(awk '/^Requests\/sec:/ {print $2}' <<<"$out")
+    p50=$(awk '/^ *50%/ {sub(/ms$/,"",$2); print $2}' <<<"$out")
+    bad=$(awk '/Non-2xx/ {print $NF}' <<<"$out")
+    busy=$("${SSH[@]}" "root@$TARGET_SSH" 'cat /root/busy.out' </dev/null)
+    genbusy=$("${SSH[@]}" "root@$DRIVER_SSH" 'cat /root/busy.out' </dev/null)
+    # wrk gates on status alone, so verify the body once per step: a wall of
+    # 200s with the wrong payload must not count as a measurement.
+    body_ok=$("${SSH[@]}" "root@$DRIVER_SSH" \
+      "curl -sf -m 2 '$url' | grep -c '\"ok\":true'" </dev/null)
+    if [[ -n "$bad" || "$body_ok" != 1 ]]; then
+      echo "$name $cap not clean: non2xx=${bad:-0} body_ok=$body_ok" >&2
+      exit 1
+    fi
+    echo "$name isolates=$cap rps=$rps p50=${p50}ms" \
+      "busy=${busy}% gen=${genbusy}%" >&2
+    samples+=("{\"isolates\":$cap,\"rps\":$rps,\"p50\":$p50,
+      \"serverBusyPct\":$busy,\"generatorBusyPct\":$genbusy}")
+  done
+}
+
+measure cpu "http://$TARGET_IP:$PORT/w/cpu?iterations=$ITERATIONS&seed=1"
+cpu_samples=$(printf '%s\n' "${samples[@]}" | jq -s .)
+measure noop "http://$TARGET_IP:$PORT/w/noop?seed=1"
+noop_samples=$(printf '%s\n' "${samples[@]}" | jq -s .)
 
 commit=$(git -C "$(dirname "$0")" rev-parse --short HEAD)
-printf '%s\n' "${samples[@]}" | jq -s \
+jq -n \
   --arg collected "$(date -u +%FT%TZ)" \
   --arg generator "wrk -t$THREADS -c$CONNS" \
   --arg network "private VPC addresses" \
@@ -104,8 +124,13 @@ printf '%s\n' "${samples[@]}" | jq -s \
   --argjson iterations "$ITERATIONS" \
   --argjson durationMs "$((DURATION * 1000))" \
   --argjson concurrency "$CONNS" \
+  --argjson cpu "$cpu_samples" \
+  --argjson noop "$noop_samples" \
   '{collected: $collected, commit: $commit, generator: $generator,
     network: $network, concurrency: $concurrency, iterations: $iterations,
     durationMs: $durationMs, host: ($host + {plan: $plan}),
-    samples: .}' > "$OUT"
+    workloads: [
+      {name: "cpu", iterations: $iterations, samples: $cpu},
+      {name: "noop", samples: $noop}
+    ]}' > "$OUT"
 echo "wrote $OUT" >&2

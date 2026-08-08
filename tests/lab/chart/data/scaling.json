@@ -1,6 +1,6 @@
 {
-  "collected": "2026-08-08T21:40:39Z",
-  "commit": "aa013e35",
+  "collected": "2026-08-08T22:27:23Z",
+  "commit": "667c9c53",
   "generator": "wrk -t16 -c256",
   "network": "private VPC addresses",
   "concurrency": 256,
@@ -14,102 +14,241 @@
     "platform": "x86_64-linux",
     "plan": "voc-c-16c-32gb-300s-amd"
   },
-  "samples": [
+  "workloads": [
     {
-      "isolates": 1,
-      "rps": 8132.99,
-      "p50": 31.29,
-      "serverBusyPct": 9
+      "name": "cpu",
+      "iterations": 60000,
+      "samples": [
+        {
+          "isolates": 1,
+          "rps": 8207.72,
+          "p50": 31.02,
+          "serverBusyPct": 9,
+          "generatorBusyPct": 2
+        },
+        {
+          "isolates": 2,
+          "rps": 16310.39,
+          "p50": 15.64,
+          "serverBusyPct": 18,
+          "generatorBusyPct": 3
+        },
+        {
+          "isolates": 3,
+          "rps": 23814.43,
+          "p50": 10.66,
+          "serverBusyPct": 27,
+          "generatorBusyPct": 4
+        },
+        {
+          "isolates": 4,
+          "rps": 31758.83,
+          "p50": 8.03,
+          "serverBusyPct": 36,
+          "generatorBusyPct": 6
+        },
+        {
+          "isolates": 5,
+          "rps": 38968.66,
+          "p50": 6.54,
+          "serverBusyPct": 44,
+          "generatorBusyPct": 7
+        },
+        {
+          "isolates": 6,
+          "rps": 45932.91,
+          "p50": 5.54,
+          "serverBusyPct": 53,
+          "generatorBusyPct": 8
+        },
+        {
+          "isolates": 7,
+          "rps": 53218.43,
+          "p50": 4.76,
+          "serverBusyPct": 62,
+          "generatorBusyPct": 9
+        },
+        {
+          "isolates": 8,
+          "rps": 60643.47,
+          "p50": 4.19,
+          "serverBusyPct": 71,
+          "generatorBusyPct": 10
+        },
+        {
+          "isolates": 9,
+          "rps": 67786.92,
+          "p50": 3.75,
+          "serverBusyPct": 78,
+          "generatorBusyPct": 11
+        },
+        {
+          "isolates": 10,
+          "rps": 73723.06,
+          "p50": 3.44,
+          "serverBusyPct": 84,
+          "generatorBusyPct": 11
+        },
+        {
+          "isolates": 11,
+          "rps": 78261.26,
+          "p50": 3.21,
+          "serverBusyPct": 89,
+          "generatorBusyPct": 13
+        },
+        {
+          "isolates": 12,
+          "rps": 84478.14,
+          "p50": 2.98,
+          "serverBusyPct": 95,
+          "generatorBusyPct": 13
+        },
+        {
+          "isolates": 13,
+          "rps": 89786.54,
+          "p50": 2.8,
+          "serverBusyPct": 98,
+          "generatorBusyPct": 13
+        },
+        {
+          "isolates": 14,
+          "rps": 86950.98,
+          "p50": 2.88,
+          "serverBusyPct": 98,
+          "generatorBusyPct": 14
+        },
+        {
+          "isolates": 15,
+          "rps": 81669.38,
+          "p50": 3.08,
+          "serverBusyPct": 99,
+          "generatorBusyPct": 13
+        },
+        {
+          "isolates": 16,
+          "rps": 79550.8,
+          "p50": 3.16,
+          "serverBusyPct": 99,
+          "generatorBusyPct": 13
+        }
+      ]
     },
     {
-      "isolates": 2,
-      "rps": 16169.78,
-      "p50": 15.7,
-      "serverBusyPct": 18
-    },
-    {
-      "isolates": 3,
-      "rps": 24051.53,
-      "p50": 10.59,
-      "serverBusyPct": 27
-    },
-    {
-      "isolates": 4,
-      "rps": 31860.96,
-      "p50": 7.99,
-      "serverBusyPct": 35
-    },
-    {
-      "isolates": 5,
-      "rps": 39003.67,
-      "p50": 6.49,
-      "serverBusyPct": 44
-    },
-    {
-      "isolates": 6,
-      "rps": 45670.38,
-      "p50": 5.56,
-      "serverBusyPct": 53
-    },
-    {
-      "isolates": 7,
-      "rps": 52997.37,
-      "p50": 4.8,
-      "serverBusyPct": 62
-    },
-    {
-      "isolates": 8,
-      "rps": 59351.51,
-      "p50": 4.27,
-      "serverBusyPct": 71
-    },
-    {
-      "isolates": 9,
-      "rps": 65790.9,
-      "p50": 3.85,
-      "serverBusyPct": 78
-    },
-    {
-      "isolates": 10,
-      "rps": 71832.52,
-      "p50": 3.51,
-      "serverBusyPct": 85
-    },
-    {
-      "isolates": 11,
-      "rps": 76681.75,
-      "p50": 3.26,
-      "serverBusyPct": 89
-    },
-    {
-      "isolates": 12,
-      "rps": 83056.56,
-      "p50": 3.03,
-      "serverBusyPct": 95
-    },
-    {
-      "isolates": 13,
-      "rps": 86614.02,
-      "p50": 2.87,
-      "serverBusyPct": 98
-    },
-    {
-      "isolates": 14,
-      "rps": 87329.49,
-      "p50": 2.86,
-      "serverBusyPct": 98
-    },
-    {
-      "isolates": 15,
-      "rps": 80460.77,
-      "p50": 3.1,
-      "serverBusyPct": 99
-    },
-    {
-      "isolates": 16,
-      "rps": 80235.93,
-      "p50": 3.12,
-      "serverBusyPct": 100
+      "name": "noop",
+      "samples": [
+        {
+          "isolates": 1,
+          "rps": 31263.01,
+          "p50": 8.09,
+          "serverBusyPct": 16,
+          "generatorBusyPct": 5
+        },
+        {
+          "isolates": 2,
+          "rps": 58557.81,
+          "p50": 4.35,
+          "serverBusyPct": 30,
+          "generatorBusyPct": 10
+        },
+        {
+          "isolates": 3,
+          "rps": 81699.86,
+          "p50": 3.12,
+          "serverBusyPct": 44,
+          "generatorBusyPct": 13
+        },
+        {
+          "isolates": 4,
+          "rps": 103597.07,
+          "p50": 2.43,
+          "serverBusyPct": 57,
+          "generatorBusyPct": 16
+        },
+        {
+          "isolates": 5,
+          "rps": 124851.87,
+          "p50": 2.03,
+          "serverBusyPct": 69,
+          "generatorBusyPct": 19
+        },
+        {
+          "isolates": 6,
+          "rps": 136984.58,
+          "p50": 1.84,
+          "serverBusyPct": 77,
+          "generatorBusyPct": 21
+        },
+        {
+          "isolates": 7,
+          "rps": 144953.3,
+          "p50": 1.73,
+          "serverBusyPct": 83,
+          "generatorBusyPct": 22
+        },
+        {
+          "isolates": 8,
+          "rps": 143429.76,
+          "p50": 1.72,
+          "serverBusyPct": 85,
+          "generatorBusyPct": 22
+        },
+        {
+          "isolates": 9,
+          "rps": 142008.34,
+          "p50": 1.76,
+          "serverBusyPct": 84,
+          "generatorBusyPct": 21
+        },
+        {
+          "isolates": 10,
+          "rps": 139921.68,
+          "p50": 1.78,
+          "serverBusyPct": 86,
+          "generatorBusyPct": 20
+        },
+        {
+          "isolates": 11,
+          "rps": 136298.11,
+          "p50": 1.81,
+          "serverBusyPct": 85,
+          "generatorBusyPct": 20
+        },
+        {
+          "isolates": 12,
+          "rps": 137357.99,
+          "p50": 1.81,
+          "serverBusyPct": 85,
+          "generatorBusyPct": 19
+        },
+        {
+          "isolates": 13,
+          "rps": 133717.97,
+          "p50": 1.86,
+          "serverBusyPct": 86,
+          "generatorBusyPct": 19
+        },
+        {
+          "isolates": 14,
+          "rps": 136286.45,
+          "p50": 1.81,
+          "serverBusyPct": 85,
+          "generatorBusyPct": 20
+        },
+        {
+          "isolates": 15,
+          "rps": 135770.02,
+          "p50": 1.84,
+          "serverBusyPct": 86,
+          "generatorBusyPct": 20
+        },
+        {
+          "isolates": 16,
+          "rps": 135408.72,
+          "p50": 1.83,
+          "serverBusyPct": 86,
+          "generatorBusyPct": 20
+        }
+      ]
     }
   ]
 }
