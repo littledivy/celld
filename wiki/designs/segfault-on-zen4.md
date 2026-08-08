@@ -1,9 +1,16 @@
 # celld segfaults on AMD Zen 4 with v8 152.1.0, and not on Intel
 
-**Status: open (2026-08-08). Root cause not found. rusty_v8 is
-exonerated twice over — by its own test suite on the affected CPU, and
-by a from-source build of it crashing exactly like the published one.
-A DCHECK-enabled debug V8 does not fire a single check.**
+**Status: open (2026-08-08). The faulting instruction is now
+identified: a `JSDispatchTable` lookup indexing an entry the table has
+not committed. The address is a valid table base plus a well-formed
+handle index, not a garbage pointer. Why the handle out-runs the table
+is still open.**
+
+**The title of this note is probably wrong.** Whether an uncommitted
+read lands on a mapped page depends on address-space layout, not on the
+processor, so "Zen 4" may be a proxy for a memory-map difference. The
+Intel box may have been reading a mapped page and silently taking a
+wrong parameter count. Do not treat the CPU as established.
 
 **This note first blamed the published v8 archive. That was wrong** — it
 compared two different celld versions and read the difference as a v8
@@ -32,9 +39,9 @@ with no traffic. The first HTTP request kills it. Every time.
 #10 Builtins_JSEntry
 ```
 
-Faulting instruction `movzwl 0x8(%r10,%rbx,1),%ebx` — V8 reading an
-object's type field through a bad pointer. The fault address sits about
-2 GB below the thread stack, so it is not a stack overflow.
+Faulting instruction `movzwl 0x8(%r10,%rbx,1),%ebx`. An early reading
+of this as "V8 reading an object type through a bad pointer" was
+wrong — see "The faulting read is a JSDispatchTable lookup" below.
 
 ## The matrix
 
@@ -188,6 +195,92 @@ Backtrace stopped: frame did not save the PC
 Every other thread in the core is a parked tokio worker. The missing
 frames are not a symbols problem, so no amount of celld debug info
 recovers them.
+
+## The faulting read is a JSDispatchTable lookup
+
+The note called the fault "V8 reading an object's type field through a
+bad pointer". **That was wrong.** Disassembling around the faulting
+instruction shows something much more specific:
+
+```
+mov  0x250(%r13),%r10        ; table base, from an isolate field
+mov  %r15,%rbx               ; r15 = the dispatch handle
+shr  $0x8,%ebx               ; index  = handle >> kJSDispatchHandleShift
+shl  $0x4,%ebx               ; offset = index * 16-byte entries
+movzwl 0x8(%r10,%rbx,1),%ebx ; <- FAULT: 16-bit parameter count
+sub  %rax,%rbx               ; compare against argument count
+jle  ...
+```
+
+This is V8's leaptiering **`JSDispatchTable`** lookup — the check of a
+callee's formal parameter count against the actual argument count. The
+constants confirm it: `js-dispatch-table.h` defines
+`kParameterCountMask = 0xffff` (the 16-bit read),
+`index = handle >> kJSDispatchHandleShift`, and
+`kJSDispatchTableEntrySizeLog2` (the `shl $0x4`). The x64
+macro-assembler builds this from `IsolateFieldId::kJSDispatchTable`, so
+the base is read from an isolate field.
+
+The registers at the fault:
+
+| register | value | meaning |
+|---|---|---|
+| `r15` | `0x153800` | dispatch handle |
+| — | `5432` | `handle >> 8`, the entry index |
+| `rbx` | `0x15380` | `5432 * 16`, the byte offset |
+| `r10` | `0x7dc4fc000000` | table base, and `*(r13+0x250)` matches |
+| `rax` | `5` | argument count |
+
+**So the address is not a wild pointer.** It is a legitimate table base
+plus a well-formed index. The table is an `ExternalEntityTable`, a
+large reservation whose segments are committed on demand, so entry 5432
+faults when this table has fewer than 5433 entries committed. The base
+moves between runs (`0x7dc4fc000000`, then `0x7508f4000000`) purely
+from ASLR.
+
+That reframes the question. It is not "where does a garbage pointer
+come from" but "why does this handle name an entry that this table has
+not committed". A handle minted against a table with more segments
+would do exactly this.
+
+This also explains the machine dependence without invoking the CPU at
+all. Whether the uncommitted read lands on a mapped page is a function
+of address-space layout, not of Zen 4 versus Skylake. The Intel box may
+have been reading a mapped page and silently getting a wrong parameter
+count.
+
+### Why no DCHECK fires
+
+Two settings in rusty_v8's `.gn` matter, and both were missed when the
+debug build was called a clean negative:
+
+```
+v8_enable_v8_checks = false     # HandleScope LIFO checks
+v8_enable_handle_zapping = false
+```
+
+rusty_v8 disables the first deliberately, because its scopes are not
+stack-ordered. So a debug V8 built through rusty_v8 is **not** a fully
+armed debug V8 — the handle-validity checks are compiled out and freed
+handles keep their old values instead of being poisoned. Beyond that,
+the faulting code is a generated builtin, which carries no DCHECKs at
+all. "No DCHECK fired" is therefore much weaker evidence than it looked.
+
+### What this does not yet show
+
+celld creates two isolates before the first request, each from the one
+site in `load_config_owned`, and each owns its own `Realm { context,
+fetch }` and `runtime_state`. A handle minted in one isolate and used
+in the other would produce exactly this fault, but that path has not
+been demonstrated. `CELLD_MAX_STATELESS_ISOLATES=1` still yields two
+isolates and still crashes, so the second isolate does not come from
+the stateless pool growing.
+
+An attempt to print each isolate's table base from Rust read a stack
+address instead of the C++ `Isolate*`, so it produced nothing usable.
+Getting that pointer correctly is the next step: if the two isolates
+hold different table bases, and the faulting base belongs to the
+isolate that did *not* mint the handle, the cause is proven.
 
 ## The hand-off is always cross-thread
 
