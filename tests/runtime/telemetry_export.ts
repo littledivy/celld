@@ -357,15 +357,17 @@ service:
     if (/unmarshal|failed to decode/i.test(text)) fail("the collector reported decode errors");
     // The collector's own decoder must show the adopted trace, the
     // caller's span as the parent, the service, and both log bodies.
-    for (const marker of [
-      `Trace ID       : ${CALLER_TRACE}`,
-      `Parent ID      : ${CALLER_SPAN}`,
-      "Name           : celld.fetch",
-      "Name           : celld.cell_fetch",
-      "service.name: Str(celld-export-test)",
-      "Body: Str(export-test-worker-log)",
-      "Body: Str(export-test-do-log)",
-    ]) {
+    for (
+      const marker of [
+        `Trace ID       : ${CALLER_TRACE}`,
+        `Parent ID      : ${CALLER_SPAN}`,
+        "Name           : celld.fetch",
+        "Name           : celld.cell_fetch",
+        "service.name: Str(celld-export-test)",
+        "Body: Str(export-test-worker-log)",
+        "Body: Str(export-test-do-log)",
+      ]
+    ) {
       if (!text.includes(marker)) fail(`collector output is missing: ${marker}`);
     }
     console.error("telemetry-export: collector leg passed (otelcol decoded both signals)");

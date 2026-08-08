@@ -280,4 +280,3 @@ export class S3Fixture {
     return new Response(null, { status: 405 });
   }
 }
-
