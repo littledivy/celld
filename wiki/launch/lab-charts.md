@@ -167,6 +167,29 @@ deno run -A tests/lab/chart/fault.ts \
   tests/lab/chart/data/fault.json wiki/launch/charts/05-fault.svg
 ```
 
+### 0 acknowledged writes lost when the owner was killed
+
+![RPO ack ledger](charts/06-rpo.svg)
+
+`pkill -9 celld` on the owning node mid-write, no warning and no drain.
+1,012 writes attempted across 200 cells; celld answered 200 to enough of
+them to give every cell a high-water sequence, and after ownership moved
+**every one of those sequences was still there**.
+
+45 writes were refused or timed out. Those are excluded, and that
+exclusion is the whole discipline of the chart: celld never acknowledged
+them, so counting them either as lost or as survived would make the
+result meaningless. RPO=0 is a claim about promises kept, not about
+requests attempted.
+
+The fixture makes the promise explicit — a 200 on `/w/<cell>/write`
+means the output gate proved the row replicated before answering.
+
+```sh
+deno run -A tests/lab/chart/rpo.ts \
+  tests/lab/chart/data/rpo.json wiki/launch/charts/06-rpo.svg
+```
+
 ## Still catalog
 **Load shedding (pressure runs; `engine/load-under-pressure.md`).**
 The brownout chart: time on x, stacked areas of admitted vs shed,
