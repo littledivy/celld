@@ -61,8 +61,9 @@ chmod +x /root/cpubusy.sh' </dev/null
 # metadata, so it is the one argument the box cannot answer.
 host_json=$("${SSH[@]}" "root@$TARGET_SSH" '
   cpu=$(lscpu | sed -n "s/^Model name: *//p")
-  printf "{\"cpu\":\"%s\",\"cores\":%s,\"memGb\":%s,\"platform\":\"%s\"}" \
-    "$cpu" "$(nproc)" "$(free -g | awk "NR==2{print \$2+1}")" \
+  ghz=$(awk -F: "/cpu MHz/ {printf \"%.1f\", \$2/1000; exit}" /proc/cpuinfo)
+  printf "{\"cpu\":\"%s\",\"ghz\":%s,\"cores\":%s,\"memGb\":%s,\"platform\":\"%s\"}" \
+    "$cpu" "$ghz" "$(nproc)" "$(free -g | awk "NR==2{print \$2+1}")" \
     "$(uname -m)-$(uname -s | tr A-Z a-z)"' </dev/null)
 
 samples=()

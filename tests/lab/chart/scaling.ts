@@ -22,7 +22,7 @@ interface Scaling {
   concurrency: number;
   iterations: number;
   durationMs: number;
-  host: { cpu: string; cores: number; memGb: number };
+  host: { cpu: string; ghz: number; cores: number; memGb: number };
   samples: FleetSample[];
 }
 
@@ -120,8 +120,8 @@ await Deno.writeTextFile(
     conditions: [
       [
         "host",
-        `celld on one ${cpu} node: ${data.host.cores} vCPU, ` +
-        `${data.host.memGb} GB`,
+        `celld on one ${cpu} node: ${data.host.cores} vCPU @ ` +
+        `${data.host.ghz.toFixed(1)} GHz, ${data.host.memGb} GB`,
       ],
       [
         "generator",

@@ -8,6 +8,7 @@
   "durationMs": 12000,
   "host": {
     "cpu": "AMD EPYC-Genoa Processor",
+    "ghz": 2.9,
     "cores": 16,
     "memGb": 32,
     "platform": "x86_64-linux",
