@@ -20,6 +20,10 @@ TAG=cells-release-lab
 REAPER_TAG=cells-release-lab-auto-reap
 DO_CREDENTIALS=${LAB_DO_CREDENTIAL_ENV:-"$STATE/digitalocean.env"}
 VULTR_CREDENTIALS=${LAB_VULTR_CREDENTIAL_ENV:-"$STATE/vultr.env"}
+# The frozen experiment intent. Overridable like the other inputs, so a
+# second fleet shape on the same machine does not have to overwrite the
+# first one's preregistration to run.
+PREREGISTRATION=${LAB_PREREGISTER:-"$STATE/preregister.json"}
 SSH_OPTS=(
   -o StrictHostKeyChecking=accept-new
   -o ConnectTimeout=10
@@ -90,6 +94,13 @@ need_config() {
   # shellcheck disable=SC1090
   source "$CONFIG"
   : "${LAB_PREFIX:?LAB_PREFIX is required}"
+  # Inventory is per fleet, not per state directory. Two fleet shapes share
+  # ~/.celld-lab, and a single fleet-vms.json meant provisioning the second
+  # silently erased the first one's inventory — after which every command
+  # aimed at the first fleet either failed or addressed the wrong VMs.
+  INVENTORY=${LAB_INVENTORY:-"$STATE/fleet-vms-$LAB_PREFIX.json"}
+  PROVIDER_INVENTORY="$STATE/provider-vms-$LAB_PREFIX.json"
+  PROVIDER_QUOTE="$STATE/provider-quote-$LAB_PREFIX.json"
   : "${LAB_BUCKET:?LAB_BUCKET is required}"
   : "${LAB_R2_ACCOUNT_ID:?LAB_R2_ACCOUNT_ID is required}"
   : "${LAB_R2_REGION:=auto}"
@@ -194,12 +205,12 @@ target() {
       printf '%s.exe.xyz' "$node"
       ;;
     digitalocean|vultr)
-      if [[ ! -f "$STATE/fleet-vms.json" ]]; then
+      if [[ ! -f "$INVENTORY" ]]; then
         echo "missing provider inventory; run ./fleet.sh provision" >&2
         return 1
       fi
       ip=$(jq -er --arg name "$node" \
-        '.[] | select(.vm_name == $name) | .ipv4' "$STATE/fleet-vms.json")
+        '.[] | select(.vm_name == $name) | .ipv4' "$INVENTORY")
       printf 'root@%s' "$ip"
       ;;
   esac
@@ -279,7 +290,7 @@ load_r2_credentials() {
 }
 
 preregister_check() {
-  local preregistration="$STATE/preregister.json"
+  local preregistration="$PREREGISTRATION"
   if [[ ! -f "$preregistration" ]]; then
     echo "missing $preregistration; run ./fleet.sh init and freeze the experiment" >&2
     return 1
@@ -457,16 +468,16 @@ refresh_inventory() {
   mkdir -p "$STATE"
   case "$LAB_PROVIDER" in
     exe)
-      ssh exe.dev ls --json >"$STATE/provider-vms.json"
+      ssh exe.dev ls --json >"$PROVIDER_INVENTORY"
       jq \
         --arg prefix "$LAB_PREFIX-" \
         '[.vms[] | select(.vm_name | startswith($prefix)) |
           . + {provider:"exe", ipv4:null}]' \
-        "$STATE/provider-vms.json" >"$STATE/fleet-vms.json"
+        "$PROVIDER_INVENTORY" >"$INVENTORY"
       ;;
     digitalocean)
       load_do_credentials
-      do_api GET "/droplets?tag_name=$TAG&per_page=200" >"$STATE/provider-vms.json"
+      do_api GET "/droplets?tag_name=$TAG&per_page=200" >"$PROVIDER_INVENTORY"
       jq \
         --arg prefix "$LAB_PREFIX-" \
         '[.droplets[] | select(.name | startswith($prefix)) | {
@@ -481,14 +492,14 @@ refresh_inventory() {
           image:.image.slug,
           tags
         }]' \
-        "$STATE/provider-vms.json" >"$STATE/fleet-vms.json"
+        "$PROVIDER_INVENTORY" >"$INVENTORY"
       ;;
     vultr)
       load_vultr_credentials
-      vultr_api GET "/instances?per_page=500" >"$STATE/provider-vms.json"
+      vultr_api GET "/instances?per_page=500" >"$PROVIDER_INVENTORY"
       if ! jq -e \
         '(.meta.total // (.instances | length)) <= (.instances | length)' \
-        "$STATE/provider-vms.json" >/dev/null; then
+        "$PROVIDER_INVENTORY" >/dev/null; then
         echo "Vultr inventory exceeds one 500-instance page; refusing partial inventory" >&2
         return 1
       fi
@@ -509,29 +520,29 @@ refresh_inventory() {
           image:(.os_id | tostring),
           tags
         }]' \
-        "$STATE/provider-vms.json" >"$STATE/fleet-vms.json"
+        "$PROVIDER_INVENTORY" >"$INVENTORY"
       ;;
   esac
 }
 
 vm_record() {
-  jq -c --arg name "$1" '.[] | select(.vm_name == $name)' "$STATE/fleet-vms.json"
+  jq -c --arg name "$1" '.[] | select(.vm_name == $name)' "$INVENTORY"
 }
 
 select_provisioned_nodes() {
-  if [[ ! -f "$STATE/fleet-vms.json" ]]; then
+  if [[ ! -f "$INVENTORY" ]]; then
     echo "missing provider inventory; run ./fleet.sh provision-step first" >&2
     return 1
   fi
   local inventory_count record_count index node
-  inventory_count=$(jq 'length' "$STATE/fleet-vms.json")
+  inventory_count=$(jq 'length' "$INVENTORY")
   ALL_NODES=()
   LOADED_NODES=()
   SPARE_NODES=()
   for ((index = 1; index <= LAB_NODE_COUNT; index++)); do
     node="$LAB_PREFIX-n$index"
     record_count=$(jq --arg name "$node" \
-      '[.[] | select(.vm_name == $name)] | length' "$STATE/fleet-vms.json")
+      '[.[] | select(.vm_name == $name)] | length' "$INVENTORY")
     if [[ "$record_count" -gt 1 ]]; then
       echo "provider inventory contains duplicate records named $node" >&2
       return 1
@@ -576,10 +587,10 @@ provider_check() {
           nodes:$nodes,
           loaded_nodes:$loaded,
           spare_nodes:($nodes - $loaded)
-        }' >"$STATE/provider-quote.json"
+        }' >"$PROVIDER_QUOTE"
       jq -r \
         '"provider=\(.provider) nodes=\(.nodes) loaded=\(.loaded_nodes)"' \
-        "$STATE/provider-quote.json"
+        "$PROVIDER_QUOTE"
       ;;
     digitalocean)
       : "${LAB_DO_REGION:?LAB_DO_REGION is required for DigitalOcean}"
@@ -675,7 +686,7 @@ provider_check() {
           fleet_monthly_cap_usd:($size.price_monthly * $count),
           fleet_hourly_usd:
             (($size.price_hourly * $count * 100000 | round) / 100000)
-        }' >"$STATE/provider-quote.json"
+        }' >"$PROVIDER_QUOTE"
       jq -r \
         '"provider=\(.provider) account_status=\(.account_status) " +
         "droplet_limit=\(.account_droplet_limit) " +
@@ -688,7 +699,7 @@ provider_check() {
         "loaded_hourly_usd=\(.loaded_hourly_usd) " +
         "fleet_monthly_cap_usd=\(.fleet_monthly_cap_usd) " +
         "fleet_hourly_usd=\(.fleet_hourly_usd)"' \
-        "$STATE/provider-quote.json"
+        "$PROVIDER_QUOTE"
       ;;
     vultr)
       : "${LAB_VULTR_REGION:?LAB_VULTR_REGION is required for Vultr}"
@@ -856,7 +867,7 @@ provider_check() {
             disk_gb:$plan.disk,
             bandwidth_gb:$plan.bandwidth
           }
-        }' >"$STATE/provider-quote.json"
+        }' >"$PROVIDER_QUOTE"
       jq -r \
         '"provider=\(.provider) region=\(.region) plan=\(.plan) " +
         "requested=\(.requested_nodes)/\(.max_nodes) " +
@@ -867,7 +878,7 @@ provider_check() {
         "requested_hourly_usd=\(.requested_hourly_usd) " +
         "loaded_monthly_cap_usd=\(.loaded_monthly_cap_usd) " +
         "fleet_monthly_cap_usd=\(.fleet_monthly_cap_usd)"' \
-        "$STATE/provider-quote.json"
+        "$PROVIDER_QUOTE"
       ;;
   esac
 }
@@ -1342,7 +1353,7 @@ ensure_paid_storage_preflight() {
   local reuse_storage=${1:-0} existing
   existing=$(jq -er \
     '.existing_fleet_instances // .existing_fleet_droplets // 0' \
-    "$STATE/provider-quote.json")
+    "$PROVIDER_QUOTE")
   if ((existing == 0)); then
     if ((reuse_storage)); then
       storage_check
@@ -1407,7 +1418,7 @@ renew_lease() {
       '[$owner, $run, $reaper, $expires]')
     vultr_api PATCH "/instances/$vm_id" "$(jq -cn --argjson tags "$tags" \
       '{tags:$tags}')" >/dev/null
-  done < <(jq -c '.[]' "$STATE/fleet-vms.json")
+  done < <(jq -c '.[]' "$INVENTORY")
   echo "renewed Vultr fleet lease through $(format_epoch_utc "$expires_at")"
   if [[ -f "$STATE/reaper-vm.json" ]] &&
     [[ "$(cat "$STATE/reaper-vm.json")" != null ]]; then
@@ -1537,12 +1548,12 @@ provision_to() {
       if [[ "$LAB_PROVIDER" == digitalocean ]]; then
         ready=$(jq '[.[] | select(
           .status == "active" and (.ipv4 // "") != "")] | length' \
-          "$STATE/fleet-vms.json")
+          "$INVENTORY")
       else
         ready=$(jq '[.[] | select(
           .status == "active" and .server_status == "ok" and
           (.ipv4 // "") != "" and .ipv4 != "0.0.0.0")] | length' \
-          "$STATE/fleet-vms.json")
+          "$INVENTORY")
       fi
       if [[ "$ready" -eq "$desired_nodes" ]]; then
         break
@@ -1552,27 +1563,27 @@ provision_to() {
   else
     refresh_inventory
   fi
-  if [[ "$(jq 'length' "$STATE/fleet-vms.json")" -ne "$desired_nodes" ]]; then
+  if [[ "$(jq 'length' "$INVENTORY")" -ne "$desired_nodes" ]]; then
     echo "expected $desired_nodes fleet VMs" >&2
     exit 1
   fi
   if [[ "$LAB_PROVIDER" == digitalocean ]] &&
      ! jq -e 'all(.[]; .status == "active" and (.ipv4 // "") != "")' \
-       "$STATE/fleet-vms.json" >/dev/null; then
+       "$INVENTORY" >/dev/null; then
     echo "DigitalOcean fleet did not become active within 600 seconds" >&2
     exit 1
   fi
   if [[ "$LAB_PROVIDER" == vultr ]] &&
      ! jq -e 'all(.[]; .status == "active" and .server_status == "ok" and
        (.ipv4 // "") != "" and .ipv4 != "0.0.0.0")' \
-       "$STATE/fleet-vms.json" >/dev/null; then
+       "$INVENTORY" >/dev/null; then
     echo "Vultr fleet did not become active within 600 seconds" >&2
     exit 1
   fi
   if [[ "$LAB_PROVIDER" == vultr ]]; then
     renew_lease
   fi
-  echo "inventory=$STATE/fleet-vms.json"
+  echo "inventory=$INVENTORY"
 }
 
 provision() {
@@ -1747,7 +1758,7 @@ upload() {
   local commit component node remote_dir expected actual
   cd "$REPO"
   if [[ -z "$artifact_dir" ]]; then
-    if [[ ! -f "$STATE/preregister.json" ]]; then
+    if [[ ! -f "$PREREGISTRATION" ]]; then
       echo "missing $STATE/preregister.json" >&2
       exit 1
     fi
@@ -2580,9 +2591,9 @@ collect() {
     fi
   fi
   mkdir -p "$out"
-  cp "$STATE/fleet-vms.json" "$out/fleet-vms.json"
-  if [[ -f "$STATE/provider-quote.json" ]]; then
-    cp "$STATE/provider-quote.json" "$out/provider-quote.json"
+  cp "$INVENTORY" "$out/fleet-vms.json"
+  if [[ -f "$PROVIDER_QUOTE" ]]; then
+    cp "$PROVIDER_QUOTE" "$out/provider-quote.json"
   fi
   if [[ -f "$STATE/storage-preflight.json" ]]; then
     cp "$STATE/storage-preflight.json" "$out/storage-preflight.json"
@@ -2810,7 +2821,7 @@ wait_for_vultr_destruction() {
   while true; do
     refresh_inventory
     refresh_reaper_inventory
-    remaining=$(jq -er 'length' "$STATE/fleet-vms.json")
+    remaining=$(jq -er 'length' "$INVENTORY")
     reaper_record=$(cat "$STATE/reaper-vm.json")
     if ((remaining == 0)) && [[ "$reaper_record" == null ]]; then
       echo "verified Vultr release-lab inventory is empty"
@@ -2818,7 +2829,7 @@ wait_for_vultr_destruction() {
     fi
     if ((SECONDS >= deadline)); then
       echo "Vultr still reports release-lab instances after deletion" >&2
-      jq . "$STATE/fleet-vms.json" >&2
+      jq . "$INVENTORY" >&2
       jq . "$STATE/reaper-vm.json" >&2
       return 1
     fi
