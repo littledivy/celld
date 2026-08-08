@@ -190,6 +190,35 @@ deno run -A tests/lab/chart/rpo.ts \
   tests/lab/chart/data/rpo.json wiki/launch/charts/06-rpo.svg
 ```
 
+### Fan-out is nearly free; durability is what costs
+
+Measured but **not yet charted** — the renderer is the remaining work.
+Data is in `tests/lab/chart/data/broadcast.json`.
+
+One message into a room, timed at every subscriber, with subscribers
+connected through all ten ingress nodes while the room lives on one — so
+most deliveries cross the overlay.
+
+| subscribers | p50 | p99 | undelivered |
+|---:|---:|---:|---:|
+| 10 | ~810 ms | ~918 ms | 0 |
+| 100 | ~890 ms | ~1,803 ms | 0 |
+| 500 | ~1,005 ms | ~1,030 ms | 0 |
+
+Delivery is **flat in room size** — fifty times the subscribers costs
+about 25% more — and every subscriber receives the message at nearly the
+same instant, which is why p50 and p99 sit on top of each other.
+
+The absolute number is not fan-out. Sending six messages into one warm
+room gives 470, 651, 574, 516, 528, 744 ms, so it is not cold start
+either: every broadcast pays it. The fixture appends a durable row
+before broadcasting, and the output gate holds the send until that row
+replicates — roughly an R2 round trip. Nobody sees a message before it
+is durable, and that is the price.
+
+That makes the honest claim "fan-out is nearly free, durability costs
+~500 ms", not "broadcast takes a second".
+
 ## Still catalog
 **Load shedding (pressure runs; `engine/load-under-pressure.md`).**
 The brownout chart: time on x, stacked areas of admitted vs shed,
