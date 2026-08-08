@@ -6,7 +6,8 @@
 
 **Status: DESIGNED, NOT STARTED (2026-08-05).** The measured defect, how
 workerd solves the same problem, and what celld would have to change. The
-fleet numbers are in `wiki/history/log.md` under the W2 entry.
+fleet numbers are under the W2 entry of the retired log
+(`git show 1100d816:wiki/history/log.md`).
 
 ## The defect, measured
 

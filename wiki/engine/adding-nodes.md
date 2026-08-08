@@ -248,6 +248,7 @@ be verified by this bucket-rooted probe until it owns a cell.
 
 Inference over [[design-a-runtime]] (activation/proxy path, node leases),
 [[design-principles]] #1/#2/#4, [[ownership]] (lease mechanics,
-fencing), and the 2026-07-16 topology/routing-plane decisions in `wiki/history/log.md`.
+fencing), and the 2026-07-16 topology/routing-plane decisions in the retired log
+(`git show 1100d816:wiki/history/log.md`).
 DigitalOcean list prices (droplets from ~$4–6/mo, VPC free, load balancer
 $12/mo) as of 2026-07, not re-verified this pass.

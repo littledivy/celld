@@ -137,6 +137,6 @@ Record exact commits and measured results in the landing commit's message.
 Keep chronological run detail there or in collected lab evidence; update
 canonical pages with only the surviving contract, known-green envelope, and
 honest frontier. The log entry is the commit message — never a separate
-`docs(wiki)` commit. Run history through 2026-08-06 is frozen in
-[`../history/log.md`](../history/log.md). Rebase on the latest `origin/main`
+`docs(wiki)` commit. Run history through 2026-08-06 is frozen in the retired
+log (`git show 1100d816:wiki/history/log.md`). Rebase on the latest `origin/main`
 before landing because other agents regularly contribute to the monorepo.

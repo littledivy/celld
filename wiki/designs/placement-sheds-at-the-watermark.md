@@ -141,7 +141,7 @@ assertions perturb the races under test; this does not.
 
 Four wrong conclusions in one day, every one from measuring something other than
 the thing under test. Each was specific and confident enough to be written down
-and pushed, and one entry in `wiki/history/log.md` had to be retracted outright.
+and pushed, and one entry in the retired log had to be retracted outright.
 
 1. **Assert the binary under test is the one you meant.** A bisect probe left
    `target/debug/celld` built at an older commit; the follow-up investigation ran

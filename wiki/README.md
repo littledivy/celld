@@ -57,7 +57,7 @@ not missing housekeeping.
   Link the current conclusion instead.
 - The commit history is the chronological log. A wiki change and its log entry
   are one commit; the message body records what happened and why. The retired
-  append-only log is frozen at [`history/log.md`](history/log.md).
+  append-only log is frozen in git history: `git show 1100d816:wiki/history/log.md`.
 - Predictions and measurements are labeled, and every number carries the
   conditions of its measurement. Surprising results are recorded rather than
   normalized away.

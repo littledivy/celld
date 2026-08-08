@@ -9,8 +9,8 @@ The executable harness and complete command reference live in
 [`../tests/lab/README.md`](../README.md). This page is
 the durable summary of the method, known-green envelope, and current red
 frontiers. Chronological run detail belongs in each run's commit message and
-collected `.state/results/` evidence; runs through 2026-08-06 are in
-[`history/log.md`](../history/log.md).
+collected `.state/results/` evidence; runs through 2026-08-06 are in the
+retired log (`git show 1100d816:wiki/history/log.md`).
 
 ## Non-negotiable shape
 
@@ -188,7 +188,7 @@ survived a plausible story, a passing simulation, and a fleet deployment: the
 global admission latch (fix shipped, 13.18 rps against a 12.86 baseline — no
 effect, kept only as a correctness improvement) and strict-LRU eviction under
 cyclic access (sampled eviction shipped, 39.7 and 34.9 rps against 108.3 for
-LRU — actively worse, reverted). See `wiki/history/log.md` for both.
+LRU — actively worse, reverted). See the retired log for both.
 
 The surviving lead is that a ring traversal re-touches its cells over several
 seconds, so recently-used cells are in flight and evicting one stalls a nearly

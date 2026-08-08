@@ -3,8 +3,8 @@
 **Updated 2026-08-04.** This is the compact predicted-versus-measured ledger.
 Conditions travel with every value; a result from local MinIO, a warm resident
 cell, or a ten-node Vultr fleet is not silently generalized to another path.
-Exact run history is in the git log and, through 2026-08-06, in
-[`history/log.md`](../history/log.md); the current lab envelope is in
+Exact run history is in the git log and, through 2026-08-06, in the retired
+log (`git show 1100d816:wiki/history/log.md`); the current lab envelope is in
 [`release-lab.md`](release-lab.md).
 
 Status labels:

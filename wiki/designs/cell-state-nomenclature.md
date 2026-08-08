@@ -177,7 +177,7 @@ Non-breaking, private enum.
 
 **Step 1 — definitions first.** Record a dated terminology note in the landing
 commit's message (the precedent is the 2026-08-01 dead-node-reconciliation
-note, now in `history/log.md`) and fix `wiki/index.md`, since everything else
+note, now in the retired log in git history) and fix `wiki/index.md`, since everything else
 cites them.
 
 **Step 2 — the load-bearing pages**, whose numbers are quoted elsewhere:
@@ -260,7 +260,8 @@ Everything else is internal or prose.
 ## Not touched
 
 `wiki/history/` keeps its original wording — it is a dated archive, and
-`wiki/index.md` already carries that rule. `history/log.md` is frozen; the
+`wiki/index.md` already carries that rule. The retired log is frozen in git
+history; the
 terminology note lands in the commit message. `tests/workerd/**` uses the upstream
 Cloudflare sense throughout. `tests/p0/` filenames stay, because the dated
 reports in `history/p0/` link them.
