@@ -3,6 +3,10 @@ name = "counter-demo-rs"
 version = "0.1.0"
 edition = "2021"
 
+# Standalone: without this, cargo (and wasm-pack) walk up into the engine
+# workspace manifest and refuse to build the example in place.
+[workspace]
+
 [package.metadata.release]
 release = false
 

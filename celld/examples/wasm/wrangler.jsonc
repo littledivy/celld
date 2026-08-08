@@ -1,6 +1,8 @@
 {
-  "name": "counter-demo",
-  "main": "index.js",
+  // Build first: `worker-build --release` (needs `rustup target add
+  // wasm32-unknown-unknown` and `cargo install worker-build`).
+  "name": "counter-demo-rs",
+  "main": "build/worker/shim.mjs",
   "compatibility_date": "2026-01-01",
   "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }]

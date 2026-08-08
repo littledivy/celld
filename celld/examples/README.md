@@ -14,6 +14,9 @@ Durable Object surface supported by `celld`:
 - `alarm/` — a Durable Object alarm handler
 - `rpc/` — JS RPC: Durable Object methods, a named entrypoint, callbacks,
   `RpcTarget`, and promise pipelining
+- `wasm/` — a Durable Object counter in Rust, compiled to Wasm with
+  [workers-rs](https://github.com/cloudflare/workers-rs); run
+  `worker-build --release` in it first ([docs](../docs/wasm.md))
 
 Deploy an example from its directory to the same bucket the nodes use:
 
