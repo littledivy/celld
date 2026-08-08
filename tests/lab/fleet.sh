@@ -1870,6 +1870,15 @@ upload_celld() {
        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm
      fi &&
      sudo npm install --global --prefix /opt/cells-lab 'esbuild@$LAB_ESBUILD_VERSION' >/dev/null"
+  # Staging a native binary must clear any image left by an earlier Docker
+  # run. configure sources this file and picks the Docker ExecStart whenever
+  # LAB_RUNTIME_IMAGE is set, so a stale value silently runs the wrong
+  # runtime — and it fails as a restart loop pulling an image that does not
+  # exist, not as an error from this command.
+  {
+    printf 'LAB_RUNTIME_CANDIDATE_COMMIT=%q\n' "$commit"
+    printf 'LAB_RUNTIME_MODE=%q\n' ungated-native
+  } >"$STATE/runtime-image.env"
   echo "installed ungated celld $commit ($expected); run the full release gate before publication"
 }
 
