@@ -36,7 +36,7 @@ const xAxis = {
   scale: "log" as const,
   min: xMin,
   max: xMax,
-  ticks: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512].filter((t) => t >= xMin && t <= xMax),
+  ticks: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024].filter((t) => t >= xMin && t <= xMax),
   format: (v: number) => String(v),
 };
 
@@ -114,16 +114,16 @@ await Deno.writeTextFile(
   document(
     { width: W, height: H, pad: FRAME.pad },
     {
-      title: "A durable cell adds about 0.1 ms of service time per request",
+      title: "A durable cell costs 0.8 ms and 56% of peak throughput over a network",
       subtitle:
-        "Cells are pre-created, so this is dispatch and not cold start; the gap closes at saturation",
+        "celld and the load generator on separate machines. Cells are pre-created, so this is dispatch, not cold start",
       version: version ?? "celld 0.2",
       date: data.collected.slice(0, 10),
       conditions: [
         [
           "host",
-          `${data.host.cores}-core ${data.host.platform}; celld and the load ` +
-          `generator share this machine`,
+          `celld on one ${data.host.cores}-core Vultr node, load generator on ` +
+          `a second; both ${data.host.platform}, same region, over a private overlay`,
         ],
         [
           "generator",

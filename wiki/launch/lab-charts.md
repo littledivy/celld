@@ -13,18 +13,20 @@ generator by name, what the request actually does, how it was sampled,
 and how celld was configured. A number without those is not a
 measurement.
 
-The two charts below are **preliminary**, and their conditions block
-says why: celld and the load generator share one laptop. That is the
-largest confound in both figures — the generator competes for the same
-cores it is measuring — so treat them as a floor rather than a
-capacity claim. The fleet run replaces them with a driver on a separate
-machine. Fleet charts — fault injection,
+Chart 1 now runs on the fleet, with celld and the load generator on
+**separate Vultr nodes** — the co-location confound is gone. Chart 2 is
+still single-host and its conditions block says so.
+
+The fleet numbers are much lower than the laptop's, and that is the
+point: 16.4k rps against 49k, with a real network in the path and a
+4-core shared vCPU instead of twelve laptop cores. The loopback figure
+was measuring a best case that no user ever sees. Fleet charts — fault injection,
 cutover, cross-node broadcast, RPO — need the Vultr run and are not
 here yet.
 
 ## Rendered
 
-### A durable cell adds about 0.1 ms of service time per request
+### A durable cell costs 0.8 ms and 56% of peak throughput over a network
 
 ![Knee chart: stateless vs cell throughput and latency](charts/01-knee.svg)
 
@@ -34,11 +36,15 @@ one request in flight per connection — and it counts only verified
 rate against a wall of 500s, so an ungated figure here would be
 fiction.
 
-At one connection a stateless request costs 79us and a cell request
-176us, so routing through a cell adds about 0.1 ms. That fixed cost is
-what the title claims and it is readable straight off the latency
-panel. As the host saturates it stops mattering: stateless peaks at
-49.0k rps and the cell path at 41.4k, which is 84%.
+At one connection a stateless request costs 971us and a cell request
+1,739us, so routing through a cell adds about 0.8 ms. Stateless peaks
+at 16.4k rps and the cell path at 7.3k, which is 44% — so a cell costs
+just over half the peak throughput here.
+
+Both figures are far worse than the same sweep on loopback (0.1 ms and
+84%), and that gap is the useful part: on one machine the cell path
+looks nearly free, and across a network it does not. Publishing only
+the loopback number would have been a best case no user ever sees.
 
 Two corrections are baked into this figure. An earlier version titled
 itself "cell dispatch costs 15% of peak throughput, not a multiple",
