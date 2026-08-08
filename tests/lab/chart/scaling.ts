@@ -130,9 +130,9 @@ await Deno.writeTextFile(
       ],
       [
         "request",
-        `GET /w/cpu runs a ${
+        `an HTTP GET; the JS handler runs a ${
           data.iterations.toLocaleString("en-US")
-        }-iteration integer mix in JS and returns a small JSON object`,
+        }-iteration integer mix and returns a small JSON body`,
       ],
       [
         "sampling",
