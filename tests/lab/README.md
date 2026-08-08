@@ -58,13 +58,18 @@ Requirements on the operator machine:
 - Deno, the AWS CLI, `jq`, `curl`, `gzip`, and `shasum`;
 - a clean checkout on the exact candidate commit.
 
-Initialize ignored state and inspect the defaults:
+Lab state — credentials, config, the fleet manifest and run output — lives in `~/.celld-lab`, not
+under the checkout. It is shared by every worktree on the machine, because none of it is
+worktree-specific and a per-checkout copy meant a second worktree could not see credentials the
+first had minted. `LAB_STATE_DIR` overrides the location.
+
+Initialize state and inspect the defaults:
 
 ```sh
 cd tests/lab
 ./fleet.sh init
-$EDITOR .state/config.env
-$EDITOR .state/preregister.json
+$EDITOR ~/.celld-lab/config.env
+$EDITOR ~/.celld-lab/preregister.json
 ```
 
 Create a Cloudflare R2 token named for the run with:
@@ -76,8 +81,8 @@ Create a Cloudflare R2 token named for the run with:
 Store the parent S3 credentials needed to derive temporary credentials:
 
 ```sh
-install -m 600 /dev/null .state/r2-parent.env
-$EDITOR .state/r2-parent.env
+install -m 600 /dev/null ~/.celld-lab/r2-parent.env
+$EDITOR ~/.celld-lab/r2-parent.env
 ```
 
 The file format is:
@@ -96,13 +101,14 @@ mint the VM credential:
 ./mint-r2-credentials.sh
 ```
 
-`fleet.sh`, credential minting, and the workload wrappers default to `.state/config.env`; select an
-isolated experiment configuration with `LAB_CONFIG=/absolute/path/to/config.env`. The fleet
-configuration command and remote workload wrappers similarly default to `.state/r2-credentials.env`.
-When switching `LAB_BUCKET`, mint that selected file again before configuring the fleet. Alternate
-files are not discovered by filename: select the config with `LAB_CONFIG` and the credentials with
-`LAB_R2_CREDENTIAL_ENV` for every configure and driver command, or keep the canonical defaults.
-Always run `./fleet.sh storage-check` after the switch and before restarting celld.
+`fleet.sh`, credential minting, and the workload wrappers default to `~/.celld-lab/config.env`;
+select an isolated experiment configuration with `LAB_CONFIG=/absolute/path/to/config.env`. The
+fleet configuration command and remote workload wrappers similarly default to
+`~/.celld-lab/r2-credentials.env`. When switching `LAB_BUCKET`, mint that selected file again before
+configuring the fleet. Alternate files are not discovered by filename: select the config with
+`LAB_CONFIG` and the credentials with `LAB_R2_CREDENTIAL_ENV` for every configure and driver
+command, or keep the canonical defaults. Always run `./fleet.sh storage-check` after the switch and
+before restarting celld.
 
 ## Ten-node cost-model fleet
 
@@ -113,7 +119,7 @@ denominator and $440/month while the spare exists. `provider-check` reads those 
 again before any instance is created; the remembered numbers in this paragraph are not experiment
 evidence.
 
-Set these fields in the ignored `.state/config.env`:
+Set these fields in the ignored `~/.celld-lab/config.env`:
 
 ```sh
 LAB_PROVIDER=vultr
@@ -133,8 +139,8 @@ LAB_VULTR_REAPER_ARMED=0
 Store the provider token separately:
 
 ```sh
-install -m 600 /dev/null .state/vultr.env
-$EDITOR .state/vultr.env
+install -m 600 /dev/null ~/.celld-lab/vultr.env
+$EDITOR ~/.celld-lab/vultr.env
 ```
 
 The file contains only:
@@ -170,7 +176,7 @@ entries a tested cleanup failure, not an accepted leak.
 Inspect the successful remote dry run, then arm the local provisioner:
 
 ```sh
-# In .state/config.env:
+# In ~/.celld-lab/config.env:
 LAB_VULTR_REAPER_ARMED=1
 ```
 
@@ -197,10 +203,11 @@ price before the paid mutation:
 ./fleet.sh provision-step 1
 ```
 
-`provider-check` saves the API response-derived price denominator as `.state/provider-quote.json`;
-every later evidence snapshot copies it alongside the normalized fleet inventory. Its `loaded_*_usd`
-fields are the ten-node website denominator; its `fleet_*_usd` fields include the eleventh spare and
-describe the maximum experiment exposure. `requested_*_usd` records the current staircase step.
+`provider-check` saves the API response-derived price denominator as
+`~/.celld-lab/provider-quote.json`; every later evidence snapshot copies it alongside the normalized
+fleet inventory. Its `loaded_*_usd` fields are the ten-node website denominator; its `fleet_*_usd`
+fields include the eleventh spare and describe the maximum experiment exposure. `requested_*_usd`
+records the current staircase step.
 
 Provisioning and destruction are name- and tag-scoped. `destroy` resolves every instance ID from the
 captured provider inventory, refuses an untagged collision, and still requires the exact run prefix
@@ -242,8 +249,8 @@ tailnet, then freeze the peer inventory:
 ./fleet.sh overlay-status
 ```
 
-The resulting `.state/overlay.json` contains only node names, MagicDNS names, and Tailscale IPs. It
-contains no key material.
+The resulting `~/.celld-lab/overlay.json` contains only node names, MagicDNS names, and Tailscale
+IPs. It contains no key material.
 
 ## Fast candidate loop
 
@@ -268,7 +275,7 @@ The script archives an exact commit rather than the dirty worktree, uses the pub
 `celld/Dockerfile` to build a `linux/amd64` OCI image with pinned Litestream and esbuild, and reuses
 Docker BuildKit caches without creating a host Cargo target directory. It compresses the image once,
 loads it on every configured node in parallel, and records the image identity under ignored
-`.state/dev-artifacts/`. `--build-only` prepares that exact cached image before any fleet node
+`~/.celld-lab/dev-artifacts/`. `--build-only` prepares that exact cached image before any fleet node
 exists; rerunning without it reuses the archive and performs only the upload/install stage.
 
 The binary-candidate helper stages celld and its pinned Litestream companion through the existing
@@ -399,7 +406,7 @@ Build ingress arguments from the Tailscale inventory:
 ingresses=()
 while IFS= read -r ip; do
   ingresses+=(--ingress "http://$ip:8080")
-done < <(jq -r '.[0:4][].ip' .state/overlay.json)
+done < <(jq -r '.[0:4][].ip' ~/.celld-lab/overlay.json)
 ```
 
 Run a conservative first staircase. It seeds ownership evenly across the four loaded nodes;
@@ -417,7 +424,7 @@ deno run --allow-net density-ramp.ts \
   --heap-kb 100 \
   --write-every-seconds 10 \
   --concurrency 64 \
-  | tee ".state/results/density-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+  | tee "~/.celld-lab/results/density-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 ```
 
 At each healthy step, collect host and fleet state:
@@ -432,8 +439,8 @@ For a chat run, bind the exact generated trace and JSONL result into the snapsho
 
 ```sh
 ./fleet.sh collect chat-healthy \
-  .state/results/chat-run-manifest.json \
-  .state/results/chat-run.jsonl
+  ~/.celld-lab/results/chat-run-manifest.json \
+  ~/.celld-lab/results/chat-run.jsonl
 ```
 
 Collection derives the candidate commit and image identity from the installed runtime selector
@@ -464,8 +471,8 @@ directories and refuses to operate while a service is active:
 ./fleet.sh wait-ready
 ```
 
-After the small run, fill and freeze these fields in `.state/preregister.json` before the scale-out
-proof:
+After the small run, fill and freeze these fields in `~/.celld-lab/preregister.json` before the
+scale-out proof:
 
 - density step and hold duration;
 - latency/error/resource stop bounds;
@@ -473,8 +480,8 @@ proof:
 - resident high and low watermarks; and
 - spare absorption deadline.
 
-Copy the preregistered values into `.state/config.env`, rerun `configure`, load the four nodes to
-their operational capacity, then:
+Copy the preregistered values into `~/.celld-lab/config.env`, rerun `configure`, load the four nodes
+to their operational capacity, then:
 
 ```sh
 ./fleet.sh start-spare
@@ -527,8 +534,8 @@ deno run -A swarm.ts \
   --slow-pause-ms 2000 \
   --alarm-room-fraction 0.01 \
   --seed 20260729 \
-  --manifest ".state/results/chat-$stamp-manifest.json" \
-  --results ".state/results/chat-$stamp.jsonl" \
+  --manifest "~/.celld-lab/results/chat-$stamp-manifest.json" \
+  --results "~/.celld-lab/results/chat-$stamp.jsonl" \
   --generate-only
 ```
 
@@ -556,22 +563,22 @@ seed can therefore remain fixed to preserve the same stimulus distribution witho
 attaching a new experiment to durable rooms retained from an older run. The chosen prefix is part of
 the manifest and aggregate summary.
 
-`.state/preregister.json` records the fleet, density gates, and candidate intent. The immutable
-workload manifest is the chat run's preregistration: it is generated before driver launch and bound
-by SHA-256 in the aggregate result and collected snapshot. `fleet.sh collect` rejects a result
-stream whose terminal trace checksum or aggregate manifest hash does not match the supplied
+`~/.celld-lab/preregister.json` records the fleet, density gates, and candidate intent. The
+immutable workload manifest is the chat run's preregistration: it is generated before driver launch
+and bound by SHA-256 in the aggregate result and collected snapshot. `fleet.sh collect` rejects a
+result stream whose terminal trace checksum or aggregate manifest hash does not match the supplied
 manifest, so two different runs cannot be accidentally packaged together.
 
 Build ingress arguments from every configured loaded node:
 
 ```sh
-source .state/config.env
+source ~/.celld-lab/config.env
 ingresses=()
 while IFS= read -r ip; do
   ingresses+=(--ingress "http://$ip:8080")
 done < <(
   jq -r --argjson count "${LAB_LOADED_NODE_COUNT:-4}" \
-    '.[0:$count][].ip' .state/overlay.json
+    '.[0:$count][].ip' ~/.celld-lab/overlay.json
 )
 ```
 
@@ -598,7 +605,7 @@ faults:
 ```sh
 ./run-fault-probe-remote.sh \
   "fault-process-$stamp" \
-  ".state/results/<green-snapshot>/workload-manifest.json"
+  "~/.celld-lab/results/<green-snapshot>/workload-manifest.json"
 ```
 
 The remote probe first reads all 10,000 `/verify` endpoints, retrying activation until it has an
@@ -621,7 +628,7 @@ probe's direct ingress rotation while leaving every cell in the oracle:
 ```sh
 FAULT_PROBE_EXCLUDE_INGRESSES=0,1 \
   ./run-fault-probe-remote.sh "fault-vm-n1-n2-$stamp" \
-  ".state/results/<green-snapshot>/workload-manifest.json"
+  "~/.celld-lab/results/<green-snapshot>/workload-manifest.json"
 ```
 
 Indices are zero-based positions in the preserved manifest. This models endpoint withdrawal and
@@ -636,7 +643,7 @@ ALARM_PROBE_FIRST_DELAY_SECONDS=120 \
 ALARM_PROBE_JITTER_WINDOW_SECONDS=60 \
 ALARM_PROBE_INTERVAL_SECONDS=60 \
 ./run-alarm-probe-remote.sh "alarm-10000-$stamp" \
-  ".state/results/<green-snapshot>/workload-manifest.json"
+  "~/.celld-lab/results/<green-snapshot>/workload-manifest.json"
 ```
 
 Each room durably records an exact run ID, generation, scheduled time, firing time, and idempotent
@@ -657,15 +664,15 @@ wake run unless the harness first separates prewarming from arming. The overlapp
 useful red evidence: it produced exactly 3,000/3,000 durable effects with no semantic errors, while
 wake lateness was p50 11.9 seconds, p99 53.3 seconds, and max 304.8 seconds. Do not treat those
 latencies as a clean capacity result because some alarms were already due before arming completed.
-Bound evidence is `.state/results/20260801T040832Z-alarm-wake-1000-overlap-red`.
+Bound evidence is `~/.celld-lab/results/20260801T040832Z-alarm-wake-1000-overlap-red`.
 
 Repeating the same cohort with only the first delay changed to 600 seconds completed arming 259
 seconds before the earliest due alarm. Fleet residency fell to 109 before the due edge and cycled
 through repeated wake/idle eviction during the 60-second recurrence. The run observed exactly
 3,000/3,000 durable effects with zero semantic or request errors; wake lateness was p50 9.79
 seconds, p95 16.03 seconds, p99 18.72 seconds, and max 24.40 seconds. Driver output is
-`.state/results/alarm-wake-1000-clean-20260801T041801Z`; bound evidence is
-`.state/results/20260801T045021Z-alarm-wake-1000-clean-green`.
+`~/.celld-lab/results/alarm-wake-1000-clean-20260801T041801Z`; bound evidence is
+`~/.celld-lab/results/20260801T045021Z-alarm-wake-1000-clean-green`.
 
 To exercise wake rather than only resident scheduling, preregister an alarm phase with
 `LAB_IDLE_EVICT_S` shorter than the first delay and `LAB_ALARM_RESIDENT_MS=0`, run `configure`, and
@@ -676,7 +683,7 @@ mask a broken alarm waker.
 The first measured resident control used 1,000 rooms, three generations, a 60-second jitter window,
 and a 60-second recurrence. It observed exactly 3,000/3,000 durable firings with no early, missing,
 duplicate, pending, or ledger errors; lateness was p50 260 ms, p95 472 ms, p99 494 ms, max 500 ms.
-Its bound evidence is `.state/results/20260801T033542Z-alarm-resident-1000-warm-green`.
+Its bound evidence is `~/.celld-lab/results/20260801T033542Z-alarm-resident-1000-warm-green`.
 
 Warm the corpus as its own preregistered phase before using that control as an alarm-semantic gate.
 At 64-way concurrency, the first cold baseline had 18/1,000 requests exceed the 20-second request
@@ -696,7 +703,7 @@ without writing new messages:
 ```sh
 ./run-ws-density-remote.sh \
   "ws-density-20000-$stamp" \
-  ".state/results/<green-snapshot>/workload-manifest.json" \
+  "~/.celld-lab/results/<green-snapshot>/workload-manifest.json" \
   2
 ```
 
@@ -716,7 +723,7 @@ WS_DENSITY_MIN_HOST_WEBSOCKETS=20000 \
 WS_DENSITY_MAX_LOAD_AGE_MS=15000 \
 ./run-ws-density-remote.sh \
   "ws-density-20000-resident-$stamp" \
-  ".state/results/<green-snapshot>/workload-manifest.json" \
+  "~/.celld-lab/results/<green-snapshot>/workload-manifest.json" \
   2
 ```
 
@@ -749,7 +756,7 @@ WS_DENSITY_MIN_HOST_WEBSOCKETS=20000 \
 WS_DENSITY_MAX_LOAD_AGE_MS=15000 \
 ./run-ws-density-remote.sh \
   "ws-active-20000-$stamp" \
-  ".state/results/<green-snapshot>/workload-manifest.json" \
+  "~/.celld-lab/results/<green-snapshot>/workload-manifest.json" \
   2
 ```
 
@@ -765,7 +772,7 @@ experiment measures pressure eviction rather than ordinary idle eviction:
 ```sh
 ./fleet.sh stop-all
 
-# Set these in .state/config.env before reconfiguring.
+# Set these in ~/.celld-lab/config.env before reconfiguring.
 LAB_WORKERS=128
 LAB_ACTIVATIONS=96
 LAB_HIBERNATIONS=4
@@ -843,7 +850,7 @@ deno run -A run-chat.ts \
   --verification-delay-seconds 60 \
   --timeout-seconds 900 \
   --messages-per-room-second 0.25 \
-  --output-dir ".state/results/chat-$stamp" \
+  --output-dir "~/.celld-lab/results/chat-$stamp" \
   "${ingresses[@]}" \
   --rooms 10000 \
   --clients-per-room 2 \
@@ -929,9 +936,9 @@ Worker throughput scales across the fleet. A central n11 driver had plateaued ar
 CPU headroom, while one node's loopback probe independently reached the same rate; the central
 Tailscale/network path, not aggregate celld dispatch, caused that plateau.
 
-Raw driver results are `.state/results/worker-local-fleet-20260801T051057Z` (concurrency 64) and
-`.state/results/worker-local-stair-20260801T051509Z` (16 and 256). Bound fleet evidence is
-`.state/results/20260801T052115Z-worker-local-fleet-staircase-green`.
+Raw driver results are `~/.celld-lab/results/worker-local-fleet-20260801T051057Z` (concurrency 64)
+and `~/.celld-lab/results/worker-local-stair-20260801T051509Z` (16 and 256). Bound fleet evidence is
+`~/.celld-lab/results/20260801T052115Z-worker-local-fleet-staircase-green`.
 
 The CPU-intensity follow-up held the deployment and node count fixed. At one million iterations and
 concurrency 64/node, the fleet sustained 11,246 RPS with zero failures and mean node p99 125 ms;
@@ -939,8 +946,9 @@ celld averaged 3.05 cores/node. At ten million iterations, c4/c16/c64 produced 1
 and mean node p99 35.5/195.5/1,586 ms. c4 therefore retained 93% of maximum throughput with a 45x
 smaller tail than c64. Concurrency is an offered-load control, not one universal Worker tuning
 value: CPU-heavy requests need a much lower queue depth. Raw results are
-`.state/results/worker-cpu-1m-20260801T052419Z`, `.state/results/worker-cpu-10m-20260801T052710Z`,
-and `.state/results/worker-cpu-10m-lowc-20260801T052940Z`.
+`~/.celld-lab/results/worker-cpu-1m-20260801T052419Z`,
+`~/.celld-lab/results/worker-cpu-10m-20260801T052710Z`, and
+`~/.celld-lab/results/worker-cpu-10m-lowc-20260801T052940Z`.
 
 Exercise native deployment separately from the throughput staircase. This deploys a versioned Worker
 A, proves every node serves it, starts one continuous probe that accepts only exact A or B
@@ -964,8 +972,8 @@ The first A→B cutover completed 533,637 requests while all ten nodes restarted
 exact A/B responses, 2,622 direct-endpoint transport failures (0.49%), and zero status or integrity
 errors. Successful-response p99 remained 27.5 ms, every node stopped returning A before returning B,
 and each observed version gap was below 0.8 seconds. The steady A and B controls completed 171,503
-requests with zero failures. Raw results are `.state/results/worker-cutover-20260801T054243Z`; bound
-evidence is `.state/results/20260801T054732Z-worker-cutover-green`.
+requests with zero failures. Raw results are `~/.celld-lab/results/worker-cutover-20260801T054243Z`;
+bound evidence is `~/.celld-lab/results/20260801T054732Z-worker-cutover-green`.
 
 Start with the listed staircase and preserve the first failed or plateaued point. Then vary one
 axis: CPU iterations at concurrency 64, node count, or deploy/node-loss under load. A clean maximum
@@ -1135,8 +1143,8 @@ intended to measure hibernate/wake cycling.
 
 ## Evidence and cleanup
 
-Collected snapshots live under `.state/results/` and intentionally exclude credential files. Before
-publishing a report, verify:
+Collected snapshots live under `~/.celld-lab/results/` and intentionally exclude credential files.
+Before publishing a report, verify:
 
 - `diagnose.txt` contains the configured number of compatible, reachable overlay peers;
 - all runtime and Litestream hashes match the candidate inventory;

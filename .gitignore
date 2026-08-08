@@ -6,6 +6,8 @@
 landing/dist/
 node_modules/
 target/
+# Legacy per-worktree lab state. State now lives in ~/.celld-lab; these
+# remain ignored so an old checkout does not start committing credentials.
 tests/lab/.state*/
 celld/core/Cargo.lock
 .release-assets/

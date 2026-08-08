@@ -4,7 +4,16 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$ROOT/../.." && pwd)
-STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
+# One state directory for every checkout. It holds credentials, the fleet
+# manifest and run output, none of which is worktree-specific — and when it
+# lived under the worktree, a second checkout could not see the credentials
+# the first had minted. LAB_STATE_DIR overrides it.
+STATE=${LAB_STATE_DIR:-"$HOME/.celld-lab"}
+# A leftover .state beside the scripts is now ignored. Say so rather than
+# silently reading an empty shared directory and reporting missing files.
+if [[ -d "$ROOT/.state" && ! -L "$ROOT/.state" ]]; then
+  echo "note: $ROOT/.state is no longer used; state lives in $STATE" >&2
+fi
 CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 CREDENTIALS=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}
 TAG=cells-release-lab

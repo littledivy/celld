@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
-STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
+STATE=${LAB_STATE_DIR:-"$HOME/.celld-lab"}
 CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 PARENT=${LAB_R2_PARENT_ENV:-"$STATE/r2-parent.env"}
 OUTPUT=${LAB_R2_CREDENTIAL_ENV:-"$STATE/r2-credentials.env"}

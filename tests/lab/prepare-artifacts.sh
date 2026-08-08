@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$ROOT/../.." && pwd)
-STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
+STATE=${LAB_STATE_DIR:-"$HOME/.celld-lab"}
 RUN_ID=${1:-}
 
 cd "$REPO"

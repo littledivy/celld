@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-STATE="$ROOT/.state"
+STATE=${LAB_STATE_DIR:-"$HOME/.celld-lab"}
 
 transition=restart
 case "${1:-}" in

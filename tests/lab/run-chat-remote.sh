@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-STATE="$ROOT/.state"
+STATE=${LAB_STATE_DIR:-"$HOME/.celld-lab"}
 CONFIG=${LAB_CONFIG:-"$STATE/config.env"}
 DENO_IMAGE=${DENO_IMAGE:-denoland/deno:2.9.4}
 

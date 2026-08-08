@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$ROOT/../.." && pwd)
-STATE=${LAB_STATE_DIR:-"$ROOT/.state"}
+STATE=${LAB_STATE_DIR:-"$HOME/.celld-lab"}
 upload=1
 prebuilt_binary=
 commitish=
