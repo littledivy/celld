@@ -361,6 +361,11 @@ pub struct State {
     /// events name only the op; this index is what makes resolving one a
     /// lookup instead of a walk of every cell.
     cell_ops: BTreeMap<OpId, CellId>,
+    /// How many cells currently occupy capacity, maintained at every phase
+    /// transition. `has_capacity` asks on every admission and `validate` on
+    /// every debug event; counting by walking the map priced both by the
+    /// total cell count rather than the answer.
+    occupied: usize,
     node_authority: NodeAuthority,
     /// Requests admitted while a lazy node is inactive. They are not entered
     /// into per-cell routing state until the node lease is authoritative, so
@@ -434,6 +439,7 @@ impl State {
             node_lease_cache: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
             cell_ops: BTreeMap::new(),
+            occupied: 0,
             node_authority: NodeAuthority::Unstarted,
             node_lease_waiters: BTreeMap::new(),
             node_wake_waiters: BTreeSet::new(),
@@ -553,26 +559,12 @@ impl State {
     }
 
     pub fn occupied(&self) -> usize {
-        self.cells
-            .values()
-            .filter(|cell| phase_occupies_capacity(&cell.phase))
-            .count()
+        self.occupied
     }
 
     /// Are fewer than `ceiling` cells occupying capacity?
-    ///
-    /// The same answer as `occupied() < ceiling` without the walk, because
-    /// a cell that occupies capacity is still a cell: `occupied()` can
-    /// never exceed `cells.len()`, which a `BTreeMap` knows. Below the
-    /// ceiling the count cannot matter, and only a node that has as many
-    /// cells as its ceiling pays to find out.
-    ///
-    /// Worth having because the ceiling is `usize::MAX` unless an operator
-    /// sets one, so the walk was unbounded work to answer a question with
-    /// a constant answer — and `validate` and `has_capacity` between them
-    /// asked it on every event, of every executor.
     fn occupied_below(&self, ceiling: usize) -> bool {
-        self.cells.len() < ceiling || self.occupied() < ceiling
+        self.occupied < ceiling
     }
 
     pub fn residents(&self) -> Vec<CellId> {
@@ -722,6 +714,17 @@ impl State {
                     return Err(format!("cell {id:?} release op {op} is not indexed"));
                 }
             }
+        }
+        let walked = self
+            .cells
+            .values()
+            .filter(|cell| phase_occupies_capacity(&cell.phase))
+            .count();
+        if walked != self.occupied {
+            return Err(format!(
+                "occupied counter {} disagrees with the walk {walked}",
+                self.occupied
+            ));
         }
         for (request, id) in &self.request_cells {
             if !self
@@ -1057,7 +1060,11 @@ impl State {
                     if let Some(stale) = phase_op(&cell.phase) {
                         self.cell_ops.remove(&stale);
                     }
-                    cell.phase = Phase::Resident { epoch: route.epoch };
+                    set_phase(
+                        &mut self.occupied,
+                        cell,
+                        Phase::Resident { epoch: route.epoch },
+                    );
                     self.eviction_permits.remove(&route.cell);
                 }
                 cell.last_used_mono_ms = self.now_mono_ms;
@@ -1091,7 +1098,7 @@ impl State {
         match start {
             ColdStart::ReadOwner => {
                 let op = self.cell_op(id);
-                cell.phase = Phase::ReadingOwner { op };
+                set_phase(&mut self.occupied, cell, Phase::ReadingOwner { op });
                 effects.push(Effect::ReadOwner {
                     op,
                     cell: id.to_string(),
@@ -1116,7 +1123,7 @@ impl State {
             self.activation_permits.insert(id.to_string());
             self.begin_cold_route(id, cell, start, effects);
         } else {
-            cell.phase = Phase::WaitingActivation;
+            set_phase(&mut self.occupied, cell, Phase::WaitingActivation);
             cell.waiting_activation = Some(start);
             self.activation_waiters.push_back(id.to_string());
         }
@@ -1145,10 +1152,14 @@ impl State {
                 continue;
             };
             if cell.requests.is_empty() && !cell.alarm_wake {
-                cell.phase = match start {
-                    ColdStart::ReadOwner => Phase::Inactive,
-                    ColdStart::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
-                };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    match start {
+                        ColdStart::ReadOwner => Phase::Inactive,
+                        ColdStart::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
+                    },
+                );
             } else {
                 self.activation_permits.insert(id.clone());
                 self.begin_cold_route(&id, &mut cell, start, effects);
@@ -1169,10 +1180,14 @@ impl State {
         let op = self.cell_op(id);
         match activation {
             Activation::Claim(claim) => {
-                cell.phase = Phase::Acquiring {
-                    op,
-                    claim: claim.clone(),
-                };
+                set_phase(
+                    &mut self.occupied,
+                    cell,
+                    Phase::Acquiring {
+                        op,
+                        claim: claim.clone(),
+                    },
+                );
                 effects.push(Effect::CasOwner {
                     op,
                     cell: id.to_string(),
@@ -1182,10 +1197,14 @@ impl State {
                 });
             }
             Activation::Restore(spec) => {
-                cell.phase = Phase::Restoring {
-                    op,
-                    spec: spec.clone(),
-                };
+                set_phase(
+                    &mut self.occupied,
+                    cell,
+                    Phase::Restoring {
+                        op,
+                        spec: spec.clone(),
+                    },
+                );
                 effects.push(Effect::Restore {
                     op,
                     cell: id.to_string(),
@@ -1203,14 +1222,18 @@ impl State {
         effects: &mut Vec<Effect>,
     ) {
         if cell.requests.is_empty() && !cell.alarm_wake {
-            cell.phase = match activation {
-                Activation::Claim(_) => Phase::Inactive,
-                Activation::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
-            };
+            set_phase(
+                &mut self.occupied,
+                cell,
+                match activation {
+                    Activation::Claim(_) => Phase::Inactive,
+                    Activation::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
+                },
+            );
         } else if self.has_capacity() {
             self.begin_activation(id, cell, activation, effects);
         } else {
-            cell.phase = Phase::WaitingCapacity;
+            set_phase(&mut self.occupied, cell, Phase::WaitingCapacity);
             cell.waiting_for = Some(activation);
             self.capacity_waiters.push_back(id.to_string());
             self.shed_one(effects);
@@ -1234,10 +1257,14 @@ impl State {
                 continue;
             };
             if cell.requests.is_empty() && !cell.alarm_wake {
-                cell.phase = match activation {
-                    Activation::Claim(_) => Phase::Inactive,
-                    Activation::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
-                };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    match activation {
+                        Activation::Claim(_) => Phase::Inactive,
+                        Activation::Restore(spec) => Phase::Dormant { epoch: spec.epoch },
+                    },
+                );
             } else {
                 self.begin_activation(&id, &mut cell, activation, effects);
             }
@@ -1856,7 +1883,7 @@ impl State {
         }
         if let Phase::EnsuringDurability { op, epoch } = cell.phase {
             self.cell_ops.remove(&op);
-            cell.phase = Phase::Resident { epoch };
+            set_phase(&mut self.occupied, &mut cell, Phase::Resident { epoch });
         }
         let observed_before = match cell.alarm {
             Some(AlarmState::Armed { at_ms, .. }) | Some(AlarmState::Firing { at_ms, .. }) => at_ms,
@@ -1951,7 +1978,7 @@ impl State {
             Phase::Resident { epoch } => epoch,
             Phase::EnsuringDurability { op, epoch } => {
                 self.cell_ops.remove(&op);
-                cell.phase = Phase::Resident { epoch };
+                set_phase(&mut self.occupied, &mut cell, Phase::Resident { epoch });
                 epoch
             }
             Phase::Fenced => {
@@ -2164,7 +2191,7 @@ impl State {
                 // stands every future eviction down.
                 let epoch = *epoch;
                 self.cell_ops.remove(op);
-                cell.phase = Phase::Resident { epoch };
+                set_phase(&mut self.occupied, &mut cell, Phase::Resident { epoch });
                 self.eviction_permits.remove(&id);
                 self.complete_request(&id, request, Ok(Route::Local), effects);
             }
@@ -2271,20 +2298,28 @@ impl State {
         cell.requests.remove(&request);
         if cell.requests.is_empty() && !cell.alarm_wake && cell.phase == Phase::WaitingActivation {
             let start = cell.waiting_activation.take();
-            cell.phase = match start {
-                Some(ColdStart::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
-                _ => Phase::Inactive,
-            };
+            set_phase(
+                &mut self.occupied,
+                cell,
+                match start {
+                    Some(ColdStart::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
+                    _ => Phase::Inactive,
+                },
+            );
             self.activation_waiters.retain(|queued| queued != &id);
         } else if cell.requests.is_empty()
             && !cell.alarm_wake
             && cell.phase == Phase::WaitingCapacity
         {
             let activation = cell.waiting_for.take();
-            cell.phase = match activation {
-                Some(Activation::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
-                _ => Phase::Inactive,
-            };
+            set_phase(
+                &mut self.occupied,
+                cell,
+                match activation {
+                    Some(Activation::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
+                    _ => Phase::Inactive,
+                },
+            );
             self.capacity_waiters.retain(|queued| queued != &id);
         }
     }
@@ -2297,10 +2332,14 @@ impl State {
         effects: &mut Vec<Effect>,
     ) {
         let op = self.cell_op(id);
-        cell.phase = Phase::ReadingCapacity {
-            op,
-            claim: claim.clone(),
-        };
+        set_phase(
+            &mut self.occupied,
+            cell,
+            Phase::ReadingCapacity {
+                op,
+                claim: claim.clone(),
+            },
+        );
         effects.push(Effect::ReadCapacityPeers {
             op,
             cell: id.to_string(),
@@ -2440,10 +2479,14 @@ impl State {
                 } else {
                     self.node_lease_cache.remove(&owner);
                     let next = self.cell_op(&id);
-                    cell.phase = Phase::ReadingNodeLease {
-                        op: next,
-                        owner: record,
-                    };
+                    set_phase(
+                        &mut self.occupied,
+                        &mut cell,
+                        Phase::ReadingNodeLease {
+                            op: next,
+                            owner: record,
+                        },
+                    );
                     effects.push(Effect::ReadNodeLease {
                         op: next,
                         cell: id.clone(),
@@ -2465,7 +2508,7 @@ impl State {
                 );
             }
             Err(_) => {
-                cell.phase = Phase::Inactive;
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
                 self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
             }
         }
@@ -2581,13 +2624,17 @@ impl State {
                 .capacity_reservations
                 .entry(peer.node.clone())
                 .or_default() += 1;
-            cell.phase = Phase::Remote {
-                node: peer.node.clone(),
-                addr: peer.addr.clone(),
-                epoch: 0,
-                peer_protocol: peer.peer_protocol,
-                capacity_sampled_ms: Some(peer.sampled_ms),
-            };
+            set_phase(
+                &mut self.occupied,
+                &mut cell,
+                Phase::Remote {
+                    node: peer.node.clone(),
+                    addr: peer.addr.clone(),
+                    epoch: 0,
+                    peer_protocol: peer.peer_protocol,
+                    capacity_sampled_ms: Some(peer.sampled_ms),
+                },
+            );
             self.finish_requests(
                 &id,
                 &mut cell,
@@ -2621,7 +2668,7 @@ impl State {
                     && record.node.as_deref() == Some(lease.node.as_str())
                     && lease.peer_protocol != self.config.peer_protocol =>
             {
-                cell.phase = Phase::Inactive;
+                set_phase(&mut self.occupied, cell, Phase::Inactive);
                 self.finish_requests(id, cell, Err(RequestError::PeerIncompatible), effects);
             }
             Ok(Some(lease))
@@ -2633,13 +2680,17 @@ impl State {
                 let node = lease.node;
                 let addr = lease.addr;
                 let epoch = record.epoch;
-                cell.phase = Phase::Remote {
-                    node: node.clone(),
-                    addr: addr.clone(),
-                    epoch,
-                    peer_protocol: lease.peer_protocol,
-                    capacity_sampled_ms: None,
-                };
+                set_phase(
+                    &mut self.occupied,
+                    cell,
+                    Phase::Remote {
+                        node: node.clone(),
+                        addr: addr.clone(),
+                        epoch,
+                        peer_protocol: lease.peer_protocol,
+                        capacity_sampled_ms: None,
+                    },
+                );
                 self.finish_requests(
                     id,
                     cell,
@@ -2667,7 +2718,7 @@ impl State {
                 );
             }
             Err(_) => {
-                cell.phase = Phase::Inactive;
+                set_phase(&mut self.occupied, cell, Phase::Inactive);
                 self.finish_requests(id, cell, Err(RequestError::ResolveFailed), effects);
             }
         }
@@ -2699,10 +2750,14 @@ impl State {
                     took_over: claim.takeover,
                 };
                 self.record_acquisition(&spec);
-                cell.phase = Phase::Restoring {
-                    op: next,
-                    spec: spec.clone(),
-                };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    Phase::Restoring {
+                        op: next,
+                        spec: spec.clone(),
+                    },
+                );
                 effects.push(Effect::Restore {
                     op: next,
                     cell: id.clone(),
@@ -2711,7 +2766,11 @@ impl State {
             }
             Ok(CasOutcome::Rejected) => {
                 let next = self.cell_op(&id);
-                cell.phase = Phase::ReadingOwner { op: next };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    Phase::ReadingOwner { op: next },
+                );
                 effects.push(Effect::ReadOwner {
                     op: next,
                     cell: id.clone(),
@@ -2723,7 +2782,11 @@ impl State {
                     reconciles: claim.reconciles + 1,
                     ..claim
                 };
-                cell.phase = Phase::ReconcilingAcquire { op: next, claim };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    Phase::ReconcilingAcquire { op: next, claim },
+                );
                 effects.push(Effect::ReadOwner {
                     op: next,
                     cell: id.clone(),
@@ -2733,11 +2796,11 @@ impl State {
                 // Out of reconciles. The claim may or may not have applied, so
                 // this cell is left dormant for a later request to resolve
                 // from the record rather than guessed at here.
-                cell.phase = Phase::Inactive;
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
                 self.finish_requests(&id, &mut cell, Err(RequestError::AcquireFailed), effects);
             }
             Err(Failure::Definite) => {
-                cell.phase = Phase::Inactive;
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
                 self.finish_requests(&id, &mut cell, Err(RequestError::AcquireFailed), effects);
             }
         }
@@ -2758,7 +2821,7 @@ impl State {
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
-        let Phase::Restoring { spec, .. } = cell.phase else {
+        let Phase::Restoring { spec, .. } = &cell.phase else {
             unreachable!()
         };
         let epoch = spec.epoch;
@@ -2792,7 +2855,11 @@ impl State {
                     });
                 }
                 let next = self.cell_op(&id);
-                cell.phase = Phase::Starting { op: next, epoch };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    Phase::Starting { op: next, epoch },
+                );
                 effects.push(Effect::StartRuntime {
                     op: next,
                     cell: id.clone(),
@@ -2800,7 +2867,7 @@ impl State {
                 });
             }
             Err(_) => {
-                cell.phase = Phase::Dormant { epoch };
+                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::RestoreFailed), effects);
             }
         }
@@ -2828,7 +2895,11 @@ impl State {
         match result {
             Ok(()) => {
                 let next = self.cell_op(&id);
-                cell.phase = Phase::Publishing { op: next, epoch };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    Phase::Publishing { op: next, epoch },
+                );
                 effects.push(Effect::Publish {
                     op: next,
                     cell: id.clone(),
@@ -2836,7 +2907,7 @@ impl State {
                 });
             }
             Err(_) => {
-                cell.phase = Phase::Dormant { epoch };
+                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
             }
         }
@@ -2858,16 +2929,20 @@ impl State {
         };
         match result {
             Ok(()) => {
-                cell.phase = Phase::Resident { epoch };
+                set_phase(&mut self.occupied, &mut cell, Phase::Resident { epoch });
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
             Err(_) => {
                 let next = self.cell_op(&id);
-                cell.phase = Phase::Cleaning {
-                    op: next,
-                    epoch,
-                    cause: StopCause::Cleanup,
-                };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    Phase::Cleaning {
+                        op: next,
+                        epoch,
+                        cause: StopCause::Cleanup,
+                    },
+                );
                 effects.push(Effect::StopRuntime {
                     op: next,
                     cell: id.clone(),
@@ -2894,7 +2969,7 @@ impl State {
         // was in flight, and that claim outranks a release decided earlier.
         if matches!(result, Ok(CasOutcome::Applied)) && matches!(cell.phase, Phase::Dormant { .. })
         {
-            cell.phase = Phase::Inactive;
+            set_phase(&mut self.occupied, cell, Phase::Inactive);
         }
     }
 
@@ -2911,7 +2986,7 @@ impl State {
         };
         match cause {
             StopCause::Cleanup => {
-                cell.phase = Phase::Dormant { epoch };
+                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
             }
             // `Inactive`, not `Dormant`: the next request re-reads the
@@ -2919,7 +2994,7 @@ impl State {
             // the moment to stop assuming this node still holds the cell, and
             // the re-read costs one GET on a path that was already failing.
             StopCause::Reset => {
-                cell.phase = Phase::Inactive;
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
                 if let Some(AlarmState::Firing { op, .. }) = cell.alarm {
                     self.cell_ops.remove(&op);
                 }
@@ -2934,7 +3009,7 @@ impl State {
                 );
             }
             StopCause::Evict { rebalance } if cell.requests.is_empty() => {
-                cell.phase = Phase::Dormant { epoch };
+                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.eviction_permits.remove(&id);
                 // The record still names this node, which is the whole cost of
                 // stopping here: every later request for the cell routes to a
@@ -2996,11 +3071,15 @@ impl State {
                 self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
                 self.cell_ops.insert(stop, id.clone());
                 let rebalance = cell.evict_rebalance;
-                cell.phase = Phase::Cleaning {
-                    op: stop,
-                    epoch,
-                    cause: StopCause::Evict { rebalance },
-                };
+                set_phase(
+                    &mut self.occupied,
+                    cell,
+                    Phase::Cleaning {
+                        op: stop,
+                        epoch,
+                        cause: StopCause::Evict { rebalance },
+                    },
+                );
                 effects.push(Effect::StopRuntime {
                     op: stop,
                     cell: id,
@@ -3009,7 +3088,7 @@ impl State {
                 });
             }
             Err(_) => {
-                cell.phase = Phase::Resident { epoch };
+                set_phase(&mut self.occupied, cell, Phase::Resident { epoch });
                 cell.eviction_refused_mono_ms = Some(now);
                 self.eviction_permits.remove(&id);
             }
@@ -3065,7 +3144,11 @@ impl State {
             return false;
         };
         cell.evict_rebalance = rebalance;
-        cell.phase = Phase::EnsuringDurability { op, epoch };
+        set_phase(
+            &mut self.occupied,
+            cell,
+            Phase::EnsuringDurability { op, epoch },
+        );
         self.eviction_permits.insert(id.to_string());
         effects.push(Effect::EnsureDurable {
             op,
@@ -3390,11 +3473,15 @@ impl State {
             if let Some(stale) = phase_op(&cell.phase) {
                 self.cell_ops.remove(&stale);
             }
-            cell.phase = Phase::Cleaning {
-                op,
-                epoch,
-                cause: StopCause::Reset,
-            };
+            set_phase(
+                &mut self.occupied,
+                cell,
+                Phase::Cleaning {
+                    op,
+                    epoch,
+                    cause: StopCause::Reset,
+                },
+            );
         }
         effects.push(Effect::StopRuntime {
             op,
@@ -3498,7 +3585,7 @@ impl State {
                 ..
             } if current == node && *current_epoch == epoch
         ) {
-            cell.phase = Phase::Inactive;
+            set_phase(&mut self.occupied, cell, Phase::Inactive);
         }
     }
 
@@ -3557,7 +3644,7 @@ impl State {
             if let Some(AlarmState::Firing { op, .. }) = cell.alarm {
                 self.cell_ops.remove(&op);
             }
-            cell.phase = Phase::Fenced;
+            set_phase(&mut self.occupied, &mut cell, Phase::Fenced);
             cell.waiting_for = None;
             cell.waiting_activation = None;
             cell.alarm = None;
@@ -3785,6 +3872,21 @@ fn phase_depends_on_node_lease(phase: &Phase) -> bool {
             | Phase::Cleaning { .. }
             | Phase::Resident { .. }
     )
+}
+
+/// The one gate every phase change passes through: it keeps `occupied`
+/// equal to the number of cells in a capacity-occupying phase, so nothing
+/// ever has to count them. `validate` asserts the equality by walking.
+fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
+    match (
+        phase_occupies_capacity(&cell.phase),
+        phase_occupies_capacity(&phase),
+    ) {
+        (false, true) => *occupied += 1,
+        (true, false) => *occupied -= 1,
+        _ => {}
+    }
+    cell.phase = phase;
 }
 
 /// The in-flight operation a phase is waiting on, if it is waiting on one.
