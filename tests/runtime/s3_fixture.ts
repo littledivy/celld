@@ -101,6 +101,14 @@ export class S3Fixture {
     });
   }
 
+  putBytes(key: string, body: Uint8Array): void {
+    this.objects.set(key, {
+      body,
+      etag: `"seed-${this.#etag++}"`,
+      mtime: new Date(),
+    });
+  }
+
   read(key: string): Record<string, unknown> {
     const object = this.objects.get(key);
     if (!object) throw new Error(`missing ${key}`);

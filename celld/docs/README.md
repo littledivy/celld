@@ -74,6 +74,7 @@ A cell fits a workload that divides into named, stateful units:
 - [Security](security.md)
 - [Telemetry](telemetry.md)
 - [Testing](testing.md)
+- [WebAssembly](wasm.md)
 
 ## Install
 

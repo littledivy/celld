@@ -512,6 +512,201 @@ async function seedCounterDeployment(s3: S3Fixture): Promise<void> {
   await seedWorkerDeployment(s3, source, "v1");
 }
 
+// (module (func (export "add") (param i32 i32) (result i32)
+//   local.get 0 local.get 1 i32.add)) — hand-assembled, 41 bytes.
+const ADD_WASM = Uint8Array.from([
+  0,
+  97,
+  115,
+  109,
+  1,
+  0,
+  0,
+  0,
+  1,
+  7,
+  1,
+  96,
+  2,
+  127,
+  127,
+  1,
+  127,
+  3,
+  2,
+  1,
+  0,
+  7,
+  7,
+  1,
+  3,
+  97,
+  100,
+  100,
+  0,
+  0,
+  10,
+  9,
+  1,
+  7,
+  0,
+  32,
+  0,
+  32,
+  1,
+  106,
+  11,
+]);
+
+async function sha16(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+    .map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 16);
+}
+
+/// A deployment whose bundle imports a sibling wasm module, as `celld
+/// deploy` publishes one: a `kind: wasm` module row and a `wasm-v1`
+/// required feature.
+async function seedWasmDeployment(
+  s3: S3Fixture,
+  source: string,
+  features: string[],
+): Promise<void> {
+  const encoded = new TextEncoder().encode(source);
+  s3.seed("deploy/current.json", {
+    script_name: "wasm-demo",
+    version: "wasm-demo-v1",
+    prefix: "deploy/wasm-demo/wasm-demo-v1",
+    rollout: { percent: 100 },
+  });
+  s3.seed("deploy/wasm-demo/wasm-demo-v1/manifest.json", {
+    schema_version: 1,
+    version: "wasm-demo-v1",
+    script_name: "wasm-demo",
+    main_module: "index.js",
+    do_classes: [],
+    sqlite_classes: [],
+    modules: [
+      { name: "index.js", bytes: encoded.length, sha256: await sha16(encoded) },
+      {
+        name: "add.wasm",
+        bytes: ADD_WASM.length,
+        sha256: await sha16(ADD_WASM),
+        kind: "wasm",
+      },
+    ],
+    required_features: features,
+    raw_metadata: { bindings: [] },
+  });
+  s3.putText("deploy/wasm-demo/wasm-demo-v1/index.js", source);
+  s3.putBytes("deploy/wasm-demo/wasm-demo-v1/add.wasm", ADD_WASM);
+}
+
+const bucketBootCredentials = {
+  AWS_ACCESS_KEY_ID: "fixture-access",
+  AWS_SECRET_ACCESS_KEY: "fixture-secret",
+  AWS_REGION: "auto",
+  AWS_EC2_METADATA_DISABLED: "true",
+  AWS_MAX_ATTEMPTS: "1",
+};
+
+Deno.test("celld serves a deployed wasm module as a compiled import", async () => {
+  const s3 = new S3Fixture();
+  await seedWasmDeployment(
+    s3,
+    `import addModule from "./add.wasm";
+     const { exports } = new WebAssembly.Instance(addModule);
+     export default {
+       fetch() {
+         // The import is the compiled module (Wrangler's CompiledWasm rule),
+         // and the host's handoff table must not be visible to a bundle
+         // enumerating globalThis.
+         const enumerable = Object.prototype.propertyIsEnumerable
+           .call(globalThis, "__wasmModules");
+         return new Response(
+           "sum:" + exports.add(2, 3) +
+             ":" + (addModule instanceof WebAssembly.Module) +
+             ":" + enumerable,
+         );
+       },
+     };`,
+    ["wasm-v1"],
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-wasm-deploy-" });
+  const { child, origin } = await start(
+    { ...bucketBootCredentials, CELLD_NODE: "node-wasm", CELLD_TEST_DATA_DIR: dataDir },
+    ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"],
+  );
+  try {
+    assertEquals(await (await fetch(`${origin}/`)).text(), "sum:5:true:false");
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld refuses a deployment requiring an unknown feature", async () => {
+  const s3 = new S3Fixture();
+  await seedWasmDeployment(
+    s3,
+    `export default { fetch() { return new Response("unreachable"); } };`,
+    ["wasm-v9"],
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-wasm-gate-" });
+  // The gate rejects at load, before any worker exists: startup fails and
+  // names the feature, instead of partially deserializing the manifest and
+  // dying somewhere inside worker load.
+  await assertRejects(
+    () =>
+      start(
+        { ...bucketBootCredentials, CELLD_NODE: "node-gate", CELLD_TEST_DATA_DIR: dataDir },
+        ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"],
+      ),
+    Error,
+    "wasm-v9",
+  );
+  await s3.server.shutdown();
+  await Deno.remove(dataDir, { recursive: true });
+});
+
+Deno.test("celld loads wasm-bindgen-shaped SDK exports", async () => {
+  const s3 = new S3Fixture();
+  // What workers-rs actually emits: the entrypoint class arrives wrapped in
+  // a Proxy (so the prototype walk must go through Reflect), fetch lives on
+  // the prototype rather than as an own property, and the SDK sniffs
+  // bindings by constructor.name.
+  await seedWorkerDeployment(
+    s3,
+    `import { WorkerEntrypoint } from "cloudflare:workers";
+     export class Counter {
+       constructor(ctx) { this.ctx = ctx; }
+       fetch() { return new Response("counter"); }
+     }
+     class Main extends WorkerEntrypoint {
+       async fetch(request) {
+         return new Response("proxied:" + this.env.COUNTER.constructor.name);
+       }
+     }
+     export default new Proxy(Main, {});`,
+    "sdk-v1",
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-sdk-shapes-" });
+  const { child, origin } = await start(
+    { ...bucketBootCredentials, CELLD_NODE: "node-sdk", CELLD_TEST_DATA_DIR: dataDir },
+    ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"],
+  );
+  try {
+    assertEquals(
+      await (await fetch(`${origin}/`)).text(),
+      "proxied:DurableObjectNamespace",
+    );
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 async function waitForReplica(s3: S3Fixture): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -617,9 +812,11 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
     assertEquals(presence.url.searchParams.get("node_session_id"), "node-managed");
     assertEquals(presence.url.searchParams.get("advertise"), managed.origin.slice(7));
     assertEquals(presence.url.searchParams.get("listen"), managed.origin.slice(7));
+    // The deployment features come from the shared list beside the gate that
+    // enforces them, so this string moves whenever a feature lands.
     assertEquals(
       presence.capabilities,
-      "assets-v1,sqlite-explorer-v1,sqlite-explorer-v2",
+      "assets-v1,wasm-v1,sqlite-explorer-v1,sqlite-explorer-v2",
     );
     assert(presence.hostname);
 
@@ -2138,6 +2335,9 @@ Deno.test("celld exposes the opt-in Worker Loader through production startup", a
     assertEquals(response.status, 200);
     assertEquals(response.headers.get("x-celld-loader"), "dynamic-isolate");
     assertEquals(await response.text(), "loaded:POST:hello");
+    // Wasm modules cross the loader boundary as bytes and come back as a
+    // compiled import inside the dynamic isolate.
+    assertEquals(await (await fetch(`${enabled.origin}/wasm`)).text(), "wadd:42");
   } finally {
     await stop(enabled.child, enabled.origin);
   }

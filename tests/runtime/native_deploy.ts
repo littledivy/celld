@@ -672,6 +672,104 @@ assert.equal(
 
 child.kill();
 await child.status;
+
+// A bundle that imports wasm: esbuild's copy loader ships the file as a
+// sibling module, the manifest tags it `kind: wasm`, and the deployment
+// declares the wasm-v1 feature so an older node refuses it up front.
+// (module (func (export "add") (param i32 i32) (result i32)
+//   local.get 0 local.get 1 i32.add)) — hand-assembled, 41 bytes.
+const addWasm = Uint8Array.from([
+  0,
+  97,
+  115,
+  109,
+  1,
+  0,
+  0,
+  0,
+  1,
+  7,
+  1,
+  96,
+  2,
+  127,
+  127,
+  1,
+  127,
+  3,
+  2,
+  1,
+  0,
+  7,
+  7,
+  1,
+  3,
+  97,
+  100,
+  100,
+  0,
+  0,
+  10,
+  9,
+  1,
+  7,
+  0,
+  32,
+  0,
+  32,
+  1,
+  106,
+  11,
+]);
+const wasmProject = `${workspace}/wasm-project`;
+await Deno.mkdir(wasmProject, { recursive: true });
+await Deno.writeFile(`${wasmProject}/add.wasm`, addWasm);
+await Deno.writeTextFile(
+  `${wasmProject}/index.js`,
+  `import addModule from "./add.wasm";
+   const { exports } = new WebAssembly.Instance(addModule);
+   export default {
+     fetch() { return new Response("sum:" + exports.add(2, 3)); },
+   };`,
+);
+await Deno.writeTextFile(
+  `${wasmProject}/wrangler.jsonc`,
+  `{
+    "name": "wasm-demo",
+    "main": "index.js",
+    "compatibility_date": "2026-01-01"
+  }`,
+);
+const wasmDeploy = await deploy(wasmProject, esbuild, s3.origin());
+assert.equal(wasmDeploy.code, 0, `wasm deploy failed:\n${wasmDeploy.output}`);
+const wasmVersion = wasmDeploy.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];
+assert.ok(wasmVersion, wasmDeploy.output);
+const wasmManifest = JSON.parse(
+  s3.text(`deploy/wasm-demo/${wasmVersion}/manifest.json`),
+);
+assert.deepEqual(wasmManifest.required_features, ["wasm-v1"]);
+const wasmModule = wasmManifest.modules.find(
+  (module: { kind?: string }) => module.kind === "wasm",
+);
+assert.ok(wasmModule, "the manifest must carry a kind: wasm module row");
+assert.match(wasmModule.name, /\.wasm$/);
+assert.equal(wasmModule.bytes, addWasm.length);
+const uploaded = s3.objects.get(
+  `deploy/wasm-demo/${wasmVersion}/${wasmModule.name}`,
+);
+assert.ok(uploaded, "the wasm module bytes must be uploaded beside the bundle");
+assert.deepEqual([...uploaded.body], [...addWasm], "wasm must upload byte-exact");
+const wasmBundle = s3.text(`deploy/wasm-demo/${wasmVersion}/index.js`);
+assert.match(
+  wasmBundle,
+  new RegExp(`from\\s*"\\./${wasmModule.name.replace(".", "\\.")}"`),
+  "the bundle's rewritten import must name the shipped sibling",
+);
+// Identity: the same project redeploys as the same version.
+const wasmAgain = await deploy(wasmProject, esbuild, s3.origin());
+assert.equal(wasmAgain.code, 0, wasmAgain.output);
+assert.match(wasmAgain.output, new RegExp(`Current Version ID: ${wasmVersion}`));
+
 await s3.server.shutdown();
 await Deno.remove(workspace, { recursive: true });
 await Deno.remove(runtime, { recursive: true });
