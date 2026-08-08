@@ -13,9 +13,10 @@ generator by name, what the request actually does, how it was sampled,
 and how celld was configured. A number without those is not a
 measurement.
 
-Chart 1 now runs on the fleet, with celld and the load generator on
-**separate Vultr nodes** — the co-location confound is gone. Chart 2 is
-still single-host and its conditions block says so.
+Charts 1 and 2 now run on the fleet, with celld and the load generator
+on **separate Vultr nodes** — the co-location confound is gone. Chart 2
+names the hardware in its conditions block (EPYC-Genoa Zen 4, 16 vCPU,
+32 GB), and every chart is due the same treatment as it is redone.
 
 The fleet numbers are much lower than the laptop's, and that is the
 point: 16.4k rps against 49k, with a real network in the path and a
@@ -63,30 +64,50 @@ deno run -A tests/lab/chart/knee.ts \
   tests/lab/chart/data/knee.json wiki/launch/charts/01-knee.svg
 ```
 
-### Isolates scale linearly to 4x, then the cores run out
+### Throughput scales 10.2x through 12 isolates, then the 16 cores run out
 
-![Isolate scaling bars against linear ideal](charts/02-isolate-scaling.svg)
+![Isolate scaling bars, one per setting](charts/02-isolate-scaling.svg)
 
 This is validation item 1 of `designs/isolate-threading.md`, so the
-tweet and the engineering gate are the same artifact.
+tweet and the engineering gate are the same artifact. One bar per
+`CELLD_MAX_STATELESS_ISOLATES` setting, 1 through 16, each a fresh
+celld under `wrk -t16 -c256` from a second identical node over the VPC.
+The measured server CPU sits under each bar, and it is what lets the
+title say *why* the curve bends: 95% busy at the knee, 100% at the
+end. The ceiling is the cores, not the runtime.
 
-The first attempt at this chart was flat — 45.9k rps at one isolate and
-46.4k at eight — because the workload was a no-op. Nothing was
-contended, so nothing could scale, and the chart would have reported a
-failure that was really a badly chosen fixture. Against a workload that
-actually executes JS, it is 2.01x at two isolates and 4.06x at four.
-The roll-off past four is the twelve cores filling up, and the load
-generator is on the same host.
+Every previous version of this chart was wrong, and the history is
+worth keeping because each wrongness was invisible from inside the
+run that produced it:
 
-An earlier version of this image also drew a linear-ideal outline
-behind every bar and a rule at the core count. Both were dropped: the
-multipliers already carry the claim, and the outlines made the plot
-busy enough that the numbers stopped being the first thing read.
+1. **A no-op workload** — flat at 46k rps from one isolate to eight,
+   reporting as a scaling failure what was really a fixture that gave
+   the isolates nothing to contend for.
+2. **A harness-bound sweep** — one Deno driver process caps near 20k
+   rps and the public network cost another 20%, so the "2.2x then
+   plateau" curve was the harness measuring itself
+   (`designs/isolate-scaling-harness-bound.md`).
+3. **A serving loop pinned to one thread** — with wrk over the VPC the
+   curve reached 3.87x and plateaued with the machine 35% busy,
+   because every connection was served on the `block_on` thread and
+   fifteen cores had nothing to do.
+4. **An unenforced cap** — admission raced growth, so under load the
+   "1 isolate" and "4 isolate" bars of earlier runs were all really
+   sixteen isolates. Both fixes landed as `aa013e35`, and the p50
+   halving cleanly from 31.3 ms at one isolate to 15.7 at two is the
+   cap visibly binding.
+
+What remains is near-linear: 10.2x at 12 isolates (85% of ideal),
+peak 87.3k rps at 14, and a slight regression at 15–16 as the last
+idle core disappears — celld's own dispatch work shares the cores the
+isolates run on, which is why the knee arrives at twelve and not
+sixteen.
 
 Collect and render:
 
 ```sh
-deno run -A tests/lab/chart/collect-scaling.ts celld/target/release/celld
+tests/lab/chart/collect-scaling-fleet.sh \
+  <target-ssh> <target-vpc-ip> <driver-ssh> <vultr-plan>
 deno run -A tests/lab/chart/scaling.ts \
   tests/lab/chart/data/scaling.json wiki/launch/charts/02-isolate-scaling.svg
 ```

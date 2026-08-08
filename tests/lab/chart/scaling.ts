@@ -1,19 +1,30 @@
-// Isolate scaling as bars, with the speedup over one isolate called out.
+// Isolate scaling as bars, one per CELLD_MAX_STATELESS_ISOLATES setting,
+// with the speedup over one isolate on top and the measured server CPU
+// busy % underneath. The busy row is what lets the title say why the curve
+// bends: when the knee arrives with the machine pinned, the ceiling is the
+// cores and not the runtime, and the title only claims it then.
 //
-// Deliberately plain: bars and their multipliers, nothing else. An earlier
-// version drew a linear-ideal outline behind every bar and a rule where the
-// cores run out, and the plot became busy enough that the numbers stopped
-// being the first thing read.
-import { type Sample } from "./load.ts";
-import { chrome, document, esc, FRAME, Plot, SERIES, THEME } from "./svg.ts";
+// Deliberately plain otherwise: an earlier version drew a linear-ideal
+// outline behind every bar and the numbers stopped being the first thing
+// read.
+import { chrome, document, FRAME, Plot, SERIES, THEME } from "./svg.ts";
+
+interface FleetSample {
+  isolates: number;
+  rps: number;
+  p50: number;
+  serverBusyPct: number;
+}
 
 interface Scaling {
   collected: string;
+  generator: string;
+  network: string;
   concurrency: number;
   iterations: number;
   durationMs: number;
-  host: { platform: string; cores: number };
-  samples: Record<string, Sample>;
+  host: { cpu: string; cores: number; memGb: number; plan: string };
+  samples: FleetSample[];
 }
 
 const [input, output, version] = Deno.args;
@@ -23,16 +34,34 @@ if (!input || !output) {
 }
 const data: Scaling = JSON.parse(await Deno.readTextFile(input));
 
-const counts = Object.keys(data.samples).map(Number).sort((a, b) => a - b);
-const base = data.samples[String(counts[0])].rps;
-const measured = (n: number) => data.samples[String(n)].rps;
-const peak = Math.max(...counts.map(measured));
+const ordered = [...data.samples].sort((a, b) => a.isolates - b.isolates);
+const base = ordered[0].rps;
+const peak = Math.max(...ordered.map((s) => s.rps));
+
+// The knee, derived rather than asserted: the last step whose marginal gain
+// is still at least half an isolate's worth and whose total is still 80% of
+// linear-ideal — the second clause keeps a noisy uptick at the tail from
+// claiming the whole plateau scaled. Everything past the knee bought less,
+// so "scales through N" is a claim the data can defend.
+let knee = ordered[0];
+for (let i = 1; i < ordered.length; i++) {
+  const gain = (ordered[i].rps - ordered[i - 1].rps) /
+    (ordered[i].isolates - ordered[i - 1].isolates);
+  if (gain >= base / 2 && ordered[i].rps >= 0.8 * base * ordered[i].isolates) {
+    knee = ordered[i];
+  }
+}
+const mult = (knee.rps / base).toFixed(1);
+const ceiling = knee.serverBusyPct >= 90
+  ? `then the ${data.host.cores} cores run out`
+  : "then gains stop before the cores do";
+const title = `Throughput scales ${mult}x through ${knee.isolates} isolates, ${ceiling}`;
 
 const W = FRAME.width;
 const H = 690;
 const plot = new Plot(
   { width: W, height: H, pad: { top: 92, right: 40, bottom: 214, left: 92 } },
-  { label: "isolates (CELLD_MAX_STATELESS_ISOLATES)", min: 0, max: counts.length },
+  { label: "", min: 0, max: ordered.length },
   {
     label: "achieved rps",
     min: 0,
@@ -43,65 +72,76 @@ const plot = new Plot(
 // Categorical x: labels sit under each slot, so drop the numeric ticks.
 plot.xa.ticks = [];
 
-const slot = (plot.x1 - plot.x0) / counts.length;
-const barW = slot * 0.5;
+const slot = (plot.x1 - plot.x0) / ordered.length;
+const barW = slot * 0.56;
 
 const body: string[] = [chrome(plot)];
-counts.forEach((n, i) => {
+ordered.forEach((s, i) => {
   const cx = plot.x0 + slot * (i + 0.5);
-  const y = plot.py(measured(n));
+  const y = plot.py(s.rps);
   body.push(
-    `<rect x="${(cx - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" ` +
-      `height="${(plot.y0 - y).toFixed(1)}" fill="${SERIES[0]}"/>`,
-    `<text x="${cx.toFixed(1)}" y="${(y - 9).toFixed(1)}" text-anchor="middle" ` +
-      `font-size="12.5" font-weight="600" fill="${THEME.ink}">` +
-      `${(measured(n) / base).toFixed(2)}x</text>`,
-    `<text x="${cx.toFixed(1)}" y="${(plot.y0 + 19).toFixed(1)}" text-anchor="middle" ` +
-      `font-size="12" fill="${THEME.ink}">${n}</text>`,
+    `<rect x="${(cx - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" ` +
+      `width="${barW.toFixed(1)}" height="${(plot.y0 - y).toFixed(1)}" ` +
+      `fill="${SERIES[0]}"/>`,
+    `<text x="${cx.toFixed(1)}" y="${(y - 8).toFixed(1)}" ` +
+      `text-anchor="middle" font-size="11" font-weight="600" ` +
+      `fill="${THEME.ink}">${(s.rps / base).toFixed(1)}x</text>`,
+    `<text x="${cx.toFixed(1)}" y="${(plot.y0 + 19).toFixed(1)}" ` +
+      `text-anchor="middle" font-size="12" fill="${THEME.ink}">` +
+      `${s.isolates}</text>`,
+    `<text x="${cx.toFixed(1)}" y="${(plot.y0 + 36).toFixed(1)}" ` +
+      `text-anchor="middle" font-size="10" fill="${THEME.mute}">` +
+      `${s.serverBusyPct}%</text>`,
   );
 });
+body.push(
+  `<text x="${plot.x0 - 9}" y="${plot.y0 + 36}" text-anchor="end" ` +
+    `font-size="10" fill="${THEME.mute}">cpu busy</text>`,
+  `<text x="${((plot.x0 + plot.x1) / 2).toFixed(1)}" y="${plot.y0 + 58}" ` +
+    `text-anchor="middle" font-size="12" fill="${THEME.ink}">` +
+    `isolates (CELLD_MAX_STATELESS_ISOLATES), ` +
+    `measured server CPU busy beneath</text>`,
+);
 
-// Derived, never asserted. The previous headline claimed linear scaling to
-// 4x and blamed the plateau on running out of cores; the measured curve is
-// sub-linear from the first step and plateaus far below the core count, so
-// the claim outlived its data. Stating the shape is the renderer's job.
-const ordered = [...data.samples].sort((a, b) => a.isolates - b.isolates);
-const baseline = ordered[0];
-const best = ordered.reduce((a, b) => (b.rps > a.rps ? b : a), ordered[0]);
-const multiple = (best.rps / baseline.rps).toFixed(1);
-const scalingTitle =
-  `Throughput reaches ${multiple}x at ${best.isolates} isolates, then stops improving`;
+// EPYC-Genoa is the Zen 4 core; the qemu model name does not say so.
+const cpu = data.host.cpu.replace(/ Processor$/, "")
+  .replace("EPYC-Genoa", "EPYC-Genoa (Zen 4)");
 
 await Deno.writeTextFile(
   output,
   document({ width: W, height: H, pad: FRAME.pad }, {
-    title: scalingTitle,
-    subtitle:
-      "Every request runs a 60,000-iteration integer mix, so throughput is bound by JS execution and not by I/O",
+    title,
+    subtitle: `Every request runs a ${
+      data.iterations.toLocaleString("en-US")
+    }-iteration integer mix in JS; one bar per isolate-ceiling setting`,
     version: version ?? "celld 0.2",
     date: data.collected.slice(0, 10),
     conditions: [
       [
         "host",
-        `celld on one ${data.host.cores}-core ${esc(data.host.platform)} node, ` +
-        `load generator on a second in the same region, so the plateau is ` +
-        `celld's and not the generator competing for cores`,
+        `celld on one Vultr ${data.host.plan} node: ${cpu}, ` +
+        `${data.host.cores} vCPU, ${data.host.memGb} GB`,
       ],
       [
         "generator",
-        `tests/lab/chart/load.ts, a closed-loop Deno driver (not oha or wrk): ` +
-        `${data.concurrency} connections, one request in flight each`,
+        `${data.generator} on a second identical node (EPYC-Milan), over ` +
+        `the ${data.network} — no public hop in the path`,
       ],
       [
         "request",
-        `GET /w/cpu runs a ${data.iterations.toLocaleString("en-US")}-iteration integer ` +
-        `mix in JS and returns a small JSON object`,
+        `GET /w/cpu runs a ${
+          data.iterations.toLocaleString("en-US")
+        }-iteration integer mix in JS and returns a small JSON object`,
       ],
       [
         "sampling",
-        `${data.durationMs / 1000} s per step; only 200s with the expected body are counted`,
+        `${data.durationMs / 1000} s and a fresh celld per step; zero ` +
+        `non-2xx anywhere; busy % is /proc/stat over the middle 8 s`,
       ],
-      ["celld", "release build, CELLD_WORKERS=16; multiplier is against one isolate"],
+      [
+        "celld",
+        "release build, CELLD_WORKERS=16; multiplier is against one isolate",
+      ],
     ],
   }, body.join("")),
 );

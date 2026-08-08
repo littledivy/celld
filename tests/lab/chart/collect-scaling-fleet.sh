@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Isolate-scaling sweep with celld and wrk on separate fleet nodes.
+#
+# This replaces the Deno-driver scaling arm of remote.sh: one Deno process
+# caps near 20k rps and the public network costs another 20%, so that
+# harness measured itself (wiki/designs/isolate-scaling-harness-bound.md).
+# wrk over the VPC private network uses ~4% of the generator at peak.
+#
+# Usage: collect-scaling-fleet.sh <target-ssh> <target-vpc-ip> <driver-ssh>
+#          [plan] [output.json]
+# The target needs /usr/local/bin/celld (release build) and
+# /root/knee-worker.js; the driver needs wrk.
+set -euo pipefail
+
+TARGET_SSH=$1
+TARGET_IP=$2
+DRIVER_SSH=$3
+PLAN=${4:-}
+OUT=${5:-"$(dirname "$0")/data/scaling.json"}
+
+PORT=8080
+ITERATIONS=60000
+DURATION=12
+CONNS=256
+THREADS=16
+CAPS=($(seq 1 16))
+SSH=(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes)
+URL="http://$TARGET_IP:$PORT/w/cpu?iterations=$ITERATIONS&seed=1"
+
+start_celld() {
+  "${SSH[@]}" "root@$TARGET_SSH" "
+    pkill -x celld 2>/dev/null; sleep 1
+    rm -rf /root/celld-data; mkdir -p /root/celld-data
+    setsid env CELLD_ADDR=$TARGET_IP:$PORT \
+      CELLD_TEST_SCRIPT_PATH=/root/knee-worker.js \
+      CELLD_TEST_DO_CLASSES=Cell CELLD_TEST_DO_BINDINGS=CELL=Cell \
+      CELLD_TEST_DATA_DIR=/root/celld-data CELLD_TTL_MS=600000 \
+      RUST_LOG=error CELLD_MAX_STATELESS_ISOLATES=$1 CELLD_WORKERS=16 \
+      /usr/local/bin/celld >/root/celld.log 2>&1 </dev/null &
+    for _ in \$(seq 1 100); do
+      curl -sf -m 1 -o /dev/null http://$TARGET_IP:$PORT/health && exit 0
+      sleep 0.2
+    done
+    echo 'celld did not come up' >&2; tail -5 /root/celld.log >&2; exit 1
+  " </dev/null
+}
+trap '"${SSH[@]}" "root@$TARGET_SSH" "pkill -x celld" </dev/null || true' EXIT
+
+# Busy percentage from /proc/stat deltas: top's first sample averages since
+# boot, which reads as idle no matter the load.
+"${SSH[@]}" "root@$TARGET_SSH" 'cat > /root/cpubusy.sh <<"EOF"
+#!/bin/bash
+read -r _ a b c d rest < /proc/stat; i1=$d; t1=$((a+b+c+d))
+sleep "${1:-4}"
+read -r _ a b c d rest < /proc/stat; i2=$d; t2=$((a+b+c+d))
+echo "$(( 100 - (100 * (i2-i1) / (t2-t1)) ))"
+EOF
+chmod +x /root/cpubusy.sh' </dev/null
+
+# The host block is measured, not transcribed. The plan name is provisioning
+# metadata, so it is the one argument the box cannot answer.
+host_json=$("${SSH[@]}" "root@$TARGET_SSH" '
+  cpu=$(lscpu | sed -n "s/^Model name: *//p")
+  printf "{\"cpu\":\"%s\",\"cores\":%s,\"memGb\":%s,\"platform\":\"%s\"}" \
+    "$cpu" "$(nproc)" "$(free -g | awk "NR==2{print \$2+1}")" \
+    "$(uname -m)-$(uname -s | tr A-Z a-z)"' </dev/null)
+
+samples=()
+for cap in "${CAPS[@]}"; do
+  start_celld "$cap"
+  # /proc/stat busy% over the middle of the wrk window, so ramp-up and
+  # teardown are not in the sample.
+  "${SSH[@]}" "root@$TARGET_SSH" \
+    'sleep 2; /root/cpubusy.sh 8 > /root/busy.out' </dev/null &
+  busypid=$!
+  out=$("${SSH[@]}" "root@$DRIVER_SSH" \
+    "wrk -t$THREADS -c$CONNS -d${DURATION}s --latency '$URL' 2>&1" </dev/null)
+  wait "$busypid"
+  rps=$(awk '/^Requests\/sec:/ {print $2}' <<<"$out")
+  p50=$(awk '/^ *50%/ {sub(/ms$/,"",$2); print $2}' <<<"$out")
+  bad=$(awk '/Non-2xx/ {print $NF}' <<<"$out")
+  busy=$("${SSH[@]}" "root@$TARGET_SSH" 'cat /root/busy.out' </dev/null)
+  # wrk gates on status alone, so verify the body once per step: a wall of
+  # 200s with the wrong payload must not count as a measurement.
+  body_ok=$("${SSH[@]}" "root@$DRIVER_SSH" \
+    "curl -sf -m 2 '$URL' | grep -c '\"ok\":true'" </dev/null)
+  if [[ -n "$bad" || "$body_ok" != 1 ]]; then
+    echo "step $cap not clean: non2xx=${bad:-0} body_ok=$body_ok" >&2
+    exit 1
+  fi
+  echo "isolates=$cap rps=$rps p50=${p50}ms busy=${busy}%" >&2
+  samples+=("{\"isolates\":$cap,\"rps\":$rps,\"p50\":$p50,\"serverBusyPct\":$busy}")
+done
+
+commit=$(git -C "$(dirname "$0")" rev-parse --short HEAD)
+printf '%s\n' "${samples[@]}" | jq -s \
+  --arg collected "$(date -u +%FT%TZ)" \
+  --arg generator "wrk -t$THREADS -c$CONNS" \
+  --arg network "vultr vpc, private addresses" \
+  --arg plan "$PLAN" \
+  --arg commit "$commit" \
+  --argjson host "$host_json" \
+  --argjson iterations "$ITERATIONS" \
+  --argjson durationMs "$((DURATION * 1000))" \
+  --argjson concurrency "$CONNS" \
+  '{collected: $collected, commit: $commit, generator: $generator,
+    network: $network, concurrency: $concurrency, iterations: $iterations,
+    durationMs: $durationMs, host: ($host + {plan: $plan}),
+    samples: .}' > "$OUT"
+echo "wrote $OUT" >&2
