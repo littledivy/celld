@@ -1,0 +1,283 @@
+// The in-process S3 fixture the black-box suites share: enough of the
+// S3 API for celld's object_store client — conditional puts, ranged
+// gets, user metadata, listing — plus the fault hooks the durability
+// tests turn. Extracted from celld.ts so other harnesses (the
+// telemetry export tests) can drive celld against it too.
+
+export interface StoredObject {
+  body: Uint8Array;
+  etag: string;
+  mtime: Date;
+}
+
+function rangeResponse(
+  body: Uint8Array,
+  rangeHeader: string,
+  headers: Record<string, string>,
+): Response | null {
+  // ltx opens LTX objects with ranged reads; object_store requires a real
+  // 206 with Content-Range, not a 200 with the whole body.
+  const m = /^bytes=(\d+)?-(\d+)?$/.exec(rangeHeader);
+  if (!m || (m[1] === undefined && m[2] === undefined)) return null;
+  let start: number;
+  let end: number;
+  if (m[1] === undefined) {
+    start = Math.max(0, body.length - Number(m[2]));
+    end = body.length - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === undefined ? body.length - 1 : Math.min(Number(m[2]), body.length - 1);
+  }
+  if (start > end || start >= body.length) {
+    return new Response(null, {
+      status: 416,
+      headers: { "Content-Range": `bytes */${body.length}` },
+    });
+  }
+  const slice = body.slice(start, end + 1);
+  return new Response(slice.buffer as ArrayBuffer, {
+    status: 206,
+    headers: {
+      ...headers,
+      "Content-Range": `bytes ${start}-${end}/${body.length}`,
+      "Content-Length": String(slice.length),
+    },
+  });
+}
+
+export class S3Fixture {
+  readonly objects = new Map<string, StoredObject>();
+  readonly preconditions: Array<{
+    key: string;
+    ifMatch: string | null;
+    ifNoneMatch: string | null;
+  }> = [];
+  readonly requests: Array<{ method: string; key: string }> = [];
+  readonly signedAccessKeys = new Set<string>();
+  readonly server: Deno.HttpServer;
+  failAfterCommitKey: string | null = null;
+  delayedGet: { key: string; milliseconds: number } | null = null;
+  stallNodeLeaseWrites = false;
+  /// Hold wake-entry writes open so a caller waiting on one can be observed
+  /// waiting. Released writes go on to succeed normally.
+  stallWakeWrites = false;
+  /// Reject replica writes, so a cell's epoch prefix stays empty however hard
+  /// the replicator tries -- the state of a cell the watcher never registered.
+  failReplicaWrites = false;
+  /// Reject replica reads: a restore that cannot fetch its LTX objects must
+  /// surface a failure instead of wedging or fabricating empty state.
+  failReplicaReads = false;
+  requiredSignedAccessKey: string | null = null;
+  requiredSignedSessionToken: string | null = null;
+  readonly stalledNodeLeaseWrites: Array<() => void> = [];
+  readonly stalledWakeWrites: Array<() => void> = [];
+  #etag = 1;
+
+  constructor() {
+    this.server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => this.fetch(request),
+    );
+  }
+
+  origin(): string {
+    const address = this.server.addr as Deno.NetAddr;
+    return `http://${address.hostname}:${address.port}`;
+  }
+
+  seed(key: string, value: unknown): void {
+    this.objects.set(key, {
+      body: new TextEncoder().encode(JSON.stringify(value)),
+      etag: `"seed-${this.#etag++}"`,
+      mtime: new Date(),
+    });
+  }
+
+  putText(key: string, value: string): void {
+    this.objects.set(key, {
+      body: new TextEncoder().encode(value),
+      etag: `"seed-${this.#etag++}"`,
+      mtime: new Date(),
+    });
+  }
+
+  read(key: string): Record<string, unknown> {
+    const object = this.objects.get(key);
+    if (!object) throw new Error(`missing ${key}`);
+    return JSON.parse(new TextDecoder().decode(object.body));
+  }
+
+  releaseStalledNodeLeaseWrites(): void {
+    for (const release of this.stalledNodeLeaseWrites.splice(0)) release();
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const authorization = request.headers.get("authorization");
+    const accessKey = /Credential=([^/,\s]+)/.exec(authorization ?? "")?.[1];
+    if (accessKey) this.signedAccessKeys.add(accessKey);
+    if (
+      authorization && this.requiredSignedAccessKey &&
+      !authorization.includes(`Credential=${this.requiredSignedAccessKey}/`)
+    ) {
+      return new Response("<Error><Code>InvalidAccessKeyId</Code></Error>", {
+        status: 403,
+        headers: { "Content-Type": "application/xml" },
+      });
+    }
+    if (
+      authorization && this.requiredSignedSessionToken &&
+      request.headers.get("x-amz-security-token") !== this.requiredSignedSessionToken
+    ) {
+      return new Response("<Error><Code>InvalidToken</Code></Error>", {
+        status: 403,
+        headers: { "Content-Type": "application/xml" },
+      });
+    }
+    const url = new URL(request.url);
+    const prefix = "/managed-test/";
+    // object_store addresses the bucket root without a trailing slash.
+    if (url.pathname !== "/managed-test" && !url.pathname.startsWith(prefix)) {
+      return new Response(null, { status: 404 });
+    }
+    const key = url.pathname === "/managed-test"
+      ? ""
+      : decodeURIComponent(url.pathname.slice(prefix.length));
+    this.requests.push({ method: request.method, key });
+    if (request.method === "GET" && url.searchParams.get("list-type") === "2") {
+      const requestedPrefix = url.searchParams.get("prefix") ?? "";
+      const delimiter = url.searchParams.get("delimiter");
+      const matching = [...this.objects.keys()]
+        .filter((storedKey) => storedKey.startsWith(requestedPrefix))
+        .sort();
+      const commonPrefixes = delimiter
+        ? [
+          ...new Set(matching.flatMap((storedKey) => {
+            const suffix = storedKey.slice(requestedPrefix.length);
+            const boundary = suffix.indexOf(delimiter);
+            return boundary < 0
+              ? []
+              : [`${requestedPrefix}${suffix.slice(0, boundary + delimiter.length)}`];
+          })),
+        ]
+        : [];
+      // object_store's parser requires Size and LastModified on every entry
+      // (aws-sdk tolerated their absence).
+      const contents = matching
+        .filter((storedKey) =>
+          !delimiter || !storedKey.slice(requestedPrefix.length).includes(delimiter)
+        )
+        .map((storedKey) => {
+          const object = this.objects.get(storedKey)!;
+          return `<Contents><Key>${storedKey}</Key>` +
+            `<Size>${object.body.length}</Size>` +
+            `<LastModified>${object.mtime.toISOString()}</LastModified>` +
+            `<ETag>${object.etag.replaceAll('"', "&quot;")}</ETag></Contents>`;
+        })
+        .join("");
+      const prefixes = commonPrefixes
+        .map((storedKey) => `<CommonPrefixes><Prefix>${storedKey}</Prefix></CommonPrefixes>`)
+        .join("");
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>managed-test</Name><IsTruncated>false</IsTruncated>${contents}${prefixes}</ListBucketResult>`,
+        { headers: { "Content-Type": "application/xml" } },
+      );
+    }
+    if (request.method === "HEAD") {
+      if (key === "") return new Response(null);
+      const object = this.objects.get(key);
+      if (!object) {
+        return new Response("<Error><Code>NoSuchKey</Code></Error>", {
+          status: 404,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      return new Response(null, {
+        headers: {
+          ETag: object.etag,
+          "Content-Length": String(object.body.length),
+          "Last-Modified": object.mtime.toUTCString(),
+        },
+      });
+    }
+    if (request.method === "GET") {
+      if (this.failReplicaReads && key.includes("/ltx/")) {
+        return new Response("<Error><Code>InternalError</Code></Error>", {
+          status: 500,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      if (this.delayedGet?.key === key) {
+        await new Promise((resolve) => setTimeout(resolve, this.delayedGet!.milliseconds));
+      }
+      const object = this.objects.get(key);
+      if (!object) {
+        return new Response("<Error><Code>NoSuchKey</Code></Error>", {
+          status: 404,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      const rangeHeader = request.headers.get("Range");
+      if (rangeHeader) {
+        const partial = rangeResponse(object.body, rangeHeader, {
+          ETag: object.etag,
+          "Last-Modified": object.mtime.toUTCString(),
+        });
+        if (partial) return partial;
+      }
+      return new Response(object.body.slice().buffer as ArrayBuffer, {
+        headers: {
+          ETag: object.etag,
+          "Last-Modified": object.mtime.toUTCString(),
+        },
+      });
+    }
+    if (request.method === "PUT") {
+      if (this.failReplicaWrites && key.includes("/ltx/")) {
+        return new Response("<Error><Code>InternalError</Code></Error>", {
+          status: 500,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      if (this.stallWakeWrites && key.startsWith("wake/")) {
+        await new Promise<void>((resolve) => this.stalledWakeWrites.push(resolve));
+      }
+      if (this.stallNodeLeaseWrites && key.startsWith("nodes/")) {
+        await new Promise<void>((resolve) => this.stalledNodeLeaseWrites.push(resolve));
+        return new Response("<Error><Code>ServiceUnavailable</Code></Error>", {
+          status: 503,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      const current = this.objects.get(key);
+      const ifMatch = request.headers.get("If-Match");
+      const ifNoneMatch = request.headers.get("If-None-Match");
+      this.preconditions.push({ key, ifMatch, ifNoneMatch });
+      if ((ifNoneMatch === "*" && current) || (ifMatch && ifMatch !== current?.etag)) {
+        return new Response("<Error><Code>PreconditionFailed</Code></Error>", {
+          status: 412,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      const stored = {
+        body: new Uint8Array(await request.arrayBuffer()),
+        etag: `"put-${this.#etag++}"`,
+        mtime: new Date(),
+      };
+      this.objects.set(key, stored);
+      if (this.failAfterCommitKey === key) {
+        this.failAfterCommitKey = null;
+        return new Response("<Error><Code>InternalError</Code></Error>", {
+          status: 500,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      return new Response(null, { headers: { ETag: stored.etag } });
+    }
+    if (request.method === "DELETE") {
+      this.objects.delete(key);
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 405 });
+  }
+}
+

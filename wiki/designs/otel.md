@@ -460,8 +460,14 @@ debug exporter): zero decode errors, the resource and log body
 decode, and an injected traceparent came back out of the collector's
 own parser as the adopted trace id, the caller's span as the SERVER
 span's parent, and the outbound CLIENT span parented under it with
-url.full — the whole tree through a third-party decoder. A repeatable
-version of that check belongs in full-tests.yml, not the fast tier — and the retention sweep: a task beside the pump listing
+url.full — the whole tree through a third-party decoder. Both checks
+are now repeatable: `tests/runtime/telemetry_export.ts` (the
+`telemetry` stage of `tests/run.ts`, so the nightly full gate runs it)
+drives celld and asserts against the real consumers — DuckDB reads
+the exported Parquet and runs the documented join, and a pinned
+otelcol decodes the OTLP export including the adopted foreign trace.
+The consumer binaries come from PATH or a pinned download cached
+under `tests/.cache/tools` — and the retention sweep: a task beside the pump listing
 day partitions across *all* nodes' prefixes (a dead node's telemetry
 expires too), deleting only keys the layout proves are dated
 telemetry, enforcing the current configuration with the per-object

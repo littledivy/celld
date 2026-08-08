@@ -92,6 +92,10 @@ const stages: Record<string, () => Promise<void>> = {
     }),
   assets: () => harness("assets_runtime"),
   modes: () => harness("runtime_modes"),
+  // Real-consumer gates for both telemetry exports: DuckDB reads the
+  // Parquet, a pinned otelcol decodes the OTLP. The consumers are
+  // external binaries, cached under tests/.cache/tools.
+  telemetry: () => harness("telemetry_export"),
   deploy: () => harness("native_deploy"),
 };
 
