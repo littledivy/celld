@@ -41,8 +41,9 @@ pub struct StaticCredentials {
     pub session_token: Option<String>,
 }
 
-/// One S3-compatible bucket. Cheap to clone; each `open` builds its own
-/// HTTP transport, so a dedicated instance also isolates its traffic.
+/// One S3-compatible bucket, optionally scoped to a key prefix. Cheap to
+/// clone; each `open` builds its own HTTP transport, so a dedicated
+/// instance also isolates its traffic.
 #[derive(Clone)]
 pub struct Bucket {
     store: Arc<AmazonS3>,
@@ -53,9 +54,28 @@ pub struct Bucket {
     cas_store: Arc<AmazonS3>,
     /// Bucket name, for messages — the store is already bound to it.
     pub name: String,
+    /// Empty, or a slash-terminated key prefix every operation is scoped
+    /// to. Call sites keep forming unprefixed keys; this type is the one
+    /// place that knows where in the bucket a fleet lives.
+    pub prefix: String,
+}
+
+/// Split a `[s3://]NAME[/PREFIX]` bucket spec into the bucket name and a
+/// normalized key prefix: empty, or slash-terminated. A spec without a
+/// PREFIX keeps every key at the bucket root, so a fleet provisioned
+/// before prefixes existed never moves its objects.
+fn split_spec(spec: &str) -> (&str, String) {
+    let spec = spec.trim_start_matches("s3://");
+    let (name, prefix) = spec.split_once('/').unwrap_or((spec, ""));
+    let parts = prefix.split('/').filter(|part| !part.is_empty());
+    (name, parts.map(|part| format!("{part}/")).collect())
 }
 
 impl Bucket {
+    /// `bucket` is `NAME[/PREFIX]`. With a PREFIX every key this client
+    /// reads or writes lives under `PREFIX/`, so several fleets can share
+    /// one bucket without colliding.
+    ///
     /// `app` labels this client's traffic in the User-Agent (the aws
     /// AppName format, `app/<name>`), keeping e.g. the lease safety lane
     /// observable in black-box storage traces.
@@ -66,6 +86,15 @@ impl Bucket {
         credentials: Option<StaticCredentials>,
         app: Option<&str>,
     ) -> anyhow::Result<Bucket> {
+        let (bucket, prefix) = split_spec(bucket);
+        // The prefix is spliced into keys as plain text and stripped off
+        // listed keys the same way. A character `object_store` would
+        // percent-encode would make the two disagree, so refuse it here
+        // rather than mis-parse every listing later.
+        let illegal = |c: char| !c.is_ascii_alphanumeric() && !"-_./".contains(c);
+        if prefix.contains(illegal) {
+            anyhow::bail!("bucket prefix accepts only letters, digits and -_./: {prefix:?}");
+        }
         // These bounds mirror the aws-sdk TimeoutConfig they replace
         // (connect 3 s / attempt 15 s / operation 30 s) — a correctness
         // condition for the node self-fence, not tuning. The read-timeout
@@ -116,12 +145,25 @@ impl Bucket {
             store: Arc::new(builder.build().context("build s3 client")?),
             cas_store: Arc::new(cas_builder.build().context("build s3 cas client")?),
             name: bucket.to_string(),
+            prefix,
         })
+    }
+
+    /// Scope a caller's key to this client's prefix.
+    fn key(&self, key: &str) -> String {
+        format!("{}{key}", self.prefix)
+    }
+
+    /// The inverse of [`Self::key`]: a listing answers with full keys, and
+    /// every caller parses back the key it asked for, not the prefix.
+    fn unkey<'a>(&self, key: &'a str) -> &'a str {
+        key.strip_prefix(self.prefix.as_str()).unwrap_or(key)
     }
 
     /// Body and etag, or `None` when the key does not exist.
     pub async fn get(&self, key: &str) -> anyhow::Result<Option<(Bytes, String)>> {
-        match self.store.get(&Path::from(key)).await {
+        let key = self.key(key);
+        match self.store.get(&Path::from(key.as_str())).await {
             Ok(result) => {
                 let etag = result.meta.e_tag.clone().unwrap_or_default();
                 let bytes = result
@@ -137,7 +179,8 @@ impl Bucket {
 
     /// Size and etag, or `None` when the key does not exist.
     pub async fn head(&self, key: &str) -> anyhow::Result<Option<(u64, String)>> {
-        match self.store.head(&Path::from(key)).await {
+        let key = self.key(key);
+        match self.store.head(&Path::from(key.as_str())).await {
             Ok(meta) => Ok(Some((meta.size as u64, meta.e_tag.unwrap_or_default()))),
             Err(Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(anyhow!(error).context(format!("head s3://{}/{key}", self.name))),
@@ -145,8 +188,9 @@ impl Bucket {
     }
 
     pub async fn put(&self, key: &str, body: impl Into<PutPayload>) -> anyhow::Result<()> {
+        let key = self.key(key);
         self.store
-            .put(&Path::from(key), body.into())
+            .put(&Path::from(key.as_str()), body.into())
             .await
             .with_context(|| format!("write s3://{}/{key}", self.name))?;
         Ok(())
@@ -159,11 +203,16 @@ impl Bucket {
         key: &str,
         name: &str,
     ) -> anyhow::Result<Option<(u64, Option<String>)>> {
+        let key = self.key(key);
         let options = GetOptions {
             head: true,
             ..GetOptions::default()
         };
-        match self.store.get_opts(&Path::from(key), options).await {
+        match self
+            .store
+            .get_opts(&Path::from(key.as_str()), options)
+            .await
+        {
             Ok(result) => {
                 let value = result
                     .attributes
@@ -183,6 +232,7 @@ impl Bucket {
         body: impl Into<PutPayload>,
         meta: &[(&'static str, &str)],
     ) -> anyhow::Result<()> {
+        let key = self.key(key);
         let mut attributes = Attributes::new();
         for (name, value) in meta {
             attributes.insert(
@@ -195,7 +245,7 @@ impl Bucket {
             ..PutOptions::default()
         };
         self.store
-            .put_opts(&Path::from(key), body.into(), options)
+            .put_opts(&Path::from(key.as_str()), body.into(), options)
             .await
             .with_context(|| format!("write s3://{}/{key}", self.name))?;
         Ok(())
@@ -211,6 +261,7 @@ impl Bucket {
         body: impl Into<PutPayload>,
         etag: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
+        let key = self.key(key);
         let mode = match etag {
             None => PutMode::Create,
             Some(etag) => PutMode::Update(UpdateVersion {
@@ -220,7 +271,11 @@ impl Bucket {
         };
         match self
             .cas_store
-            .put_opts(&Path::from(key), body.into(), PutOptions::from(mode))
+            .put_opts(
+                &Path::from(key.as_str()),
+                body.into(),
+                PutOptions::from(mode),
+            )
             .await
         {
             Ok(result) => Ok(Some(result.e_tag.unwrap_or_default())),
@@ -234,31 +289,40 @@ impl Bucket {
 
     /// Idempotent: deleting an absent key succeeds, as S3's DELETE does.
     pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
-        match self.store.delete(&Path::from(key)).await {
+        let key = self.key(key);
+        match self.store.delete(&Path::from(key.as_str())).await {
             Ok(()) | Err(Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(anyhow!(error).context(format!("delete s3://{}/{key}", self.name))),
         }
     }
 
     /// Every object under `prefix/`; the client paginates internally.
+    /// Listed keys come back the way the caller wrote them, because the
+    /// caller parses them and knows nothing of the fleet's prefix.
     pub async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
-        let path = Path::from(prefix.trim_end_matches('/'));
+        let path = Path::from(self.key(prefix.trim_end_matches('/')));
         let mut stream = self.store.list(Some(&path));
         let mut objects = Vec::new();
         while let Some(meta) = stream.next().await {
-            objects.push(meta.with_context(|| format!("list s3://{}/{prefix}", self.name))?);
+            let mut meta = meta.with_context(|| format!("list s3://{}/{path}", self.name))?;
+            if !self.prefix.is_empty() {
+                // The listing gave object_store a valid key, so re-parsing
+                // the tail of it cannot fail.
+                meta.location = Path::parse(self.unkey(meta.location.as_ref())).unwrap();
+            }
+            objects.push(meta);
         }
         Ok(objects)
     }
 
     /// Does anything exist under `prefix/`? One page at most.
     pub async fn list_any(&self, prefix: &str) -> anyhow::Result<bool> {
-        let path = Path::from(prefix.trim_end_matches('/'));
+        let path = Path::from(self.key(prefix.trim_end_matches('/')));
         match self.store.list(Some(&path)).next().await {
             None => Ok(false),
             Some(Ok(_)) => Ok(true),
             Some(Err(error)) => {
-                Err(anyhow!(error).context(format!("list s3://{}/{prefix}", self.name)))
+                Err(anyhow!(error).context(format!("list s3://{}/{path}", self.name)))
             }
         }
     }
@@ -266,23 +330,25 @@ impl Bucket {
     /// Immediate child "directories" under `prefix/` (delimiter listing),
     /// as full prefixes with the trailing slash stripped.
     pub async fn common_prefixes(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
-        let path = Path::from(prefix.trim_end_matches('/'));
+        let path = Path::from(self.key(prefix.trim_end_matches('/')));
         let result = self
             .store
             .list_with_delimiter(Some(&path))
             .await
-            .with_context(|| format!("list s3://{}/{prefix}", self.name))?;
+            .with_context(|| format!("list s3://{}/{path}", self.name))?;
         Ok(result
             .common_prefixes
             .into_iter()
-            .map(|p| p.as_ref().to_string())
+            .map(|p| self.unkey(p.as_ref()).to_string())
             .collect())
     }
 
     /// The head_bucket replacement: prove the bucket is reachable and the
-    /// credential is accepted with one list page.
+    /// credential is accepted with one list page. Scoped to the prefix, so
+    /// a credential scoped to it validates too.
     pub async fn validate(&self) -> anyhow::Result<()> {
-        match self.store.list(None).next().await {
+        let scope = (!self.prefix.is_empty()).then(|| Path::from(self.prefix.as_str()));
+        match self.store.list(scope.as_ref()).next().await {
             None | Some(Ok(_)) => Ok(()),
             Some(Err(error)) => Err(anyhow!(error).context(format!("validate s3://{}", self.name))),
         }

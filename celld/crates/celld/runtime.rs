@@ -208,6 +208,7 @@ impl Replication {
             ltx: Arc::new(LtxRepl::start(
                 watch,
                 bucket.name,
+                bucket.prefix,
                 endpoint,
                 region,
                 credentials,

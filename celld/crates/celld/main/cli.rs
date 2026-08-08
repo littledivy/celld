@@ -181,14 +181,17 @@ pub(crate) fn print_help() {
         r#"celld — self-hosted, distributed Durable Objects
 
 USAGE:
-  celld --bucket s3://NAME [OPTIONS]
-  celld deploy [PROJECT] --bucket s3://NAME [OPTIONS]
-  celld diagnose --bucket s3://NAME [OPTIONS] [--peer NODE_ID]...
+  celld --bucket s3://NAME[/PREFIX] [OPTIONS]
+  celld deploy [PROJECT] --bucket s3://NAME[/PREFIX] [OPTIONS]
+  celld diagnose --bucket s3://NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
 
 Production install: celld --bucket s3://NAME [OPTIONS]
 
 OPTIONS:
-  --bucket s3://NAME     Fleet bucket; uses the standard AWS credential chain
+  --bucket s3://NAME[/PREFIX]
+                         Fleet bucket; uses the standard AWS credential chain.
+                         A PREFIX puts every object under it, so several fleets
+                         can share one bucket
   --endpoint URL         Optional S3-compatible endpoint
   --region REGION        Storage region (default: AWS_REGION or us-east-1)
   --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)
@@ -201,7 +204,7 @@ OPTIONS:
   -V, --version          Show the celld version
 
 ENVIRONMENT:
-  CELLD_BUCKET                    Fleet bucket; same as --bucket
+  CELLD_BUCKET                    Fleet bucket and prefix; same as --bucket
   S3_ENDPOINT                     S3-compatible endpoint; same as --endpoint
   AWS_REGION, AWS_DEFAULT_REGION  Storage region (default: us-east-1)
   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN

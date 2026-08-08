@@ -3590,6 +3590,12 @@ async fn async_main() -> anyhow::Result<()> {
     let listener = bound.listener;
     let mut adapter_credential_version = None;
     let managed_storage = if settings.control_plane {
+        // The control plane issues one bucket per fleet and its enrollment
+        // API rejects a bucket name holding a slash, so a prefix has neither
+        // a purpose nor a path through. Say so instead of failing enrollment.
+        if settings.bucket.as_deref().is_some_and(|b| b.contains('/')) {
+            anyhow::bail!("--control-plane does not accept a --bucket prefix");
+        }
         let requested_byo =
             settings
                 .bucket

@@ -9,7 +9,10 @@
 //! gate can prove a fresh cell durable with no cold-start window.
 //!
 //! The object layout is `cells/<cell>/ltx/e<epoch>/` in the bucket, mirroring
-//! the local `<watch>/<cell>/ltx/e<epoch>/db.sqlite` tree.
+//! the local `<watch>/<cell>/ltx/e<epoch>/db.sqlite` tree. This backend builds
+//! its own object-store clients rather than going through `bucket::Bucket`, so
+//! it carries the fleet's key prefix itself: without that, two fleets sharing
+//! one bucket would replicate over each other.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -71,6 +74,8 @@ pub struct LtxRepl {
     /// Local root: cell dbs live at `watch/<cell>/ltx/e<epoch>/db.sqlite`.
     watch: PathBuf,
     bucket: String,
+    /// The bucket spec's key prefix: empty, or slash-terminated.
+    prefix: String,
     endpoint: Option<String>,
     region: String,
     credentials: Option<StorageCredentials>,
@@ -94,6 +99,7 @@ impl LtxRepl {
         Self {
             watch: watch.to_path_buf(),
             bucket: "test".into(),
+            prefix: String::new(),
             endpoint: None,
             region: "auto".into(),
             credentials: None,
@@ -106,6 +112,7 @@ impl LtxRepl {
     pub fn start(
         watch: &Path,
         bucket: String,
+        prefix: String,
         endpoint: Option<String>,
         region: String,
         credentials: Option<StorageCredentials>,
@@ -122,6 +129,7 @@ impl LtxRepl {
         Ok(Self {
             watch: watch.to_path_buf(),
             bucket,
+            prefix,
             endpoint,
             region,
             credentials,
@@ -149,7 +157,7 @@ impl LtxRepl {
             &self.region,
             self.credentials.as_ref(),
         );
-        config.path = format!("cells/{cell}/ltx/e{epoch}");
+        config.path = format!("{}cells/{cell}/ltx/e{epoch}", self.prefix);
         ObjectStoreClient::with_store(config, self.store.clone())
     }
 
@@ -157,7 +165,7 @@ impl LtxRepl {
     /// durable copy to restore on takeover.
     async fn highest_nonempty_epoch(&self, cell: &str) -> anyhow::Result<Option<u64>> {
         use celld_ltx::object_store::path::Path as ObjPath;
-        let base = ObjPath::from(format!("cells/{cell}/ltx"));
+        let base = ObjPath::from(format!("{}cells/{cell}/ltx", self.prefix));
         let listing = self.store.list_with_delimiter(Some(&base)).await?;
         let mut best: Option<u64> = None;
         for prefix in listing.common_prefixes {
@@ -176,8 +184,8 @@ impl LtxRepl {
     /// directories (`cells/<cell>/ltx/e<from>.seal.json`), so nothing that
     /// lists an epoch's LTX contents parses it, and `highest_nonempty_epoch`'s
     /// prefix listing never mistakes it for an epoch.
-    fn seal_key(cell: &str, epoch: u64) -> String {
-        format!("cells/{cell}/ltx/e{epoch}.seal.json")
+    fn seal_key(&self, cell: &str, epoch: u64) -> String {
+        format!("{}cells/{cell}/ltx/e{epoch}.seal.json", self.prefix)
     }
 
     /// Read the source epoch's seal, writing it first if this activation is
@@ -220,7 +228,7 @@ impl LtxRepl {
             sealed_by_epoch: u64,
         }
 
-        let key = ObjPath::from(Self::seal_key(cell, from));
+        let key = ObjPath::from(self.seal_key(cell, from));
         let existing = |bytes: Vec<u8>| -> anyhow::Result<u64> {
             let seal: EpochSeal = serde_json::from_slice(&bytes)?;
             Ok(seal.max_txid)

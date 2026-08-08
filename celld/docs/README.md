@@ -112,6 +112,11 @@ The bucket credentials give full control of the fleet. Keep them safe. The
 bucket contains the deployments, the SQLite replicas, the ownership
 records, the node leases, and the peer-authentication secret.
 
+A bucket value can add a key prefix: `s3://YOUR-BUCKET/PREFIX`. Every
+object of the fleet then goes below `PREFIX/`, so two fleets can share one
+bucket. A bucket value without a prefix keeps the objects at the root of
+the bucket, therefore an existing fleet does not move its data.
+
 The store must provide conditional writes and read-after-write
 consistency, because the ownership records depend on them. Amazon S3,
 Cloudflare R2, Google Cloud Storage, Azure Blob Storage, and Tigris
@@ -201,7 +206,7 @@ For the full list, run `celld -h`. This table shows the primary settings:
 
 | variable | purpose |
 | --- | --- |
-| `CELLD_BUCKET` | The fleet bucket. The same as `--bucket` |
+| `CELLD_BUCKET` | The fleet bucket, and an optional key prefix. The same as `--bucket` |
 | `S3_ENDPOINT` | The S3-compatible endpoint. The same as `--endpoint` |
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | The storage region |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Explicit AWS credentials. The standard AWS credential chain is also available |
