@@ -96,9 +96,23 @@ move from an isolate per thread to a shared isolate entered under a
 `Locker` from whichever tokio worker is driving. The crash arrives with
 it and has been there since.
 
-So this is celld's bug. It is latent on Intel and fatal on Zen 4, which
-is why four days of Linux-free development and a green macOS gate never
-saw it.
+**This does not show the bug is celld's**, and an earlier version of
+this note claimed it did. Both sides of the bisect were built against
+the same v8 — a branch that already contains the `Locker` and
+`Global: Send + Sync` work — but `b8a1eab0^` is pre-D1 celld, which
+uses an isolate per thread and never enters the shared-isolate path at
+all. So the bisect shows only that the crash requires that path to be
+*exercised*. It cannot separate celld misusing the API from the
+implementation being wrong on Zen 4, because the "good" side does not
+use the API.
+
+What is established: the crash needs shared isolates, it is latent on
+Intel and fatal on Zen 4, and it is not a v8 *version* difference —
+three v8 builds carrying the identical V8 revision all crash.
+
+The test that separates the two is rusty_v8's own suite on a Zen 4 box,
+which exercises `SharedIsolate` and `Global` with no celld in the
+picture.
 
 ## What it is
 
