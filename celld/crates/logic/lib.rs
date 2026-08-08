@@ -357,6 +357,10 @@ pub struct State {
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
     retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
+    /// The cell each in-flight cell-scoped operation belongs to. Completion
+    /// events name only the op; this index is what makes resolving one a
+    /// lookup instead of a walk of every cell.
+    cell_ops: BTreeMap<OpId, CellId>,
     node_authority: NodeAuthority,
     /// Requests admitted while a lazy node is inactive. They are not entered
     /// into per-cell routing state until the node lease is authoritative, so
@@ -429,6 +433,7 @@ impl State {
             capacity_rejections: BTreeMap::new(),
             node_lease_cache: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
+            cell_ops: BTreeMap::new(),
             node_authority: NodeAuthority::Unstarted,
             node_lease_waiters: BTreeMap::new(),
             node_wake_waiters: BTreeSet::new(),
@@ -699,6 +704,24 @@ impl State {
                     ));
                 }
             }
+            // Every in-flight cell op must be resolvable through the index,
+            // or its completion event will never find this cell.
+            let indexed = |op: OpId| self.cell_ops.get(&op) == Some(id);
+            if let Some(op) = phase_op(&cell.phase) {
+                if !indexed(op) {
+                    return Err(format!("cell {id:?} phase op {op} is not indexed"));
+                }
+            }
+            if let Some(AlarmState::Firing { op, .. }) = cell.alarm {
+                if !indexed(op) {
+                    return Err(format!("cell {id:?} firing alarm op {op} is not indexed"));
+                }
+            }
+            if let Some(op) = cell.releasing {
+                if !indexed(op) {
+                    return Err(format!("cell {id:?} release op {op} is not indexed"));
+                }
+            }
         }
         for (request, id) in &self.request_cells {
             if !self
@@ -774,6 +797,28 @@ impl State {
         let op = self.next_op;
         self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
         op
+    }
+
+    /// Allocate an op that will live in `cell`'s phase, alarm, or release
+    /// slot, and index it.
+    fn cell_op(&mut self, cell: &str) -> OpId {
+        let op = self.op();
+        self.cell_ops.insert(op, cell.to_string());
+        op
+    }
+
+    /// Resolve a completion's op to its cell, consuming the index entry —
+    /// but only when `predicate` confirms the cell still holds the op. On a
+    /// mismatch the entry stays: the op's real completion has not arrived
+    /// yet (an expiry can probe the wrong handler), and it must still find
+    /// its way here later.
+    fn take_cell_op(&mut self, op: OpId, predicate: impl Fn(&Cell) -> bool) -> Option<CellId> {
+        let id = self.cell_ops.get(&op)?.clone();
+        if !self.cells.get(&id).is_some_and(predicate) {
+            return None;
+        }
+        self.cell_ops.remove(&op);
+        Some(id)
     }
 
     fn has_capacity(&self) -> bool {
@@ -1009,6 +1054,9 @@ impl State {
                 if matches!(cell.phase, Phase::EnsuringDurability { .. }) {
                     // Same rescue as `request_authorized`: the permit taken
                     // at nomination comes back with the cell.
+                    if let Some(stale) = phase_op(&cell.phase) {
+                        self.cell_ops.remove(&stale);
+                    }
                     cell.phase = Phase::Resident { epoch: route.epoch };
                     self.eviction_permits.remove(&route.cell);
                 }
@@ -1042,7 +1090,7 @@ impl State {
         cell.waiting_activation = None;
         match start {
             ColdStart::ReadOwner => {
-                let op = self.op();
+                let op = self.cell_op(id);
                 cell.phase = Phase::ReadingOwner { op };
                 effects.push(Effect::ReadOwner {
                     op,
@@ -1118,7 +1166,7 @@ impl State {
     ) {
         debug_assert!(self.has_capacity());
         cell.waiting_for = None;
-        let op = self.op();
+        let op = self.cell_op(id);
         match activation {
             Activation::Claim(claim) => {
                 cell.phase = Phase::Acquiring {
@@ -1595,42 +1643,36 @@ impl State {
     /// timed-out compare-and-swap definite would let a second attempt
     /// overwrite an epoch that had in fact been applied.
     fn expire_operation(&mut self, op: OpId, now_ms: u64, effects: &mut Vec<Effect>) {
-        // A firing alarm is tracked on the cell rather than in its phase, so
-        // it is looked for first. Expiry re-arms it exactly as a failed
-        // handler would, which keeps alarms at-least-once instead of turning
-        // a stuck handler into a lost one.
-        if self.cells.values().any(|cell| {
-            matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op)
-        }) {
-            let now_mono_ms = self.now_mono_ms;
-            self.alarm_finished(op, now_ms, now_mono_ms, Err(Failure::Ambiguous), effects);
-            return;
-        }
-        // A gated write is tracked in `gated_writes`, not a cell phase, so it
-        // is resolved here before the phase scan. Ambiguous is the only safe
-        // class: the write may or may not be durable, so the client must not be
-        // told it succeeded.
+        // A gated write is tracked in `gated_writes`, not the op index.
+        // Ambiguous is the only safe class: the write may or may not be
+        // durable, so the client must not be told it succeeded.
         if self.gated_writes.contains_key(&op) {
             self.durable_reached(op, Err(Failure::Ambiguous), effects);
             return;
         }
-        let Some(id) = self.find_cell(|phase| match phase {
-            Phase::ReadingOwner { op: current }
-            | Phase::ReadingNodeLease { op: current, .. }
-            | Phase::ReadingCapacity { op: current, .. }
-            | Phase::Acquiring { op: current, .. }
-            | Phase::ReconcilingAcquire { op: current, .. }
-            | Phase::Restoring { op: current, .. }
-            | Phase::Starting { op: current, .. }
-            | Phase::Publishing { op: current, .. }
-            | Phase::EnsuringDurability { op: current, .. } => *current == op,
-            _ => false,
-        }) else {
+        // A peek, not a take: each arm below re-enters the op's own
+        // completion handler, and that handler consumes the index entry.
+        let Some(id) = self.cell_ops.get(&op).cloned() else {
             // Already answered, superseded, or fenced. A stale deadline has
             // nothing to expire, which is the ordinary case.
             return;
         };
-        let phase = self.cells.get(&id).map(|cell| cell.phase.clone());
+        let Some(cell) = self.cells.get(&id) else {
+            return;
+        };
+        // A firing alarm is tracked on the cell rather than in its phase, so
+        // it is looked for first. Expiry re-arms it exactly as a failed
+        // handler would, which keeps alarms at-least-once instead of turning
+        // a stuck handler into a lost one.
+        if matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op) {
+            let now_mono_ms = self.now_mono_ms;
+            self.alarm_finished(op, now_ms, now_mono_ms, Err(Failure::Ambiguous), effects);
+            return;
+        }
+        if phase_op(&cell.phase) != Some(op) {
+            return;
+        }
+        let phase = Some(cell.phase.clone());
         match phase {
             Some(Phase::ReadingOwner { .. }) => {
                 self.owner_read(op, 0, Err(Failure::Definite), effects)
@@ -1812,13 +1854,21 @@ impl State {
             self.cells.insert(id.to_string(), cell);
             return;
         }
-        if let Phase::EnsuringDurability { epoch, .. } = cell.phase {
+        if let Phase::EnsuringDurability { op, epoch } = cell.phase {
+            self.cell_ops.remove(&op);
             cell.phase = Phase::Resident { epoch };
         }
         let observed_before = match cell.alarm {
             Some(AlarmState::Armed { at_ms, .. }) | Some(AlarmState::Firing { at_ms, .. }) => at_ms,
             None => -1,
         };
+        // The assignment below replaces a firing alarm unconditionally. Its
+        // op entry is usually consumed already (`alarm_finished` routes
+        // through here), but a direct observation can land mid-fire, and the
+        // replaced op will then never match a lookup again.
+        if let Some(AlarmState::Firing { op, .. }) = cell.alarm {
+            self.cell_ops.remove(&op);
+        }
         cell.alarm = at_ms.filter(|at_ms| *at_ms >= 0).map(|at_ms| {
             let generation = self.next_timer_generation;
             self.next_timer_generation = self
@@ -1899,7 +1949,8 @@ impl State {
         }
         let epoch = match cell.phase {
             Phase::Resident { epoch } => epoch,
-            Phase::EnsuringDurability { epoch, .. } => {
+            Phase::EnsuringDurability { op, epoch } => {
+                self.cell_ops.remove(&op);
                 cell.phase = Phase::Resident { epoch };
                 epoch
             }
@@ -1955,7 +2006,7 @@ impl State {
                 return;
             }
         };
-        let op = self.op();
+        let op = self.cell_op(id);
         cell.alarm = Some(AlarmState::Firing {
             op,
             at_ms,
@@ -1980,9 +2031,8 @@ impl State {
         result: Result<(Option<i64>, bool), Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(id) = self.cells.iter().find_map(|(id, cell)| {
+        let Some(id) = self.take_cell_op(op, |cell| {
             matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op)
-                .then(|| id.clone())
         }) else {
             return;
         };
@@ -2105,7 +2155,7 @@ impl State {
             Phase::Resident { .. } => {
                 self.complete_request(&id, request, Ok(Route::Local), effects)
             }
-            Phase::EnsuringDurability { epoch, .. } => {
+            Phase::EnsuringDurability { op, epoch } => {
                 // The runtime is still published, so a new request wins the
                 // race with voluntary eviction. Retiring the operation makes
                 // its eventual durability completion harmless. The permit
@@ -2113,6 +2163,7 @@ impl State {
                 // counts against `max_evictions` forever and eventually
                 // stands every future eviction down.
                 let epoch = *epoch;
+                self.cell_ops.remove(op);
                 cell.phase = Phase::Resident { epoch };
                 self.eviction_permits.remove(&id);
                 self.complete_request(&id, request, Ok(Route::Local), effects);
@@ -2245,7 +2296,7 @@ impl State {
         claim: Claim,
         effects: &mut Vec<Effect>,
     ) {
-        let op = self.op();
+        let op = self.cell_op(id);
         cell.phase = Phase::ReadingCapacity {
             op,
             claim: claim.clone(),
@@ -2301,14 +2352,13 @@ impl State {
         result: Result<Option<OwnerRecord>, Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(id) = self.cells.iter().find_map(|(id, cell)| {
+        let Some(id) = self.take_cell_op(op, |cell| {
             matches!(
                 cell.phase,
                 Phase::ReadingOwner { op: current }
                     | Phase::ReconcilingAcquire { op: current, .. }
                     if current == op
             )
-            .then(|| id.clone())
         }) else {
             return;
         };
@@ -2389,7 +2439,7 @@ impl State {
                     );
                 } else {
                     self.node_lease_cache.remove(&owner);
-                    let next = self.op();
+                    let next = self.cell_op(&id);
                     cell.phase = Phase::ReadingNodeLease {
                         op: next,
                         owner: record,
@@ -2432,9 +2482,9 @@ impl State {
         result: Result<Option<NodeLeaseRecord>, Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(id) = self.find_cell(
-            |phase| matches!(phase, Phase::ReadingNodeLease { op: current, .. } if *current == op),
-        ) else {
+        let Some(id) = self.take_cell_op(op, |cell| {
+            matches!(cell.phase, Phase::ReadingNodeLease { op: current, .. } if current == op)
+        }) else {
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
@@ -2462,9 +2512,9 @@ impl State {
         result: Result<Vec<CapacityPeer>, Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(id) = self.find_cell(
-            |phase| matches!(phase, Phase::ReadingCapacity { op: current, .. } if *current == op),
-        ) else {
+        let Some(id) = self.take_cell_op(op, |cell| {
+            matches!(cell.phase, Phase::ReadingCapacity { op: current, .. } if current == op)
+        }) else {
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
@@ -2629,8 +2679,9 @@ impl State {
         result: Result<CasOutcome, Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(id) = self.find_cell(
-            |phase| matches!(phase, Phase::Acquiring { op: current, .. } if *current == op),
+        let Some(id) = self.take_cell_op(
+            op,
+            |cell| matches!(cell.phase, Phase::Acquiring { op: current, .. } if current == op),
         ) else {
             return;
         };
@@ -2641,7 +2692,7 @@ impl State {
         let claim = claim.clone();
         match result {
             Ok(CasOutcome::Applied) => {
-                let next = self.op();
+                let next = self.cell_op(&id);
                 let spec = RestoreSpec {
                     epoch: claim.epoch,
                     fresh: matches!(claim.guard, CasGuard::Absent),
@@ -2659,7 +2710,7 @@ impl State {
                 });
             }
             Ok(CasOutcome::Rejected) => {
-                let next = self.op();
+                let next = self.cell_op(&id);
                 cell.phase = Phase::ReadingOwner { op: next };
                 effects.push(Effect::ReadOwner {
                     op: next,
@@ -2667,7 +2718,7 @@ impl State {
                 });
             }
             Err(Failure::Ambiguous) if claim.reconciles < MAX_ACQUIRE_RECONCILES => {
-                let next = self.op();
+                let next = self.cell_op(&id);
                 let claim = Claim {
                     reconciles: claim.reconciles + 1,
                     ..claim
@@ -2700,8 +2751,9 @@ impl State {
         result: Result<RestoreOutcome, Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(id) = self.find_cell(
-            |phase| matches!(phase, Phase::Restoring { op: current, .. } if *current == op),
+        let Some(id) = self.take_cell_op(
+            op,
+            |cell| matches!(cell.phase, Phase::Restoring { op: current, .. } if current == op),
         ) else {
             return;
         };
@@ -2739,7 +2791,7 @@ impl State {
                         covered: alarm.covered,
                     });
                 }
-                let next = self.op();
+                let next = self.cell_op(&id);
                 cell.phase = Phase::Starting { op: next, epoch };
                 effects.push(Effect::StartRuntime {
                     op: next,
@@ -2762,8 +2814,9 @@ impl State {
         result: Result<(), Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(id) = self.find_cell(
-            |phase| matches!(phase, Phase::Starting { op: current, .. } if *current == op),
+        let Some(id) = self.take_cell_op(
+            op,
+            |cell| matches!(cell.phase, Phase::Starting { op: current, .. } if current == op),
         ) else {
             self.compensate_retired_runtime(op, result, effects);
             return;
@@ -2774,7 +2827,7 @@ impl State {
         };
         match result {
             Ok(()) => {
-                let next = self.op();
+                let next = self.cell_op(&id);
                 cell.phase = Phase::Publishing { op: next, epoch };
                 effects.push(Effect::Publish {
                     op: next,
@@ -2792,8 +2845,9 @@ impl State {
     }
 
     fn published(&mut self, op: OpId, result: Result<(), Failure>, effects: &mut Vec<Effect>) {
-        let Some(id) = self.find_cell(
-            |phase| matches!(phase, Phase::Publishing { op: current, .. } if *current == op),
+        let Some(id) = self.take_cell_op(
+            op,
+            |cell| matches!(cell.phase, Phase::Publishing { op: current, .. } if current == op),
         ) else {
             self.compensate_retired_runtime(op, result, effects);
             return;
@@ -2808,7 +2862,7 @@ impl State {
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
             Err(_) => {
-                let next = self.op();
+                let next = self.cell_op(&id);
                 cell.phase = Phase::Cleaning {
                     op: next,
                     epoch,
@@ -2830,12 +2884,7 @@ impl State {
     /// simply leaves the record naming this node -- correct, if less useful,
     /// and the next eviction gets another chance.
     fn owner_released(&mut self, op: OpId, result: Result<CasOutcome, Failure>) {
-        let Some(id) = self
-            .cells
-            .iter()
-            .find(|(_, cell)| cell.releasing == Some(op))
-            .map(|(id, _)| id.clone())
-        else {
+        let Some(id) = self.take_cell_op(op, |cell| cell.releasing == Some(op)) else {
             return;
         };
         let cell = self.cells.get_mut(&id).expect("cell found above");
@@ -2850,8 +2899,9 @@ impl State {
     }
 
     fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
-        let Some(id) = self.find_cell(
-            |phase| matches!(phase, Phase::Cleaning { op: current, .. } if *current == op),
+        let Some(id) = self.take_cell_op(
+            op,
+            |cell| matches!(cell.phase, Phase::Cleaning { op: current, .. } if current == op),
         ) else {
             return;
         };
@@ -2870,6 +2920,9 @@ impl State {
             // the re-read costs one GET on a path that was already failing.
             StopCause::Reset => {
                 cell.phase = Phase::Inactive;
+                if let Some(AlarmState::Firing { op, .. }) = cell.alarm {
+                    self.cell_ops.remove(&op);
+                }
                 cell.alarm = None;
                 cell.alarm_wake = false;
                 cell.websockets.clear();
@@ -2888,7 +2941,7 @@ impl State {
                 // node that has already decided it has no room. Publishing it
                 // as unowned is what turns an eviction into shed load.
                 if rebalance {
-                    let op = self.op();
+                    let op = self.cell_op(&id);
                     cell.releasing = Some(op);
                     effects.push(Effect::ReleaseOwner {
                         op,
@@ -2926,8 +2979,8 @@ impl State {
         effects: &mut Vec<Effect>,
     ) {
         let now = self.now_mono_ms;
-        let Some(id) = self.find_cell(|phase| {
-            matches!(phase, Phase::EnsuringDurability { op: current, .. } if *current == op)
+        let Some(id) = self.take_cell_op(op, |cell| {
+            matches!(cell.phase, Phase::EnsuringDurability { op: current, .. } if current == op)
         }) else {
             return;
         };
@@ -2937,8 +2990,11 @@ impl State {
         };
         match result {
             Ok(()) => {
+                // Minted inline: `cell` still borrows the map, and field
+                // accesses split where a method call cannot.
                 let stop = self.next_op;
                 self.next_op = self.next_op.checked_add(1).expect("operation id exhausted");
+                self.cell_ops.insert(stop, id.clone());
                 let rebalance = cell.evict_rebalance;
                 cell.phase = Phase::Cleaning {
                     op: stop,
@@ -3004,7 +3060,7 @@ impl State {
             return false;
         };
         let epoch = *epoch;
-        let op = self.op();
+        let op = self.cell_op(id);
         let Some(cell) = self.cells.get_mut(id) else {
             return false;
         };
@@ -3327,8 +3383,13 @@ impl State {
             self.active_requests.remove(&request);
             self.gate_pinned.remove(&request);
         }
-        let op = self.op();
+        let op = self.cell_op(id);
         if let Some(cell) = self.cells.get_mut(id) {
+            // The phase being replaced may hold an op that will now never
+            // complete against it; its index entry must not outlive it.
+            if let Some(stale) = phase_op(&cell.phase) {
+                self.cell_ops.remove(&stale);
+            }
             cell.phase = Phase::Cleaning {
                 op,
                 epoch,
@@ -3486,6 +3547,16 @@ impl State {
                 });
             }
             self.finish_requests(&id, &mut cell, Err(RequestError::NodeFenced), effects);
+            // The phase and alarm die here without completing; their ops can
+            // never match a lookup again. The release op survives on purpose:
+            // `owner_released` still consumes it after a fence, as it did
+            // when resolution was a scan.
+            if let Some(stale) = phase_op(&cell.phase) {
+                self.cell_ops.remove(&stale);
+            }
+            if let Some(AlarmState::Firing { op, .. }) = cell.alarm {
+                self.cell_ops.remove(&op);
+            }
             cell.phase = Phase::Fenced;
             cell.waiting_for = None;
             cell.waiting_activation = None;
@@ -3494,12 +3565,6 @@ impl State {
             cell.websockets.clear();
             self.cells.insert(id, cell);
         }
-    }
-
-    fn find_cell(&self, predicate: impl Fn(&Phase) -> bool) -> Option<CellId> {
-        self.cells
-            .iter()
-            .find_map(|(id, cell)| predicate(&cell.phase).then(|| id.clone()))
     }
 
     fn compensate_retired_runtime(
@@ -3720,6 +3785,23 @@ fn phase_depends_on_node_lease(phase: &Phase) -> bool {
             | Phase::Cleaning { .. }
             | Phase::Resident { .. }
     )
+}
+
+/// The in-flight operation a phase is waiting on, if it is waiting on one.
+fn phase_op(phase: &Phase) -> Option<OpId> {
+    match phase {
+        Phase::ReadingOwner { op }
+        | Phase::ReadingNodeLease { op, .. }
+        | Phase::ReadingCapacity { op, .. }
+        | Phase::Acquiring { op, .. }
+        | Phase::ReconcilingAcquire { op, .. }
+        | Phase::Restoring { op, .. }
+        | Phase::Starting { op, .. }
+        | Phase::Publishing { op, .. }
+        | Phase::EnsuringDurability { op, .. }
+        | Phase::Cleaning { op, .. } => Some(*op),
+        _ => None,
+    }
 }
 
 fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
