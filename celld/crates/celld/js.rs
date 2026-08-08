@@ -1363,6 +1363,21 @@ pub struct Compat {
     pub websocket_standard_binary_type: bool,
 }
 
+/// A non-main module the worker's main module may import, tagged by how the
+/// runtime materializes it.
+pub enum ModuleSource {
+    /// UTF-8 content served as `export default "<content>"` (wrangler's Text
+    /// rule), registered under the given specifier verbatim.
+    Text(String),
+    /// JS source compiled as a sibling ES module (Worker Loader multi-module
+    /// bundles), registered under both `name` and `./name`.
+    EsModule(String),
+    /// Wasm bytes served as a module whose default export is the compiled
+    /// `WebAssembly.Module` (Wrangler's `CompiledWasm` rule), registered
+    /// under both `name` and `./name`.
+    Wasm(bytes::Bytes),
+}
+
 pub struct WorkerConfig {
     src: String,
     pub script_name: String,
@@ -1372,7 +1387,8 @@ pub struct WorkerConfig {
     ai_binding: Option<String>,
     vars: Vec<(String, String)>,
     node: String,
-    text: Vec<(String, String)>,
+    /// The worker's non-main modules, so the main module can import siblings.
+    modules: Vec<(String, ModuleSource)>,
     compat: Compat,
     /// `[[services]]`: (binding name, target script, optional entrypoint).
     /// The target runs in this process; see [[service-bindings]].
@@ -1386,9 +1402,6 @@ pub struct WorkerConfig {
     /// Extra `env` values a loaded worker was handed, as a JSON object string
     /// merged onto its `env`. Loader-only; empty for normal workers.
     loader_env: Option<String>,
-    /// A loaded worker's non-main modules as (name, source), so the main module
-    /// can import siblings. Loader-only; empty for normal single-file bundles.
-    loader_modules: Vec<(String, String)>,
 }
 
 pub struct WorkerConfigOptions {
@@ -1400,7 +1413,7 @@ pub struct WorkerConfigOptions {
     pub ai_binding: Option<String>,
     pub vars: Vec<(String, String)>,
     pub node: String,
-    pub text: Vec<(String, String)>,
+    pub modules: Vec<(String, ModuleSource)>,
     pub compat: Compat,
 }
 
@@ -1415,7 +1428,7 @@ impl WorkerConfig {
             ai_binding,
             vars,
             node,
-            text,
+            modules,
             compat,
         } = options;
         Self {
@@ -1427,14 +1440,13 @@ impl WorkerConfig {
             ai_binding,
             vars,
             node,
-            text,
+            modules,
             compat,
             services: Vec::new(),
             asset_binding: None,
             loader_binding: None,
             egress: EgressPolicy::Allow,
             loader_env: None,
-            loader_modules: Vec::new(),
         }
     }
 
@@ -1453,12 +1465,6 @@ impl WorkerConfig {
     /// Merge `env` (a JSON object string) onto a loaded worker's `env`.
     fn with_loader_env(mut self, env: Option<String>) -> Self {
         self.loader_env = env;
-        self
-    }
-
-    /// Non-main modules a loaded worker's main module may import.
-    fn with_loader_modules(mut self, modules: Vec<(String, String)>) -> Self {
-        self.loader_modules = modules;
         self
     }
 
@@ -1623,6 +1629,41 @@ fn finish_terminated_actor_event(scope: &mut v8::PinScope, actor_scope: &str) {
     let actor_scope = v8::String::new(scope, actor_scope).unwrap();
     let recv = v8::undefined(scope).into();
     let _ = function.call(scope, recv, &[actor_scope.into()]);
+}
+
+/// Compile and run a JS expression that evaluates to a function.
+fn compile_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    src: &str,
+) -> Result<v8::Local<'s, v8::Function>> {
+    let code = v8::String::new(scope, src).unwrap();
+    let script =
+        v8::Script::compile(scope, code, None).ok_or_else(|| anyhow!("compile shim: {src}"))?;
+    let value = script
+        .run(scope)
+        .ok_or_else(|| anyhow!("run shim: {src}"))?;
+    value
+        .try_into()
+        .map_err(|_| anyhow!("shim is not a function: {src}"))
+}
+
+/// Whether `register_entrypoints` put `name` in the `__cell.<registry>`
+/// object (e.g. `entrypoints`, `doExports`).
+fn cell_registry_has(scope: &mut v8::PinScope, registry: &str, name: &str) -> Result<bool> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let cell_key = v8::String::new(scope, "__cell").unwrap();
+    let registry_key = v8::String::new(scope, registry).unwrap();
+    let registry_obj = global
+        .get(scope, cell_key.into())
+        .and_then(|value| value.to_object(scope))
+        .and_then(|cell| cell.get(scope, registry_key.into()))
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell.{registry} registry"))?;
+    let name_key = v8::String::new(scope, name).unwrap();
+    Ok(registry_obj
+        .has_own_property(scope, name_key.into())
+        .unwrap_or(false))
 }
 
 fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
@@ -2902,7 +2943,6 @@ impl Worker {
         let script_name = config.script_name.as_str();
         let do_classes = config.do_classes.as_slice();
         let node = config.node.as_str();
-        let text = config.text.as_slice();
         let compat = config.compat;
         let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
         let mut isolate = v8::Isolate::new(params);
@@ -2941,10 +2981,9 @@ impl Worker {
                 Some(m) => m,
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
-            register_stubs(scope, src, text); // cloudflare:*/node:* + text modules
-            if !config.loader_modules.is_empty() {
-                register_loader_modules(scope, &config.loader_modules);
-            }
+            register_stubs(scope, src, &config.modules); // cloudflare:*/node:* + text modules
+            register_wasm_modules(scope, &config.modules);
+            register_loader_modules(scope, &config.modules);
             module
                 .instantiate_module(scope, resolve_external)
                 .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
@@ -3008,11 +3047,31 @@ impl Worker {
                 .to_object(scope)
                 .ok_or_else(|| anyhow!("default not object"))?;
             let fk = v8::String::new(scope, "fetch").unwrap();
-            let f: v8::Local<v8::Function> = default
+            let fetch_value = default
                 .get(scope, fk.into())
-                .ok_or_else(|| anyhow!("no fetch"))?
-                .try_into()
-                .map_err(|_| anyhow!("fetch not fn"))?;
+                .ok_or_else(|| anyhow!("no fetch"))?;
+            let default_is_entrypoint =
+                default.is_function() && cell_registry_has(scope, "entrypoints", "default")?;
+            let f: v8::Local<v8::Function> = if fetch_value.is_function() {
+                fetch_value.try_into().expect("function casts to Function")
+            } else if default_is_entrypoint {
+                // A class-based default entrypoint (extends WorkerEntrypoint)
+                // keeps fetch on the prototype, so route through the
+                // harness's cached instance like a named entrypoint. Only a
+                // registered entrypoint dispatches that way — any other
+                // callable would load fine and then 500 on every request.
+                compile_fn(
+                    scope,
+                    "(req) => globalThis.__dispatchEntrypointFetch('default', req)",
+                )?
+            } else if default.is_function() && cell_registry_has(scope, "doExports", "default")? {
+                return Err(anyhow!(
+                    "the default export is a Durable Object class; export a fetch \
+                     handler or a WorkerEntrypoint class as the default"
+                ));
+            } else {
+                return Err(anyhow!("fetch not fn"));
+            };
 
             // Lets a self-targeted service binding invoke the handler in
             // this isolate instead of crossing to a pool thread.
@@ -3028,10 +3087,27 @@ impl Worker {
                     // Optional scheduled handler, reached by a self-targeted
                     // service binding's scheduled().
                     let sk = v8::String::new(scope, "scheduled").unwrap();
-                    if let Some(handler) = default.get(scope, sk.into()) {
-                        if handler.is_function() {
-                            let key_ = v8::String::new(scope, "selfScheduled").unwrap();
-                            cell.set(scope, key_.into(), handler);
+                    let key_ = v8::String::new(scope, "selfScheduled").unwrap();
+                    let own = default
+                        .get(scope, sk.into())
+                        .filter(|handler| handler.is_function());
+                    if let Some(handler) = own {
+                        cell.set(scope, key_.into(), handler);
+                    } else if default_is_entrypoint {
+                        // A class-based default entrypoint keeps scheduled on
+                        // the prototype; dispatch through the cached instance
+                        // like fetch above.
+                        let pk = v8::String::new(scope, "prototype").unwrap();
+                        let proto_scheduled = default
+                            .get(scope, pk.into())
+                            .and_then(|proto| proto.to_object(scope))
+                            .and_then(|proto| proto.get(scope, sk.into()));
+                        if proto_scheduled.is_some_and(|handler| handler.is_function()) {
+                            let shim = compile_fn(
+                                scope,
+                                "(ctrl) => globalThis.__dispatchEntrypointScheduled('default', ctrl)",
+                            )?;
+                            cell.set(scope, key_.into(), shim.into());
                         }
                     }
                 }
@@ -3678,25 +3754,67 @@ fn op_loader_load(
         );
     };
     // Every module other than the main one is a sibling the main module may
-    // import.
-    let loader_modules: Vec<(String, String)> = code
-        .get("modules")
-        .and_then(|m| m.as_object())
-        .map(|m| {
-            m.iter()
-                .filter(|(name, _)| name.as_str() != main)
-                .filter_map(|(name, v)| v.as_str().map(|s| (name.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
+    // import. JS modules arrive in the JSON as strings; anything else there is
+    // rejected — JSON.stringify would already have mangled it, and dropping it
+    // silently leaves the loaded worker failing instantiation with an
+    // unresolved specifier that never names the cause. Wasm modules arrive
+    // out of band as the second argument, an array of `[name, Uint8Array]`
+    // pairs, which keeps the blobs out of the JSON payload entirely.
+    let mut modules: Vec<(String, ModuleSource)> = Vec::new();
+    if let Some(map) = code.get("modules").and_then(|m| m.as_object()) {
+        for (name, value) in map.iter().filter(|(name, _)| name.as_str() != main) {
+            let Some(source) = value.as_str() else {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: module {name:?} must be a string or wasm bytes"),
+                );
+            };
+            modules.push((name.clone(), ModuleSource::EsModule(source.to_string())));
+        }
+    }
+    let sideband = args.get(1);
+    if !sideband.is_undefined() {
+        let Ok(entries) = v8::Local::<v8::Array>::try_from(sideband) else {
+            return loader_throw(scope, "worker loader: wasm modules must be an array");
+        };
+        for index in 0..entries.length() {
+            let entry = entries
+                .get_index(scope, index)
+                .and_then(|entry| v8::Local::<v8::Array>::try_from(entry).ok())
+                .and_then(|pair| Some((pair.get_index(scope, 0)?, pair.get_index(scope, 1)?)))
+                .filter(|(name, _)| name.is_string())
+                .and_then(|(name, value)| {
+                    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
+                    Some((name.to_rust_string_lossy(scope), view))
+                });
+            let Some((name, view)) = entry else {
+                return loader_throw(scope, "worker loader: malformed wasm module entry");
+            };
+            // A name carried by both the JSON map and the side-band would
+            // silently shadow one module with the other in the registry;
+            // refuse it the way a non-string JSON module is refused.
+            if name == main || modules.iter().any(|(existing, _)| *existing == name) {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: duplicate module name {name:?}"),
+                );
+            }
+            let mut bytes = vec![0u8; view.byte_length()];
+            view.copy_contents(&mut bytes);
+            modules.push((name, ModuleSource::Wasm(bytes.into())));
+        }
+    }
     // Total module bytes, checked before compiling anything (the oversized
     // module is never parsed) — the extra modules are not yet loaded but do
     // count against the ceiling, as upstream.
-    let code_size: usize = code
-        .get("modules")
-        .and_then(|m| m.as_object())
-        .map(|m| m.values().filter_map(|v| v.as_str()).map(str::len).sum())
-        .unwrap_or(0);
+    let code_size: usize = src.len()
+        + modules
+            .iter()
+            .map(|(_, source)| match source {
+                ModuleSource::Text(source) | ModuleSource::EsModule(source) => source.len(),
+                ModuleSource::Wasm(bytes) => bytes.len(),
+            })
+            .sum::<usize>();
     if code_size > MAX_DYNAMIC_WORKER_CODE_SIZE {
         return loader_throw(
             scope,
@@ -3766,12 +3884,11 @@ fn op_loader_load(
             ai_binding: None,
             vars: Vec::new(),
             node: String::new(),
-            text: Vec::new(),
+            modules,
             compat,
         })
         .with_egress(egress)
-        .with_loader_env(loader_env)
-        .with_loader_modules(loader_modules),
+        .with_loader_env(loader_env),
     );
     let (tx, rx) = std::sync::mpsc::channel::<LoaderJob>();
     loader_registry().lock().unwrap().insert(id, tx);
@@ -5801,7 +5918,8 @@ use bootstrap::{
 };
 use modules::{
     compile_module, host_import_module_dynamically, install_lazy_globals, op_builtin_module,
-    register_loader_modules, register_stubs, resolve_external, ModuleRegistry,
+    register_loader_modules, register_stubs, register_wasm_modules, resolve_external,
+    ModuleRegistry,
 };
 /// Like `make_request`, but marks the request as incoming. Its signal is
 /// registered only if the handler actually suspends, preserving the

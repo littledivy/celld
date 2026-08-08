@@ -401,7 +401,11 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
 /// Compile one stub module per external specifier into the isolate's module
 /// registry. Run before
 /// instantiating a real bundle; `resolve_external` then serves them.
-pub(super) fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(String, String)]) {
+pub(super) fn register_stubs(
+    scope: &mut v8::PinScope,
+    src: &str,
+    modules: &[(String, ModuleSource)],
+) {
     modreg(scope).0.lock().unwrap().clear();
     let reg = |spec: String, source: String, scope: &mut v8::PinScope| {
         if let Some(m) = compile_module(scope, &spec, &source) {
@@ -423,7 +427,10 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(Strin
         reg(spec, s, scope);
     }
     // sibling text modules (wrangler Text rule: `import md from './x.md'`)
-    for (spec, content) in text {
+    for (spec, source) in modules {
+        let ModuleSource::Text(content) = source else {
+            continue;
+        };
         let s = format!(
             "export default {};",
             serde_json::to_string(content).unwrap()
@@ -436,14 +443,176 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, src: &str, text: &[(Strin
     );
 }
 
+/// Compile `source` and insert it into the isolate's module registry under
+/// both `name` and `./name`, so bare and relative sibling imports resolve to
+/// one module.
+fn register_sibling_module(scope: &mut v8::PinScope, name: &str, source: &str) {
+    let Some(m) = compile_module(scope, name, source) else {
+        tracing::warn!(%name, "sibling module failed to compile");
+        return;
+    };
+    let g = v8::Global::new(scope, m);
+    let registry = modreg(scope);
+    let mut reg = registry.0.lock().unwrap();
+    reg.insert(name.to_string(), g.clone());
+    reg.insert(format!("./{name}"), g);
+}
+
+/// Compiled-wasm modules shared process-wide: the first isolate to see a blob
+/// compiles it and caches the `CompiledWasmModule`; every later isolate (each
+/// pool thread, each DO cell activation) rehydrates that without recompiling,
+/// as workerd does via `FromCompiledModule`. Bounded LRU: deployed modules
+/// are fixed at startup (a redeploy restarts the process), but the Worker
+/// Loader can stream in distinct wasm blobs at runtime, so modules that
+/// evicted dynamic workers leave behind age out instead of accumulating
+/// for the life of the daemon.
+#[derive(Default)]
+struct CompiledWasmCache {
+    entries: HashMap<[u8; 32], (v8::CompiledWasmModule, u64)>,
+    tick: u64,
+}
+
+const MAX_COMPILED_WASM_MODULES: usize = 32;
+
+impl CompiledWasmCache {
+    fn get(&mut self, hash: &[u8; 32]) -> Option<&v8::CompiledWasmModule> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.entries.get_mut(hash).map(|(module, used)| {
+            *used = tick;
+            &*module
+        })
+    }
+
+    fn insert(&mut self, hash: [u8; 32], module: v8::CompiledWasmModule) {
+        if self.entries.len() >= MAX_COMPILED_WASM_MODULES {
+            let lru = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(hash, _)| *hash);
+            if let Some(lru) = lru {
+                self.entries.remove(&lru);
+            }
+        }
+        self.tick += 1;
+        self.entries.insert(hash, (module, self.tick));
+    }
+}
+
+/// Compile wasm bytes behind a TryCatch (so invalid bytes cannot leave a
+/// pending exception dangling over the rest of the load) and record the
+/// compiled module in the shared cache for later isolates. The compile runs
+/// outside the cache lock; only the insert takes it.
+fn compile_wasm<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+    hash: [u8; 32],
+    cache: &Mutex<CompiledWasmCache>,
+) -> Result<v8::Local<'s, v8::WasmModuleObject>, String> {
+    let compiled = {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tcs = &mut tc.init();
+        match v8::WasmModuleObject::compile(tcs, bytes) {
+            Some(module) => {
+                cache
+                    .lock()
+                    .unwrap()
+                    .insert(hash, module.get_compiled_module());
+                Ok(v8::Global::new(tcs, module))
+            }
+            None => Err(exc!(tcs)),
+        }
+    };
+    compiled.map(|module| v8::Local::new(scope, &module))
+}
+
+/// Register each sibling wasm module under its name and `./name` as a stub
+/// whose default export is the compiled `WebAssembly.Module` — the shape
+/// workerd gives a `CompiledWasm` module import, which is what
+/// wasm-bindgen/workers-rs bundles expect from `import x from "./x.wasm"`.
+/// Each stub reads its compiled module from `globalThis.__wasmModules`, and
+/// its one-time evaluation consumes that entry.
+pub(super) fn register_wasm_modules(scope: &mut v8::PinScope, modules: &[(String, ModuleSource)]) {
+    static COMPILED: OnceLock<Mutex<CompiledWasmCache>> = OnceLock::new();
+    let wasm = modules.iter().filter_map(|(name, source)| match source {
+        ModuleSource::Wasm(bytes) => Some((name, bytes)),
+        _ => None,
+    });
+    let mut table = None;
+    let cache = COMPILED.get_or_init(Default::default);
+    for (name, bytes) in wasm {
+        let table = *table.get_or_insert_with(|| {
+            // Non-enumerable, like every host-injected global (see the
+            // `ops!` macro): a bundle walking `globalThis` must not find
+            // runtime internals.
+            let global = scope.get_current_context().global(scope);
+            let table = v8::Object::new(scope);
+            let table_key = v8::String::new(scope, "__wasmModules").unwrap();
+            global.define_own_property(
+                scope,
+                table_key.into(),
+                table.into(),
+                v8::PropertyAttribute::DONT_ENUM,
+            );
+            table
+        });
+        use sha2::Digest;
+        let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        // `CompiledWasmModule` is not Clone, so the rehydrate reads the cache
+        // entry in place; `from_compiled_module` shares the compiled code
+        // rather than recompiling, so the lock is held only briefly.
+        let cached = {
+            let mut cache = cache.lock().unwrap();
+            cache
+                .get(&hash)
+                .and_then(|compiled| v8::WasmModuleObject::from_compiled_module(scope, compiled))
+        };
+        let module = match cached {
+            Some(module) => Ok(module),
+            None => compile_wasm(scope, bytes, hash, cache),
+        };
+        let quoted = serde_json::to_string(name).unwrap();
+        let source = match module {
+            Ok(module) => {
+                let key = v8::String::new(scope, name).unwrap();
+                table.set(scope, key.into(), module.into());
+                format!(
+                    "const m = globalThis.__wasmModules[{quoted}];\n\
+                     delete globalThis.__wasmModules[{quoted}];\n\
+                     export default m;"
+                )
+            }
+            // The importing module reports the failure, matching the eager
+            // `new WebAssembly.Module(bytes)` stub this replaces.
+            Err(error) => {
+                tracing::warn!(%name, %error, "wasm module failed to compile");
+                let message =
+                    serde_json::to_string(&format!("{name} failed to compile: {error}")).unwrap();
+                format!("throw new WebAssembly.CompileError({message});")
+            }
+        };
+        register_sibling_module(scope, name, &source);
+    }
+}
+
 /// Register a loaded worker's sibling JS modules (Worker Loader multi-module
 /// bundles), in addition to the builtins `register_stubs` already added for the
 /// main module. Each module is registered under its own name and `./name` so
 /// both bare and relative sibling imports resolve; the whole graph links when
 /// the main module instantiates. Any builtin a sibling imports (and the main
 /// module did not) is stubbed too.
-pub(super) fn register_loader_modules(scope: &mut v8::PinScope, modules: &[(String, String)]) {
-    for (_name, source) in modules {
+pub(super) fn register_loader_modules(
+    scope: &mut v8::PinScope,
+    modules: &[(String, ModuleSource)],
+) {
+    let es_modules = || {
+        modules.iter().filter_map(|(name, source)| match source {
+            ModuleSource::EsModule(source) => Some((name, source)),
+            _ => None,
+        })
+    };
+    for (_name, source) in es_modules() {
         for (spec, names) in scan_external_imports(source) {
             if modreg(scope).0.lock().unwrap().contains_key(&spec) {
                 continue;
@@ -460,16 +629,8 @@ pub(super) fn register_loader_modules(scope: &mut v8::PinScope, modules: &[(Stri
             }
         }
     }
-    for (name, source) in modules {
-        let Some(m) = compile_module(scope, name, source) else {
-            tracing::warn!(%name, "loader module failed to compile");
-            continue;
-        };
-        let g = v8::Global::new(scope, m);
-        let registry = modreg(scope);
-        let mut reg = registry.0.lock().unwrap();
-        reg.insert(name.clone(), g.clone());
-        reg.insert(format!("./{name}"), g);
+    for (name, source) in es_modules() {
+        register_sibling_module(scope, name, source);
     }
 }
 

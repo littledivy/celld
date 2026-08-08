@@ -543,7 +543,7 @@ fn run_suite_with(
                     ai_binding: None,
                     vars: Vec::new(),
                     node: "test-node".to_string(),
-                    text: Vec::new(),
+                    modules: Vec::new(),
                     compat: crate::js::Compat::default(),
                 })
                 .with_services(worker.services.clone()),
@@ -576,7 +576,7 @@ fn run_suite_with(
                 ai_binding: None,
                 vars: Vec::new(),
                 node: "test-node".to_string(),
-                text: Vec::new(),
+                modules: Vec::new(),
                 compat: extra.compat,
             })
             .with_services(services.clone())
@@ -1834,7 +1834,7 @@ fn worker_loader_perf_probe() {
                 ai_binding: None,
                 vars: Vec::new(),
                 node: "probe-node".to_string(),
-                text: Vec::new(),
+                modules: Vec::new(),
                 compat: crate::js::Compat::default(),
             },
         ))

@@ -287,7 +287,7 @@ fn test_worker_for_script_with_owned(
             ai_binding: None,
             vars: Vec::new(),
             node: "test-node".to_string(),
-            text: Vec::new(),
+            modules: Vec::new(),
             compat: Compat {
                 delete_all_deletes_alarm,
                 // The upstream suites this fixture merges run with the js_rpc
@@ -877,7 +877,7 @@ fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
             ai_binding: None,
             vars: Vec::new(),
             node: "test-node".to_string(),
-            text: Vec::new(),
+            modules: Vec::new(),
             compat: Compat::default(),
         })
         .with_services(vec![
@@ -1322,7 +1322,7 @@ fn workerd_process_exit_during_module_evaluation_stops_evaluation() {
             ai_binding: None,
             vars: Vec::new(),
             node: "test-node".to_string(),
-            text: Vec::new(),
+            modules: Vec::new(),
             compat: Compat::default(),
         },
         &[],
@@ -1372,7 +1372,7 @@ fn workerd_process_exit_replaces_the_default_worker_isolate() {
             ai_binding: None,
             vars: Vec::new(),
             node: "test-node".to_string(),
-            text: Vec::new(),
+            modules: Vec::new(),
             compat: Compat::default(),
         },
         &[],

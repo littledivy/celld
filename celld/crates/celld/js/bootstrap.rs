@@ -360,6 +360,7 @@ pub(super) fn register_entrypoints(
         return Ok(());
     };
     let yes = v8::Boolean::new(scope, true);
+    let extends = compile_fn(scope, EXTENDS_SRC)?;
     for index in 0..names.length() {
         let Some(name) = names.get_index(scope, index) else {
             continue;
@@ -375,23 +376,49 @@ pub(super) fn register_entrypoints(
             }
             continue;
         }
-        // Walk the prototype chain rather than calling anything.
-        let mut proto = value.to_object(scope).and_then(|o| o.get_prototype(scope));
-        while let Some(current) = proto {
-            if current == entrypoint_base {
-                entrypoints.set(scope, name, value);
-                break;
-            }
-            if current == durable_base {
-                do_exports.set(scope, name, yes.into());
-                break;
-            }
-            proto = current
-                .to_object(scope)
-                .and_then(|o| o.get_prototype(scope));
+        // Walk the prototype chain rather than calling anything. The walk
+        // runs in JS: Reflect.getPrototypeOf honors Proxy exports (SDK shims
+        // like workers-rs wrap their classes), which the host-side
+        // Object::GetPrototype does not.
+        if call_extends(scope, extends, value, entrypoint_base)? {
+            entrypoints.set(scope, name, value);
+        } else if call_extends(scope, extends, value, durable_base)? {
+            do_exports.set(scope, name, yes.into());
         }
     }
     Ok(())
+}
+
+/// `(cls, base) => base is on cls's prototype chain`, via Reflect so Proxy
+/// wrappers report the prototype their handler exposes. A getPrototypeOf trap
+/// also makes the chain user-controlled (a cycle, or a fresh Proxy per hop,
+/// is spec-legal on an extensible target), so track visited links and cap the
+/// walk rather than let it hang the load.
+const EXTENDS_SRC: &str = "((cls, base) => { \
+    const seen = new Set(); \
+    for (let p = Reflect.getPrototypeOf(cls); p; p = Reflect.getPrototypeOf(p)) { \
+        if (p === base) return true; \
+        if (seen.has(p) || seen.size >= 1000) return false; \
+        seen.add(p); \
+    } \
+    return false; })";
+
+/// The walk crosses into user code when an export is a Proxy, so it can throw
+/// (a revoked Proxy, a throwing getPrototypeOf trap). Pin a TryCatch and
+/// surface that as a load error rather than misclassifying the export.
+fn call_extends(
+    scope: &mut v8::PinScope,
+    extends: v8::Local<v8::Function>,
+    class: v8::Local<v8::Value>,
+    base: v8::Local<v8::Value>,
+) -> Result<bool> {
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let scope = &mut tc.init();
+    let recv = v8::undefined(scope).into();
+    match extends.call(scope, recv, &[class, base]) {
+        Some(result) => Ok(result.is_true()),
+        None => Err(anyhow!("inspect export prototype chain: {}", exc!(scope))),
+    }
 }
 
 /// Mark which cell scopes are local to this node and record the node id. Every
