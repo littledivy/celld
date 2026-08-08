@@ -258,7 +258,7 @@ Deno.test("paid release lab validates frozen intent and current R2 bucket creden
       Deno.errors.NotFound,
     );
     await assert.rejects(
-      () => Deno.stat(`${state}/provider-quote.json`),
+      () => Deno.stat(`${state}/provider-quote-paid-proof.json`),
       Deno.errors.NotFound,
     );
 
@@ -527,7 +527,7 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       /requested=4\/11.*new=4.*requested_monthly_cap_usd=160/,
     );
     const quote = JSON.parse(
-      await Deno.readTextFile(`${state}/provider-quote.json`),
+      await Deno.readTextFile(`${state}/provider-quote-celld-lab-20260730.json`),
     );
     assert.equal(quote.provider, "vultr");
     assert.equal(quote.lease_hours, 6);
@@ -632,7 +632,7 @@ Deno.test("Vultr preflight quotes the staircase and reaps only exact expired lea
       /^cells-release-lab-expires-\d+$/,
     );
     assert.equal(
-      JSON.parse(await Deno.readTextFile(`${state}/fleet-vms.json`)).length,
+      JSON.parse(await Deno.readTextFile(`${state}/fleet-vms-celld-lab-20260730.json`)).length,
       1,
     );
 
@@ -758,7 +758,7 @@ esac
       subnet_size: 32,
     }]);
     assert.deepEqual(
-      JSON.parse(await Deno.readTextFile(`${state}/fleet-vms.json`)),
+      JSON.parse(await Deno.readTextFile(`${state}/fleet-vms-celld-lab-20260730.json`)),
       [],
       "destroy must refresh and verify the authoritative workload inventory",
     );
@@ -868,7 +868,7 @@ Deno.test("release lab operations target only incrementally provisioned nodes", 
       ].join("\n"),
     );
     await Deno.writeTextFile(
-      `${state}/fleet-vms.json`,
+      `${state}/fleet-vms-celld-lab-incremental.json`,
       JSON.stringify([{
         provider: "vultr",
         vm_name: "celld-lab-incremental-n1",
@@ -982,7 +982,7 @@ Deno.test("release lab prepares provisioned nodes concurrently", async () => {
       ].join("\n"),
     );
     await Deno.writeTextFile(
-      `${state}/fleet-vms.json`,
+      `${state}/fleet-vms-celld-lab-parallel.json`,
       JSON.stringify([
         {
           provider: "vultr",
@@ -1076,7 +1076,7 @@ Deno.test("release lab upload selects the preregistered gated candidate", async 
       ].join("\n"),
     );
     await Deno.writeTextFile(
-      `${state}/fleet-vms.json`,
+      `${state}/fleet-vms-celld-lab-upload.json`,
       JSON.stringify([{
         provider: "vultr",
         vm_name: "celld-lab-upload-n1",
@@ -1187,7 +1187,7 @@ Deno.test("release lab stages runtime candidates without stopping live services"
       ].join("\n"),
     );
     await Deno.writeTextFile(
-      `${state}/fleet-vms.json`,
+      `${state}/fleet-vms-celld-runtime-staging.json`,
       JSON.stringify([
         {
           provider: "vultr",
