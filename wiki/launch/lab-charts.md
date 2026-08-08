@@ -116,6 +116,25 @@ deno run -A tests/lab/chart/density.ts \
   tests/lab/chart/data/density.json wiki/launch/charts/03-density.svg
 ```
 
+### A cell cold-starts in 3.2 ms, and 12 ms at the tail
+
+![Cold start latency CDF](charts/04-coldstart.svg)
+
+1,200 fresh cells, each one addressed for the first time, measured by
+celld's own `cell_isolate_startup_timing` event rather than by the
+client — so this is the runtime's cost, not the request's.
+
+p50 3.2 ms, p90 4.4 ms, p99 11.7 ms, slowest 14.2 ms. Every sample is
+plotted rather than summarised, which is why the shoulder at about the
+94th percentile is visible: most cells start in under 5 ms and a small
+group takes three times that. A mean would have reported 3.6 ms and hidden
+the entire tail.
+
+```sh
+deno run -A tests/lab/chart/coldstart.ts \
+  tests/lab/chart/data/coldstart.json wiki/launch/charts/04-coldstart.svg
+```
+
 ## Still catalog
 **Load shedding (pressure runs; `engine/load-under-pressure.md`).**
 The brownout chart: time on x, stacked areas of admitted vs shed,
