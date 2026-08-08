@@ -14,9 +14,9 @@ interface Knee {
   series: Record<string, Sample[]>;
 }
 
-const [input, output, commit] = Deno.args;
+const [input, output, version] = Deno.args;
 if (!input || !output) {
-  console.error("usage: knee.ts <knee.json> <out.svg> [commit]");
+  console.error("usage: knee.ts <knee.json> <out.svg> [version]");
   Deno.exit(2);
 }
 const data: Knee = JSON.parse(await Deno.readTextFile(input));
@@ -69,8 +69,9 @@ names.forEach((name, i) => {
   const colour = SERIES[i];
   top.line(s.map((d) => [d.concurrency, d.rps]), colour, 2);
   top.dots(s.map((d) => [d.concurrency, d.rps]), colour, 2.6);
-  // p50 ghosted under p99: the summary line is never the only thing shown.
-  bottom.line(s.map((d) => [d.concurrency, d.p50]), colour, 1, "3 3");
+  // p50 under p99, thinner rather than dashed: the summary line is never the
+  // only thing shown, but the second line should not fight it either.
+  bottom.line(s.map((d) => [d.concurrency, d.p50]), colour, 1);
   bottom.line(s.map((d) => [d.concurrency, d.p99]), colour, 2);
   bottom.dots(s.map((d) => [d.concurrency, d.p99]), colour, 2.6);
 });
@@ -78,8 +79,7 @@ names.forEach((name, i) => {
 // The knee: the concurrency at peak throughput. Past it, added load buys
 // latency and nothing else, which is the falsifiable part of the title.
 const peak = data.series[names[0]].reduce((a, b) => (b.rps > a.rps ? b : a));
-top.event(peak.concurrency, `knee c=${peak.concurrency}`, THEME.ink);
-bottom.event(peak.concurrency, "", THEME.ink);
+top.event(peak.concurrency, `knee c=${peak.concurrency}`, THEME.mute);
 
 const peaks = names
   .map((n) => {
@@ -95,7 +95,7 @@ const body = chrome(top, true) + top.parts.join("") + chrome(bottom) +
 const key = legend(
   [
     ...names.map((n, i) => ({ name: `${n} · p99`, colour: SERIES[i] })),
-    { name: "p50 (dashed)", colour: THEME.mute, dash: true },
+    { name: "p50 (thin)", colour: THEME.mute },
   ],
   bottom.x0 + 26,
   bottom.y1 + 24,
@@ -110,10 +110,11 @@ await Deno.writeTextFile(
       subtitle:
         "Stateless Worker path vs a request routed through a durable cell, same generator, same host",
       note: 1,
-      commit: commit ?? "working tree",
+      version: version ?? "celld 0.2",
       fleet: `single host · ${data.host.cores} cores · ${data.host.platform}`,
+      generator: `closed loop, ${data.stepMs / 1000}s per step, verified 200s only`,
       date: data.collected.slice(0, 10),
-      config: `${data.stepMs / 1000}s per step · CELLD_WORKERS=8 · release build`,
+      config: `CELLD_WORKERS=8`,
     },
     body,
     key,

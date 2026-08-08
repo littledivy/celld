@@ -7,9 +7,11 @@ renderer that turns that JSON into a themed SVG — so a chart cannot
 show a number nobody measured, and re-running the collector re-renders
 the image.
 
-Single-host charts are marked as such in their own footers. They are
-honest about what they are: a laptop is not a fleet, and the footer
-says so rather than the caption. Fleet charts — fault injection,
+Every footer carries what the figure ran on, what drove the load, and
+the release it belongs to — never a commit, since this tree is private.
+Single-host charts say so in their own footer: a laptop is not a fleet,
+and that belongs on the image rather than in a caption that can be
+cropped away. Fleet charts — fault injection,
 cutover, cross-node broadcast, RPO — need the Vultr run and are not
 here yet.
 
@@ -33,7 +35,7 @@ Collect and render:
 ```sh
 deno run -A tests/lab/chart/collect-knee.ts celld/target/release/celld
 deno run -A tests/lab/chart/knee.ts \
-  tests/lab/chart/data/knee.json wiki/launch/charts/01-knee.svg "$(git rev-parse --short HEAD)"
+  tests/lab/chart/data/knee.json wiki/launch/charts/01-knee.svg
 ```
 
 ### #2 — Isolates scale linearly to 4x, then the cores run out
@@ -46,30 +48,25 @@ tweet and the engineering gate are the same artifact.
 The first attempt at this chart was flat — 45.9k rps at one isolate and
 46.4k at eight — because the workload was a no-op. Nothing was
 contended, so nothing could scale, and the chart would have reported a
-failure that was really a badly chosen fixture. Against CPU-bound JS,
-where `v8::Locker` admits one thread per isolate at a time, it is 2.01x
-at two isolates and 4.06x at four. The roll-off past that is the twelve
-cores being shared with the load generator; the ghost bars keep it
-visible instead of cropping the axis.
+failure that was really a badly chosen fixture. Against a workload that
+actually executes JS, it is 2.01x at two isolates and 4.06x at four.
+The roll-off past four is the twelve cores filling up, and the load
+generator is on the same host.
+
+An earlier version of this image also drew a linear-ideal outline
+behind every bar and a rule at the core count. Both were dropped: the
+multipliers already carry the claim, and the outlines made the plot
+busy enough that the numbers stopped being the first thing read.
 
 Collect and render:
 
 ```sh
 deno run -A tests/lab/chart/collect-scaling.ts celld/target/release/celld
 deno run -A tests/lab/chart/scaling.ts \
-  tests/lab/chart/data/scaling.json wiki/launch/charts/02-isolate-scaling.svg \
-  "$(git rev-parse --short HEAD)"
+  tests/lab/chart/data/scaling.json wiki/launch/charts/02-isolate-scaling.svg
 ```
 
 ## Still catalog
-**Hello-world throughput (`worker-probe.ts`).** The knee chart, not a
-big number: offered load on x, served p99 latency on log-y, achieved
-rps as a second line. The vertical annotation at the knee is the
-capacity claim, falsifiable at a glance. Companion: isolate-scaling
-bars (rps at 1/2/4/8 isolates) with ghost bars at linear-ideal — this
-chart *is* validation item 1 of `designs/isolate-threading.md`, so the
-tweet and the engineering gate are the same artifact.
-
 **Load shedding (pressure runs; `engine/load-under-pressure.md`).**
 The brownout chart: time on x, stacked areas of admitted vs shed,
 served p99 as a line overlay. The story is the latency line staying

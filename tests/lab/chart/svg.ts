@@ -110,7 +110,7 @@ export class Plot {
     const px = this.px(x).toFixed(2);
     this.parts.push(
       `<line x1="${px}" y1="${this.y1}" x2="${px}" y2="${this.y0}" stroke="${colour}" ` +
-        `stroke-width="1" stroke-dasharray="3 3"/>` +
+        `stroke-width="1"/>` +
         `<text x="${px}" y="${this.y1 - 6}" text-anchor="middle" font-family="${THEME.font}" ` +
         `font-size="11" fill="${colour}">${esc(label)}</text>`,
     );
@@ -227,8 +227,11 @@ export interface Meta {
   title: string;
   subtitle?: string;
   note: number;
-  commit: string;
+  /** The release the figure belongs to. Never a commit — this tree is private. */
+  version: string;
+  /** What it ran on, and what drove it. */
   fleet: string;
+  generator: string;
   date: string;
   config: string;
 }
@@ -247,10 +250,12 @@ export function document(frame: Frame, meta: Meta, body: string, legend = ""): s
     `celld lab note #${meta.note}</text>` +
     body + legend +
     `<line x1="40" y1="${h - 46}" x2="${w - 40}" y2="${h - 46}" stroke="${THEME.hair}"/>` +
-    `<text x="40" y="${h - 28}" font-size="10.5" fill="${THEME.mute}">` +
+    `<text x="40" y="${h - 30}" font-size="10.5" fill="${THEME.mute}">` +
     `${esc(meta.fleet)} · ${esc(meta.config)}</text>` +
-    `<text x="${w - 40}" y="${h - 28}" text-anchor="end" font-size="10.5" fill="${THEME.mute}">` +
-    `${esc(meta.commit)} · ${esc(meta.date)}</text>` +
+    `<text x="40" y="${h - 16}" font-size="10.5" fill="${THEME.mute}">` +
+    `load: ${esc(meta.generator)}</text>` +
+    `<text x="${w - 40}" y="${h - 30}" text-anchor="end" font-size="10.5" fill="${THEME.mute}">` +
+    `${esc(meta.version)} · ${esc(meta.date)}</text>` +
     `</svg>`;
 }
 
