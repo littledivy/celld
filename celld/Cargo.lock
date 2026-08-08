@@ -3256,7 +3256,9 @@ checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 
 [[package]]
 name = "v8"
-version = "152.0.0"
+version = "152.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb60870e5cff45e02719ab782f1c67507d33c4ef184755656bcc11a9795ccf83"
 dependencies = [
  "bindgen",
  "bitflags",

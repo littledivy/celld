@@ -3057,7 +3057,14 @@ impl Worker {
                 //
                 // Nothing else is attached, and the assertion fails the build
                 // if a slot type ever stops being thread-safe.
-                isolate: unsafe { isolate.into_shared() },
+                //
+                // 152.1.0 made this fallible. None of the four refusals can
+                // hold here — this isolate is entered, is not a snapshot
+                // creator, has no C++ heap, and has taken no weak handles —
+                // so a refusal is a bug in the setup above, not a condition
+                // to recover from. It panics with the reason named.
+                isolate: unsafe { isolate.try_into_shared() }
+                    .unwrap_or_else(|error| panic!("cell isolate cannot be shared: {error}")),
                 realm: Realm { context, fetch },
                 original_heap_limit,
                 runtime_state,
