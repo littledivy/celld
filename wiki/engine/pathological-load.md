@@ -168,6 +168,50 @@ the accept loop would close that, but it is a policy knob with its own
 denial-of-service footgun (a low cap is itself an outage), so it is left
 for a human decision.
 
+## 4. Connection storm — celld is fine; the fix would have been speculative
+
+**The pathology.** A new connection per request — `Connection: close`, so
+the socket is set up and torn down every time — as fast as the generators
+can drive it.
+
+**What it does.** Connection-per-request throughput is far below keep-alive
+(a deno driver sustained ~15k conn/s against 126k kept-alive rps), and the
+server stays at 26% busy. That idle-CPU-with-a-ceiling signature usually
+means a real bottleneck, but here it is the **generator**, not celld: wrk2
+capped at 8k conn/s and single-threaded deno at 15k, both while celld
+idled, and throughput did not scale from c=64 to c=512. Attributing an
+accept-path ceiling to celld would need a distributed connection flood the
+two-node rig cannot mount. Recorded as unproven, not a fix.
+
+Nagle was checked and ruled out: single-request latency is 1.4 ms with no
+40 ms stall, because hyper writes each response vectored as one segment,
+so Nagle never holds it. `TCP_NODELAY` was tried and reverted — it changed
+nothing measurable, and shipping it would have been a standard-practice
+reflex with no experimental backing, which this loop explicitly avoids.
+
+## 5. Hot cell — the single-loop bound is the design working
+
+**The pathology.** Flood one cell (fixed name) while the rest of the
+1,000-cell space idles.
+
+**What it does.** Nothing bad. One cell serves 21k noop/s and 7k write/s,
+flat across concurrency — the Durable Object contract is one loop per cell,
+so a hot cell serializes its own events and no others, and the node does
+not wedge. Spread across 1,000 cells, writes scale to 25k/s. This is the
+design working, not a pathology.
+
+The one number worth keeping: a single-cell write costs ~143 us against a
+~19 us SQLite put, and a profile of that path puts **~35% of the CPU in the
+ingress Worker** — `start_fetch` building a fresh Request object to run the
+router that only forwards to the cell — versus ~26% in the cell's own work.
+That is the same `start_fetch` cost that floored hello world at ~70 us
+earlier this session; cold-start, hello world, and the cell write path now
+all converge on per-request Request construction as the dominant celld-owned
+overhead. Lowering it (lazy header materialization, a reused Request shape)
+is the highest-value optimization left, but it is a deliberate change to the
+request path and wants its own focused effort with before/after profiles —
+not a loop-sized quick fix. Flagged here as the next big lever.
+
 ---
 
 _Rig: `tests/lab/chart/` collectors plus the ad-hoc drivers in the loop's
