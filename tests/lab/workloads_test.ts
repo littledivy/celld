@@ -16,6 +16,7 @@ import { assessDriverPortCapacity, peakConnectionsPerIngress } from "./run-chat.
 import {
   durableMessageIds,
   generateManifest,
+  mapLimit,
   missingDurableMessageIds,
   parseOptions,
   readManifest,
@@ -109,6 +110,38 @@ Deno.test("release swarm durability oracle rejects a missing traced message", ()
     missingDurableMessageIds(expected, expected),
     [],
   );
+});
+
+Deno.test("release swarm verification settles every room after one fails", async () => {
+  let releaseSlow = () => {};
+  const slow = new Promise<void>((resolve) => {
+    releaseSlow = resolve;
+  });
+  const completed: string[] = [];
+  const failed: string[] = [];
+  let settled = false;
+
+  const verification = mapLimit(
+    ["failed", "slow", "after-failure"],
+    2,
+    async (room) => {
+      if (room === "failed") throw new Error("injected room failure");
+      if (room === "slow") await slow;
+      completed.push(room);
+    },
+  ).then((failures) => {
+    failed.push(...failures.map(({ value }) => value));
+    settled = true;
+  });
+
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(settled, false, "verification must wait for an in-flight room");
+  releaseSlow();
+  await verification;
+
+  assert.deepEqual(failed, ["failed"]);
+  assert.deepEqual(completed.sort(), ["after-failure", "slow"]);
 });
 
 Deno.test("release working-set hill fixes disjoint cohorts and an exact corpus", () => {

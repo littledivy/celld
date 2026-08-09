@@ -862,10 +862,13 @@ async function verifyRooms(
     }
     messageCount += count;
     verified++;
-  }).catch((error) => {
-    recordError("verification_exception", {
-      message: error instanceof Error ? error.message : String(error),
-    });
+  }).then((failures) => {
+    for (const { error, value: room } of failures) {
+      recordError("verification_exception", {
+        room,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
   for (const messageId of durableObserved) {
     if (!manifestIds.has(messageId)) {
@@ -1098,21 +1101,27 @@ export function remainingWorkloadMs(
   return Math.max(0, startedMs + durationMs - nowMs);
 }
 
-async function mapLimit<T>(
+export async function mapLimit<T>(
   values: T[],
   concurrency: number,
   operation: (value: T, index: number) => Promise<void>,
 ) {
   let next = 0;
+  const failures: Array<{ error: unknown; value: T; index: number }> = [];
   await Promise.all(
     Array.from({ length: Math.min(concurrency, values.length) }, async () => {
       while (true) {
         const index = next++;
         if (index >= values.length) return;
-        await operation(values[index], index);
+        try {
+          await operation(values[index], index);
+        } catch (error) {
+          failures.push({ error, value: values[index], index });
+        }
       }
     }),
   );
+  return failures.sort((left, right) => left.index - right.index);
 }
 
 function roomUrl(ingress: string, room: string, client: string, after: number) {
