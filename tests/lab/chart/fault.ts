@@ -13,7 +13,9 @@ interface Fault {
   collected: string;
   host: { cpu: string; ghz: number; cores: number; memGb: number };
   cells: number;
-  concurrency: number;
+  threads?: number;
+  rate?: number | null;
+  concurrency: number | null;
   timeoutMs: number;
   durationMs: number;
   lb: string | null;
@@ -58,8 +60,10 @@ const plot = new Plot(
   {
     label: "requests per second",
     min: 0,
-    max: Math.ceil(maxOk / 100) * 100,
-    format: (v) => String(v),
+    max: maxOk >= 10_000
+      ? Math.ceil((maxOk * 1.05) / 10_000) * 10_000
+      : Math.ceil(maxOk / 100) * 100,
+    format: (v) => maxOk >= 10_000 ? `${v / 1000}k` : String(v),
   },
 );
 
@@ -133,9 +137,7 @@ for (const c of clusters) {
   }
   const offs = c.victims.map((v, i) => offAfter(v, c.at[i]));
   const label = `${c.label} ${c.victims.join(", ")}` +
-    (offs.every((o) => o !== null)
-      ? `, off ${offs.map((o) => `${o}s`).join(", ")}`
-      : "");
+    (offs.every((o) => o !== null) ? `, off ${offs.map((o) => `${o}s`).join(", ")}` : "");
   const mid = plot.px(c.at.reduce((a, v) => a + v, 0) / c.at.length);
   plot.parts.push(
     `<text x="${mid.toFixed(2)}" y="${plot.y1 - 6}" text-anchor="middle" ` +
@@ -186,6 +188,7 @@ const steady = Math.round(
   b.filter((x) => !x.failed).reduce((a, x) => a + x.ok, 0) /
     Math.max(1, b.filter((x) => !x.failed).length),
 );
+const rps = (v: number) => v >= 10_000 ? `${Math.round(v / 1000)}k` : String(v);
 
 const conditions: [string, string][] = [
   [
@@ -201,16 +204,23 @@ const conditions: [string, string][] = [
       ? `the LB round-robins between nodes, the cell's owner answers`
       : `the dialled node forwards to the cell's owner`),
   ],
-  d.lb
+  d.rate
+    ? [
+      "load",
+      `open loop, ${rps(d.rate)} rps offered through haproxy on its own node ` +
+      `(/health every 500 ms), ${d.threads} driver shards; failures are ` +
+      `unabsorbed demand`,
+    ]
+    : d.lb
     ? [
       "load",
       `closed loop, ${d.concurrency} connections through haproxy on a spare ` +
-      `node (/health every 500 ms) — a ~${steady} rps probe, not a capacity test`,
+      `node (/health every 500 ms) — a ~${rps(steady)} rps probe, not a capacity test`,
     ]
     : [
       "load",
-      `closed loop, ${d.concurrency / d.nodes.length} connections per node, ` +
-      `${d.timeoutMs / 1000} s timeout — a ~${steady} rps probe, not a capacity test`,
+      `closed loop, ${(d.concurrency ?? 0) / d.nodes.length} connections per node, ` +
+      `${d.timeoutMs / 1000} s timeout — a ~${rps(steady)} rps probe, not a capacity test`,
     ],
   ["fault", `${schedule}; off-windows measured by 1 s health probes`],
 ];

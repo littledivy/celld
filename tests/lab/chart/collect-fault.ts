@@ -1,9 +1,16 @@
 // Fault a fleet under load and record what clients see, second by second.
 //
 // The chart this feeds is a timeline, so the sampling has to be a timeline:
-// one bucket per second holding served requests, failures, which node was
-// dialled, and which nodes answered their health probe. Summarising to a
-// mean would erase the only thing worth showing — the width of each gap.
+// one bucket per second holding served requests, failures, and which nodes
+// answered their health probe. Summarising to a mean would erase the only
+// thing worth showing — the width of each gap.
+//
+// Load generation runs in worker-thread shards (fault-worker.ts), because a
+// single Deno event loop tops out near 20k rps and past that the harness is
+// the instrument being measured. Each shard owns a disjoint slice of the
+// cell space and flushes complete seconds back here for merging. The driver
+// box needs cores to match: 16 shards want 16 vCPUs, and a high-rate run
+// wants `ulimit -n 65536` before it starts.
 //
 // The request is `GET /w/fault-N` against the rpo-writer fixture, which
 // routes the first path segment to a cell by name. The earlier version
@@ -29,7 +36,10 @@
 //   --lb URL           drive all load through this address (e.g. haproxy on
 //                      the spare; see lb-setup.sh) instead of per-node pools
 //   --duration 600     seconds of load
-//   --concurrency 32   total closed-loop workers
+//   --threads 1        load shards; more than 1 requires --lb
+//   --concurrency 32   total closed-loop connections across all shards
+//   --rate R           paced open loop at R rps total instead of closed
+//                      loop; requires --lb
 //   --cells 5000       size of the cell-name space
 // The nodes argument is the JSON text of [{name, ip, ssh}, ...]; load goes
 // to ip:8080 (or the --lb address), faults go over ssh, so run this
@@ -46,6 +56,20 @@ interface Fault {
   atSecond: number;
   kind: "pkill" | "reboot";
 }
+
+interface Bucket {
+  second: number;
+  ok: number;
+  failed: number;
+  byNode: Record<string, number>;
+  failedByNode: Record<string, number>;
+  down: string[];
+  failedCells: string[];
+}
+
+type WorkerMsg =
+  | { type: "flush"; buckets: Omit<Bucket, "down">[] }
+  | { type: "done"; shard: number };
 
 const flags: Record<string, string> = {};
 const faults: Fault[] = [];
@@ -74,16 +98,25 @@ while (rest.length) {
 if (!nodesArg || faults.length === 0) {
   console.error(
     "usage: collect-fault.ts <nodes-json> --kill n1@150 [--reboot n2@390]" +
-      " [--lb http://addr:8080] [--duration 600] [--concurrency 32]" +
-      " [--cells 5000]",
+      " [--lb http://addr:8080] [--duration 600] [--threads 16]" +
+      " [--concurrency 32 | --rate 100000] [--cells 5000]",
   );
   Deno.exit(2);
 }
 const nodes: Node[] = JSON.parse(nodesArg);
 const lb = flags.lb ?? null;
 const durationMs = Number(flags.duration ?? 600) * 1000;
+const threads = Number(flags.threads ?? 1);
 const concurrency = Number(flags.concurrency ?? 32);
+const rate = flags.rate ? Number(flags.rate) : null;
 const cells = Number(flags.cells ?? 5000);
+if ((threads > 1 || rate !== null) && !lb) {
+  console.error(
+    "--threads > 1 and --rate require --lb: the sharded and " +
+      "paced modes exist for the load-balanced story",
+  );
+  Deno.exit(2);
+}
 for (const f of faults) {
   if (!nodes.some((n) => n.name === f.victim)) {
     console.error(`fault victim ${f.victim} is not in the node list`);
@@ -121,15 +154,17 @@ const hostInfo = async (host: string) => ({
   memGb: Number(await ssh(host, `free -g | awk 'NR==2{print $2+1}'`)),
 });
 
-const base = (nodeIndex: number) => lb ?? `http://${nodes[nodeIndex].ip}:8080`;
-const url = (nodeIndex: number, cell: number) => `${base(nodeIndex)}/w/fault-${cell}`;
+const urls = lb ? [lb] : nodes.map((n) => `http://${n.ip}:8080`);
+const nodeNames = lb ? [null] : nodes.map((n) => n.name);
 
 // Refuse to measure the wrong fixture. The routing fixture answers a bare
 // cell GET with the literal body "ok"; anything else means the name in the
 // path is not reaching a cell, and every number after this would be about
 // some other experiment.
 {
-  const r = await fetch(url(0, 0), { signal: AbortSignal.timeout(5_000) });
+  const r = await fetch(`${urls[0]}/w/fault-0`, {
+    signal: AbortSignal.timeout(5_000),
+  });
   const bodyText = await r.text();
   if (r.status !== 200 || bodyText !== "ok") {
     console.error(
@@ -151,7 +186,7 @@ const url = (nodeIndex: number, cell: number) => `${base(nodeIndex)}/w/fault-${c
       const i = next++;
       if (i >= cells) return;
       try {
-        const r = await fetch(url((w + i) % nodes.length, i), {
+        const r = await fetch(`${urls[(w + i) % urls.length]}/w/fault-${i}`, {
           signal: AbortSignal.timeout(5_000),
         });
         await r.body?.cancel();
@@ -165,24 +200,11 @@ const url = (nodeIndex: number, cell: number) => `${base(nodeIndex)}/w/fault-${c
   console.error(`warmed ${cells} cells, ${failed} failures`);
 }
 
-interface Bucket {
-  second: number;
-  ok: number;
-  failed: number;
-  byNode: Record<string, number>;
-  failedByNode: Record<string, number>;
-  down: string[];
-  /** Cells whose requests failed this second, excluding dials straight at a
-   * faulted node's port: those say which node the driver picked, not which
-   * cells the victim owned. */
-  failedCells: string[];
-}
-
 const buckets = new Map<number, Bucket>();
-const started = performance.now();
-const now = () => performance.now() - started;
-const bucket = (): Bucket => {
-  const second = Math.floor(now() / 1000);
+// Every shard, prober, and faulter shares this epoch, so their seconds line
+// up without a shared clock object.
+const t0 = Date.now() + 250;
+const bucket = (second: number): Bucket => {
   let b = buckets.get(second);
   if (!b) {
     b = {
@@ -198,49 +220,55 @@ const bucket = (): Bucket => {
   }
   return b;
 };
+const nowSecond = () => Math.floor((Date.now() - t0) / 1000);
 
-/** In direct mode each worker owns one node's pool; behind --lb the pool
- * distinction is the balancer's problem and byNode stays empty. */
-const faultNames = new Set(faults.map((f) => f.victim));
-const worker = async (nodeIndex: number, id: number) => {
-  // Each worker walks its own slice of the cell space, so one cell's
-  // takeover never stalls every pool at the same instant.
-  let i = (nodeIndex * 1000 + id * 97) % cells;
-  while (now() < durationMs) {
-    const name = lb ? null : nodes[nodeIndex].name;
-    i++;
-    const cell = i % cells;
-    const b = bucket();
-    const fail = () => {
-      b.failed++;
-      if (name) b.failedByNode[name] = (b.failedByNode[name] ?? 0) + 1;
-      const cell_ = `fault-${cell}`;
-      if ((!name || !faultNames.has(name)) && !b.failedCells.includes(cell_)) {
-        b.failedCells.push(cell_);
-      }
-    };
-    try {
-      const r = await fetch(
-        url(nodeIndex, cell),
-        // Short: a dead node should cost one second of that pool, not five.
-        { signal: AbortSignal.timeout(1_000) },
-      );
-      await r.body?.cancel();
-      if (r.status === 200) {
-        b.ok++;
-        if (name) b.byNode[name] = (b.byNode[name] ?? 0) + 1;
-      } else fail();
-    } catch {
-      fail();
-    }
+const merge = (w: Omit<Bucket, "down">) => {
+  const b = bucket(w.second);
+  b.ok += w.ok;
+  b.failed += w.failed;
+  for (const [k, v] of Object.entries(w.byNode)) {
+    b.byNode[k] = (b.byNode[k] ?? 0) + v;
   }
+  for (const [k, v] of Object.entries(w.failedByNode)) {
+    b.failedByNode[k] = (b.failedByNode[k] ?? 0) + v;
+  }
+  // Shards own disjoint cell slices, so concatenation cannot double-count.
+  b.failedCells.push(...w.failedCells);
 };
+
+const shards = Array.from({ length: threads }, (_, shard) => {
+  const worker = new Worker(
+    new URL("./fault-worker.ts", import.meta.url),
+    { type: "module" },
+  );
+  const done = new Promise<void>((resolve) => {
+    worker.onmessage = (e: MessageEvent<WorkerMsg>) => {
+      if (e.data.type === "flush") e.data.buckets.forEach(merge);
+      else resolve();
+    };
+  });
+  worker.postMessage({
+    shard,
+    threads,
+    urls,
+    nodeNames,
+    cells,
+    cellFrom: Math.floor((shard * cells) / threads),
+    cellTo: Math.floor(((shard + 1) * cells) / threads),
+    conns: Math.max(1, Math.floor(concurrency / threads)),
+    rate: rate === null ? null : rate / threads,
+    timeoutMs: 1_000,
+    durationMs,
+    t0,
+  });
+  return done;
+});
 
 /** Ground truth for the off-bands: every node's /health, once a second,
  * straight past any load balancer. */
 const prober = async (node: Node) => {
-  while (now() < durationMs) {
-    const tick = now();
+  while (Date.now() - t0 < durationMs) {
+    const tick = Date.now();
     try {
       const r = await fetch(`http://${node.ip}:8080/health`, {
         signal: AbortSignal.timeout(900),
@@ -248,15 +276,15 @@ const prober = async (node: Node) => {
       await r.body?.cancel();
       if (r.status !== 200) throw new Error();
     } catch {
-      const b = bucket();
+      const b = bucket(nowSecond());
       if (!b.down.includes(node.name)) b.down.push(node.name);
     }
-    await new Promise((r) => setTimeout(r, Math.max(0, 1000 - (now() - tick))));
+    await new Promise((r) => setTimeout(r, Math.max(0, 1000 - (Date.now() - tick))));
   }
 };
 
 const faulter = async (f: Fault) => {
-  await new Promise((r) => setTimeout(r, f.atSecond * 1000));
+  await new Promise((r) => setTimeout(r, t0 + f.atSecond * 1000 - Date.now()));
   const node = nodes.find((n) => n.name === f.victim)!;
   // A reboot drops the connection out from under ssh, so it is detached and
   // ssh returns at once; the health band is the precise record, not this
@@ -267,25 +295,22 @@ const faulter = async (f: Fault) => {
   await new Deno.Command("ssh", {
     args: [...SSH, `root@${node.ssh}`, cmd],
   }).output();
-  const at = Math.floor(now() / 1000);
-  console.error(`${f.kind} ${f.victim} at t=${at}s`);
-  return { ...f, atSecond: at };
+  console.error(`${f.kind} ${f.victim} at t=${nowSecond()}s`);
+  return { ...f, atSecond: nowSecond() };
 };
 
 const host = await hostInfo(nodes[0].ssh);
-const perNode = Math.max(1, Math.floor(concurrency / nodes.length));
-const workers = lb
-  ? Array.from({ length: concurrency }, (_, i) => worker(i % nodes.length, i))
-  : nodes.flatMap((_, n) => Array.from({ length: perNode }, (_, i) => worker(n, i)));
 const faulters = faults.map((f) => faulter(f));
-await Promise.all([...workers, ...nodes.map(prober), ...faulters]);
+await Promise.all([...shards, ...nodes.map(prober), ...faulters]);
 
 const rows = [...buckets.values()].sort((a, b) => a.second - b.second);
 console.log(JSON.stringify({
   collected: new Date().toISOString(),
   host,
   cells,
-  concurrency: lb ? concurrency : perNode * nodes.length,
+  threads,
+  rate,
+  concurrency: rate === null ? concurrency : null,
   timeoutMs: 1000,
   durationMs,
   lb,
@@ -295,8 +320,8 @@ console.log(JSON.stringify({
 }));
 for (const r of rows) {
   console.error(
-    `t=${String(r.second).padStart(3)}s ok=${String(r.ok).padStart(5)} ` +
-      `failed=${String(r.failed).padStart(4)}` +
+    `t=${String(r.second).padStart(3)}s ok=${String(r.ok).padStart(6)} ` +
+      `failed=${String(r.failed).padStart(5)}` +
       (r.down.length ? ` down=${r.down.join(",")}` : ""),
   );
 }
