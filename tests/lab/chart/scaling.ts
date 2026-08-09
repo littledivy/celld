@@ -24,6 +24,7 @@ interface Workload {
 interface Scaling {
   collected: string;
   generator: string;
+  preload?: string | null;
   concurrency: number;
   iterations: number;
   durationMs: number;
@@ -95,9 +96,13 @@ const body: string[] = [chrome(plot), ...plot.parts];
 
 // Annotate each curve where its own story turns: the compute knee, and the
 // hello-world peak. Both are derived above, never asserted.
+// A knee in the right quarter of the plot anchors its label leftward, so
+// the text stays inside the frame wherever the knee lands.
+const kneeRight = kneeA.isolates > cpu.length * 0.75;
 body.push(
-  `<text x="${(plot.px(kneeA.isolates) + 8).toFixed(1)}" ` +
-    `y="${(plot.py(kneeA.rps) + 16).toFixed(1)}" font-size="11.5" ` +
+  `<text x="${(plot.px(kneeA.isolates) + (kneeRight ? -10 : 8)).toFixed(1)}" ` +
+    `y="${(plot.py(kneeA.rps) + 26).toFixed(1)}" font-size="11.5" ` +
+    `text-anchor="${kneeRight ? "end" : "start"}" ` +
     `font-weight="600" fill="${RED}">${multA}x at ${kneeA.isolates}, ` +
     `server ${kneeA.serverBusyPct}% busy</text>`,
   `<text x="${plot.px(peakB.isolates).toFixed(1)}" ` +
@@ -179,8 +184,9 @@ await Deno.writeTextFile(
       ],
       [
         "celld",
-        "release build; CELLD_WORKERS=16 worker threads held fixed across " +
-        "the sweep, so the isolate ceiling is the only knob that moves",
+        "release build; CELLD_WORKERS=16 held fixed, so the isolate " +
+        "ceiling is the only knob that moves" +
+        (data.preload ? `; allocator: ${data.preload} via LD_PRELOAD` : ""),
       ],
     ],
   }, body.join("")),

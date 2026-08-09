@@ -64,7 +64,7 @@ deno run -A tests/lab/chart/knee.ts \
   tests/lab/chart/data/knee.json wiki/launch/charts/01-knee.svg
 ```
 
-### Stateless compute scales 10.4x to 12 isolates; hello world tops out at 170k rps
+### Stateless compute scales 12.1x to 14 isolates; hello world tops out at 230k rps
 
 ![Isolate scaling, compute and hello world series](charts/02-isolate-scaling.svg)
 
@@ -76,15 +76,27 @@ celld under `wrk -t16 -c768` from a second identical node over the
 VPC. The measured server CPU for both runs sits under the axis, and
 it is what lets each annotation say *why* its curve bends.
 
-The compute curve bends where the machine pins: 96% busy at the knee,
-98% from thirteen up. The ceiling is the cores, not the runtime. The
-hello-world curve is the honest complement: one isolate does 31k rps
-(so even a do-nothing handler spends ~32 µs serialized inside an
-isolate), and it climbs to 170k rps at nine isolates with the server
-at 92–93% busy and the generator at 27%. At that plateau a request
-costs roughly 87 µs of CPU with a handler that does nothing — that
+The compute curve bends where the machine pins: 100% busy from
+thirteen isolates up. The ceiling is the cores, not the runtime. The
+hello-world curve is the honest complement: one isolate does 35k rps
+(so even a do-nothing handler spends ~29 µs serialized inside an
+isolate), and it climbs to 230k rps at eleven isolates with the
+server at 100% and the generator at 35%. At that plateau a request
+costs roughly 70 µs of CPU with a handler that does nothing — that
 overhead, not isolate count, is hello world's ceiling, and shrinking
 it is open work.
+
+The sweep runs celld under jemalloc via LD_PRELOAD, and the
+conditions block says so. An strace of the busy server found the
+syscall ordering already canonical — one recvfrom and one vectored
+writev per request, epoll amortised 51:1 — but between the syscalls
+sixteen workers were fighting glibc's malloc arena mutexes, with
+futex waits up to half a millisecond. Swapping the allocator was
+worth +20% on hello world and +12% on compute, and it bought back the
+~7% of the machine that arena-lock sleeps had been reporting as idle.
+mimalloc was measured too and lost to jemalloc by 7%. Making jemalloc
+celld's own global allocator, rather than a preload, is the pending
+change.
 
 Every previous version of this chart was wrong, and the history is
 worth keeping because each wrongness was invisible from inside the
@@ -114,10 +126,10 @@ run that produced it:
    compute tail stopped regressing. The generator's own busy% is now
    recorded per step so this class of lie has a witness in the data.
 
-What remains is near-linear for compute: 10.4x at 12 isolates (87% of
-ideal), monotonic to 91k at sixteen — celld's own dispatch work
-shares the cores the isolates run on, which is why the knee arrives
-before sixteen. (Run-to-run the knee lands at 12 or 13; the renderer
+What remains is near-linear for compute: 12.1x at 14 isolates (86%
+of ideal), peaking at 102k — celld's own dispatch work shares the
+cores the isolates run on, which is why the knee arrives before
+sixteen. (Run-to-run the knee lands between 12 and 14; the renderer
 derives it from the data rather than asserting it.)
 
 Collect and render:

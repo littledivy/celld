@@ -1,7 +1,8 @@
 {
-  "collected": "2026-08-08T22:45:04Z",
-  "commit": "fde9017c",
+  "collected": "2026-08-09T00:05:47Z",
+  "commit": "e621c34b",
   "generator": "wrk -t16 -c768",
+  "preload": "libjemalloc.so.2",
   "network": "private VPC addresses",
   "concurrency": 768,
   "iterations": 60000,
@@ -21,115 +22,115 @@
       "samples": [
         {
           "isolates": 1,
-          "rps": 8165.38,
-          "p50": 92.93,
+          "rps": 8391.49,
+          "p50": 90.16,
           "serverBusyPct": 10,
           "generatorBusyPct": 2
         },
         {
           "isolates": 2,
-          "rps": 16102.88,
-          "p50": 47.24,
-          "serverBusyPct": 19,
-          "generatorBusyPct": 3
-        },
-        {
-          "isolates": 3,
-          "rps": 24150.29,
-          "p50": 31.62,
-          "serverBusyPct": 27,
+          "rps": 16547.81,
+          "p50": 46.09,
+          "serverBusyPct": 18,
           "generatorBusyPct": 4
         },
         {
-          "isolates": 4,
-          "rps": 31403.99,
-          "p50": 24.26,
-          "serverBusyPct": 36,
+          "isolates": 3,
+          "rps": 24996.34,
+          "p50": 30.43,
+          "serverBusyPct": 26,
           "generatorBusyPct": 5
         },
         {
-          "isolates": 5,
-          "rps": 38991.33,
-          "p50": 19.58,
-          "serverBusyPct": 45,
+          "isolates": 4,
+          "rps": 33117.31,
+          "p50": 23.03,
+          "serverBusyPct": 35,
           "generatorBusyPct": 6
         },
         {
-          "isolates": 6,
-          "rps": 45560.92,
-          "p50": 16.75,
-          "serverBusyPct": 54,
+          "isolates": 5,
+          "rps": 40892.67,
+          "p50": 18.66,
+          "serverBusyPct": 39,
           "generatorBusyPct": 7
         },
         {
+          "isolates": 6,
+          "rps": 48372.33,
+          "p50": 15.78,
+          "serverBusyPct": 52,
+          "generatorBusyPct": 9
+        },
+        {
           "isolates": 7,
-          "rps": 52371.19,
-          "p50": 14.58,
-          "serverBusyPct": 63,
-          "generatorBusyPct": 8
+          "rps": 55843.64,
+          "p50": 13.67,
+          "serverBusyPct": 60,
+          "generatorBusyPct": 10
         },
         {
           "isolates": 8,
-          "rps": 60103.39,
-          "p50": 12.72,
-          "serverBusyPct": 71,
+          "rps": 62329.89,
+          "p50": 12.22,
+          "serverBusyPct": 69,
           "generatorBusyPct": 10
         },
         {
           "isolates": 9,
-          "rps": 66710.7,
-          "p50": 11.45,
-          "serverBusyPct": 78,
-          "generatorBusyPct": 10
+          "rps": 69809.88,
+          "p50": 10.9,
+          "serverBusyPct": 76,
+          "generatorBusyPct": 12
         },
         {
           "isolates": 10,
-          "rps": 72627.09,
-          "p50": 10.48,
-          "serverBusyPct": 85,
-          "generatorBusyPct": 12
-        },
-        {
-          "isolates": 11,
-          "rps": 77959.03,
-          "p50": 9.74,
-          "serverBusyPct": 90,
-          "generatorBusyPct": 12
-        },
-        {
-          "isolates": 12,
-          "rps": 84905.77,
-          "p50": 8.93,
-          "serverBusyPct": 96,
+          "rps": 76816.54,
+          "p50": 9.91,
+          "serverBusyPct": 82,
           "generatorBusyPct": 13
         },
         {
-          "isolates": 13,
-          "rps": 87427.26,
-          "p50": 8.64,
-          "serverBusyPct": 98,
+          "isolates": 11,
+          "rps": 82911.14,
+          "p50": 9.16,
+          "serverBusyPct": 88,
           "generatorBusyPct": 14
+        },
+        {
+          "isolates": 12,
+          "rps": 91115.06,
+          "p50": 8.34,
+          "serverBusyPct": 95,
+          "generatorBusyPct": 15
+        },
+        {
+          "isolates": 13,
+          "rps": 97299.45,
+          "p50": 7.76,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 16
         },
         {
           "isolates": 14,
-          "rps": 88375.86,
-          "p50": 8.56,
-          "serverBusyPct": 98,
-          "generatorBusyPct": 14
+          "rps": 101955.74,
+          "p50": 7.43,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 16
         },
         {
           "isolates": 15,
-          "rps": 89993.54,
-          "p50": 8.38,
-          "serverBusyPct": 98,
-          "generatorBusyPct": 14
+          "rps": 102040.52,
+          "p50": 7.39,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 16
         },
         {
           "isolates": 16,
-          "rps": 90977.88,
-          "p50": 8.16,
-          "serverBusyPct": 98,
-          "generatorBusyPct": 15
+          "rps": 100004.14,
+          "p50": 7.48,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 16
         }
       ]
     },
@@ -138,115 +139,115 @@
       "samples": [
         {
           "isolates": 1,
-          "rps": 31104.27,
-          "p50": 24.49,
-          "serverBusyPct": 16,
-          "generatorBusyPct": 5
+          "rps": 34706.84,
+          "p50": 21.92,
+          "serverBusyPct": 15,
+          "generatorBusyPct": 6
         },
         {
           "isolates": 2,
-          "rps": 57163.7,
-          "p50": 13.29,
+          "rps": 64977.68,
+          "p50": 11.7,
           "serverBusyPct": 29,
-          "generatorBusyPct": 9
+          "generatorBusyPct": 11
         },
         {
           "isolates": 3,
-          "rps": 80293.8,
-          "p50": 9.5,
-          "serverBusyPct": 43,
-          "generatorBusyPct": 13
+          "rps": 90351.92,
+          "p50": 8.42,
+          "serverBusyPct": 42,
+          "generatorBusyPct": 15
         },
         {
           "isolates": 4,
-          "rps": 101271.6,
-          "p50": 7.53,
-          "serverBusyPct": 56,
-          "generatorBusyPct": 16
+          "rps": 115812.1,
+          "p50": 6.59,
+          "serverBusyPct": 55,
+          "generatorBusyPct": 18
         },
         {
           "isolates": 5,
-          "rps": 121117.93,
-          "p50": 6.3,
-          "serverBusyPct": 68,
-          "generatorBusyPct": 19
-        },
-        {
-          "isolates": 6,
-          "rps": 135228.32,
-          "p50": 5.62,
-          "serverBusyPct": 78,
+          "rps": 136203.42,
+          "p50": 5.59,
+          "serverBusyPct": 67,
           "generatorBusyPct": 21
         },
         {
-          "isolates": 7,
-          "rps": 151868.81,
+          "isolates": 6,
+          "rps": 152131.08,
           "p50": 4.99,
-          "serverBusyPct": 85,
-          "generatorBusyPct": 24
+          "serverBusyPct": 75,
+          "generatorBusyPct": 23
+        },
+        {
+          "isolates": 7,
+          "rps": 176591.61,
+          "p50": 4.28,
+          "serverBusyPct": 83,
+          "generatorBusyPct": 27
         },
         {
           "isolates": 8,
-          "rps": 159399.14,
-          "p50": 4.74,
-          "serverBusyPct": 89,
-          "generatorBusyPct": 25
+          "rps": 183868.54,
+          "p50": 4.08,
+          "serverBusyPct": 87,
+          "generatorBusyPct": 28
         },
         {
           "isolates": 9,
-          "rps": 170314.28,
-          "p50": 4.44,
-          "serverBusyPct": 92,
-          "generatorBusyPct": 27
+          "rps": 201428.26,
+          "p50": 3.71,
+          "serverBusyPct": 94,
+          "generatorBusyPct": 31
         },
         {
           "isolates": 10,
-          "rps": 169342.8,
-          "p50": 4.45,
-          "serverBusyPct": 92,
-          "generatorBusyPct": 27
+          "rps": 220997.12,
+          "p50": 3.38,
+          "serverBusyPct": 98,
+          "generatorBusyPct": 33
         },
         {
           "isolates": 11,
-          "rps": 169769.79,
-          "p50": 4.43,
-          "serverBusyPct": 92,
-          "generatorBusyPct": 26
+          "rps": 230068.17,
+          "p50": 3.24,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 35
         },
         {
           "isolates": 12,
-          "rps": 165312.25,
-          "p50": 4.53,
-          "serverBusyPct": 92,
-          "generatorBusyPct": 26
+          "rps": 224815.9,
+          "p50": 3.31,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 34
         },
         {
           "isolates": 13,
-          "rps": 167308.38,
-          "p50": 4.46,
-          "serverBusyPct": 92,
-          "generatorBusyPct": 26
+          "rps": 225950.76,
+          "p50": 3.29,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 34
         },
         {
           "isolates": 14,
-          "rps": 166666.25,
-          "p50": 4.44,
-          "serverBusyPct": 92,
-          "generatorBusyPct": 26
+          "rps": 228106.06,
+          "p50": 3.25,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 34
         },
         {
           "isolates": 15,
-          "rps": 165090.77,
-          "p50": 4.41,
-          "serverBusyPct": 92,
-          "generatorBusyPct": 26
+          "rps": 222601.48,
+          "p50": 3.26,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 33
         },
         {
           "isolates": 16,
-          "rps": 166778.15,
-          "p50": 4.3,
-          "serverBusyPct": 93,
-          "generatorBusyPct": 26
+          "rps": 197398.95,
+          "p50": 3.55,
+          "serverBusyPct": 100,
+          "generatorBusyPct": 30
         }
       ]
     }

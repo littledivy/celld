@@ -19,6 +19,10 @@ PLAN=${4:-}
 OUT=${5:-"$(dirname "$0")/data/scaling.json"}
 
 PORT=8080
+# Optional: PRELOAD=/path/to/alloc.so runs celld under LD_PRELOAD, and the
+# library's name is recorded in the output so the chart cannot silently
+# claim a stock build.
+PRELOAD=${PRELOAD:-}
 ITERATIONS=60000
 DURATION=12
 CONNS=768
@@ -30,7 +34,7 @@ start_celld() {
   "${SSH[@]}" "root@$TARGET_SSH" "
     pkill -x celld 2>/dev/null; sleep 1
     rm -rf /root/celld-data; mkdir -p /root/celld-data
-    setsid env CELLD_ADDR=$TARGET_IP:$PORT \
+    setsid env ${PRELOAD:+LD_PRELOAD=$PRELOAD} CELLD_ADDR=$TARGET_IP:$PORT \
       CELLD_TEST_SCRIPT_PATH=/root/knee-worker.js \
       CELLD_TEST_DO_CLASSES=Cell CELLD_TEST_DO_BINDINGS=CELL=Cell \
       CELLD_TEST_DATA_DIR=/root/celld-data CELLD_TTL_MS=600000 \
@@ -120,6 +124,7 @@ jq -n \
   --arg network "private VPC addresses" \
   --arg plan "$PLAN" \
   --arg commit "$commit" \
+  --arg preload "$(basename "$PRELOAD" 2>/dev/null || true)" \
   --argjson host "$host_json" \
   --argjson iterations "$ITERATIONS" \
   --argjson durationMs "$((DURATION * 1000))" \
@@ -127,6 +132,7 @@ jq -n \
   --argjson cpu "$cpu_samples" \
   --argjson noop "$noop_samples" \
   '{collected: $collected, commit: $commit, generator: $generator,
+    preload: (if $preload == "" then null else $preload end),
     network: $network, concurrency: $concurrency, iterations: $iterations,
     durationMs: $durationMs, host: ($host + {plan: $plan}),
     workloads: [
