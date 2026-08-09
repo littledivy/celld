@@ -277,14 +277,8 @@ load_r2_credentials() {
     echo "R2 credentials endpoint does not match LAB_R2_ACCOUNT_ID" >&2
     return 1
   fi
-  if [[ -n "${CELLD_BUCKET:-}" && -n "${CELLS_BUCKET:-}" &&
-    "$CELLD_BUCKET" != "$CELLS_BUCKET" ]]; then
-    echo "R2 credentials contain conflicting CELLD_BUCKET and CELLS_BUCKET values" >&2
-    return 1
-  fi
-  local credential_bucket="${CELLD_BUCKET:-${CELLS_BUCKET:-}}"
-  if [[ "$credential_bucket" != "$LAB_BUCKET" ]]; then
-    echo "R2 credentials are scoped to ${credential_bucket:-<unset>}, not $LAB_BUCKET" >&2
+  if [[ "${CELLD_BUCKET:-}" != "$LAB_BUCKET" ]]; then
+    echo "R2 credentials are scoped to ${CELLD_BUCKET:-<unset>}, not $LAB_BUCKET" >&2
     return 1
   fi
 }
@@ -334,7 +328,7 @@ preregister_check() {
   status=$(jq -er '.status' "$preregistration")
   if ((schema >= 2)) && [[ "$status" == paid-* ]]; then
     : "${LAB_MAX_RESIDENT_CELLS:?LAB_MAX_RESIDENT_CELLS is required for a paid proof}"
-    : "${LAB_RESIDENT_LOW_WATER:?LAB_RESIDENT_LOW_WATER is required for a paid proof}"
+    : "${LAB_MAX_RSS_MB:?LAB_MAX_RSS_MB is required for a paid proof}"
     if [[ "$LAB_PROVIDER" != digitalocean && "$LAB_PROVIDER" != vultr ]]; then
       echo "paid proof preregistration requires a supported paid provider" >&2
       return 1
@@ -348,7 +342,7 @@ preregister_check() {
       --arg image "$image" \
       --argjson workers "$LAB_WORKERS" \
       --argjson max_resident "$LAB_MAX_RESIDENT_CELLS" \
-      --argjson low_water "$LAB_RESIDENT_LOW_WATER" \
+      --argjson max_rss_mb "$LAB_MAX_RSS_MB" \
       '
         .fleet.region == $region and
         .fleet.size == $size and
@@ -356,7 +350,7 @@ preregister_check() {
         .storage.clean_start_required == true and
         .runtime.workers_per_node == $workers and
         .runtime.max_resident_cells_per_node == $max_resident and
-        .runtime.resident_low_water_per_node == $low_water and
+        .runtime.max_rss_mb_per_node == $max_rss_mb and
         .workload.room_steps[-1] == 10000 and
         .healthy_step_gates.driver_errors == 0 and
         .healthy_step_gates.lost_acknowledged_messages == 0
@@ -2206,25 +2200,15 @@ configure() {
         "CELLD_CLOUD=off" \
         "TMPDIR=/var/lib/celld/sessions" \
         "CELLD_TTL_MS=$LAB_TTL_MS" \
-        "CELLS_TTL_MS=$LAB_TTL_MS" \
         "CELLD_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
-        "CELLS_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
         "CELLD_ALARM_RESIDENT_MS=$LAB_ALARM_RESIDENT_MS" \
         "CELLD_WORKERS=$LAB_WORKERS" \
-        "CELLS_WORKERS=$LAB_WORKERS" \
         "CELLD_ACTIVATIONS=$LAB_ACTIVATIONS" \
         "CELLD_EVICTIONS=$LAB_EVICTIONS" \
         "CELLD_PRESSURE_OWNERSHIP=$LAB_PRESSURE_OWNERSHIP" \
         "RUST_LOG=info,timing=debug"
       if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
-        printf '%s\n' \
-          "CELLD_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS" \
-          "CELLS_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS"
-      fi
-      if [[ -n "${LAB_RESIDENT_LOW_WATER:-}" ]]; then
-        printf '%s\n' \
-          "CELLD_RESIDENT_LOW_WATER=$LAB_RESIDENT_LOW_WATER" \
-          "CELLS_RESIDENT_LOW_WATER=$LAB_RESIDENT_LOW_WATER"
+        printf '%s\n' "CELLD_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS"
       fi
       # RSS shedding defaults on in the engine (80% of memory); a run sets
       # LAB_MAX_RSS_MB to pin the ceiling, or 0 for a shedding-off baseline.
@@ -2234,9 +2218,12 @@ configure() {
     } | ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo install -o celld -g celld -m 600 /dev/stdin /etc/cells-release-lab.env'
 
-    pressure=
+    policy=
     if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
-      pressure=" high=$LAB_MAX_RESIDENT_CELLS low=${LAB_RESIDENT_LOW_WATER:-auto}"
+      policy=" resident-cap=$LAB_MAX_RESIDENT_CELLS"
+    fi
+    if [[ -n "${LAB_MAX_RSS_MB:-}" ]]; then
+      policy+=" rss-max-mb=$LAB_MAX_RSS_MB"
     fi
     if [[ -n "$runtime_image" ]]; then
       container_uid=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'id -u celld')
@@ -2288,7 +2275,7 @@ UNIT
       ssh "${SSH_OPTS[@]}" "$(target "$node")" \
         "sudo systemctl daemon-reload; sudo systemctl disable celld >/dev/null 2>&1 || true"
     fi
-    echo "configured $node$pressure"
+    echo "configured $node$policy"
   done
 }
 
@@ -2319,7 +2306,6 @@ deploy_fixture() {
   run_as_celld "$node" \
     env "PATH=/opt/cells-lab/bin:/usr/local/bin:/usr/bin:/bin" \
     "CELLD_ESBUILD=/opt/cells-lab/bin/esbuild" \
-    "CELLS_ESBUILD=/opt/cells-lab/bin/esbuild" \
     /usr/local/bin/celld deploy \
     "$remote_source" \
     --bucket "s3://$LAB_BUCKET" \
@@ -2742,7 +2728,7 @@ REMOTE
     --argjson ttl_ms "$LAB_TTL_MS" \
     --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \
     --arg max_resident_cells "${LAB_MAX_RESIDENT_CELLS:-}" \
-    --arg resident_low_water "${LAB_RESIDENT_LOW_WATER:-}" \
+    --arg max_rss_mb "${LAB_MAX_RSS_MB:-}" \
     --arg bucket "$LAB_BUCKET" \
     --arg endpoint "$LAB_ENDPOINT" \
     --arg snapshot_label "$label" \
@@ -2770,7 +2756,7 @@ REMOTE
         ttl_ms:$ttl_ms,
         idle_evict_s:$idle_evict_s,
         max_resident_cells:$max_resident_cells,
-        resident_low_water:$resident_low_water
+        max_rss_mb:$max_rss_mb
       },
       workload:{
         preregistration:"immutable workload manifest generated before driver launch",

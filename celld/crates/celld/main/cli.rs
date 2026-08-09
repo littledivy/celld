@@ -228,7 +228,6 @@ TUNING:
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
   CELLD_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
-  CELLD_RESIDENT_LOW_WATER        Deprecated and ignored
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
   CELLD_MAX_RSS_MB                RSS shed threshold (default: 80% of memory; 0 disables)
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window

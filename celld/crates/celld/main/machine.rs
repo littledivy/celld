@@ -227,10 +227,6 @@ pub(crate) fn pressure_config_from_environment(
 ) -> anyhow::Result<celld_logic::pressure::PressureConfig> {
     // Residency is a hard cap (`CELLD_MAX_RESIDENT_CELLS` -> `Config::max_resident`),
     // enforced at admission -- not a pressure watermark, so it is not built here.
-    // `CELLD_RESIDENT_LOW_WATER` is accepted for compatibility but no longer
-    // drives a proactive residency walk down; idle cells are reclaimed on demand
-    // and by idle-eviction instead.
-    //
     // RSS shedding is on by default: a node that runs into its memory ceiling
     // must give cells back, not OOM. The default ceiling is 80% of what the
     // process may use; an explicit CELLD_MAX_RSS_MB overrides it, and 0

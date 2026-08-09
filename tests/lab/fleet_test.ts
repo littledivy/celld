@@ -173,7 +173,7 @@ Deno.test("paid release lab validates frozen intent and current R2 bucket creden
       retained_heap_bytes_per_room: 102400,
       workers_per_node: 16,
       max_resident_cells_per_node: 1250,
-      resident_low_water_per_node: 1000,
+      max_rss_mb_per_node: 6400,
     },
     workload: { room_steps: [1000, 2500, 5000, 7500, 10000] },
     healthy_step_gates: {
@@ -217,7 +217,7 @@ Deno.test("paid release lab validates frozen intent and current R2 bucket creden
         "LAB_HEAP_KB=100",
         "LAB_WORKERS=16",
         "LAB_MAX_RESIDENT_CELLS=1250",
-        "LAB_RESIDENT_LOW_WATER=1000",
+        "LAB_MAX_RSS_MB=6400",
         "",
       ].join("\n"),
     );
@@ -241,6 +241,19 @@ Deno.test("paid release lab validates frozen intent and current R2 bucket creden
       new TextDecoder().decode(accepted.stdout),
       /provider=digitalocean loaded=10 spare=1/,
     );
+
+    preregistration.runtime.max_rss_mb_per_node = 6300;
+    await Deno.writeTextFile(
+      `${state}/preregister.json`,
+      JSON.stringify(preregistration),
+    );
+    const wrongRssLimit = await run("preregister-check");
+    assert.notEqual(wrongRssLimit.code, 0);
+    assert.match(
+      new TextDecoder().decode(wrongRssLimit.stderr),
+      /preregistration does not match configured runtime/,
+    );
+    preregistration.runtime.max_rss_mb_per_node = 6400;
 
     preregistration.fleet.loaded_nodes = 9;
     await Deno.writeTextFile(

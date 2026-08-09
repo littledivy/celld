@@ -34,8 +34,8 @@
   "observed_boundary": null,
   "operational_capacity": null,
   "pressure": {
-    "high_water_cells": null,
-    "low_water_cells": null,
+    "max_resident_cells_per_node": null,
+    "max_rss_mb_per_node": null,
     "spare_absorption_deadline_seconds": null
   },
   "notes": [

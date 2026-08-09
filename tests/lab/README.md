@@ -477,7 +477,7 @@ scale-out proof:
 - density step and hold duration;
 - latency/error/resource stop bounds;
 - observed boundary and 80% operational capacity;
-- resident high and low watermarks; and
+- the resident hard cap and the RSS shedding ceiling; and
 - spare absorption deadline.
 
 Copy the preregistered values into `~/.celld-lab/config.env`, rerun `configure`, load the four nodes
@@ -765,8 +765,8 @@ or otherwise clear the prior resident cohort before a fresh-prefix resident-dens
 both generations resident intentionally turns the run into a capacity-shedding experiment.
 
 The working-set hill deliberately makes the durable population much larger than RAM capacity. For
-ten loaded nodes, the following settings preserve a 10,000-resident floor while allowing pressure
-shedding to cycle between 10,000 and 12,500 residents. The one-day idle interval ensures the
+ten loaded nodes, the following settings preserve room for a 10,000-resident floor and cap the fleet
+at 12,500 residents. The RSS limit drives pressure shedding. The one-day idle interval ensures the
 experiment measures pressure eviction rather than ordinary idle eviction:
 
 ```sh
@@ -778,7 +778,7 @@ LAB_ACTIVATIONS=96
 LAB_HIBERNATIONS=4
 LAB_IDLE_EVICT_S=86400
 LAB_MAX_RESIDENT_CELLS=1250
-LAB_RESIDENT_LOW_WATER=1000
+LAB_MAX_RSS_MB=6400
 LAB_PRESSURE_OWNERSHIP=release
 
 ./fleet.sh configure
@@ -824,8 +824,8 @@ Each traffic phase defaults to five minutes at 200 exact reads/second followed b
 traffic so pressure shedding can settle. Every read verifies the cell's sequence, checksum, retained
 heap, and durable message. The final deterministic 10,000-cell sample checks the complete corpus
 rather than only the hot cohorts. Seeding retries one cell for up to ten minutes by default because
-a correctly enforced resident ceiling temporarily rejects cold admission while the node sheds to its
-low watermark; `WORKING_SET_SEED_RETRY_SECONDS` changes that budget.
+a correctly enforced resident ceiling can temporarily reject cold admission until RSS shedding
+releases capacity; `WORKING_SET_SEED_RETRY_SECONDS` changes that budget.
 
 The driver captures every node's live `/state` at seed completion, after every traffic phase, and
 after the final sample. Each snapshot records the exact resident Durable Object identities, so the
@@ -872,11 +872,11 @@ deno run -A run-chat.ts \
 
 Use fresh seeds and the same per-room rate at 1,000, 2,500, 5,000, 7,500, and 10,000 rooms. Preserve
 a bound snapshot after every healthy step and the first failed step; do not tune through several
-variables at once. For ten loaded nodes, set resident high/low watermarks to 1,250/1,000 before the
-staircase so the website's 1,000 residents/node target retains 25% admission headroom. That is not
-sufficient for an N-2 availability claim: after losing two nodes, 10,000 / 8 lands exactly on the
-1,250 hard ceiling. The measured N-2 policy is high/low 1,563/1,250, which leaves the 1,250-cell
-survivor equilibrium at 80% of the hard limit. Record the active pair in every fault result.
+variables at once. For ten loaded nodes, set the hard resident cap to 1,250 before the staircase so
+the website's 1,000 residents/node target retains 25% admission headroom. That is not sufficient for
+an N-2 availability claim: after losing two nodes, 10,000 / 8 lands exactly on the 1,250 hard
+ceiling. The measured N-2 policy uses a 1,563 cap, which leaves the 1,250-cell survivor equilibrium
+at 80% of the hard limit. Record the resident cap and the RSS threshold in every fault result.
 
 ## Worker-only workloads
 
