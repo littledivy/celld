@@ -174,8 +174,8 @@ await Deno.writeTextFile(
       ],
       [
         "hello world",
-        "the same GET with a handler that does no work and returns the " +
-        "same JSON body",
+        "an HTTP GET; the JS handler does no work and returns the same " +
+        "small JSON body",
       ],
       [
         "sampling",
