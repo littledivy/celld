@@ -363,13 +363,35 @@ globalThis.Request = class Request {
       : hasBody
         ? (typed ? typed.bytes : __bodyBytes(body))
         : (prior ? prior._bodyBytes.slice() : new Uint8Array());
-    this._body = this._bodyBytes === null
-      ? null
-      : new TextDecoder().decode(this._bodyBytes);
-    this.headers = new Headers(init.headers === undefined && prior ? prior.headers : init.headers);
-    if (typed && typed.type && !this.headers.has("content-type"))
+    // Body text is decoded on the first text()/json(), not here: a request
+    // whose body is never read never pays the decode.
+    this._body = undefined;
+    // Headers are stored raw and built on the first `.headers` access. The
+    // hot paths -- a hello world, a Worker that only forwards to a cell --
+    // read none, so `new Headers` and the JSON.parse behind it never run.
+    if (init.__headersJson !== undefined) {
+      this._headersJson = init.__headersJson;
+      this._headersInit = undefined;
+    } else if (init.headers === undefined && prior) {
+      this._headersJson = prior._headersJson;
+      this._headersInit = prior._headers ?? prior._headersInit;
+    } else {
+      this._headersJson = undefined;
+      this._headersInit = init.headers;
+    }
+    this._headers = null;
+    // A typed body's default content-type must land now; only user-built
+    // typed bodies reach this, never the incoming request path.
+    if (typed && typed.type && !this.headers.has("content-type")) {
       this.headers.set("content-type", typed.type);
+    }
     this.bodyUsed = false;
+    // The body stream and the signal stay eager, own properties: the RPC and
+    // storage serializers fall back to the lift-into-marker path only when a
+    // value is not directly structured-cloneable, and a Request's un-cloneable
+    // body stream (or AbortSignal) is what triggers that. Making them lazy
+    // getters let `__sc_encode` clone the Request into a broken plain object
+    // and skip the lift -- the serializeHttpTypes conformance failure.
     this.body = stream !== null
       ? stream
       : ["GET", "HEAD"].includes(this.method)
@@ -387,15 +409,30 @@ globalThis.Request = class Request {
         ? this.signal
         : (prior ? prior._signalForSubrequests : null);
   }
+  get headers() {
+    if (this._headers === null) {
+      const src = this._headersJson !== undefined
+        ? JSON.parse(this._headersJson)
+        : this._headersInit;
+      this._headers = new Headers(src);
+      this._headersJson = undefined;
+      this._headersInit = undefined;
+    }
+    return this._headers;
+  }
+  set headers(value) {
+    this._headers = value instanceof Headers ? value : new Headers(value);
+    this._headersJson = undefined;
+    this._headersInit = undefined;
+  }
   async _consume() {
     if (this._bodyBytes !== null) return this._bodyBytes;
     return __drainBody(this);
   }
   async text() {
     this.bodyUsed = true;
-    if (this._body !== null) return this._body;
-    await this._consume();
-    return this._body;
+    const bytes = await this._consume();
+    return this._body ??= new TextDecoder().decode(bytes);
   }
   async json() { return JSON.parse(await this.text()); }
   async formData() {
@@ -425,7 +462,10 @@ globalThis.__makeRequest = (
   url, method, body, headersJson = "[]", signal = undefined,
   incomingSignal = false,
 ) => new Request(url, {
-  method, body, headers: JSON.parse(headersJson), signal,
+  // The raw header JSON, not a parsed object: an incoming request whose
+  // handler never reads `.headers` (a hello world, or a Worker that only
+  // routes to a cell) then never parses it. See `get headers()`.
+  method, body, __headersJson: headersJson, signal,
   __celldIncomingSignal: incomingSignal,
 });
 const __fmt = (a) => a.map((x) => {
@@ -2979,12 +3019,19 @@ class DurableObjectNamespace {
         // (and per spec disturbed) first.
         const body_ = req._bodyBytes === null
           ? await req._consume() : req._bodyBytes;
+        // Forward the request's headers to the cell as JSON. When they were
+        // never materialized -- a Worker that only routes to a cell reads
+        // none -- pass the raw header string straight through, so the whole
+        // dispatch never builds a Headers object on either side.
+        const headersJson = req._headersJson !== undefined
+          ? req._headersJson
+          : JSON.stringify(Array.from(req.headers));
         // Fast path: this isolate owns the target cell — run the DO
         // in-isolate, avoiding the __do_call host round trip.
         if (__cell.owned[scope]) {
           return await invoke(() => __dispatchTo(
             scope, req.url, req.method, body_,
-            JSON.stringify(Array.from(req.headers)),
+            headersJson,
             null,
             true,
             signal,
@@ -2993,12 +3040,12 @@ class DurableObjectNamespace {
         const r = JSON.parse(await invoke(() => {
           if (!signal) return __do_call(
             scope, dispatchName ?? null, req.url, req.method, body_,
-            JSON.stringify(Array.from(req.headers)),
+            headersJson,
           );
           return __awaitCancellableDoCall(
             __do_call_cancellable(
               scope, dispatchName ?? null, req.url, req.method, body_,
-              JSON.stringify(Array.from(req.headers)),
+              headersJson,
             ),
             signal,
           );
