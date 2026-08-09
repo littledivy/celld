@@ -67,16 +67,33 @@ Cold-cell throughput doubles across the board and per-request cost halves
 (5.0 → 2.6 ms at c=1), at no durability cost — the first real write is
 still gated by `await_durable`, unchanged.
 
-**What still caps it (next lead).** Even with every fsync gone, cold-start
-still asymptotes — c=64 is only 1.3x c=16 — and CPU stays near 1%. That
-signature is a single serialized thread doing ~1 ms of work per event: the
-node's one actor runs `on_event` synchronously, and if any effect or check
-on the activation path is O(resident cells), each activation slows as the
-cell map grows (~19k cells accumulate in a 10 s c=64 run). One thread at
-~1 ms/event is ~1% of sixteen cores, which is exactly what the meter
-shows. `occupied()` and the node-lease dependency count were two such
-walks already removed (`engine/load-under-pressure.md`); the next
-iteration hunts for the survivor on the activation path.
+**What still caps it.** Even with every fsync gone, cold-start asymptotes
+near 2,000/s and the instantaneous rate decays as the cell map grows —
+847/s at 0 cells falling to ~610/s at 33k cells. Two things were run down:
+
+- *The cohost walk's quadratic.* `worker_request` picks a resident cell to
+  co-host the top-level Worker, walking `self.cells` and calling
+  `is_active` per cell — and `is_active` scanned `active_requests`
+  linearly, so the walk was O(cells x active requests). This is the exact
+  shape of the two walks `load-under-pressure.md` already removed.
+  `is_active` now reads an `active_cells` reverse index in O(1). Measured
+  effect on the c=32 cold storm: **neutral** — the iterator short-circuits
+  at the round-robin cursor, so the walk rarely runs full length at this
+  concurrency. The fix is kept anyway: it removes a genuine collapse mode
+  at high `max_requests` x high cell count, and a `validate()` invariant
+  now guards the index against drift. It is a defensive fix, not this
+  pathology's cause.
+
+- *The real cost.* An on-CPU profile of the actor during a warm-mapped
+  storm puts the top frame in `sqlite3BtreeOpen` inside `Worker::own_cell`
+  — opening the fresh SQLite database. Creating a real database and a first
+  isolate turn is ~2.6 ms of largely irreducible work against a 0.045 ms
+  warm dispatch, and the profile says the residue is the storage engine
+  itself, not celld's bookkeeping. Lowering it further (pooled pre-created
+  databases, lazy database creation for cells that never write) is a
+  change to the storage structure, which this loop is scoped out of. The
+  honest state: the needless fsync was the recoverable half; the rest is
+  the cost of a durable cell existing.
 
 ## 2. No default backpressure on the cell ingress path
 

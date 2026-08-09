@@ -304,6 +304,12 @@ pub struct State {
     /// Local routes handed to the executor but not yet reported complete.
     /// These are eviction pins: the adapter may still be running user code.
     active_requests: BTreeMap<RequestId, CellId>,
+    /// Reverse index of `active_requests`: how many active requests target
+    /// each cell. `is_active` reads it in O(1) where scanning the values was
+    /// O(active_requests), and `worker_request` calls `is_active` once per
+    /// resident cell — the product wedged cold-cell activation, the rate
+    /// falling with the cell count (engine/pathological-load.md).
+    active_cells: BTreeMap<CellId, usize>,
     /// Local write responses withheld by the output gate until their cell is
     /// proven durable to the written position, keyed by the durability op. An
     /// open gate makes its cell active, so the cell cannot be evicted
@@ -424,6 +430,7 @@ impl State {
             cells: BTreeMap::new(),
             request_cells: BTreeMap::new(),
             active_requests: BTreeMap::new(),
+            active_cells: BTreeMap::new(),
             gated_writes: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
             worker_cursor: None,
@@ -747,6 +754,17 @@ impl State {
                 return Err(format!("request {request} has an empty node-lease target"));
             }
         }
+        // The reverse index must agree with the map it summarizes, exactly.
+        let mut recount: BTreeMap<CellId, usize> = BTreeMap::new();
+        for id in self.active_requests.values() {
+            *recount.entry(id.clone()).or_insert(0) += 1;
+        }
+        if recount != self.active_cells {
+            return Err(format!(
+                "active_cells index {:?} disagrees with active_requests {:?}",
+                self.active_cells, recount
+            ));
+        }
         for (request, id) in &self.active_requests {
             if self.request_cells.contains_key(request) {
                 return Err(format!("request {request} is both pending and active"));
@@ -835,12 +853,34 @@ impl State {
     }
 
     pub fn is_active(&self, id: &str) -> bool {
-        self.active_requests.values().any(|cell| cell == id)
+        self.active_cells.contains_key(id)
             || self.cells.get(id).is_some_and(|cell| {
                 cell.websockets
                     .values()
                     .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
             })
+    }
+
+    /// Record `request` as active on `cell`, keeping the `active_cells`
+    /// reverse index in step with `active_requests`. Every insert into
+    /// `active_requests` goes through here so the two never disagree.
+    fn activate_request(&mut self, request: RequestId, cell: CellId) {
+        *self.active_cells.entry(cell.clone()).or_insert(0) += 1;
+        self.active_requests.insert(request, cell);
+    }
+
+    /// Drop `request` from the active set, decrementing its cell's index and
+    /// forgetting the cell once no request targets it. Returns the cell the
+    /// request held, as `active_requests.remove` did.
+    fn deactivate_request(&mut self, request: RequestId) -> Option<CellId> {
+        let cell = self.active_requests.remove(&request)?;
+        if let Some(count) = self.active_cells.get_mut(&cell) {
+            *count -= 1;
+            if *count == 0 {
+                self.active_cells.remove(&cell);
+            }
+        }
+        Some(cell)
     }
 
     /// Hibernated (Durable Objects state 4): out of memory, still on this
@@ -992,7 +1032,7 @@ impl State {
         self.capacity_requests.remove(&request);
         match &result {
             Ok(Route::Local) => {
-                self.active_requests.insert(request, id.to_string());
+                self.activate_request(request, id.to_string());
                 let now = self.now_mono_ms;
                 if let Some(cell) = self.cells.get_mut(id) {
                     cell.last_used_mono_ms = now;
@@ -1052,7 +1092,7 @@ impl State {
 
         if let Some(route) = &route {
             self.worker_cursor = Some(route.cell.clone());
-            self.active_requests.insert(request, route.cell.clone());
+            self.activate_request(request, route.cell.clone());
             if let Some(cell) = self.cells.get_mut(&route.cell) {
                 if matches!(cell.phase, Phase::EnsuringDurability { .. }) {
                     // Same rescue as `request_authorized`: the permit taken
@@ -3325,7 +3365,7 @@ impl State {
             self.gate_pinned.insert(request);
             return;
         }
-        if let Some(id) = self.active_requests.remove(&request) {
+        if let Some(id) = self.deactivate_request(request) {
             let now = self.now_mono_ms;
             if let Some(cell) = self.cells.get_mut(&id) {
                 cell.last_used_mono_ms = now;
@@ -3458,7 +3498,7 @@ impl State {
             .map(|(request, _)| *request)
             .collect();
         for request in running {
-            self.active_requests.remove(&request);
+            self.deactivate_request(request);
             self.gate_pinned.remove(&request);
         }
         let op = self.cell_op(id);
@@ -3593,6 +3633,7 @@ impl State {
         self.activation_permits.clear();
         self.capacity_waiters.clear();
         self.active_requests.clear();
+        self.active_cells.clear();
         // Any write still waiting on the output gate loses its cell here, so it
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
