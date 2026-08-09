@@ -80,10 +80,10 @@ const title = sagPct >= 10
     `${(last.rate / capacity).toFixed(1)}x overload`;
 
 const W = FRAME.width;
-const H = 690;
+const H = 730;
 const xMax = Math.ceil((last.rate * 1.04) / 20_000) * 20_000;
 const plot = new Plot(
-  { width: W, height: H, pad: { top: 92, right: 40, bottom: 210, left: 92 } },
+  { width: W, height: H, pad: { top: 92, right: 40, bottom: 290, left: 92 } },
   {
     label: "",
     min: 0,
@@ -139,14 +139,40 @@ const row = (
   );
 };
 row(plot.y0 + 36, THEME.ink, "cpu busy", (s) => `${s.serverBusyPct}%`);
-row(
-  plot.y0 + 52,
-  SERIES[2],
-  "served p99 ms",
-  (s) => s.sidecar.p99 === null ? "—" : s.sidecar.p99.toFixed(0),
-);
+
+// The served set's p99 as a vertically thin bar strip under the main
+// plot: one bar per step, its value on top, sharing the x mapping so a
+// bar sits under its point.
+const sTop = plot.y0 + 56;
+const sBot = sTop + 64;
+// 30% of headroom, so the tallest bar's value label stays inside the
+// strip's frame.
+const p99Max = Math.ceil(
+  (Math.max(...steps.map((s) => s.sidecar.p99 ?? 0)) * 1.3) / 10,
+) * 10;
+const py99 = (v: number) => sBot - (v / p99Max) * (sBot - sTop);
 body.push(
-  `<text x="${((plot.x0 + plot.x1) / 2).toFixed(1)}" y="${plot.y0 + 74}" ` +
+  `<rect x="${plot.x0}" y="${sTop}" width="${plot.x1 - plot.x0}" ` +
+    `height="${sBot - sTop}" fill="none" stroke="${THEME.ink}" ` +
+    `stroke-width="1"/>`,
+  `<text x="${plot.x0 - 9}" y="${((sTop + sBot) / 2 + 4).toFixed(1)}" ` +
+    `text-anchor="end" font-size="10" fill="${SERIES[2]}">p99</text>`,
+);
+for (const s_ of steps) {
+  if (s_.sidecar.p99 === null) continue;
+  const x = plot.px(s_.rate);
+  const y = py99(s_.sidecar.p99);
+  body.push(
+    `<rect x="${(x - 9).toFixed(1)}" y="${y.toFixed(1)}" width="18" ` +
+      `height="${(sBot - y).toFixed(1)}" fill="${SERIES[2]}" ` +
+      `fill-opacity="0.75"/>`,
+    `<text x="${x.toFixed(1)}" y="${(y - 4).toFixed(1)}" ` +
+      `text-anchor="middle" font-size="9.5" fill="${SERIES[2]}">` +
+      `${s_.sidecar.p99.toFixed(0)}</text>`,
+  );
+}
+body.push(
+  `<text x="${((plot.x0 + plot.x1) / 2).toFixed(1)}" y="${sBot + 26}" ` +
     `text-anchor="middle" font-size="12" fill="${THEME.ink}">` +
     `offered load (rps), each point one ${data.stepS} s constant-rate ` +
     `step</text>`,
