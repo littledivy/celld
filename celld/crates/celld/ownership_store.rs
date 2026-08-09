@@ -125,21 +125,9 @@ pub struct LiveLoad {
 }
 
 impl S3Ownership {
-    pub fn new(bucket: Bucket, node: String) -> Self {
-        Self {
-            lease_bucket: bucket.clone(),
-            bucket,
-            node,
-            probe_public_key: String::new(),
-            live: Arc::new(LiveLoad::default()),
-            lease_ttl_ms: 0,
-        }
-    }
-
-    /// Configure the per-process key advertised for challenge-bound direct
-    /// probes. Read-only ownership adapters deliberately use [`Self::new`]
-    /// and cannot accidentally publish a lease.
-    pub fn with_probe_public_key(
+    /// Creates an adapter with an isolated lease pool and the process key
+    /// advertised for challenge-bound direct probes.
+    pub fn new(
         bucket: Bucket,
         lease_bucket: Bucket,
         node: String,
@@ -153,18 +141,6 @@ impl S3Ownership {
             live: Arc::new(LiveLoad::default()),
             lease_ttl_ms: 0,
         }
-    }
-
-    pub async fn from_environment(bucket: String, node: String) -> anyhow::Result<Self> {
-        let endpoint = std::env::var("S3_ENDPOINT").ok();
-        let region = std::env::var("AWS_REGION")
-            .ok()
-            .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
-            .unwrap_or_else(|| "us-east-1".into());
-        Ok(Self::new(
-            Bucket::open(&bucket, endpoint.as_deref(), &region, None, None)?,
-            node,
-        ))
     }
 
     /// The lease lifetime this fleet renews on, used to decide which node
@@ -186,7 +162,7 @@ impl S3Ownership {
 
     pub async fn read_owner(&self, cell: &str) -> anyhow::Result<Option<OwnerRecord>> {
         let key = format!("cells/{cell}/own.json");
-        let Some((owner, etag)) = self.read_json::<OwnerWireOwned>(&key).await? else {
+        let Some((owner, etag)) = load_json::<OwnerWireOwned>(&self.bucket, &key).await? else {
             return Ok(None);
         };
         Ok(Some(OwnerRecord {
@@ -197,7 +173,7 @@ impl S3Ownership {
     }
 
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {
-        self.read_node_lease_with(&self.bucket, owner).await
+        load_node_lease(&self.bucket, owner).await
     }
 
     /// Read this process's authority record through the isolated lease pool.
@@ -205,26 +181,7 @@ impl S3Ownership {
         &self,
         owner: &str,
     ) -> anyhow::Result<Option<NodeLeaseRecord>> {
-        self.read_node_lease_with(&self.lease_bucket, owner).await
-    }
-
-    async fn read_node_lease_with(
-        &self,
-        bucket: &Bucket,
-        owner: &str,
-    ) -> anyhow::Result<Option<NodeLeaseRecord>> {
-        let key = format!("nodes/{owner}.json");
-        Ok(self
-            .read_json_with::<NodeLeaseWire>(bucket, &key)
-            .await?
-            .map(|(lease, etag)| NodeLeaseRecord {
-                node: lease.node,
-                addr: lease.addr,
-                expires_ms: lease.expires_ms,
-                peer_protocol: lease.peer_protocol,
-                generation: lease.generation,
-                etag,
-            }))
+        load_node_lease(&self.lease_bucket, owner).await
     }
 
     /// Enumerate the fleet membership records used for advisory placement.
@@ -265,7 +222,7 @@ impl S3Ownership {
 
         let mut reads = stream::iter(nodes.into_iter().map(|node| async move {
             let key = format!("nodes/{node}.json");
-            Ok::<_, anyhow::Error>(self.read_json::<NodeLeaseWire>(&key).await?.map(
+            Ok::<_, anyhow::Error>(load_json::<NodeLeaseWire>(&self.bucket, &key).await?.map(
                 |(lease, _)| CapacityPeer {
                     node: lease.node,
                     addr: lease.addr,
@@ -361,26 +318,35 @@ impl S3Ownership {
             None => Ok(LeaseCasOutcome::Rejected),
         }
     }
+}
 
-    async fn read_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        key: &str,
-    ) -> anyhow::Result<Option<(T, String)>> {
-        self.read_json_with(&self.bucket, key).await
-    }
+pub(crate) async fn load_node_lease(
+    bucket: &Bucket,
+    owner: &str,
+) -> anyhow::Result<Option<NodeLeaseRecord>> {
+    let key = format!("nodes/{owner}.json");
+    Ok(load_json::<NodeLeaseWire>(bucket, &key)
+        .await?
+        .map(|(lease, etag)| NodeLeaseRecord {
+            node: lease.node,
+            addr: lease.addr,
+            expires_ms: lease.expires_ms,
+            peer_protocol: lease.peer_protocol,
+            generation: lease.generation,
+            etag,
+        }))
+}
 
-    async fn read_json_with<T: for<'de> Deserialize<'de>>(
-        &self,
-        bucket: &Bucket,
-        key: &str,
-    ) -> anyhow::Result<Option<(T, String)>> {
-        let Some((bytes, etag)) = bucket.get(key).await? else {
-            return Ok(None);
-        };
-        let value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("decode s3://{}/{key}", bucket.name))?;
-        Ok(Some((value, etag)))
-    }
+async fn load_json<T: for<'de> Deserialize<'de>>(
+    bucket: &Bucket,
+    key: &str,
+) -> anyhow::Result<Option<(T, String)>> {
+    let Some((bytes, etag)) = bucket.get(key).await? else {
+        return Ok(None);
+    };
+    let value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decode s3://{}/{key}", bucket.name))?;
+    Ok(Some((value, etag)))
 }
 
 fn process_load(live: &LiveLoad) -> NodeLoadWire {

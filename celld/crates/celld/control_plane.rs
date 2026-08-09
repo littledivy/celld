@@ -1080,11 +1080,7 @@ fn lazy_lease_shadow_json(batch: &celld_logic::LeaseLifecycleShadowBatch) -> ser
 /// into the core or changes whether the node serves.
 async fn lease_shadow_observation(runtime: &PresenceRuntime) -> serde_json::Value {
     let checked_at_ms = crate::ownership_store::now_ms();
-    let ownership = crate::ownership_store::S3Ownership::new(
-        runtime.s3.clone(),
-        runtime.node_session_id.clone(),
-    );
-    match ownership.read_node_lease(&runtime.node_session_id).await {
+    match crate::ownership_store::load_node_lease(&runtime.s3, &runtime.node_session_id).await {
         Ok(Some(record)) => serde_json::json!({
             "bucket_status": if record.expires_ms > checked_at_ms { "live" } else { "expired" },
             "node": record.node,

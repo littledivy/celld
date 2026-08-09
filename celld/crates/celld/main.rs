@@ -3780,13 +3780,8 @@ async fn async_main() -> anyhow::Result<()> {
             })?;
             let wake_scan = Some((client.clone(), wake.clone()));
             let ownership = Ownership::S3(Arc::new(
-                S3Ownership::with_probe_public_key(
-                    client,
-                    lease_client,
-                    node.clone(),
-                    probe_public_key.clone(),
-                )
-                .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
+                S3Ownership::new(client, lease_client, node.clone(), probe_public_key.clone())
+                    .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
             ));
             (
                 Some(runtime),
@@ -3847,7 +3842,7 @@ async fn async_main() -> anyhow::Result<()> {
                     let wake_scan = Some((client.clone(), wake.clone()));
                     (
                         Some(Ownership::S3(Arc::new(
-                            S3Ownership::with_probe_public_key(
+                            S3Ownership::new(
                                 client,
                                 lease_client,
                                 node.clone(),
@@ -3901,7 +3896,7 @@ async fn async_main() -> anyhow::Result<()> {
                     let peer_key = peer_auth::load_or_create(&client).await?;
                     (
                         Some(Ownership::S3(Arc::new(
-                            S3Ownership::with_probe_public_key(
+                            S3Ownership::new(
                                 client,
                                 lease_client,
                                 node.clone(),
