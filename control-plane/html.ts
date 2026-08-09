@@ -15,6 +15,9 @@ export interface CellSummary {
   state: "active" | "hibernated" | "unknown";
   nodeSessionId: string | null;
   epoch: number | null;
+  bytes: number | null;
+  tables: number | null;
+  lastWriteAt: number | null;
 }
 
 export interface CellExplorerView {
@@ -38,6 +41,9 @@ export function activeCellSummaries(
       state: "active" as const,
       nodeSessionId: node.nodeSessionId,
       epoch: cell.epoch,
+      bytes: null,
+      tables: null,
+      lastWriteAt: null,
     }))
   ).filter((cell) => !nodeFilter || cell.nodeSessionId === nodeFilter);
 }
@@ -78,6 +84,9 @@ export function durableCellSummaries(
       state: resident ? "active" : exactResidency ? "hibernated" : "unknown",
       nodeSessionId: resident?.nodeSessionId ?? null,
       epoch: resident?.epoch ?? null,
+      bytes: null,
+      tables: null,
+      lastWriteAt: null,
     };
   });
   return summaries.sort((left, right) =>

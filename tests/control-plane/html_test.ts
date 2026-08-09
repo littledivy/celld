@@ -248,12 +248,18 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
       state: "active",
       nodeSessionId: "node-session-1",
       epoch: 4,
+      bytes: 2_048,
+      tables: 3,
+      lastWriteAt: 2,
     },
     {
       id: "room:archived",
       state: "hibernated",
       nodeSessionId: null,
       epoch: 9,
+      bytes: 512,
+      tables: 1,
+      lastWriteAt: 1,
     },
   ];
   assert.deepEqual(activeCellSummaries(fleet.nodes, "node-session-1"), [{
@@ -261,6 +267,9 @@ Deno.test("fleet views keep presence and bucket authority distinct", () => {
     state: "active",
     nodeSessionId: "node-session-1",
     epoch: 4,
+    bytes: null,
+    tables: null,
+    lastWriteAt: null,
   }]);
   assert.deepEqual(activeCellSummaries(fleet.nodes, "another-node"), []);
 
