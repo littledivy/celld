@@ -89,11 +89,13 @@ for (const band of offBands) {
   body.push(
     `<rect x="${a.toFixed(1)}" y="${plot.y1}" width="${w.toFixed(1)}" ` +
       `height="${plot.y0 - plot.y1}" fill="${THEME.band}"/>`,
-    `<text x="${(a + w / 2).toFixed(1)}" y="${plot.y1 + 14}" text-anchor="middle" ` +
-      `font-size="10" fill="${THEME.mute}" ${halo}>` +
-      `${band.node} off ${band.to - band.from}s</text>`,
   );
 }
+/** The victim's off duration after its fault, read from the health bands. */
+const offAfter = (victim: string, at: number): number | null => {
+  const band = offBands.find((x) => x.node === victim && x.from >= at - 2);
+  return band ? band.to - band.from : null;
+};
 
 // Failures as bars from the axis, so the served line sits on top.
 for (const x of b) {
@@ -129,10 +131,15 @@ for (const c of clusters) {
         `stroke="${THEME.warn}" stroke-width="1"/>`,
     );
   }
+  const offs = c.victims.map((v, i) => offAfter(v, c.at[i]));
+  const label = `${c.label} ${c.victims.join(", ")}` +
+    (offs.every((o) => o !== null)
+      ? `, off ${offs.map((o) => `${o}s`).join(", ")}`
+      : "");
   const mid = plot.px(c.at.reduce((a, v) => a + v, 0) / c.at.length);
   plot.parts.push(
     `<text x="${mid.toFixed(2)}" y="${plot.y1 - 6}" text-anchor="middle" ` +
-      `font-size="11" fill="${THEME.warn}">${c.label} ${c.victims.join(", ")}</text>`,
+      `font-size="11" fill="${THEME.warn}">${label}</text>`,
   );
 }
 body.push(plot.parts.join(""));
@@ -215,8 +222,8 @@ await Deno.writeTextFile(
     {
       title,
       subtitle: reboots
-        ? "No warning and no drain; the shaded bands are the measured time each node was gone"
-        : "SIGKILL with no warning and no drain; systemd restarts each node",
+        ? "No warning; the shaded bands are the measured time each node was gone"
+        : "SIGKILL with no warning; systemd restarts each node",
       version: version ?? "celld 0.2",
       date: d.collected.slice(0, 10),
       conditions,
