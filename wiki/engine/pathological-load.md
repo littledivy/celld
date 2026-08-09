@@ -212,6 +212,44 @@ is the highest-value optimization left, but it is a deliberate change to the
 request path and wants its own focused effort with before/after profiles —
 not a loop-sized quick fix. Flagged here as the next big lever.
 
+## 6. Idle memory is reclaimed slowly — open, needs a focused session
+
+**The pathology.** Serve a large cell population, then go quiet with
+`CELLD_IDLE_EVICT_S` set low, and watch RSS. A node that held 8,000 cells
+at 3.4 GB should hand the memory back within seconds of the traffic
+stopping; it does not.
+
+**What was observed.** With `CELLD_IDLE_EVICT_S=4`, RSS fell from 3,613 MB
+to 3,573 MB over a full minute — essentially flat. Raising the eviction
+budget to 64 (`CELLD_EVICTIONS=64`) and giving each cell its own isolate
+(`CELLD_MAX_CELLS_PER_ISOLATE=1`, so an eviction can retire a whole heap)
+did not change it: 2,000 own-isolate cells sat at ~9.4 GB and dropped under
+100 MB in 32 s, where full reclamation would free ~9 GB.
+
+**What was ruled in and out.** `evict_idle` *is* reached every load sample
+(1 s) and *does* identify cold cells — instrumentation showed a single
+idle cell going from an eviction candidate to evicted correctly, and at
+2,000 cells the scan logged 832 cold candidates. But the map stayed at
+2,000 resident for ~20 s with the in-flight eviction permit count at zero
+the whole time, then drained in a rush. So the evictions are being
+*started* but the cells linger — the reclaim lags the decision badly, and
+RSS lags further because a cell's share of a shared V8 isolate frees only
+when the whole isolate retires.
+
+Two contributing smells were found. `evict_idle` evicted at most one cell
+per load sample — the same one-per-pass shape as the reap in section 2 —
+and batching it to fill the eviction budget is a sound change (idle
+coldness is per-cell independent, unlike a pressure walk-down). But
+batching alone did not move RSS, because the binding constraint is
+downstream in the eviction/durability/ownership state machine, not the
+selection rate. Chasing it properly means tracing a cell from
+`begin_eviction` through `EnsuringDurability` to removal and isolate
+retirement, with the memory-ownership `Sticky` path in view — more than a
+load-loop iteration should change blind. **Left unshipped and flagged
+here**: the batch-eviction tidy is ready but was reverted for want of an
+experimental result, and the real reclaim lag wants a focused debugging
+session. This is the most valuable open lead in this document.
+
 ---
 
 _Rig: `tests/lab/chart/` collectors plus the ad-hoc drivers in the loop's
