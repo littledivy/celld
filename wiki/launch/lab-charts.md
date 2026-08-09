@@ -1,6 +1,6 @@
 # Lab charts: one tweetable image per experiment
 
-**Status: charts 1, 2, and 7 are rendered from real runs; the rest is
+**Status: charts 1, 2, 7, and 8 are rendered from real runs; the rest is
 still catalog.** The renderer lives in `tests/lab/chart/`. Each chart is
 produced by a collector that runs the workload and writes JSON, and a
 renderer that turns that JSON into a themed SVG — so a chart cannot
@@ -257,9 +257,9 @@ runs a 5 ms handler whose slots do fill at rest: there the bound is
 a configured capacity — 1024 slots / ~7 ms hold ≈ 140k rps — served
 departs the sent line at it (peak 120k at 160k offered), and the
 same refusal tax drags it to 75k by 320k. One knob, two roles, and
-the same open question at the end of both curves: refusing needs to
-get cheaper (shed before the full parse), or gain a middle gear
-(a bounded wait). `engine/load-under-pressure.md` holds that thread.
+the same open question at the end of both curves — refusing needs to
+get cheaper, or gain a middle gear. The next chart is that middle
+gear, built and measured.
 Both served curves were tried on one image; two stories buried each
 other, and the noop tells the one a reader can feel.
 
@@ -288,152 +288,46 @@ deno run -A tests/lab/chart/shedding.ts \
   tests/lab/chart/data/shedding.json wiki/launch/charts/07-shedding.svg
 ```
 
-### A resident cell costs 284 KB, and the cost stays flat
+### A bounded admission wait holds 117k rps where refusing collapses to 52k
 
-![Resident cells against process RSS](charts/03-density.svg)
+![Admission wait against refuse-at-once](charts/08-admission-wait.svg)
 
-The slope is the claim, and it holds to 4,000 cells on one 4-core node:
-26 MB with nothing resident, 1.16 GB with 4,000 cells live.
+The middle gear, landed and measured the same night the previous
+chart demanded it. A stateless request that finds every admission
+slot held now parks — bounded by `CELLD_ADMISSION_WAIT_MS`, default
+one second — until a finishing request hands it the freed slot. One
+waiter wakes per release, and the overload queues in kernel socket
+buffers at no CPU cost, which is what backpressure is.
 
-Marginal cost is not quite constant, and the chart shows it rather than
-hiding it — the measured line sits above the constant-cost fit early on.
-The first 500 cells cost 335 KB each, and the marginal cost settles
-between 266 and 278 KB from about 1,500 on — isolate overhead amortising
-across the 32 cells each one holds. The 284 KB headline is the overall
-slope from zero, so it sits slightly above the settled marginal cost;
-both are stated rather than picking the flattering one.
+The A/B is the same node, the same generator, and the same stepped
+schedule, run twice minutes apart. Refusing at once peaks at 147k
+rps and collapses to 52k — the parse-and-503 path costs about half a
+served hello world, and at 234k refusals a second the machine spends
+itself saying no. With the wait, the ledger is the whole story:
+**31,960,422 generated = 31,960,422 served + 0 shed**, flat at
+~117–120k rps to the end of the sweep, served p99 stable near 75 ms
+and bounded by the client's connection count.
 
-This is a memory measurement taken over loopback, so the shared-vCPU
-throttling that makes these nodes useless for throughput does not affect
-it.
-
-```sh
-deno run -A tests/lab/chart/collect-density.ts http://127.0.0.1:8080 /root/celld.pid 500 8
-deno run -A tests/lab/chart/density.ts \
-  tests/lab/chart/data/density.json wiki/launch/charts/03-density.svg
-```
-
-### A cell cold-starts in 3.2 ms, and 12 ms at the tail
-
-![Cold start latency CDF](charts/04-coldstart.svg)
-
-1,200 fresh cells, each one addressed for the first time, measured by
-celld's own `cell_isolate_startup_timing` event rather than by the
-client — so this is the runtime's cost, not the request's.
-
-p50 3.2 ms, p90 4.4 ms, p99 11.7 ms, slowest 14.2 ms. Every sample is
-plotted rather than summarised, which is why the shoulder at about the
-94th percentile is visible: most cells start in under 5 ms and a small
-group takes three times that. A mean would have reported 3.6 ms and hidden
-the entire tail.
-
-```sh
-deno run -A tests/lab/chart/coldstart.ts \
-  tests/lab/chart/data/coldstart.json wiki/launch/charts/04-coldstart.svg
-```
-
-### Fault injection — retracted, re-measurement preregistered
-
-The first fault chart is retracted (it lived at `charts/05-fault.svg`;
-see git history). Its collector addressed cells as `GET /?name=…`,
-which no deployed fixture read: every request landed on one default
-cell owned by one node, so the run measured a dead ingress port, not
-ownership moving, and the published subtitle claimed movement the
-data disproves — during the outage seconds the nine survivors held
-throughput without a wobble while the failures exactly replaced the
-victim's own dial share. The two "harness lesson" fixes recorded in
-the first version were themselves incomplete for the same reason: the
-5,000-cell spread they added never took effect.
-
-Its replacement is a stronger experiment with its instruments ruled
-out in advance — health-checked haproxy front door, full node reboot
-with the off-window measured by direct probes, load paced at a fixed
-fraction of measured capacity by sharded drivers, a control run, and
-a fail-stop body verifier. The procedure is frozen in
-`wiki/designs/fault-chart-protocol.md`; it needs the re-provisioned
-fleet, and the chart returns here with that run's data.
-
-### Fan-out is nearly free; durability is what costs
-
-Measured but **not yet charted** — the renderer is the remaining work.
-Data is in `tests/lab/chart/data/broadcast.json`.
-
-One message into a room, timed at every subscriber, with subscribers
-connected through all ten ingress nodes while the room lives on one — so
-most deliveries cross the overlay.
-
-| subscribers | p50 | p99 | undelivered |
-|---:|---:|---:|---:|
-| 10 | ~810 ms | ~918 ms | 0 |
-| 100 | ~890 ms | ~1,803 ms | 0 |
-| 500 | ~1,005 ms | ~1,030 ms | 0 |
-
-Delivery is **flat in room size** — fifty times the subscribers costs
-about 25% more — and every subscriber receives the message at nearly the
-same instant, which is why p50 and p99 sit on top of each other.
-
-The absolute number is not fan-out. Sending six messages into one warm
-room gives 470, 651, 574, 516, 528, 744 ms, so it is not cold start
-either: every broadcast pays it. The fixture appends a durable row
-before broadcasting, and the output gate holds the send until that row
-replicates — roughly an R2 round trip. Nobody sees a message before it
-is durable, and that is the price.
-
-That makes the honest claim "fan-out is nearly free, durability costs
-~500 ms", not "broadcast takes a second".
-
-### Goodput peaks at 118k rps, then refusal work eats 37% of it
-
-![Shedding at scale: goodput against offered load](charts/07-shedding.svg)
-
-The shedding chart at the scale ry asked for: wrk2 steps a constant
-offered rate from 20k to 320k rps, 20 s per step, against
-`CELLD_MAX_REQUESTS=1024` slots of ~7.4 ms stateless work — no cell
-in the path — a 139k rps
-admission bound. The dashed line is the generator's own measured send count, not an
-ideal diagonal. Served hugs it to ~100k, peaks at 117.7k with the box
-92% busy, and then the honest part:
-goodput *sags* to 74k by 320k offered, because at 234k refusals a
-second the machine spends itself saying no. Refusing costs an accept,
-a parse, and a response, and at this scale that is no longer nearly
-free — the 503s and the 200s are fighting for the same cores. The
-served p99 row rises 9 to 30 ms across the sweep, so the protection
-the bound buys is real but not absolute.
-
-The ledger discipline survives the scale: 52,514,071 generated =
-27,439,538 served + 25,074,533 shed, zero unaccounted for, summed
-from wrk2's own counts plus a 300 rps sidecar. The sidecar exists
-because wrk2's latency percentiles mix 200s with 503s — a refusal is
-fast, so at deep overload the mixed p99 would flatter the server —
-and only a probe that separates statuses can state served latency.
-
-Three harness traps are recorded in the collector. The generator's
-default fd limit silently halved wrk2's connections and made 60k
-offered read as 27k achieved. Cold curl probes overstated the slot
-hold time by a TCP handshake, putting the "capacity" line below the
-measured peak — the light-load p50 over keep-alive connections is
-the honest hold. And a closed-loop generator cannot draw this chart
-at all: its offered rate is a function of latency, so the overload
-axis has to come from a constant-rate tool.
-
-`engine/load-under-pressure.md` records the open design question the
-sag makes concrete: refusal has no middle gear, and both a bounded
-wait and a cheaper refusal path (shedding before the full parse)
-would move the right side of this curve up.
-
-The 640-rps version of this chart — 32 slots of 50 ms work, an
-open-loop Deno ramp, the same flat-p99 story at small scale — is in
-the git history of `charts/07-shedding.svg`, superseded by this one.
+The chart prices the trade honestly. Near the ceiling the park/wake
+path taxes peak throughput about 19% on this box (147k against
+120k); spin-before-park and batched wakes are the known headroom,
+recorded as open work. And this pair was collected on an EPYC-Milan
+node — Vultr assigned different silicon than the Genoa box behind
+the earlier charts, which is exactly why the comparison is run
+same-box, same-hour, and why every conditions block names the CPU.
 
 Collect and render:
 
 ```sh
+WAIT_MS=0 tests/lab/chart/collect-shedding.sh \
+  <target-ssh> <target-vpc-ip> <driver-ssh> <plan> data/shedding-wait0.json
 tests/lab/chart/collect-shedding.sh \
-  <target-ssh> <target-vpc-ip> <driver-ssh> <plan>
-deno run -A tests/lab/chart/shedding.ts \
-  tests/lab/chart/data/shedding.json wiki/launch/charts/07-shedding.svg
+  <target-ssh> <target-vpc-ip> <driver-ssh> <plan> data/shedding-wait.json
+deno run -A tests/lab/chart/shedding-compare.ts \
+  tests/lab/chart/data/shedding-wait.json \
+  tests/lab/chart/data/shedding-wait0.json \
+  wiki/launch/charts/08-admission-wait.svg
 ```
-
 
 ## Still catalog
 **WebSocket broadcast (`chatroom/`, `swarm.ts`,
