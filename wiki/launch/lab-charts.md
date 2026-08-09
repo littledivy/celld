@@ -94,9 +94,9 @@ sixteen workers were fighting glibc's malloc arena mutexes, with
 futex waits up to half a millisecond. Swapping the allocator was
 worth +20% on hello world and +12% on compute, and it bought back the
 ~7% of the machine that arena-lock sleeps had been reporting as idle.
-mimalloc was measured too and lost to jemalloc by 7%. Making jemalloc
-celld's own global allocator, rather than a preload, is the pending
-change.
+mimalloc was measured too and lost to jemalloc by 7%. jemalloc is now
+celld's global allocator, so the next collection needs no preload and
+its conditions row will say so by omission.
 
 Every previous version of this chart was wrong, and the history is
 worth keeping because each wrongness was invisible from inside the
