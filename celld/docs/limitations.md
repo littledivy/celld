@@ -3,8 +3,7 @@
 The boundaries of the current alpha:
 
 - A fleet runs one application deployment. There is no multi-tenant
-  scheduler, no account service, no managed ingress, and no global
-  placement layer.
+  scheduler, no account service, or managed ingress.
 - celld requires an S3-compatible bucket, also on a laptop. There is no
   local filesystem mode, so local development needs a real bucket or a
   local store that provides conditional writes (see [ownership and
@@ -34,9 +33,9 @@ The boundaries of the current alpha:
   sockets can hold.
 - Windows is not available, and Intel Macs get no prebuilt binaries; a
   build from source works.
-- Pressure shedding is off until the release measurements give safe
-  defaults. A new node receives cells through the usual traffic; there is
-  no central placement controller.
+- celld has no central placement controller, so it does not rebalance the
+  fleet when a node joins. Normal traffic places an unowned or released cell
+  on a node with capacity.
 - Updates are manual: the installer keeps immutable releases behind one
   `current` pointer, so a previous SHA is the rollback. There is no
   automatic update agent.
