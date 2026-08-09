@@ -250,6 +250,32 @@ here**: the batch-eviction tidy is ready but was reverted for want of an
 experimental result, and the real reclaim lag wants a focused debugging
 session. This is the most valuable open lead in this document.
 
+**Root cause found (next pass).** The reclaim path runs correctly:
+`begin_eviction` moves a cold cell to `EnsuringDurability`, `durability_checked`
+moves it to `Cleaning` and emits `StopRuntime`, and the cell is removed. The
+memory does not come back because **the cell-isolate pools have no reaper.**
+The stateless pool spawns a reap loop in `StatelessRuntime::start` whose own
+comment says "Without this the pool only grows, and every heap a burst
+created is held for the life of the process" — and the cell pools, built in
+`RuntimeManager::new`, never got one. A cell's eviction frees its SQLite and
+drops its residency, but the emptied V8 isolate (the bulk of RSS) is only
+disposed by `retire`, which nothing calls for a cell pool. So a node that
+served a large cell burst holds every cell-isolate heap forever.
+
+Adding the reaper — a one-line `spawn_pool_reaper(pool)` per cell pool,
+mirroring the stateless pool, with `retire` already cell-safe (it only picks
+isolates with zero cells) — **does** reclaim: RSS declined 2,136 to 2,093 MB
+over three idle minutes where before it was flat. But it **deterministically
+breaks** the `capacity` conformance suite
+(`concurrentCapacityHandoffsReserveBeforeActivation`, 3/3 runs), because the
+reaper races the capacity-handoff isolate accounting. So the fix is real and
+its shape is known, but landing it needs the reaper integrated with the
+handoff path — and a faster empty-isolate reclaim than one per 30 s reap
+(~1 hour for a large population). That is correctness-critical work on the
+capacity state machine, out of a load-loop's safe scope, and it is the
+precise task the focused session should pick up: **give cell pools a reaper
+that is safe against concurrent capacity handoffs.**
+
 ---
 
 _Rig: `tests/lab/chart/` collectors plus the ad-hoc drivers in the loop's
