@@ -2261,6 +2261,14 @@ configure() {
       if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
         printf '%s\n' "CELLD_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS"
       fi
+      # Telemetry: wide events as Parquet into the fleet bucket, sampled
+      # so the instrument never becomes the workload.
+      if [[ "${LAB_OTEL:-off}" == on ]]; then
+        printf '%s\n' \
+          "CELLD_OTEL=on" \
+          "OTEL_TRACES_SAMPLER=traceidratio" \
+          "OTEL_TRACES_SAMPLER_ARG=${LAB_OTEL_SAMPLE:-0.01}"
+      fi
       # RSS shedding defaults on in the engine (80% of memory); a run sets
       # LAB_MAX_RSS_MB to pin the ceiling, or 0 for a shedding-off baseline.
       if [[ -n "${LAB_MAX_RSS_MB:-}" ]]; then
