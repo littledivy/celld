@@ -1,12 +1,12 @@
-// The kill timeline. The gap is the claim, so it is drawn rather than
+// The fault timeline. The gap is the claim, so it is drawn rather than
 // summarised: served requests per second as a line, failures as bars beneath
-// it, and every SIGKILL annotated on the plot so the image survives being
-// screenshotted away from its caption.
+// it, every fault annotated on the plot, and each node's measured off-window
+// shaded behind the data — so "the node was gone for 40 seconds and clients
+// noticed for 2" is read straight off the image.
 //
-// The one claim the renderer refuses to hardcode is "the survivors kept
-// serving": it is computed from failedByNode — a failure dialled at a killed
-// node's port is the driver hitting a corpse, a failure dialled anywhere
-// else is the fleet actually degrading — and the split is printed.
+// Claims the renderer refuses to hardcode: the off-window comes from the
+// per-second health probes, and the "dials to a killed port" split comes
+// from failedByNode. Both are computed from the data or absent.
 import { chrome, document, FRAME, legend, Plot, SERIES, THEME } from "./svg.ts";
 
 interface Fault {
@@ -16,7 +16,8 @@ interface Fault {
   concurrency: number;
   timeoutMs: number;
   durationMs: number;
-  kills: { victim: string; atSecond: number }[];
+  lb: string | null;
+  faults: { victim: string; atSecond: number; kind: "pkill" | "reboot" }[];
   nodes: string[];
   buckets: {
     second: number;
@@ -24,6 +25,8 @@ interface Fault {
     failed: number;
     byNode: Record<string, number>;
     failedByNode: Record<string, number>;
+    down: string[];
+    failedCells?: string[];
   }[];
 }
 
@@ -61,7 +64,38 @@ const plot = new Plot(
 );
 
 const body: string[] = [chrome(plot)];
-// Failures first, as bars from the axis, so the served line sits on top.
+
+// Off-bands first, under everything: for each node, consecutive seconds of
+// failed health probes become one shaded window with its measured width.
+const offBands: { node: string; from: number; to: number }[] = [];
+for (const node of d.nodes) {
+  let from = -1;
+  for (const x of b) {
+    const down = x.down?.includes(node);
+    if (down && from < 0) from = x.second;
+    if (!down && from >= 0) {
+      offBands.push({ node, from, to: x.second });
+      from = -1;
+    }
+  }
+  if (from >= 0) offBands.push({ node, from, to: span + 1 });
+}
+// The paper-coloured halo keeps labels legible where a fault line or a band
+// edge crosses them.
+const halo = `stroke="${THEME.paper}" stroke-width="4" paint-order="stroke"`;
+for (const band of offBands) {
+  const a = plot.px(band.from);
+  const w = plot.px(band.to) - a;
+  body.push(
+    `<rect x="${a.toFixed(1)}" y="${plot.y1}" width="${w.toFixed(1)}" ` +
+      `height="${plot.y0 - plot.y1}" fill="${THEME.band}"/>`,
+    `<text x="${(a + w / 2).toFixed(1)}" y="${plot.y1 + 14}" text-anchor="middle" ` +
+      `font-size="10" fill="${THEME.mute}" ${halo}>` +
+      `${band.node} off ${band.to - band.from}s</text>`,
+  );
+}
+
+// Failures as bars from the axis, so the served line sits on top.
 for (const x of b) {
   if (!x.failed) continue;
   const y = plot.py(x.failed);
@@ -73,16 +107,19 @@ for (const x of b) {
 }
 plot.line(b.map((x) => [x.second, x.ok]), SERIES[0], 2);
 
-// One vertical line per kill; kills close together share a label, because
+// One vertical line per fault; faults close together share a label, because
 // two labels a few pixels apart are one smudge.
-const kills = [...d.kills].sort((a, x) => a.atSecond - x.atSecond);
-const clusters: { victims: string[]; at: number[] }[] = [];
-for (const k of kills) {
+const faults = [...d.faults].sort((a, x) => a.atSecond - x.atSecond);
+const word = (k: string) => k === "pkill" ? "SIGKILL" : "REBOOT";
+const clusters: { label: string; victims: string[]; at: number[] }[] = [];
+for (const f of faults) {
   const last = clusters[clusters.length - 1];
-  if (last && k.atSecond - last.at[0] <= span / 25) {
-    last.victims.push(k.victim);
-    last.at.push(k.atSecond);
-  } else clusters.push({ victims: [k.victim], at: [k.atSecond] });
+  if (last && f.atSecond - last.at[0] <= span / 25 && last.label === word(f.kind)) {
+    last.victims.push(f.victim);
+    last.at.push(f.atSecond);
+  } else {
+    clusters.push({ label: word(f.kind), victims: [f.victim], at: [f.atSecond] });
+  }
 }
 for (const c of clusters) {
   for (const at of c.at) {
@@ -95,37 +132,20 @@ for (const c of clusters) {
   const mid = plot.px(c.at.reduce((a, v) => a + v, 0) / c.at.length);
   plot.parts.push(
     `<text x="${mid.toFixed(2)}" y="${plot.y1 - 6}" text-anchor="middle" ` +
-      `font-size="11" fill="${THEME.warn}">SIGKILL ${c.victims.join(", ")}</text>`,
+      `font-size="11" fill="${THEME.warn}">${c.label} ${c.victims.join(", ")}</text>`,
   );
 }
 body.push(plot.parts.join(""));
 
 const failed = b.reduce((a, x) => a + x.failed, 0);
 const ok = b.reduce((a, x) => a + x.ok, 0);
-const victims = new Set(kills.map((k) => k.victim));
-const deadDial = b.reduce(
-  (a, x) =>
-    a +
-    Object.entries(x.failedByNode)
-      .filter(([n]) => victims.has(n))
-      .reduce((s, [, v]) => s + v, 0),
-  0,
-);
 const degraded = b.filter((x) => x.failed > 0).length;
+const offTotal = offBands.reduce((a, x) => a + (x.to - x.from), 0);
 const pct = ((failed / (ok + failed)) * 100).toFixed(2);
-// The paper-coloured halo keeps the stat block legible where a kill line
-// crosses it.
-const halo = `stroke="${THEME.paper}" stroke-width="4" paint-order="stroke"`;
 body.push(
   `<text x="${plot.x1 - 26}" y="${plot.y1 + 30}" text-anchor="end" font-size="15" ` +
-    `font-weight="600" fill="${THEME.ink}" ${halo}>${degraded}s degraded of ` +
+    `font-weight="600" fill="${THEME.ink}" ${halo}>${degraded}s with errors of ` +
     `${b.length}s · ${pct}% of requests lost</text>`,
-  `<text x="${plot.x1 - 26}" y="${plot.y1 + 48}" text-anchor="end" font-size="11" ` +
-    `fill="${THEME.mute}" ${halo}>${failed.toLocaleString("en-US")} failed of ` +
-    `${(ok + failed).toLocaleString("en-US")}: ${
-      deadDial.toLocaleString("en-US")
-    } were dials to a killed port, ` +
-    `${(failed - deadDial).toLocaleString("en-US")} went through survivors</text>`,
 );
 
 const key = legend(
@@ -137,18 +157,56 @@ const key = legend(
   plot.y1 + 24,
 );
 
-const title = kills.length === 1
+const reboots = faults.filter((f) => f.kind === "reboot").length;
+const maxOff = Math.max(0, ...offBands.map((x) => x.to - x.from));
+const title = faults.length === 1 && reboots === 1
+  ? `A node rebooted and was off ${maxOff}s; clients saw ${degraded}s of errors`
+  : faults.length === 1
   ? `Killing 1 of ${d.nodes.length} nodes costs ${degraded} seconds, not the fleet`
-  : `${kills.length} SIGKILLs in ${minutes} minutes: ${pct}% of requests lost, ` +
-    `${degraded}s degraded`;
-const schedule = kills
-  .map((k) => `${k.victim} at t=${k.atSecond}s`)
-  .join(", ");
+  : reboots === faults.length
+  ? `${faults.length} reboots, ${offTotal}s of node downtime, ` +
+    `${degraded}s of client errors`
+  : `${faults.length} ${reboots ? "faults" : "SIGKILLs"} in ${minutes} minutes: ` +
+    `${pct}% of requests lost, ${degraded}s degraded`;
+const schedule = faults
+  .map((f) =>
+    `${f.kind === "pkill" ? "pkill -9 celld" : "reboot -f"} on ` +
+    `${f.victim} at t=${f.atSecond}s`
+  )
+  .join("; ");
 const cpuName = d.host.cpu.replace(/ Processor$/, "");
 const steady = Math.round(
   b.filter((x) => !x.failed).reduce((a, x) => a + x.ok, 0) /
     Math.max(1, b.filter((x) => !x.failed).length),
 );
+
+const conditions: [string, string][] = [
+  [
+    "fleet",
+    `${d.nodes.length} nodes, each ${d.host.cores} vCPU ${cpuName} @ ` +
+    `${d.host.ghz.toFixed(1)} GHz, ${d.host.memGb} GB; one region, private overlay`,
+  ],
+  [
+    "request",
+    `an HTTP GET randomly addressed to one of ` +
+    `${d.cells.toLocaleString("en-US")} cells; ` +
+    (d.lb
+      ? `the LB round-robins between nodes, the cell's owner answers`
+      : `the dialled node forwards to the cell's owner`),
+  ],
+  d.lb
+    ? [
+      "load",
+      `closed loop, ${d.concurrency} connections through haproxy on a spare ` +
+      `node (/health every 500 ms) — a ~${steady} rps probe, not a capacity test`,
+    ]
+    : [
+      "load",
+      `closed loop, ${d.concurrency / d.nodes.length} connections per node, ` +
+      `${d.timeoutMs / 1000} s timeout — a ~${steady} rps probe, not a capacity test`,
+    ],
+  ["fault", `${schedule}; off-windows measured by 1 s health probes`],
+];
 
 await Deno.writeTextFile(
   output,
@@ -156,27 +214,12 @@ await Deno.writeTextFile(
     { width: W, height: H, pad: FRAME.pad },
     {
       title,
-      subtitle: "SIGKILL with no warning and no drain; systemd restarts each node",
+      subtitle: reboots
+        ? "No warning and no drain; the shaded bands are the measured time each node was gone"
+        : "SIGKILL with no warning and no drain; systemd restarts each node",
       version: version ?? "celld 0.2",
       date: d.collected.slice(0, 10),
-      conditions: [
-        [
-          "fleet",
-          `${d.nodes.length} nodes, each ${d.host.cores} vCPU ${cpuName} @ ` +
-          `${d.host.ghz.toFixed(1)} GHz, ${d.host.memGb} GB; one region, private overlay`,
-        ],
-        [
-          "request",
-          `GET /w/<name>, a read on one named cell, spread across ` +
-          `${d.cells.toLocaleString("en-US")} cells; the owner answers`,
-        ],
-        [
-          "load",
-          `closed loop, ${d.concurrency / d.nodes.length} connections per node, ` +
-          `${d.timeoutMs / 1000} s timeout — a ~${steady} rps probe, not a capacity test`,
-        ],
-        ["fault", `pkill -9 celld on ${schedule}; systemd restarts each`],
-      ],
+      conditions,
     },
     body.join(""),
     key,

@@ -20,10 +20,18 @@ export class Cell {
 }
 
 export default {
-  fetch(request, env) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ready");
     if (url.pathname === "/w/noop") return Response.json({ ok: true, path: "stateless" });
+    // Holds its affiliation across an await: the shape that fills
+    // CELLD_MAX_REQUESTS and exposes admission shedding. A node with
+    // CELLD_MAX_REQUESTS=N has a hard capacity of N/(ms/1000) rps here.
+    if (url.pathname === "/w/slow") {
+      const ms = Number(url.searchParams.get("ms") ?? 50);
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return Response.json({ ok: true, path: "slow" });
+    }
     // CPU-bound JS: the shape that makes the isolate the bottleneck rather
     // than the HTTP path. One isolate can run one of these at a time, because
     // v8::Locker admits a single thread, so this is what isolate scaling has

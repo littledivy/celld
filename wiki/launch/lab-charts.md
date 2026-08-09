@@ -1,6 +1,6 @@
 # Lab charts: one tweetable image per experiment
 
-**Status: two charts rendered from real runs (2026-08-08); the rest is
+**Status: charts 1, 2, and 7 are rendered from real runs; the rest is
 still catalog.** The renderer lives in `tests/lab/chart/`. Each chart is
 produced by a collector that runs the workload and writes JSON, and a
 renderer that turns that JSON into a themed SVG — so a chart cannot
@@ -269,14 +269,45 @@ is durable, and that is the price.
 That makes the honest claim "fan-out is nearly free, durability costs
 ~500 ms", not "broadcast takes a second".
 
-## Still catalog
-**Load shedding (pressure runs; `engine/load-under-pressure.md`).**
-The brownout chart: time on x, stacked areas of admitted vs shed,
-served p99 as a line overlay. The story is the latency line staying
-flat while the shed area grows — backpressure protecting the served
-set. Annotate the watermark crossing on the plot. The measured "641
-rps admitted against a theoretical 640" is the corner callout.
+### A 2x overload is refused, not queued
 
+![Shedding brownout: admitted vs shed with flat p99](charts/07-shedding.svg)
+
+The brownout chart from the catalog, measured on the fleet: offered
+load ramps 100 to 1,300 rps over two minutes against a node holding
+`CELLD_MAX_REQUESTS=32` slots of 50 ms work — a hard capacity of 640
+rps. The admitted area flattens at the crossing, the shed area takes
+all further growth, and the served set's p99 holds at 54 ms through
+a 2x overload. That flat green line is the entire claim:
+backpressure protects the requests the node accepts.
+
+The driver is open loop, and that is not a detail. A closed-loop
+generator's offered load is a function of latency, so the moment the
+server sheds, the "offered" curve moves too and the brownout cannot
+be drawn. This driver fires at the scheduled rate no matter what
+comes back, which is what an overload is. Its first version ticked
+every 10 ms, and a slot freed mid-gap sat idle until the next burst
+of arrivals — the admitted plateau read ~575 rps, a ~90% figure that
+was the driver's clock and not the admission decision. At a 2 ms
+tick the node admits 608 rps against the theoretical 640, and the
+remaining gap is open-loop arrival spacing, not celld.
+
+The refusals themselves are nearly free — `engine/load-under-pressure.md`
+measured 112k 503s/s under a closed-loop retry storm — and the same
+doc records the open design question this chart deliberately does not
+editorialize: refusal has no middle gear, and a bounded wait would
+convert most 503s into 200s at slightly higher latency.
+
+Collect and render:
+
+```sh
+tests/lab/chart/collect-shedding.sh \
+  <target-ssh> <target-vpc-ip> <driver-ssh> <plan>
+deno run -A tests/lab/chart/shedding.ts \
+  tests/lab/chart/data/shedding.json wiki/launch/charts/07-shedding.svg
+```
+
+## Still catalog
 **WebSocket broadcast (`chatroom/`, `swarm.ts`,
 `ws-client-bench.ts`).** Fan-out delivery CDF: send-to-delivery
 latency on log-x, one curve per room size (10/100/1k subscribers).

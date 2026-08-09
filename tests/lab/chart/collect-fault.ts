@@ -1,9 +1,9 @@
-// Kill nodes under load and record what the fleet does, second by second.
+// Fault a fleet under load and record what clients see, second by second.
 //
 // The chart this feeds is a timeline, so the sampling has to be a timeline:
-// one bucket per second holding served requests, failures, and which node
-// answered. Summarising to a mean would erase the only thing worth showing —
-// the width of each gap.
+// one bucket per second holding served requests, failures, which node was
+// dialled, and which nodes answered their health probe. Summarising to a
+// mean would erase the only thing worth showing — the width of each gap.
 //
 // The request is `GET /w/fault-N` against the rpo-writer fixture, which
 // routes the first path segment to a cell by name. The earlier version
@@ -13,13 +13,27 @@
 // startup probe aborts the run unless the fixture answers the way the
 // routing fixture does.
 //
+// Two front doors. Without --lb, one connection pool per node, so a dead
+// node costs its own pool and nothing else. With --lb, every request goes
+// through the one health-checked address — the realistic deployment — and
+// the per-node pools argument disappears because ejecting a dead backend is
+// now the load balancer's job, which is the thing being demonstrated.
+//
+// Health is probed directly against every node once a second regardless of
+// mode, so the chart can shade "this node was off from A to B" as a
+// measurement rather than an assertion.
+//
 // usage: collect-fault.ts <nodes-json> [flags]
-//   --kill n1@150      SIGKILL that node at that second (repeatable)
+//   --kill n1@150      pkill -9 celld on that node at that second (repeatable)
+//   --reboot n1@150    reboot -f that node at that second (repeatable)
+//   --lb URL           drive all load through this address (e.g. haproxy on
+//                      the spare; see lb-setup.sh) instead of per-node pools
 //   --duration 600     seconds of load
-//   --concurrency 32   total closed-loop workers, split across nodes
+//   --concurrency 32   total closed-loop workers
 //   --cells 5000       size of the cell-name space
 // The nodes argument is the JSON text of [{name, ip, ssh}, ...]; load goes
-// to ip:8080 and kills go over ssh, so run this somewhere that has both.
+// to ip:8080 (or the --lb address), faults go over ssh, so run this
+// somewhere that has both.
 
 interface Node {
   name: string;
@@ -27,8 +41,14 @@ interface Node {
   ssh: string;
 }
 
+interface Fault {
+  victim: string;
+  atSecond: number;
+  kind: "pkill" | "reboot";
+}
+
 const flags: Record<string, string> = {};
-const kills: { victim: string; atSecond: number }[] = [];
+const faults: Fault[] = [];
 const rest = [...Deno.args];
 const nodesArg = rest.shift();
 while (rest.length) {
@@ -38,29 +58,35 @@ while (rest.length) {
     console.error(`bad flag: ${flag}`);
     Deno.exit(2);
   }
-  if (flag === "--kill") {
+  if (flag === "--kill" || flag === "--reboot") {
     const m = /^(\S+)@(\d+)$/.exec(value);
     if (!m) {
-      console.error(`--kill wants name@second, got ${value}`);
+      console.error(`${flag} wants name@second, got ${value}`);
       Deno.exit(2);
     }
-    kills.push({ victim: m[1], atSecond: Number(m[2]) });
+    faults.push({
+      victim: m[1],
+      atSecond: Number(m[2]),
+      kind: flag === "--kill" ? "pkill" : "reboot",
+    });
   } else flags[flag.slice(2)] = value;
 }
-if (!nodesArg || kills.length === 0) {
+if (!nodesArg || faults.length === 0) {
   console.error(
-    "usage: collect-fault.ts <nodes-json> --kill n1@150 [--kill n2@390 ...]" +
-      " [--duration 600] [--concurrency 32] [--cells 5000]",
+    "usage: collect-fault.ts <nodes-json> --kill n1@150 [--reboot n2@390]" +
+      " [--lb http://addr:8080] [--duration 600] [--concurrency 32]" +
+      " [--cells 5000]",
   );
   Deno.exit(2);
 }
 const nodes: Node[] = JSON.parse(nodesArg);
+const lb = flags.lb ?? null;
 const durationMs = Number(flags.duration ?? 600) * 1000;
 const concurrency = Number(flags.concurrency ?? 32);
 const cells = Number(flags.cells ?? 5000);
-for (const k of kills) {
-  if (!nodes.some((n) => n.name === k.victim)) {
-    console.error(`--kill victim ${k.victim} is not in the node list`);
+for (const f of faults) {
+  if (!nodes.some((n) => n.name === f.victim)) {
+    console.error(`fault victim ${f.victim} is not in the node list`);
     Deno.exit(2);
   }
 }
@@ -95,16 +121,15 @@ const hostInfo = async (host: string) => ({
   memGb: Number(await ssh(host, `free -g | awk 'NR==2{print $2+1}'`)),
 });
 
-const url = (node: Node, cell: number) => `http://${node.ip}:8080/w/fault-${cell}`;
+const base = (nodeIndex: number) => lb ?? `http://${nodes[nodeIndex].ip}:8080`;
+const url = (nodeIndex: number, cell: number) => `${base(nodeIndex)}/w/fault-${cell}`;
 
 // Refuse to measure the wrong fixture. The routing fixture answers a bare
 // cell GET with the literal body "ok"; anything else means the name in the
 // path is not reaching a cell, and every number after this would be about
 // some other experiment.
 {
-  const r = await fetch(url(nodes[0], 0), {
-    signal: AbortSignal.timeout(5_000),
-  });
+  const r = await fetch(url(0, 0), { signal: AbortSignal.timeout(5_000) });
   const bodyText = await r.text();
   if (r.status !== 200 || bodyText !== "ok") {
     console.error(
@@ -126,7 +151,7 @@ const url = (node: Node, cell: number) => `http://${node.ip}:8080/w/fault-${cell
       const i = next++;
       if (i >= cells) return;
       try {
-        const r = await fetch(url(nodes[(w + i) % nodes.length], i), {
+        const r = await fetch(url((w + i) % nodes.length, i), {
           signal: AbortSignal.timeout(5_000),
         });
         await r.body?.cancel();
@@ -146,95 +171,132 @@ interface Bucket {
   failed: number;
   byNode: Record<string, number>;
   failedByNode: Record<string, number>;
+  down: string[];
+  /** Cells whose requests failed this second, excluding dials straight at a
+   * faulted node's port: those say which node the driver picked, not which
+   * cells the victim owned. */
+  failedCells: string[];
 }
 
 const buckets = new Map<number, Bucket>();
 const started = performance.now();
+const now = () => performance.now() - started;
 const bucket = (): Bucket => {
-  const second = Math.floor((performance.now() - started) / 1000);
+  const second = Math.floor(now() / 1000);
   let b = buckets.get(second);
   if (!b) {
-    b = { second, ok: 0, failed: 0, byNode: {}, failedByNode: {} };
+    b = {
+      second,
+      ok: 0,
+      failed: 0,
+      byNode: {},
+      failedByNode: {},
+      down: [],
+      failedCells: [],
+    };
     buckets.set(second, b);
   }
   return b;
 };
 
-/**
- * One pool per node, not a shared pool rotating across them.
- *
- * A shared pool measures the driver, not the fleet: when a node dies every
- * worker that lands on it parks until the timeout, so within a second the
- * whole pool is stuck on the dead node and throughput reads as a total
- * outage. Per-node pools ask the question that matters — what happens to the
- * nodes that are still alive — and a real deployment has a load balancer
- * that stops dialling a node that is not answering.
- */
+/** In direct mode each worker owns one node's pool; behind --lb the pool
+ * distinction is the balancer's problem and byNode stays empty. */
+const faultNames = new Set(faults.map((f) => f.victim));
 const worker = async (nodeIndex: number, id: number) => {
   // Each worker walks its own slice of the cell space, so one cell's
   // takeover never stalls every pool at the same instant.
   let i = (nodeIndex * 1000 + id * 97) % cells;
-  while (performance.now() - started < durationMs) {
-    const node = nodes[nodeIndex];
+  while (now() < durationMs) {
+    const name = lb ? null : nodes[nodeIndex].name;
     i++;
+    const cell = i % cells;
     const b = bucket();
+    const fail = () => {
+      b.failed++;
+      if (name) b.failedByNode[name] = (b.failedByNode[name] ?? 0) + 1;
+      const cell_ = `fault-${cell}`;
+      if ((!name || !faultNames.has(name)) && !b.failedCells.includes(cell_)) {
+        b.failedCells.push(cell_);
+      }
+    };
     try {
       const r = await fetch(
-        url(node, i % cells),
+        url(nodeIndex, cell),
         // Short: a dead node should cost one second of that pool, not five.
         { signal: AbortSignal.timeout(1_000) },
       );
       await r.body?.cancel();
       if (r.status === 200) {
         b.ok++;
-        b.byNode[node.name] = (b.byNode[node.name] ?? 0) + 1;
-      } else {
-        b.failed++;
-        b.failedByNode[node.name] = (b.failedByNode[node.name] ?? 0) + 1;
-      }
+        if (name) b.byNode[name] = (b.byNode[name] ?? 0) + 1;
+      } else fail();
     } catch {
-      b.failed++;
-      b.failedByNode[node.name] = (b.failedByNode[node.name] ?? 0) + 1;
+      fail();
     }
   }
 };
 
-const killer = async (victim: string, atSecond: number) => {
-  await new Promise((r) => setTimeout(r, atSecond * 1000));
-  const node = nodes.find((n) => n.name === victim)!;
+/** Ground truth for the off-bands: every node's /health, once a second,
+ * straight past any load balancer. */
+const prober = async (node: Node) => {
+  while (now() < durationMs) {
+    const tick = now();
+    try {
+      const r = await fetch(`http://${node.ip}:8080/health`, {
+        signal: AbortSignal.timeout(900),
+      });
+      await r.body?.cancel();
+      if (r.status !== 200) throw new Error();
+    } catch {
+      const b = bucket();
+      if (!b.down.includes(node.name)) b.down.push(node.name);
+    }
+    await new Promise((r) => setTimeout(r, Math.max(0, 1000 - (now() - tick))));
+  }
+};
+
+const faulter = async (f: Fault) => {
+  await new Promise((r) => setTimeout(r, f.atSecond * 1000));
+  const node = nodes.find((n) => n.name === f.victim)!;
+  // A reboot drops the connection out from under ssh, so it is detached and
+  // ssh returns at once; the health band is the precise record, not this
+  // timestamp.
+  const cmd = f.kind === "pkill"
+    ? "pkill -9 -x celld"
+    : `nohup sh -c 'sleep 0.2; reboot -f' >/dev/null 2>&1 &`;
   await new Deno.Command("ssh", {
-    args: [...SSH, `root@${node.ssh}`, "pkill -9 -x celld"],
+    args: [...SSH, `root@${node.ssh}`, cmd],
   }).output();
-  // Recorded when the ssh command has finished, because that is the moment
-  // the process is known to be dead.
-  const at = Math.floor((performance.now() - started) / 1000);
-  console.error(`SIGKILL ${victim} at t=${at}s`);
-  return { victim, atSecond: at };
+  const at = Math.floor(now() / 1000);
+  console.error(`${f.kind} ${f.victim} at t=${at}s`);
+  return { ...f, atSecond: at };
 };
 
 const host = await hostInfo(nodes[0].ssh);
 const perNode = Math.max(1, Math.floor(concurrency / nodes.length));
-const killers = kills.map((k) => killer(k.victim, k.atSecond));
-await Promise.all([
-  ...nodes.flatMap((_, n) => Array.from({ length: perNode }, (_, i) => worker(n, i))),
-  ...killers,
-]);
+const workers = lb
+  ? Array.from({ length: concurrency }, (_, i) => worker(i % nodes.length, i))
+  : nodes.flatMap((_, n) => Array.from({ length: perNode }, (_, i) => worker(n, i)));
+const faulters = faults.map((f) => faulter(f));
+await Promise.all([...workers, ...nodes.map(prober), ...faulters]);
 
 const rows = [...buckets.values()].sort((a, b) => a.second - b.second);
 console.log(JSON.stringify({
   collected: new Date().toISOString(),
   host,
   cells,
-  concurrency: perNode * nodes.length,
+  concurrency: lb ? concurrency : perNode * nodes.length,
   timeoutMs: 1000,
   durationMs,
-  kills: await Promise.all(killers),
+  lb,
+  faults: await Promise.all(faulters),
   nodes: nodes.map((n) => n.name),
   buckets: rows,
 }));
 for (const r of rows) {
   console.error(
     `t=${String(r.second).padStart(3)}s ok=${String(r.ok).padStart(5)} ` +
-      `failed=${String(r.failed).padStart(4)} nodes=${Object.keys(r.byNode).length}`,
+      `failed=${String(r.failed).padStart(4)}` +
+      (r.down.length ? ` down=${r.down.join(",")}` : ""),
   );
 }
