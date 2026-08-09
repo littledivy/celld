@@ -1758,9 +1758,8 @@ overlay_status() {
     # The provider's private addresses are the overlay: same overlay.json
     # shape, so configure() and every downstream consumer are unchanged.
     refresh_inventory
-    jq --arg prefix "$LAB_PREFIX-" \
-      '[.[] | select((.private_ipv4 // "") != "") |
-        {node:(.vm_name | ltrimstr($prefix)), dns:"", ip:.private_ipv4}]' \
+    jq '[.[] | select((.private_ipv4 // "") != "") |
+        {node:.vm_name, dns:"", ip:.private_ipv4}]' \
       "$INVENTORY" >"$STATE/overlay.json"
     local expected got
     expected=${#ALL_NODES[@]}
