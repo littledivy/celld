@@ -124,6 +124,17 @@ need_config() {
   : "${LAB_VULTR_LEASE_HOURS:=6}"
   : "${LAB_VULTR_REAPER_LEASE_HOURS:=7}"
   : "${LAB_VULTR_REAPER_PLAN:=vc2-1c-1gb}"
+  # The overlay carries celld's peer traffic. tailscale needs a browser
+  # login per node; vpc rides the provider's private network, attaches at
+  # provision time, and authenticates nothing — but wireguard is also not
+  # in the path, so it is the mode for load the encryption tax would bend.
+  : "${LAB_OVERLAY:=tailscale}"
+  : "${LAB_VULTR_VPC_ID:=}"
+  if [[ "$LAB_OVERLAY" == vpc && "$LAB_PROVIDER" == vultr &&
+    -z "$LAB_VULTR_VPC_ID" ]]; then
+    echo "LAB_OVERLAY=vpc requires LAB_VULTR_VPC_ID" >&2
+    exit 1
+  fi
   : "${LAB_VULTR_REAPER_PREFIX:=cells-release-lab-reaper}"
   : "${LAB_DIAGNOSE_TIMEOUT_S:=30}"
   LAB_VULTR_REAPER_NAME="$LAB_VULTR_REAPER_PREFIX-n1"
@@ -1523,6 +1534,7 @@ provision_to() {
           --arg run "$LAB_PREFIX" \
           --arg reaper "$REAPER_TAG" \
           --arg expires "$expires_tag" \
+          --arg vpc "$LAB_VULTR_VPC_ID" \
           '{
             region:$region,
             plan:$plan,
@@ -1534,7 +1546,7 @@ provision_to() {
             enable_ipv6:false,
             activation_email:false,
             tags:[$tag, $run, $reaper, $expires]
-          }')
+          } + (if $vpc == "" then {} else {attach_vpc:[$vpc]} end)')
         vultr_api POST /instances "$vultr_body" >/dev/null
         ;;
     esac
@@ -1619,7 +1631,7 @@ setup_node() {
   echo "setting up $node"
   wait_node_ssh "$node"
   ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-    "bash -s" <<'REMOTE'
+    "bash -s -- '$LAB_OVERLAY'" <<'REMOTE'
 set -euo pipefail
 # A package upgrade may otherwise restart celld in the middle of a paid run.
 # Mask future timers first, then let any upgrade already in flight finish
@@ -1652,7 +1664,8 @@ if ! id celld >/dev/null 2>&1; then
 fi
 sudo install -d -o root -g root -m 755 /opt/cells-lab /opt/cells-lab/releases
 sudo install -d -o celld -g celld -m 750 /var/lib/celld
-if ! command -v tailscale >/dev/null 2>&1; then
+if [[ "${1:-tailscale}" == tailscale ]] &&
+  ! command -v tailscale >/dev/null 2>&1; then
   curl -fsSL https://tailscale.com/install.sh | sh
 fi
 # Keep the OS resolver as Tailscale's upstream across reboot. If Tailscale
@@ -1675,7 +1688,9 @@ sudo systemctl unmask systemd-resolved
 sudo systemctl enable --now systemd-resolved
 sudo systemctl restart systemd-resolved
 sudo ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
-sudo systemctl enable --now tailscaled
+if [[ "${1:-tailscale}" == tailscale ]]; then
+  sudo systemctl enable --now tailscaled
+fi
 sudo systemctl enable --now docker
 REMOTE
 }
@@ -1699,6 +1714,10 @@ setup_nodes() {
 }
 
 overlay() {
+  if [[ "$LAB_OVERLAY" == vpc ]]; then
+    echo "LAB_OVERLAY=vpc: nothing to authenticate; run ./fleet.sh overlay-status"
+    return 0
+  fi
   local node status backend auth_url up_output
   for node in "${ALL_NODES[@]}"; do
     echo "=== $node ==="
@@ -1735,6 +1754,24 @@ overlay() {
 overlay_status() {
   local node status dns ip
   mkdir -p "$STATE"
+  if [[ "$LAB_OVERLAY" == vpc ]]; then
+    # The provider's private addresses are the overlay: same overlay.json
+    # shape, so configure() and every downstream consumer are unchanged.
+    refresh_inventory
+    jq --arg prefix "$LAB_PREFIX-" \
+      '[.[] | select((.private_ipv4 // "") != "") |
+        {node:(.vm_name | ltrimstr($prefix)), dns:"", ip:.private_ipv4}]' \
+      "$INVENTORY" >"$STATE/overlay.json"
+    local expected got
+    expected=${#ALL_NODES[@]}
+    got=$(jq 'length' "$STATE/overlay.json")
+    if [[ "$got" != "$expected" ]]; then
+      echo "only $got of $expected nodes have a VPC address" >&2
+      exit 1
+    fi
+    jq -c '.[]' "$STATE/overlay.json"
+    return 0
+  fi
   : >"$STATE/overlay.jsonl"
   for node in "${ALL_NODES[@]}"; do
     status=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'tailscale status --json')
