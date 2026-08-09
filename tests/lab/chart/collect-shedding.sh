@@ -23,6 +23,9 @@ STEP_S=20
 RATES=($(seq 20000 20000 320000))
 CONNS=3072
 SIDECAR_RPS=300
+# Optional: WAIT_MS sets CELLD_ADMISSION_WAIT_MS on the server, so the
+# bounded-wait middle gear can be A/B'd against refuse-at-once (0).
+WAIT_MS=${WAIT_MS:-}
 SSH=(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes)
 
 scp -q -o StrictHostKeyChecking=accept-new \
@@ -33,7 +36,8 @@ scp -q -o StrictHostKeyChecking=accept-new \
 "${SSH[@]}" "root@$TARGET_SSH" "
   pkill -x celld 2>/dev/null; sleep 1
   rm -rf /root/celld-data; mkdir -p /root/celld-data
-  setsid sh -c 'ulimit -n 65536; exec env CELLD_ADDR=$TARGET_IP:$PORT \
+  setsid sh -c 'ulimit -n 65536; exec env \
+    ${WAIT_MS:+CELLD_ADMISSION_WAIT_MS=$WAIT_MS} CELLD_ADDR=$TARGET_IP:$PORT \
     CELLD_TEST_SCRIPT_PATH=/root/knee-worker.js \
     CELLD_TEST_DO_CLASSES=Cell CELLD_TEST_DO_BINDINGS=CELL=Cell \
     CELLD_TEST_DATA_DIR=/root/celld-data CELLD_TTL_MS=600000 \

@@ -1,0 +1,542 @@
+{
+  "collected": "2026-08-09T06:38:32Z",
+  "commit": "23583b9f",
+  "maxRequests": 1024,
+  "ms": 5,
+  "holdMs": 7.5,
+  "stepS": 20,
+  "sidecarRps": 300,
+  "generator": "wrk2, stepped constant-rate, plus a deno sidecar",
+  "network": "private VPC addresses",
+  "host": {
+    "cpu": "AMD EPYC-Milan Processor",
+    "ghz": 3.2,
+    "cores": 16,
+    "memGb": 32,
+    "plan": "voc-c-16c-32gb-300s-amd"
+  },
+  "workloads": [
+    {
+      "name": "slow",
+      "steps": [
+        {
+          "rate": 20000,
+          "requests": 387733,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 25,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 6.438358000000335,
+            "p99": 8.84180600000036
+          }
+        },
+        {
+          "rate": 40000,
+          "requests": 774464,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 44,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 6.797681000000011,
+            "p99": 11.464202000001023
+          }
+        },
+        {
+          "rate": 60000,
+          "requests": 1153950,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 63,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 7.211983000001055,
+            "p99": 12.421180999999999
+          }
+        },
+        {
+          "rate": 80000,
+          "requests": 1544145,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 72,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 7.501554999998916,
+            "p99": 13.230045999999675
+          }
+        },
+        {
+          "rate": 100000,
+          "requests": 1908966,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 86,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 9.974795000000086,
+            "p99": 57.734276999999565
+          }
+        },
+        {
+          "rate": 120000,
+          "requests": 1856639,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 30.81070400000044,
+            "p99": 96.0359180000014
+          }
+        },
+        {
+          "rate": 140000,
+          "requests": 1850805,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 30.868791999999303,
+            "p99": 96.40043299999888
+          }
+        },
+        {
+          "rate": 160000,
+          "requests": 1843592,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 31.033699999999953,
+            "p99": 97.97782000000007
+          }
+        },
+        {
+          "rate": 180000,
+          "requests": 1843902,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 31.126447999999982,
+            "p99": 98.63327899999967
+          }
+        },
+        {
+          "rate": 200000,
+          "requests": 1855711,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 31.005114999999932,
+            "p99": 95.24249700000018
+          }
+        },
+        {
+          "rate": 220000,
+          "requests": 1878679,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 30.845902999999453,
+            "p99": 94.9963000000007
+          }
+        },
+        {
+          "rate": 240000,
+          "requests": 1862217,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 31.24068299999999,
+            "p99": 94.9167339999999
+          }
+        },
+        {
+          "rate": 260000,
+          "requests": 1878312,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 30.98910000000069,
+            "p99": 95.03008800000043
+          }
+        },
+        {
+          "rate": 280000,
+          "requests": 1881625,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 30.778156999999737,
+            "p99": 94.56443000000036
+          }
+        },
+        {
+          "rate": 300000,
+          "requests": 1891940,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 30.704365999999936,
+            "p99": 95.4678729999996
+          }
+        },
+        {
+          "rate": 320000,
+          "requests": 1880515,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 93,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 30.841875000000073,
+            "p99": 96.92059999999947
+          }
+        }
+      ]
+    },
+    {
+      "name": "noop",
+      "steps": [
+        {
+          "rate": 20000,
+          "requests": 386446,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 19,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 0.4317829999999958,
+            "p99": 5.526044000000184
+          }
+        },
+        {
+          "rate": 40000,
+          "requests": 772088,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 31,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 0.48738500000035856,
+            "p99": 6.569312000001446
+          }
+        },
+        {
+          "rate": 60000,
+          "requests": 1154257,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 54,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 0.5805740000014339,
+            "p99": 8.060703999999987
+          }
+        },
+        {
+          "rate": 80000,
+          "requests": 1541813,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 63,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 0.6919050000000198,
+            "p99": 6.201399000000038
+          }
+        },
+        {
+          "rate": 100000,
+          "requests": 1929718,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 73,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 0.9432469999992463,
+            "p99": 9.121001999999862
+          }
+        },
+        {
+          "rate": 120000,
+          "requests": 2323623,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 90,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 2.0148259999987204,
+            "p99": 12.024653999998918
+          }
+        },
+        {
+          "rate": 140000,
+          "requests": 2367371,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 23.923485999999684,
+            "p99": 74.5821390000001
+          }
+        },
+        {
+          "rate": 160000,
+          "requests": 2383798,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 23.80017399999997,
+            "p99": 74.5403780000006
+          }
+        },
+        {
+          "rate": 180000,
+          "requests": 2362098,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 24.17762599999878,
+            "p99": 75.71615600000041
+          }
+        },
+        {
+          "rate": 200000,
+          "requests": 2391684,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 24.085704999999507,
+            "p99": 73.25937599999997
+          }
+        },
+        {
+          "rate": 220000,
+          "requests": 2367887,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 24.18946700000015,
+            "p99": 76.57724899999812
+          }
+        },
+        {
+          "rate": 240000,
+          "requests": 2393145,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 24.196716999999808,
+            "p99": 78.73257600000034
+          }
+        },
+        {
+          "rate": 260000,
+          "requests": 2361189,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 24.276895999999397,
+            "p99": 75.72879100000046
+          }
+        },
+        {
+          "rate": 280000,
+          "requests": 2394426,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 24.075794999998834,
+            "p99": 75.23370700000032
+          }
+        },
+        {
+          "rate": 300000,
+          "requests": 2394492,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 97,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 23.835102000000916,
+            "p99": 74.14275799999996
+          }
+        },
+        {
+          "rate": 320000,
+          "requests": 2340403,
+          "non2xx": 0,
+          "sockErrors": 0,
+          "serverBusyPct": 96,
+          "sidecar": {
+            "s": 0,
+            "offered": 5999,
+            "ok": 5999,
+            "shed": 0,
+            "other": 0,
+            "p50": 24.713739000000714,
+            "p99": 77.51389400000016
+          }
+        }
+      ]
+    }
+  ]
+}
