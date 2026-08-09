@@ -38,8 +38,9 @@ const LOG_BODY_CAP: usize = 8 * 1024;
 /// what contract the columns follow; the DuckDB page documents it.
 const SCHEMA_VERSION: &str = "v0-unstable";
 
-/// Buffered spans before the hot path starts shedding. Sized for a flush
-/// interval's worth of a busy node, not for bursts — bursts shed.
+/// Queue between the hot path and the pump; a full queue sheds, counted.
+/// The pump drains continuously and the size trigger bounds its batch, so
+/// this only needs to cover a scheduling hiccup, not a flush interval.
 const CHANNEL_CAPACITY: usize = 8_192;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -85,6 +86,11 @@ pub struct Config {
     pub parent_based: bool,
     pub retention: Retention,
     pub flush: Duration,
+    /// Estimated buffered bytes that force a flush before `flush` elapses —
+    /// Firehose semantics: time or size, whichever first. Keeps a busy
+    /// node's Parquet objects near this size instead of thousands of
+    /// slivers per hour.
+    pub flush_bytes: usize,
     /// How often the retention sweep runs. Only a test has a reason to
     /// change it.
     pub sweep: Duration,
@@ -195,7 +201,17 @@ impl Config {
             })
             .transpose()?
             .map(Duration::from_millis)
-            .unwrap_or(Duration::from_secs(5));
+            .unwrap_or(Duration::from_secs(300));
+        let flush_bytes = get("CELLD_OTEL_FLUSH_BYTES")
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or_else(|| anyhow!("CELLD_OTEL_FLUSH_BYTES: {value:?}"))
+            })
+            .transpose()?
+            .unwrap_or(5 * 1024 * 1024);
         Ok(Some(Config {
             sink,
             bucket_override: get("CELLD_OTEL_BUCKET")
@@ -208,6 +224,7 @@ impl Config {
             parent_based,
             retention,
             flush,
+            flush_bytes,
             sweep,
         }))
     }
@@ -337,6 +354,25 @@ impl Span {
 enum Event {
     Span(Span),
     Log(Log),
+}
+
+impl Event {
+    /// A cheap pre-encode size estimate for the flush trigger: fixed
+    /// columns plus the owned strings. Compression shrinks the object
+    /// afterwards, the same way Firehose's buffer counts raw bytes.
+    fn approx_bytes(&self) -> usize {
+        const LEN: fn(&Option<String>) -> usize = |s| s.as_deref().map_or(0, str::len);
+        match self {
+            Event::Span(span) => {
+                96 + span.name.len()
+                    + LEN(&span.error)
+                    + LEN(&span.request_id)
+                    + LEN(&span.cell)
+                    + LEN(&span.url)
+            }
+            Event::Log(log) => 40 + log.body.len(),
+        }
+    }
 }
 
 struct Telemetry {
@@ -520,6 +556,7 @@ pub fn init(
         region,
         config.service.clone(),
         config.flush,
+        config.flush_bytes,
     ));
     Ok(())
 }
@@ -654,15 +691,20 @@ async fn pump(
     region: String,
     service: String,
     flush: Duration,
+    flush_bytes: usize,
 ) {
     let mut batch: Vec<Event> = Vec::new();
     loop {
         let deadline = tokio::time::Instant::now() + flush;
+        let mut bytes = 0usize;
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(event)) => {
+                    bytes += event.approx_bytes();
                     batch.push(event);
-                    if batch.len() >= CHANNEL_CAPACITY {
+                    // Firehose semantics: the size trigger cuts a batch
+                    // early so a busy node ships few, fat objects.
+                    if bytes >= flush_bytes {
                         break;
                     }
                 }
