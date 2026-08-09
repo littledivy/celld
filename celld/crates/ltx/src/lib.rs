@@ -20,7 +20,6 @@ pub mod error;
 pub mod ltx;
 pub mod replica;
 pub mod replica_url;
-pub mod store;
 pub mod wal;
 
 // ── Crate-root re-exports — the ergonomic public surface (PLAN.md §4) ─────────
