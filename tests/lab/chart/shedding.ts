@@ -193,7 +193,8 @@ await Deno.writeTextFile(
       ],
       [
         "request",
-        `an HTTP GET; the JS handler awaits a ${data.ms} ms timer and ` +
+        `a stateless HTTP GET (no cell in the path); the JS handler ` +
+        `awaits a ${data.ms} ms timer and ` +
         `holds one admission slot for ${holdMs.toFixed(1)} ms measured ` +
         `at light load`,
       ],
