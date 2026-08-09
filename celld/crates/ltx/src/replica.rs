@@ -77,9 +77,7 @@ fn pos_untrustworthy(err: &Error) -> bool {
 /// Ported from `Replica` (replica.go:30-59). The Go type also owns the
 /// background-monitor machinery (`wg`/`cancel`/`f`) and tunables
 /// (`SyncInterval`/`MonitorEnabled`); those drive the deferred monitor loop and
-/// are intentionally omitted here (see module docs). `auto_recover_enabled`
-/// mirrors `AutoRecoverEnabled` (replica.go:58) for the monitor's
-/// reset-on-corruption path.
+/// are intentionally omitted here (see module docs).
 pub struct Replica<C: ReplicaClient> {
     /// The database being replicated. `None` for a restore-only replica (the Go
     /// `NewReplicaWithClient(nil, client)` shape used by the restore tests).
@@ -97,11 +95,6 @@ pub struct Replica<C: ReplicaClient> {
     /// has no equivalent -- it lists whenever `pos` is zero -- which is the
     /// listing celld's fencing lets it skip.
     pos_known: bool,
-
-    /// If true, automatically reset local state when LTX errors are detected
-    /// (`replica.go:54-58` `AutoRecoverEnabled`). Consulted by the deferred
-    /// monitor loop; the field is kept so the public surface matches upstream.
-    pub auto_recover_enabled: bool,
 }
 
 impl<C: ReplicaClient> Replica<C> {
@@ -114,7 +107,6 @@ impl<C: ReplicaClient> Replica<C> {
             client,
             pos: Pos::ZERO,
             pos_known: false,
-            auto_recover_enabled: false,
         }
     }
 
@@ -126,7 +118,6 @@ impl<C: ReplicaClient> Replica<C> {
             client,
             pos: Pos::ZERO,
             pos_known: false,
-            auto_recover_enabled: false,
         }
     }
 
