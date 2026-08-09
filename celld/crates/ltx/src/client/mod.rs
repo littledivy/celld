@@ -24,9 +24,8 @@ pub mod object_store;
 #[async_trait]
 pub trait ReplicaClient: Send + Sync {
     /// Returns all LTX files for `level`, sorted ascending by `min_txid`, that
-    /// start at or after `seek`. `use_metadata=true` requests accurate header
-    /// timestamps (for timestamp-based restore) rather than fast listing times.
-    async fn ltx_files(&self, level: i32, seek: TXID, use_metadata: bool) -> Result<Vec<FileInfo>>;
+    /// start at or after `seek`.
+    async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>>;
 
     /// Reads an LTX file. Returns an `io::ErrorKind::NotFound` error (wrapped)
     /// if the file does not exist.
@@ -81,10 +80,7 @@ pub fn make_test_ltx_file(min_txid: TXID, max_txid: TXID, seed: u8) -> Vec<u8> {
 pub async fn run_client_suite<C: ReplicaClient>(client: &C) {
     // 1. Starts empty.
     client.delete_all().await.expect("delete_all");
-    let files = client
-        .ltx_files(0, TXID(0), false)
-        .await
-        .expect("list empty");
+    let files = client.ltx_files(0, TXID(0)).await.expect("list empty");
     assert!(files.is_empty(), "replica should start empty");
 
     // 2. Write a snapshot (txid 1) plus four incremental L0 files.
@@ -103,7 +99,7 @@ pub async fn run_client_suite<C: ReplicaClient>(client: &C) {
 
     // 3. Listing returns all files, ascending by min txid (the brief's sort
     //    invariant — must hold regardless of backend listing order).
-    let listed = client.ltx_files(0, TXID(0), false).await.expect("list all");
+    let listed = client.ltx_files(0, TXID(0)).await.expect("list all");
     assert_eq!(listed.len(), 5, "all files listed");
     let order: Vec<u64> = listed.iter().map(|f| f.min_txid.0).collect();
     assert_eq!(
@@ -113,10 +109,7 @@ pub async fn run_client_suite<C: ReplicaClient>(client: &C) {
     );
 
     // 4. Seek filters to files starting at or after the given txid.
-    let seeked = client
-        .ltx_files(0, TXID(3), false)
-        .await
-        .expect("seek list");
+    let seeked = client.ltx_files(0, TXID(3)).await.expect("seek list");
     let order: Vec<u64> = seeked.iter().map(|f| f.min_txid.0).collect();
     assert_eq!(order, vec![3, 4, 5], "seek=3 yields txids >= 3");
 
@@ -141,7 +134,7 @@ pub async fn run_client_suite<C: ReplicaClient>(client: &C) {
         .await
         .expect("delete subset");
     let after = client
-        .ltx_files(0, TXID(0), false)
+        .ltx_files(0, TXID(0))
         .await
         .expect("list after delete");
     assert_eq!(after.len(), 3, "two files deleted");
@@ -150,9 +143,6 @@ pub async fn run_client_suite<C: ReplicaClient>(client: &C) {
 
     // 8. delete_all clears everything.
     client.delete_all().await.expect("delete_all");
-    let empty = client
-        .ltx_files(0, TXID(0), false)
-        .await
-        .expect("list empty");
+    let empty = client.ltx_files(0, TXID(0)).await.expect("list empty");
     assert!(empty.is_empty(), "delete_all clears the replica");
 }

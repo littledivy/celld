@@ -350,8 +350,8 @@ pub fn parse_filename(name: &str) -> Result<(TXID, TXID)> {
 ///
 /// `pre_apply_checksum`/`post_apply_checksum` are populated when known (e.g. by
 /// decoding) and are zero when a file is discovered by a bare directory/bucket
-/// listing. `created_at` is the file's timestamp (mtime / LastModified, or the
-/// LTX header timestamp when `use_metadata` is requested).
+/// listing. Listings use the file mtime or object-store LastModified time, and
+/// write results use the LTX header timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileInfo {
     pub level: i32,

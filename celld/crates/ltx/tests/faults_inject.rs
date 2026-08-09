@@ -186,12 +186,7 @@ struct BadSizeClient {
 
 #[async_trait::async_trait]
 impl ReplicaClient for BadSizeClient {
-    async fn ltx_files(
-        &self,
-        level: i32,
-        _seek: TXID,
-        _md: bool,
-    ) -> celld_ltx::Result<Vec<FileInfo>> {
+    async fn ltx_files(&self, level: i32, _seek: TXID) -> celld_ltx::Result<Vec<FileInfo>> {
         if level == SNAPSHOT_LEVEL {
             Ok(vec![FileInfo {
                 level: SNAPSHOT_LEVEL,

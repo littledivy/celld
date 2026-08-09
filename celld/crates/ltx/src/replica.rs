@@ -288,7 +288,7 @@ impl<C: ReplicaClient> Replica<C> {
     /// or a zero `FileInfo` if none exist. Ported from `Replica.MaxLTXFileInfo`
     /// (replica.go:218-233).
     async fn max_ltx_file_info(&self, level: i32) -> Result<FileInfo> {
-        let files = self.client.ltx_files(level, TXID(0), false).await?;
+        let files = self.client.ltx_files(level, TXID(0)).await?;
         let mut info = FileInfo::default();
         for item in files {
             if item.max_txid > info.max_txid {
@@ -464,7 +464,7 @@ pub async fn calc_restore_plan<C: ReplicaClient>(client: &C, txid: TXID) -> Resu
     let mut infos: Vec<FileInfo> = Vec::new();
 
     // Start with the latest snapshot before the target TXID (replica.go:1430-1452).
-    let snapshot_files = client.ltx_files(SNAPSHOT_LEVEL, TXID(0), false).await?;
+    let snapshot_files = client.ltx_files(SNAPSHOT_LEVEL, TXID(0)).await?;
     let mut snapshot: Option<FileInfo> = None;
     for info in snapshot_files {
         if txid != TXID(0) && info.max_txid > txid {
@@ -489,7 +489,7 @@ pub async fn calc_restore_plan<C: ReplicaClient>(client: &C, txid: TXID) -> Resu
     // Build a cursor per level, highest level first (replica.go:1463-1473).
     let mut cursors: Vec<RestoreLevelCursor> = Vec::with_capacity((max_level + 1) as usize);
     for level in (0..=max_level).rev() {
-        let files = client.ltx_files(level, TXID(0), false).await?;
+        let files = client.ltx_files(level, TXID(0)).await?;
         cursors.push(RestoreLevelCursor::new(files));
     }
 
@@ -1174,11 +1174,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReplicaClient for FaultyClient {
-        async fn ltx_files(&self, l: i32, s: TXID, m: bool) -> Result<Vec<FileInfo>> {
+        async fn ltx_files(&self, l: i32, s: TXID) -> Result<Vec<FileInfo>> {
             if self.poison_list {
                 return Err(Error::Other("list poisoned".into()));
             }
-            self.inner.ltx_files(l, s, m).await
+            self.inner.ltx_files(l, s).await
         }
         async fn open_ltx_file(&self, l: i32, mn: TXID, mx: TXID) -> Result<Vec<u8>> {
             self.inner.open_ltx_file(l, mn, mx).await

@@ -28,12 +28,7 @@ impl FileReplicaClient {
 
 #[async_trait]
 impl ReplicaClient for FileReplicaClient {
-    async fn ltx_files(
-        &self,
-        level: i32,
-        seek: TXID,
-        _use_metadata: bool,
-    ) -> Result<Vec<FileInfo>> {
+    async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>> {
         let dir = ltx_level_dir(&self.path, level as u32);
         let mut rd = match tokio::fs::read_dir(&dir).await {
             Ok(rd) => rd,
@@ -160,7 +155,7 @@ mod tests {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/golden/replica");
         let client = FileReplicaClient::new(root);
 
-        let files = client.ltx_files(0, TXID(0), false).await.unwrap();
+        let files = client.ltx_files(0, TXID(0)).await.unwrap();
         assert_eq!(files.len(), 6, "golden L0 file count");
         let order: Vec<u64> = files.iter().map(|f| f.min_txid.0).collect();
         assert_eq!(order, vec![1, 2, 3, 4, 5, 6], "ascending by txid");

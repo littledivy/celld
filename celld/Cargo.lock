@@ -358,7 +358,6 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "bytes",
- "chrono",
  "futures-util",
  "hex",
  "lz4_flex",

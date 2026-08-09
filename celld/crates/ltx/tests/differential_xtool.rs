@@ -420,7 +420,7 @@ async fn d2_real_write_our_restore_at_target_txid() {
     let client = FileReplicaClient::new(replica_root.to_string_lossy().into_owned());
     let files = {
         use celld_ltx::client::ReplicaClient;
-        client.ltx_files(0, TXID(0), false).await.unwrap()
+        client.ltx_files(0, TXID(0)).await.unwrap()
     };
     let max_txid = files.iter().map(|f| f.max_txid.0).max().unwrap();
     assert!(

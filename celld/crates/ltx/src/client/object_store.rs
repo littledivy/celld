@@ -12,9 +12,6 @@
 //!     (s3/replica_client.go:99 + the Go uploader default);
 //!   * list + seek-skip on `min_txid < seek`, ascending TXID order
 //!     (s3/replica_client.go:1530-1533);
-//!   * the `litestream-timestamp` header-timestamp metadata, written on every
-//!     PUT and (on `use_metadata=true`) read back via a parallel `head` fan-out
-//!     (s3/replica_client.go:53, 679-683, 1384-1455);
 //!   * `NoSuchKey` → `os.ErrNotExist` error mapping
 //!     (s3/replica_client.go:647-649, 1662-1668);
 //!   * batch DELETE up to 1000 keys per call with per-key error surfacing
@@ -31,14 +28,10 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, SecondsFormat};
-use futures_util::stream::{FuturesUnordered, StreamExt, TryStreamExt};
+use futures_util::stream::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjPath;
-use object_store::{
-    Attribute, AttributeValue, Attributes, ClientOptions, GetOptions, ObjectStore,
-    PutMultipartOpts, PutOptions, PutPayload,
-};
+use object_store::{ClientOptions, ObjectStore, PutPayload};
 
 use crate::error::{Error, Result};
 use crate::ltx::{self, FileInfo};
@@ -49,20 +42,11 @@ use crate::TXID;
 
 use super::ReplicaClient;
 
-/// S3 metadata key carrying the LTX-header timestamp (RFC3339Nano), so accurate
-/// timestamps survive across restores. Ported from `MetadataKeyTimestamp`
-/// (s3/replica_client.go:53).
-pub const METADATA_KEY_TIMESTAMP: &str = "litestream-timestamp";
-
 /// Max keys S3 operates on per batch DELETE. `MaxKeys` (s3/replica_client.go:56).
 pub const MAX_KEYS: usize = 1000;
 
 /// Region used when none is specified. `DefaultRegion` (s3/replica_client.go:59).
 pub const DEFAULT_REGION: &str = "us-east-1";
-
-/// Default parallel `head` calls for timestamp-based restore.
-/// `DefaultMetadataConcurrency` (s3/replica_client.go:64).
-pub const DEFAULT_METADATA_CONCURRENCY: usize = 50;
 
 /// Multipart upload threshold: data at or above this size is uploaded with
 /// `put_multipart`; below it, a single `put`. Matches the Go uploader's 5 MiB
@@ -518,7 +502,7 @@ fn map_os_error(e: object_store::Error) -> Error {
 
 #[async_trait::async_trait]
 impl ReplicaClient for ObjectStoreClient {
-    async fn ltx_files(&self, level: i32, seek: TXID, use_metadata: bool) -> Result<Vec<FileInfo>> {
+    async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>> {
         let store = self.store().await?;
         let prefix = ObjPath::from(self.level_prefix(level));
 
@@ -550,41 +534,15 @@ impl ReplicaClient for ObjectStoreClient {
             entries.push((meta, min_txid, max_txid));
         }
 
-        // Timestamp source: when use_metadata is requested, read the
-        // litestream-timestamp attribute back via a parallel `head` fan-out
-        // (concurrency DEFAULT_METADATA_CONCURRENCY); otherwise fall back to the
-        // listing's last_modified. Ported from s3/replica_client.go:1384-1455,
-        // 1543-1553.
-        let mut header_ts: std::collections::HashMap<String, std::time::SystemTime> =
-            std::collections::HashMap::new();
-        if use_metadata && !entries.is_empty() {
-            let keys: Vec<String> = entries
-                .iter()
-                .map(|(m, _, _)| m.location.to_string())
-                .collect();
-            header_ts = fetch_timestamp_metadata(store.as_ref(), &keys).await;
-        }
-
         let mut infos: Vec<FileInfo> = entries
             .into_iter()
-            .map(|(meta, min_txid, max_txid)| {
-                let key = meta.location.to_string();
-                let created_at = if use_metadata {
-                    header_ts
-                        .get(&key)
-                        .copied()
-                        .or_else(|| Some(std::time::SystemTime::from(meta.last_modified)))
-                } else {
-                    Some(std::time::SystemTime::from(meta.last_modified))
-                };
-                FileInfo {
-                    level,
-                    min_txid,
-                    max_txid,
-                    size: meta.size as i64,
-                    created_at,
-                    ..Default::default()
-                }
+            .map(|(meta, min_txid, max_txid)| FileInfo {
+                level,
+                min_txid,
+                max_txid,
+                size: meta.size as i64,
+                created_at: Some(std::time::SystemTime::from(meta.last_modified)),
+                ..Default::default()
             })
             .collect();
 
@@ -623,19 +581,10 @@ impl ReplicaClient for ObjectStoreClient {
     ) -> Result<FileInfo> {
         let store = self.store().await?;
 
-        // Peek the LTX header timestamp (preserved as litestream-timestamp).
-        // Ported from s3/replica_client.go:662-683.
+        // Return the LTX header timestamp in the write result.
         let header = ltx::Header::parse(data)?;
         let created_at = std::time::UNIX_EPOCH
             + std::time::Duration::from_millis(header.timestamp.max(0) as u64);
-        let ts_rfc3339 = format_rfc3339_nano(header.timestamp);
-
-        let mut attributes = Attributes::new();
-        attributes.insert(
-            Attribute::Metadata(METADATA_KEY_TIMESTAMP.into()),
-            AttributeValue::from(ts_rfc3339),
-        );
-
         let key = ObjPath::from(self.ltx_key(level, min_txid, max_txid));
 
         // Multipart threshold: < 5 MiB → single PUT; ≥ 5 MiB → multipart with
@@ -644,21 +593,13 @@ impl ReplicaClient for ObjectStoreClient {
         let part_size = self.config.effective_part_size();
         if data.len() < MULTIPART_THRESHOLD {
             let payload = PutPayload::from(data.to_vec());
-            let opts = PutOptions {
-                attributes,
-                ..Default::default()
-            };
             store
-                .put_opts(&key, payload, opts)
+                .put(&key, payload)
                 .await
                 .map_err(|e| Error::Other(format!("s3: upload to {key}: {e}").into()))?;
         } else {
-            let opts = PutMultipartOpts {
-                attributes,
-                ..Default::default()
-            };
             let mut upload = store
-                .put_multipart_opts(&key, opts)
+                .put_multipart(&key)
                 .await
                 .map_err(|e| Error::Other(format!("s3: upload to {key}: {e}").into()))?;
             // Upload in fixed-size parts (each ≥ 5 MiB except possibly the last,
@@ -748,94 +689,6 @@ async fn delete_batch(
         }
     }
     Ok(())
-}
-
-/// Fetch the `litestream-timestamp` header timestamp for each key via a parallel
-/// `head` fan-out, bounded to `DEFAULT_METADATA_CONCURRENCY` in-flight requests.
-///
-/// A missing/unparseable attribute or a failed `head` is non-fatal (the key is
-/// simply absent from the map, and the caller falls back to `last_modified`),
-/// matching the Go behavior (s3/replica_client.go:1427-1442).
-async fn fetch_timestamp_metadata(
-    store: &dyn ObjectStore,
-    keys: &[String],
-) -> std::collections::HashMap<String, std::time::SystemTime> {
-    use std::collections::HashMap;
-    let mut out: HashMap<String, std::time::SystemTime> = HashMap::new();
-    let mut in_flight = FuturesUnordered::new();
-    let mut iter = keys.iter();
-
-    // Prime the pump up to the concurrency limit.
-    for _ in 0..DEFAULT_METADATA_CONCURRENCY {
-        match iter.next() {
-            Some(k) => in_flight.push(head_timestamp(store, k.clone())),
-            None => break,
-        }
-    }
-
-    while let Some((key, ts)) = in_flight.next().await {
-        if let Some(ts) = ts {
-            out.insert(key, ts);
-        }
-        if let Some(k) = iter.next() {
-            in_flight.push(head_timestamp(store, k.clone()));
-        }
-    }
-    out
-}
-
-/// `head` one key and parse its `litestream-timestamp` attribute, if present.
-async fn head_timestamp(
-    store: &dyn ObjectStore,
-    key: String,
-) -> (String, Option<std::time::SystemTime>) {
-    let path = ObjPath::from(key.clone());
-    let opts = GetOptions {
-        head: true,
-        ..Default::default()
-    };
-    match store.get_opts(&path, opts).await {
-        Ok(result) => {
-            let attr = result
-                .attributes
-                .get(&Attribute::Metadata(METADATA_KEY_TIMESTAMP.into()))
-                .map(|v| v.as_ref().to_string());
-            let ts = attr.as_deref().and_then(parse_rfc3339_nano);
-            (key, ts)
-        }
-        // Non-fatal: fall back to LastModified for this key.
-        Err(_) => (key, None),
-    }
-}
-
-// ── RFC3339Nano timestamp (de)serialisation ──────────────────────────────────
-//
-// Go stores `time.UnixMilli(hdr.Timestamp).UTC().Format(time.RFC3339Nano)` in
-// the metadata (s3/replica_client.go:671-681) and parses it back with
-// `time.Parse(time.RFC3339Nano, ts)` (s3/replica_client.go:1435).
-
-/// Format `unix_millis` as an RFC3339Nano UTC string (`…Z`, fractional seconds
-/// trimmed of trailing zeros, matching Go's `time.RFC3339Nano`).
-fn format_rfc3339_nano(unix_millis: i64) -> String {
-    let mut timestamp = DateTime::from_timestamp_millis(unix_millis.max(0))
-        .expect("non-negative LTX timestamp must fit RFC3339")
-        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
-
-    // Chrono selects three digits for millisecond precision. Go removes every
-    // trailing zero, so `.500Z` must become `.5Z`.
-    if timestamp.contains('.') {
-        debug_assert_eq!(timestamp.pop(), Some('Z'));
-        while timestamp.ends_with('0') {
-            timestamp.pop();
-        }
-        timestamp.push('Z');
-    }
-    timestamp
-}
-
-/// Parse an RFC3339Nano string back into a `SystemTime`.
-fn parse_rfc3339_nano(s: &str) -> Option<std::time::SystemTime> {
-    DateTime::parse_from_rfc3339(s).ok().map(Into::into)
 }
 
 #[cfg(test)]
@@ -1028,42 +881,5 @@ mod tests {
             Error::Io(io) => assert_eq!(io.kind(), std::io::ErrorKind::NotFound),
             other => panic!("expected Io(NotFound), got {other:?}"),
         }
-    }
-
-    // ── RFC3339Nano round-trip (the timestamp metadata path, test:671/1435) ───
-    #[test]
-    fn rfc3339_nano_round_trip() {
-        // 2021-01-01T00:00:00Z = 1609459200000 ms.
-        assert_eq!(
-            format_rfc3339_nano(1_609_459_200_000),
-            "2021-01-01T00:00:00Z"
-        );
-        // With a millisecond fraction (trailing zeros trimmed).
-        assert_eq!(
-            format_rfc3339_nano(1_609_459_200_500),
-            "2021-01-01T00:00:00.5Z"
-        );
-        assert_eq!(format_rfc3339_nano(0), "1970-01-01T00:00:00Z");
-
-        for ms in [
-            0i64,
-            1_000,
-            1_609_459_200_000,
-            1_609_459_200_123,
-            1_700_000_000_777,
-        ] {
-            let s = format_rfc3339_nano(ms);
-            let back = parse_rfc3339_nano(&s).expect("parse our own format");
-            let got = back
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64;
-            assert_eq!(got, ms, "round trip for {ms} via {s:?}");
-        }
-
-        // Reject malformed inputs.
-        assert!(parse_rfc3339_nano("not-a-date").is_none());
-        assert!(parse_rfc3339_nano("2021-01-01T00:00:00").is_none()); // missing Z
-        assert!(parse_rfc3339_nano("2021-13-01T00:00:00Z").is_none()); // bad month
     }
 }
