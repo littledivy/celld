@@ -117,7 +117,7 @@ Two levers tried, both DST-safe, both **null**:
   (W=4 30k→29.5k, noise). **So the core task is not message-bound** — reducing its
   message count did nothing. (Kept anyway: it's a correct simplification.)
 - **(c) Trim `dispatch_do_call`'s hot path.** Inspected: `Dispatcher` is a
-  two-`u32` stack struct (no heap, touched only on redispatch-failure) and the
+  two-boolean stack struct (no heap, touched only on redispatch-failure) and the
   upgrade-header scan is a few string compares. Nothing meaningful to trim — the
   change would be a no-op.
 

@@ -2,10 +2,8 @@
 
 #[cfg(test)]
 mod tests {
-    use celld_logic::routing::may_redispatch;
     use celld_logic::routing::Attempt;
-    use celld_logic::routing::MAX_NEVER_CONNECTED;
-    use celld_logic::routing::MAX_NOT_OWNER;
+    use celld_logic::routing::Dispatcher;
 
     const CLASSES: [Attempt; 3] = [
         Attempt::NotOwner,
@@ -17,26 +15,20 @@ mod tests {
     /// how few retries the request has spent. This is the whole point.
     #[test]
     fn ambiguous_is_never_redispatched() {
-        for spent in 0..8 {
-            assert!(!may_redispatch(Attempt::Ambiguous, spent));
+        let mut dispatcher = Dispatcher::default();
+        for _ in 0..8 {
+            assert!(!dispatcher.redispatch(Attempt::Ambiguous));
         }
     }
 
-    /// PROGRESS. Both recoverable classes buy at least one redispatch, so the
-    /// decision is not vacuously "give up".
+    /// PROGRESS and BOUNDED. Each recoverable class buys exactly one
+    /// redispatch, so the decision neither gives up nor loops forever.
     #[test]
-    fn recoverable_classes_get_a_retry() {
-        assert!(may_redispatch(Attempt::NotOwner, 0));
-        assert!(may_redispatch(Attempt::NeverConnected, 0));
-    }
-
-    /// BOUNDED. Every class refuses eventually, so a loop driven by this
-    /// decision terminates even against a peer that fails forever.
-    #[test]
-    fn every_class_is_bounded() {
-        let bound = MAX_NOT_OWNER.max(MAX_NEVER_CONNECTED);
-        for attempt in CLASSES {
-            assert!(!may_redispatch(attempt, bound));
+    fn recoverable_classes_get_exactly_one_redispatch() {
+        for attempt in [Attempt::NotOwner, Attempt::NeverConnected] {
+            let mut dispatcher = Dispatcher::default();
+            assert!(dispatcher.redispatch(attempt));
+            assert!(!dispatcher.redispatch(attempt));
         }
     }
 
@@ -52,8 +44,7 @@ mod tests {
     /// than seeded: the space is small enough to close completely.
     fn executions(faults: &[Option<Attempt>], optimistic: bool) -> u32 {
         let mut executed = 0;
-        let mut spent_not_owner = 0;
-        let mut spent_unreachable = 0;
+        let mut dispatcher = Dispatcher::default();
         for &fault in faults {
             if ran(fault) {
                 executed += 1;
@@ -64,14 +55,9 @@ mod tests {
                 (true, Attempt::Ambiguous) => Attempt::NeverConnected,
                 _ => attempt,
             };
-            let spent = match attempt {
-                Attempt::NotOwner => &mut spent_not_owner,
-                _ => &mut spent_unreachable,
-            };
-            if !may_redispatch(attempt, *spent) {
+            if !dispatcher.redispatch(attempt) {
                 break;
             }
-            *spent += 1;
         }
         executed
     }
@@ -120,8 +106,7 @@ mod tests {
     /// connect-timeout burst needed: the request still reaches the owner once.
     #[test]
     fn transient_unreachability_is_survived() {
-        let mut faults = vec![Some(Attempt::NeverConnected); MAX_NEVER_CONNECTED as usize];
-        faults.push(None);
+        let faults = [Some(Attempt::NeverConnected), None];
         assert_eq!(executions(&faults, false), 1);
     }
 }

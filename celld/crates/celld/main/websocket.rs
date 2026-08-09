@@ -486,11 +486,9 @@ where
                     .get(STALE_ROUTE_HEADER)
                     .is_some_and(|value| value == STALE_ROUTE_VALUE) =>
             {
-                let celld_logic::routing::Next::Redispatch { .. } =
-                    dispatcher.on_failure(celld_logic::routing::Attempt::NotOwner)
-                else {
+                if !dispatcher.redispatch(celld_logic::routing::Attempt::NotOwner) {
                     anyhow::bail!("stale WebSocket route retry exhausted for {}", target.scope);
-                };
+                }
                 app.invalidate_remote(target.scope.clone(), node.clone(), epoch)
                     .await;
                 let routed = app

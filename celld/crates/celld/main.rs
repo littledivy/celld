@@ -2535,10 +2535,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         continue;
                     }
                     let attempt = classify_remote_attempt(&error);
-                    if matches!(
-                        dispatcher.on_failure(attempt),
-                        celld_logic::routing::Next::Redispatch { .. }
-                    ) {
+                    if dispatcher.redispatch(attempt) {
                         app.invalidate_remote(scope.clone(), node, epoch).await;
                         continue;
                     }
@@ -2629,10 +2626,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 Ok(response) => response,
                 Err(error) => {
                     let attempt = classify_remote_attempt(&anyhow::Error::new(error));
-                    if matches!(
-                        dispatcher.on_failure(attempt),
-                        celld_logic::routing::Next::Redispatch { .. }
-                    ) {
+                    if dispatcher.redispatch(attempt) {
                         app.invalidate_remote(scope.clone(), node, epoch).await;
                         continue;
                     }
@@ -2645,10 +2639,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 .get(STALE_ROUTE_HEADER)
                 .is_some_and(|value| value == STALE_ROUTE_VALUE)
             {
-                if matches!(
-                    dispatcher.on_failure(celld_logic::routing::Attempt::NotOwner),
-                    celld_logic::routing::Next::Redispatch { .. }
-                ) {
+                if dispatcher.redispatch(celld_logic::routing::Attempt::NotOwner) {
                     app.invalidate_remote(scope.clone(), node, epoch).await;
                     continue;
                 }

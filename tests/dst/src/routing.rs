@@ -25,7 +25,6 @@
 
 use celld_logic::routing::Attempt;
 use celld_logic::routing::Dispatcher;
-use celld_logic::routing::Next;
 use std::collections::BTreeMap;
 
 /// A routing loop that needs more attempts than this is not converging.
@@ -215,19 +214,14 @@ fn run(seed: u64, bug: Bug) -> Result<Cover, String> {
 /// Drive the shipping decision, then apply this schedule's deviation from it.
 /// Returns `Some(forget_node)` to redispatch, `None` to fail the caller.
 fn decide(dispatcher: &mut Dispatcher, bug: Bug, attempt: Attempt) -> Option<bool> {
-    let next = dispatcher.on_failure(attempt);
+    let redispatch = dispatcher.redispatch(attempt);
     match bug {
         Bug::NeverRedispatch => None,
         Bug::UnboundedRetry => Some(false),
         Bug::RetryAmbiguous if attempt == Attempt::Ambiguous => Some(true),
-        Bug::StickyNodeCache => match next {
-            Next::Redispatch { .. } => Some(false),
-            Next::Fail => None,
-        },
-        _ => match next {
-            Next::Redispatch { forget_node } => Some(forget_node),
-            Next::Fail => None,
-        },
+        Bug::StickyNodeCache if redispatch => Some(false),
+        _ if redispatch => Some(true),
+        _ => None,
     }
 }
 
