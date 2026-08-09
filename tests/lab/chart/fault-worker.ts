@@ -35,6 +35,7 @@ interface WireBucket {
   failed: number;
   byNode: Record<string, number>;
   failedByNode: Record<string, number>;
+  failedKinds: Record<string, number>;
   failedCells: string[];
 }
 
@@ -44,6 +45,7 @@ interface Local {
   failed: number;
   byNode: Record<string, number>;
   failedByNode: Record<string, number>;
+  failedKinds: Record<string, number>;
   failedCells: Set<string>;
 }
 
@@ -60,6 +62,7 @@ const bucket = (): Local => {
       failed: 0,
       byNode: {},
       failedByNode: {},
+      failedKinds: {},
       failedCells: new Set(),
     };
     buckets.set(second, b);
@@ -73,6 +76,7 @@ const wire = (b: Local): WireBucket => ({
   failed: b.failed,
   byNode: b.byNode,
   failedByNode: b.failedByNode,
+  failedKinds: b.failedKinds,
   failedCells: [...b.failedCells],
 });
 
@@ -89,8 +93,16 @@ const flush = (all = false) => {
   if (out.length) self.postMessage({ type: "flush", buckets: out });
 };
 
-const fail = (b: Local, cell: number, nodeName: string | null) => {
+/** Failures keep their kind: a timeout, a refused dial, and a non-200 are
+ * three different diagnoses, and lumping them costs the post-mortem. */
+const fail = (
+  b: Local,
+  cell: number,
+  nodeName: string | null,
+  kind: string,
+) => {
   b.failed++;
+  b.failedKinds[kind] = (b.failedKinds[kind] ?? 0) + 1;
   if (nodeName) {
     b.failedByNode[nodeName] = (b.failedByNode[nodeName] ?? 0) + 1;
   }
@@ -108,9 +120,14 @@ const request = async (target: number, cell: number) => {
     if (r.status === 200) {
       b.ok++;
       if (nodeName) b.byNode[nodeName] = (b.byNode[nodeName] ?? 0) + 1;
-    } else fail(b, cell, nodeName);
-  } catch {
-    fail(b, cell, nodeName);
+    } else fail(b, cell, nodeName, `http_${r.status}`);
+  } catch (e) {
+    fail(
+      b,
+      cell,
+      nodeName,
+      e instanceof DOMException && e.name === "TimeoutError" ? "timeout" : "connect",
+    );
   }
 };
 
@@ -155,7 +172,7 @@ const pacedLoop = async () => {
     k++;
     const cell = next();
     if (inflight.size >= cap) {
-      fail(bucket(), cell, null);
+      fail(bucket(), cell, null, "overrun");
       continue;
     }
     const p: Promise<void> = request(0, cell).finally(() => inflight.delete(p));

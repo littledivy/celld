@@ -63,6 +63,7 @@ interface Bucket {
   failed: number;
   byNode: Record<string, number>;
   failedByNode: Record<string, number>;
+  failedKinds: Record<string, number>;
   down: string[];
   failedCells: string[];
 }
@@ -95,10 +96,13 @@ while (rest.length) {
     });
   } else flags[flag.slice(2)] = value;
 }
-if (!nodesArg || faults.length === 0) {
+// A control run measures the baseline the fault runs are judged against; it
+// is the only legitimate reason to collect without a fault.
+if (!nodesArg || (faults.length === 0 && !flags.control)) {
   console.error(
     "usage: collect-fault.ts <nodes-json> --kill n1@150 [--reboot n2@390]" +
-      " [--lb http://addr:8080] [--duration 600] [--threads 16]" +
+      " [--control 1] [--lb http://addr:8080] [--lb-ssh host]" +
+      " [--duration 600] [--threads 16]" +
       " [--concurrency 32 | --rate 100000] [--cells 5000]",
   );
   Deno.exit(2);
@@ -213,6 +217,7 @@ const bucket = (second: number): Bucket => {
       failed: 0,
       byNode: {},
       failedByNode: {},
+      failedKinds: {},
       down: [],
       failedCells: [],
     };
@@ -231,6 +236,9 @@ const merge = (w: Omit<Bucket, "down">) => {
   }
   for (const [k, v] of Object.entries(w.failedByNode)) {
     b.failedByNode[k] = (b.failedByNode[k] ?? 0) + v;
+  }
+  for (const [k, v] of Object.entries(w.failedKinds)) {
+    b.failedKinds[k] = (b.failedKinds[k] ?? 0) + v;
   }
   // Shards own disjoint cell slices, so concatenation cannot double-count.
   b.failedCells.push(...w.failedCells);
@@ -263,6 +271,69 @@ const shards = Array.from({ length: threads }, (_, shard) => {
   });
   return done;
 });
+
+/**
+ * One request per second whose body is actually read and compared. The load
+ * shards gate on status alone for speed, and the scaling sweep's lesson is
+ * that a wall of 200s with the wrong payload must never count as a
+ * measurement — so the instrument fail-stops the run on a mismatch.
+ */
+let bodyChecks = 0;
+const verifier = async () => {
+  while (Date.now() - t0 < durationMs) {
+    const tick = Date.now();
+    const cell = Math.floor(Math.random() * cells);
+    try {
+      const r = await fetch(`${urls[0]}/w/fault-${cell}`, {
+        signal: AbortSignal.timeout(1_000),
+      });
+      const bodyText = await r.text();
+      if (r.status === 200 && bodyText !== "ok") {
+        console.error(
+          `body mismatch on fault-${cell} at t=${nowSecond()}s: ` +
+            `${JSON.stringify(bodyText.slice(0, 80))}; aborting the run`,
+        );
+        Deno.exit(1);
+      }
+      if (r.status === 200) bodyChecks++;
+    } catch {
+      // A failed fetch is the load's business; this loop only polices bodies.
+    }
+    await new Promise((r) => setTimeout(r, Math.max(0, 1000 - (Date.now() - tick))));
+  }
+};
+
+/** /proc/stat busy% once a second — on this driver directly, on the LB over
+ * one persistent ssh. Both series ship with the data so "the harness was
+ * not the limit" is a number, not a promise. */
+const busyLoop = `while :; do read -r _ a b c d rest < /proc/stat; i1=$d; t1=$((a+b+c+d)); ` +
+  `sleep 1; read -r _ a b c d rest < /proc/stat; i2=$d; t2=$((a+b+c+d)); ` +
+  `echo $(( 100 - (100 * (i2-i1) / (t2-t1)) )); done`;
+const sampleBusy = (cmd: string[], into: number[]): () => void => {
+  const child = new Deno.Command(cmd[0], {
+    args: cmd.slice(1),
+    stdout: "piped",
+    stderr: "null",
+  }).spawn();
+  (async () => {
+    const decoder = new TextDecoder();
+    let buf = "";
+    for await (const chunk of child.stdout) {
+      buf += decoder.decode(chunk);
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const v = Number(buf.slice(0, nl).trim());
+        buf = buf.slice(nl + 1);
+        if (Number.isFinite(v)) into[Math.max(0, nowSecond())] = v;
+      }
+    }
+  })();
+  return () => {
+    try {
+      child.kill();
+    } catch { /* already gone */ }
+  };
+};
 
 /** Ground truth for the off-bands: every node's /health, once a second,
  * straight past any load balancer. */

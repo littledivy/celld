@@ -8,15 +8,21 @@
 // ~20k where one driver process becomes the instrument being measured.
 //
 // stdout: one JSON document, one bucket per elapsed second.
-const [base, durArg, fromArg, toArg, msArg] = Deno.args;
+const [base, durArg, fromArg, toArg, msArg, winArg] = Deno.args;
 if (!base) {
-  console.error("usage: drive-shed.ts <base-url> [durS] [from] [to] [ms]");
+  console.error(
+    "usage: drive-shed.ts <base-url> [durS] [from] [to] [ms] [windowS]",
+  );
   Deno.exit(2);
 }
-const durS = Number(durArg ?? 120);
+const durS = Number(durArg ?? 600);
 const rateFrom = Number(fromArg ?? 100);
 const rateTo = Number(toArg ?? 1300);
 const ms = Number(msArg ?? 50);
+// Counts are bucketed per window, not per second: a one-second bucket at a
+// few hundred rps is a noisy estimate, a ten-second one at the plateau
+// holds thousands of requests.
+const windowS = Number(winArg ?? 10);
 const url = `${base}/w/slow?ms=${ms}`;
 
 interface Bucket {
@@ -27,8 +33,8 @@ interface Bucket {
   other: number;
   latencies: number[];
 }
-const buckets: Bucket[] = Array.from({ length: durS }, (_, s) => ({
-  s,
+const buckets: Bucket[] = Array.from({ length: durS / windowS }, (_, s) => ({
+  s: s * windowS,
   offered: 0,
   ok: 0,
   shed: 0,
@@ -71,7 +77,7 @@ while (true) {
   const rate = rateFrom + (rateTo - rateFrom) * (elapsedS / durS);
   carry += rate * ((now - last) / 1000);
   last = now;
-  const bucket = buckets[Math.floor(elapsedS)];
+  const bucket = buckets[Math.floor(elapsedS / windowS)];
   for (; carry >= 1; carry--) fire(bucket);
   if (Math.floor(elapsedS) % 10 === 0 && bucket.offered <= rate / 90) {
     console.error(`t=${Math.floor(elapsedS)}s rate=${rate.toFixed(0)}`);
@@ -86,6 +92,7 @@ console.log(JSON.stringify({
   rateFrom,
   rateTo,
   ms,
+  windowS,
   buckets: buckets.map((b) => {
     const sorted = [...b.latencies].sort((x, y) => x - y);
     return {

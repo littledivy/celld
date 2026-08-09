@@ -17,7 +17,7 @@ OUT=${5:-"$(dirname "$0")/data/shedding.json"}
 PORT=8080
 MAX_REQUESTS=32
 SLOW_MS=50
-DUR_S=120
+DUR_S=600
 RATE_FROM=100
 RATE_TO=1300
 SSH=(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes)
@@ -54,7 +54,7 @@ scp -q -o StrictHostKeyChecking=accept-new \
   "$(dirname "$0")/drive-shed.ts" "root@$DRIVER_SSH:/root/drive-shed.ts"
 run_json=$("${SSH[@]}" "root@$DRIVER_SSH" \
   "deno run --allow-net /root/drive-shed.ts \
-    http://$TARGET_IP:$PORT $DUR_S $RATE_FROM $RATE_TO $SLOW_MS" </dev/null)
+    http://$TARGET_IP:$PORT $DUR_S $RATE_FROM $RATE_TO $SLOW_MS 10" </dev/null)
 
 commit=$(git -C "$(dirname "$0")" rev-parse --short HEAD)
 jq -n \
