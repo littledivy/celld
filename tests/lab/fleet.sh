@@ -130,9 +130,10 @@ need_config() {
   # in the path, so it is the mode for load the encryption tax would bend.
   : "${LAB_OVERLAY:=tailscale}"
   : "${LAB_VULTR_VPC_ID:=}"
+  : "${LAB_VPC_CIDR:=}"
   if [[ "$LAB_OVERLAY" == vpc && "$LAB_PROVIDER" == vultr &&
-    -z "$LAB_VULTR_VPC_ID" ]]; then
-    echo "LAB_OVERLAY=vpc requires LAB_VULTR_VPC_ID" >&2
+    (-z "$LAB_VULTR_VPC_ID" || -z "$LAB_VPC_CIDR") ]]; then
+    echo "LAB_OVERLAY=vpc requires LAB_VULTR_VPC_ID and LAB_VPC_CIDR" >&2
     exit 1
   fi
   : "${LAB_VULTR_REAPER_PREFIX:=cells-release-lab-reaper}"
@@ -2318,6 +2319,13 @@ ReadWritePaths=/var/lib/celld
 WantedBy=multi-user.target
 UNIT
     install_egress_deny "$node"
+    # The image ships ufw default-deny with only ssh open; tailscale used
+    # to add its own allowance, so only vpc mode must open the peer port,
+    # and only to the private subnet — the public interface stays shut.
+    if [[ "$LAB_OVERLAY" == vpc ]]; then
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "sudo ufw allow proto tcp from $LAB_VPC_CIDR to any port $LAB_PORT >/dev/null"
+    fi
     if ((loaded)); then
       ssh "${SSH_OPTS[@]}" "$(target "$node")" \
         "sudo systemctl daemon-reload; sudo systemctl enable celld >/dev/null"
