@@ -273,24 +273,22 @@ That makes the honest claim "fan-out is nearly free, durability costs
 
 ![Shedding brownout: admitted vs shed with flat p99](charts/07-shedding.svg)
 
-The shedding chart, measured on the fleet and drawn as a ledger at
-ry's prompting: offered load ramps 100 to 1,300 rps over ten minutes
-against a node holding `CELLD_MAX_REQUESTS=32` slots of 50 ms work —
-a hard capacity of 640 rps — and the image is the run as cumulative
-counts. The generator's own total reconciles against the server's
-responses: 407,101 generated = 293,658 served + 113,443 shed, zero
-unaccounted for. Shed is literally generated minus served, and a
-vanished request would appear as a gap no legend explains. The served
-curve going straight exactly at the capacity crossing, while
-generated keeps accelerating, is the admission decision drawn as
-geometry; the served p99 holding at 54 ms through the 2x overload is
-the callout, derived from the same windows. Every curve carries a dot
-per 10 s window — sixty measurements of thousands of requests each,
-so the line reads as counted rather than drawn.
+The shedding chart, measured on the fleet: offered load ramps 100 to
+1,300 rps over ten minutes against a node holding
+`CELLD_MAX_REQUESTS=32` slots of 50 ms work — a hard capacity of 640
+rps — drawn as three rate series, one dot per 10 s window with
+straight segments between, so the lines read as counted rather than
+drawn. Served follows generated until the capacity crossing and then
+goes flat at ~610 rps while shed takes all further growth; the served
+p99 holds at 54 ms through the 2x overload. The callout reconciles
+the generator's own total against the server's responses — 407,101
+generated = 293,658 served + 113,443 shed, zero unaccounted for — so
+a vanished request would show as counts that do not add up.
 
-An earlier version stacked per-window rate areas above the ledger;
-the rates said nothing the ledger does not, and the image read
-better without them.
+Two earlier forms of this image died in ry's review: stacked rate
+areas, too smooth to look measured, and a cumulative ledger, harder
+to read than rps. The dots-with-segments form keeps what each was
+for — measured points, and totals that reconcile.
 
 The driver is open loop, and that is not a detail. A closed-loop
 generator's offered load is a function of latency, so the moment the
