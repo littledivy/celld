@@ -69,7 +69,8 @@ stage() {
   trap 'rm -rf "$tmp"' EXIT
   git archive "HEAD:celld" | tar -x -C "$tmp"
   leak_gate_dir "$tmp" || exit 1
-  stage_gate "$tmp" || exit 1
+  grep -q '^COPY --from=test /out/celld /usr/local/bin/celld$' "$tmp/Dockerfile" ||
+    { echo "release: final image must copy the tested celld binary" >&2; exit 1; }
 
   if [ "$PRE_ANNOUNCEMENT" = 1 ]; then
     published=$(gh release view "$tag" --repo "$PUBLIC_REPO" \

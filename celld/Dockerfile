@@ -18,9 +18,8 @@ RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,
     cargo build --profile "${CELLD_PROFILE}" --locked -p celld && \
     install -m 755 "target/${CELLD_PROFILE}/celld" /out/celld
 
-# The release workflow builds this stage on every candidate push, so a
-# break in the engine's own tests or lints stops a release before any
-# artifact is drafted.
+# The final image depends on this stage, so a break in the engine's tests or
+# lints stops the build.
 FROM build AS test
 ARG TARGETARCH
 RUN rustup component add clippy
@@ -39,5 +38,5 @@ ARG CELLD_VERSION=unknown
 LABEL org.opencontainers.image.title="celld" \
       org.opencontainers.image.revision="${CELLD_COMMIT}" \
       org.opencontainers.image.version="${CELLD_VERSION}"
-COPY --from=build /out/celld /usr/local/bin/celld
+COPY --from=test /out/celld /usr/local/bin/celld
 ENTRYPOINT ["/usr/local/bin/celld"]
