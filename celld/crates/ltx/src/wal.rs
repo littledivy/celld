@@ -38,7 +38,7 @@
 //! header checksum and rolled forward over each frame's 8-byte header prefix and
 //! then its page data, in the byte order chosen by the magic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{wal_checksum, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
 
@@ -532,11 +532,8 @@ impl<'a> WalReader<'a> {
     /// including those from superseded transactions.
     ///
     /// Ported from `FrameSaltsUntil` in litestream@v0.5.11 wal_reader.go:246-270.
-    pub fn frame_salts_until(
-        &self,
-        until: (u32, u32),
-    ) -> WalResult<std::collections::HashSet<(u32, u32)>> {
-        let mut m = std::collections::HashSet::new();
+    pub fn frame_salts_until(&self, until: (u32, u32)) -> HashSet<(u32, u32)> {
+        let mut m = HashSet::new();
         let step = WAL_FRAME_HEADER_SIZE as i64 + self.page_size as i64;
         let mut offset = WAL_HEADER_SIZE as i64;
         // The loop ends either when a frame-header read runs short (the Go
@@ -555,7 +552,7 @@ impl<'a> WalReader<'a> {
 
             offset += step;
         }
-        Ok(m)
+        m
     }
 }
 
@@ -851,9 +848,7 @@ mod tests {
 
         // No frame carries salt (0,0), so the scan runs to EOF and collects all
         // three distinct salt pairs present in the file.
-        let m = r
-            .frame_salts_until((0x0000_0000, 0x0000_0000))
-            .expect("frame salts");
+        let m = r.frame_salts_until((0x0000_0000, 0x0000_0000));
         assert_eq!(m.len(), 3, "len(m)");
         assert!(m.contains(&(0x1b9a_294b, 0x37f9_1916)), "salt 0 not found");
         assert!(m.contains(&(0x1b9a_294a, 0x031f_195e)), "salt 1 not found");
