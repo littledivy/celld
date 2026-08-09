@@ -217,29 +217,6 @@ deno run -A tests/lab/chart/fault.ts \
   tests/lab/chart/data/fault.json wiki/launch/charts/05-fault.svg
 ```
 
-### 0 acknowledged writes lost when the owner was killed
-
-![RPO ack ledger](charts/06-rpo.svg)
-
-`pkill -9 celld` on the owning node mid-write, no warning and no drain.
-1,012 writes attempted across 200 cells; celld answered 200 to enough of
-them to give every cell a high-water sequence, and after ownership moved
-**every one of those sequences was still there**.
-
-45 writes were refused or timed out. Those are excluded, and that
-exclusion is the whole discipline of the chart: celld never acknowledged
-them, so counting them either as lost or as survived would make the
-result meaningless. RPO=0 is a claim about promises kept, not about
-requests attempted.
-
-The fixture makes the promise explicit — a 200 on `/w/<cell>/write`
-means the output gate proved the row replicated before answering.
-
-```sh
-deno run -A tests/lab/chart/rpo.ts \
-  tests/lab/chart/data/rpo.json wiki/launch/charts/06-rpo.svg
-```
-
 ### Fan-out is nearly free; durability is what costs
 
 Measured but **not yet charted** — the renderer is the remaining work.
@@ -321,180 +298,6 @@ deno run -A tests/lab/chart/shedding.ts \
   tests/lab/chart/data/shedding.json wiki/launch/charts/07-shedding.svg
 ```
 
-### A resident cell costs 284 KB, and the cost stays flat
-
-![Resident cells against process RSS](charts/03-density.svg)
-
-The slope is the claim, and it holds to 4,000 cells on one 4-core node:
-26 MB with nothing resident, 1.16 GB with 4,000 cells live.
-
-Marginal cost is not quite constant, and the chart shows it rather than
-hiding it — the measured line sits above the constant-cost fit early on.
-The first 500 cells cost 335 KB each, and the marginal cost settles
-between 266 and 278 KB from about 1,500 on — isolate overhead amortising
-across the 32 cells each one holds. The 284 KB headline is the overall
-slope from zero, so it sits slightly above the settled marginal cost;
-both are stated rather than picking the flattering one.
-
-This is a memory measurement taken over loopback, so the shared-vCPU
-throttling that makes these nodes useless for throughput does not affect
-it.
-
-```sh
-deno run -A tests/lab/chart/collect-density.ts http://127.0.0.1:8080 /root/celld.pid 500 8
-deno run -A tests/lab/chart/density.ts \
-  tests/lab/chart/data/density.json wiki/launch/charts/03-density.svg
-```
-
-### A cell cold-starts in 3.2 ms, and 12 ms at the tail
-
-![Cold start latency CDF](charts/04-coldstart.svg)
-
-1,200 fresh cells, each one addressed for the first time, measured by
-celld's own `cell_isolate_startup_timing` event rather than by the
-client — so this is the runtime's cost, not the request's.
-
-p50 3.2 ms, p90 4.4 ms, p99 11.7 ms, slowest 14.2 ms. Every sample is
-plotted rather than summarised, which is why the shoulder at about the
-94th percentile is visible: most cells start in under 5 ms and a small
-group takes three times that. A mean would have reported 3.6 ms and hidden
-the entire tail.
-
-```sh
-deno run -A tests/lab/chart/coldstart.ts \
-  tests/lab/chart/data/coldstart.json wiki/launch/charts/04-coldstart.svg
-```
-
-### Killing 1 of 10 nodes costs 4 seconds, not the fleet
-
-![Fault injection timeline](charts/05-fault.svg)
-
-`pkill -9 celld` on one node of ten, under ~515 rps, with no warning
-and no drain. 122 requests fail out of 45,802 — **0.3%** — throughput
-dips about 10% for three seconds, and steady state is back by t=35s.
-
-The first two versions of this experiment produced dramatic results
-that were **entirely my measurement**, and both are worth recording
-because the chart would have been a lie:
-
-1. **A shared connection pool across all nodes.** When the victim died,
-   every worker that dialled it parked until the 5-second timeout, so
-   within two seconds the whole pool was stuck on one dead node and the
-   graph showed a total fleet outage. The gap width was my timeout, not
-   celld's recovery. Fixed with one pool per node and a 1-second
-   timeout.
-2. **Every pool walking the same cell-name sequence.** All ten pools
-   then asked for the same cell at the same instant, so when its owner
-   went away they all failed together — a fleet-wide outage that was
-   really one cell. Fixed by giving each worker its own slice of the
-   5,000-cell space.
-
-Only after both fixes does the measurement answer the question it was
-supposed to: what happens to the nine nodes that are still alive.
-
-```sh
-deno run -A tests/lab/chart/fault.ts \
-  tests/lab/chart/data/fault.json wiki/launch/charts/05-fault.svg
-```
-
-### 0 acknowledged writes lost when the owner was killed
-
-![RPO ack ledger](charts/06-rpo.svg)
-
-`pkill -9 celld` on the owning node mid-write, no warning and no drain.
-1,012 writes attempted across 200 cells; celld answered 200 to enough of
-them to give every cell a high-water sequence, and after ownership moved
-**every one of those sequences was still there**.
-
-45 writes were refused or timed out. Those are excluded, and that
-exclusion is the whole discipline of the chart: celld never acknowledged
-them, so counting them either as lost or as survived would make the
-result meaningless. RPO=0 is a claim about promises kept, not about
-requests attempted.
-
-The fixture makes the promise explicit — a 200 on `/w/<cell>/write`
-means the output gate proved the row replicated before answering.
-
-```sh
-deno run -A tests/lab/chart/rpo.ts \
-  tests/lab/chart/data/rpo.json wiki/launch/charts/06-rpo.svg
-```
-
-### Fan-out is nearly free; durability is what costs
-
-Measured but **not yet charted** — the renderer is the remaining work.
-Data is in `tests/lab/chart/data/broadcast.json`.
-
-One message into a room, timed at every subscriber, with subscribers
-connected through all ten ingress nodes while the room lives on one — so
-most deliveries cross the overlay.
-
-| subscribers | p50 | p99 | undelivered |
-|---:|---:|---:|---:|
-| 10 | ~810 ms | ~918 ms | 0 |
-| 100 | ~890 ms | ~1,803 ms | 0 |
-| 500 | ~1,005 ms | ~1,030 ms | 0 |
-
-Delivery is **flat in room size** — fifty times the subscribers costs
-about 25% more — and every subscriber receives the message at nearly the
-same instant, which is why p50 and p99 sit on top of each other.
-
-The absolute number is not fan-out. Sending six messages into one warm
-room gives 470, 651, 574, 516, 528, 744 ms, so it is not cold start
-either: every broadcast pays it. The fixture appends a durable row
-before broadcasting, and the output gate holds the send until that row
-replicates — roughly an R2 round trip. Nobody sees a message before it
-is durable, and that is the price.
-
-That makes the honest claim "fan-out is nearly free, durability costs
-~500 ms", not "broadcast takes a second".
-
-### A 2x overload is refused, not queued
-
-![Shedding brownout: admitted vs shed with flat p99](charts/07-shedding.svg)
-
-The shedding chart, measured on the fleet: offered load ramps 100 to
-1,300 rps over ten minutes against a node holding
-`CELLD_MAX_REQUESTS=32` slots of 50 ms work — a hard capacity of 640
-rps — drawn as three rate series, one dot per 10 s window with
-straight segments between, so the lines read as counted rather than
-drawn. Served follows generated until the capacity crossing and then
-goes flat at ~610 rps while shed takes all further growth; the served
-p99 holds at 54 ms through the 2x overload. The callout reconciles
-the generator's own total against the server's responses — 407,101
-generated = 293,658 served + 113,443 shed, zero unaccounted for — so
-a vanished request would show as counts that do not add up.
-
-Two earlier forms of this image died in ry's review: stacked rate
-areas, too smooth to look measured, and a cumulative ledger, harder
-to read than rps. The dots-with-segments form keeps what each was
-for — measured points, and totals that reconcile.
-
-The driver is open loop, and that is not a detail. A closed-loop
-generator's offered load is a function of latency, so the moment the
-server sheds, the "offered" curve moves too and the brownout cannot
-be drawn. This driver fires at the scheduled rate no matter what
-comes back, which is what an overload is. Its first version ticked
-every 10 ms, and a slot freed mid-gap sat idle until the next burst
-of arrivals — the admitted plateau read ~575 rps, a ~90% figure that
-was the driver's clock and not the admission decision. At a 2 ms
-tick the node admits 608 rps against the theoretical 640, and the
-remaining gap is open-loop arrival spacing, not celld.
-
-The refusals themselves are nearly free — `engine/load-under-pressure.md`
-measured 112k 503s/s under a closed-loop retry storm — and the same
-doc records the open design question this chart deliberately does not
-editorialize: refusal has no middle gear, and a bounded wait would
-convert most 503s into 200s at slightly higher latency.
-
-Collect and render:
-
-```sh
-tests/lab/chart/collect-shedding.sh \
-  <target-ssh> <target-vpc-ip> <driver-ssh> <plan>
-deno run -A tests/lab/chart/shedding.ts \
-  tests/lab/chart/data/shedding.json wiki/launch/charts/07-shedding.svg
-```
 
 ## Still catalog
 **WebSocket broadcast (`chatroom/`, `swarm.ts`,
@@ -525,11 +328,14 @@ shaded phase bands for drain / handoff / restore. The color
 changeover happening without the point cloud jumping is the whole
 story.
 
-**Durability (`counter-restart.ts`, `rpo-writer/`).** The ack ledger:
-write sequence on x, two thin rasters — acked, survived — where any
-red pixel is a lost acknowledged write. The chart being boring is the
-point: "20,000 acks, 20,000 survivors, SIGKILL every 10s." RPO=0 as
-an image.
+**Durability (`counter-restart.ts`, `rpo-writer/`).** Tried and
+retired: the ack ledger (git history of `charts/06-rpo.svg`) drew two
+identical green rasters, and a graphic that carries one bit reads as
+padding, not proof. RPO=0 is a sentence, not an image — it belongs as
+the footer stat on a fault chart that injects writes, per the fault
+injection entry above. The measurement itself (`collect-rpo.ts`)
+stays: acked writes survive a SIGKILL of their owner, 0 lost of 967
+acknowledged.
 
 **Alarms (`alarm-probe.ts`).** Firing-skew histogram
 (scheduled-vs-actual delta, log-x) with p99 marked, and a second
