@@ -1956,10 +1956,7 @@ fn sqlite_operation_failure(
             && celld_logic::sqlite::SQLITE_INTERRUPT == rusqlite::ffi::SQLITE_INTERRUPT,
     );
     let now_autocommit = unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
-    let poison =
-        celld_logic::sqlite::classify_failure(result_code, started_in_transaction, now_autocommit)
-            == celld_logic::sqlite::Disposition::Poison;
-    if poison {
+    if celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit) {
         sql_critical_errors(|errors| {
             errors
                 .borrow_mut()

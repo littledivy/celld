@@ -6,10 +6,10 @@
 
 use celld_logic::peer;
 use celld_logic::restore;
-use celld_logic::sqlite::{self, Disposition};
+use celld_logic::sqlite;
 use celld_logic::wake;
 
-// ---- sqlite::classify_failure — poison iff a critical error destroyed a txn ----
+// ---- sqlite::poisons_actor — poison iff a critical error destroyed a txn ----
 
 #[test]
 fn a_critical_error_that_destroys_a_transaction_poisons() {
@@ -19,15 +19,9 @@ fn a_critical_error_that_destroys_a_transaction_poisons() {
         sqlite::SQLITE_NOMEM,
         sqlite::SQLITE_INTERRUPT,
     ] {
-        assert_eq!(
-            sqlite::classify_failure(code, true, true),
-            Disposition::Poison
-        );
+        assert!(sqlite::poisons_actor(code, true, true));
         // Extended codes carry the primary in the low byte: masking must hold.
-        assert_eq!(
-            sqlite::classify_failure(code | 0x600, true, true),
-            Disposition::Poison
-        );
+        assert!(sqlite::poisons_actor(code | 0x600, true, true));
     }
 }
 
@@ -35,19 +29,14 @@ fn a_critical_error_that_destroys_a_transaction_poisons() {
 fn recoverable_unless_both_guards_hold() {
     for &code in &[19, 5, 1] {
         // CONSTRAINT, BUSY, ERROR — statement errors, never poison.
-        assert_eq!(
-            sqlite::classify_failure(code, true, true),
-            Disposition::Recoverable
-        );
+        assert!(!sqlite::poisons_actor(code, true, true));
     }
-    assert_eq!(
-        sqlite::classify_failure(sqlite::SQLITE_IOERR, true, false),
-        Disposition::Recoverable,
+    assert!(
+        !sqlite::poisons_actor(sqlite::SQLITE_IOERR, true, false),
         "critical but the transaction survived"
     );
-    assert_eq!(
-        sqlite::classify_failure(sqlite::SQLITE_FULL, false, true),
-        Disposition::Recoverable,
+    assert!(
+        !sqlite::poisons_actor(sqlite::SQLITE_FULL, false, true),
         "critical but never in a transaction"
     );
 }
@@ -64,9 +53,8 @@ fn the_transaction_gate_is_not_dead_code() {
                 | sqlite::SQLITE_INTERRUPT
         )
     };
-    let separated = (0..=0x2ff).any(|rc| {
-        (sqlite::classify_failure(rc, true, false) == Disposition::Poison) != ignores_gate(rc)
-    });
+    let separated =
+        (0..=0x2ff).any(|rc| sqlite::poisons_actor(rc, true, false) != ignores_gate(rc));
     assert!(
         separated,
         "the transaction-destroyed gate must be observable"
