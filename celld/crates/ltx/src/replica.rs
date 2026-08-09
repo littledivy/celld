@@ -690,51 +690,47 @@ fn slice_max_txid(infos: &[FileInfo]) -> TXID {
 ///   * pages numbered beyond the final `Commit` are dropped (truncation).
 ///
 /// `DecodeDatabaseTo` then writes pages `1..=Commit`, zero-filling the lock page
-/// (decoder.go:236-254). Every input is fully decoded + checksum-verified first
-/// (`decode_file`), so a corrupt download is caught here.
+/// (decoder.go:236-254). Every input is fully decoded and checksum-verified, so
+/// a corrupt download is caught here.
 fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
-    // Decode + verify each input, gathering its header and pages.
-    let mut headers: Vec<ltx::Header> = Vec::with_capacity(files.len());
-    let mut page_sets: Vec<Vec<(u32, Vec<u8>)>> = Vec::with_capacity(files.len());
-    for data in files {
-        let decoded = ltx::decode_file(data)?;
-        let pages = ltx::decode_file_pages(data)?;
-        headers.push(decoded.header);
-        page_sets.push(pages);
-    }
+    let mut page_size = None;
+    let mut commit = None;
+    let mut merged: HashMap<u32, Vec<u8>> = HashMap::new();
 
-    // Validate page sizes match across inputs (compactor.go:95-97).
-    let page_size = headers[0].page_size;
-    for h in &headers {
-        if h.page_size != page_size {
-            return Err(Error::Other(
-                format!(
-                    "input files have mismatched page sizes: {} != {}",
-                    page_size, h.page_size
-                )
-                .into(),
-            ));
+    for data in files {
+        let (decoded, pages) = ltx::decode_file_with_pages(data)?;
+        let header = decoded.header;
+        if let Some(expected) = page_size {
+            if header.page_size != expected {
+                return Err(Error::Other(
+                    format!(
+                        "input files have mismatched page sizes: {} != {}",
+                        expected, header.page_size
+                    )
+                    .into(),
+                ));
+            }
+        } else {
+            page_size = Some(header.page_size);
+        }
+        commit = Some(header.commit);
+
+        // Inputs arrive oldest to newest, so moving each page into the map makes
+        // the latest input win without a second staging collection or clone.
+        for (pgno, data) in pages {
+            merged.insert(pgno, data);
         }
     }
 
-    // The final database size is the last input's Commit (compactor.go:108-118).
-    let commit = headers[headers.len() - 1].commit;
+    let (Some(page_size), Some(commit)) = (page_size, commit) else {
+        return Err(Error::Other(
+            "cannot build a database from no LTX files".into(),
+        ));
+    };
+    merged.retain(|pgno, _| *pgno <= commit);
+
     let page_size_usize = page_size as usize;
     let lock = ltx::lock_pgno(page_size);
-
-    // Merge: for each page number, the latest input that carries it wins. Iterate
-    // inputs in order, overwriting — the last write for a pgno is the newest
-    // input's, matching the compactor's newest-first selection (compactor.go:203-224).
-    // Pages beyond the final Commit are skipped (compactor.go:217).
-    let mut merged: HashMap<u32, Vec<u8>> = HashMap::new();
-    for pages in &page_sets {
-        for (pgno, data) in pages {
-            if *pgno > commit {
-                continue; // out of range of the final database size
-            }
-            merged.insert(*pgno, data.clone());
-        }
-    }
 
     // Reconstruct the database image: pages 1..=commit, lock page zero-filled
     // (decoder.go:236-254). A non-lock page missing from the merge means the

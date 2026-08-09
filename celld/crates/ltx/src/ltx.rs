@@ -385,11 +385,11 @@ impl FileInfo {
 pub struct DecodedFile {
     pub header: Header,
     pub trailer: Trailer,
-    /// Number of real pages (excludes the empty terminating page header).
-    pub page_count: usize,
     /// Page numbers in file (write) order.
     pub pgnos: Vec<u32>,
 }
+
+type DecodedPages = Vec<(u32, Vec<u8>)>;
 
 /// Decodes and fully verifies an in-memory LTX file: header, LZ4-framed pages,
 /// page index, trailer, the CRC64-ISO file checksum, and — for snapshots — the
@@ -398,6 +398,15 @@ pub struct DecodedFile {
 ///
 /// Ported from the read+verify path in decoder.go:68-219.
 pub fn decode_file(bytes: &[u8]) -> Result<DecodedFile> {
+    decode_file_inner(bytes, false).map(|(file, _)| file)
+}
+
+/// Decodes a complete LTX file and retains each decompressed page.
+pub(crate) fn decode_file_with_pages(bytes: &[u8]) -> Result<(DecodedFile, DecodedPages)> {
+    decode_file_inner(bytes, true)
+}
+
+fn decode_file_inner(bytes: &[u8], retain_pages: bool) -> Result<(DecodedFile, DecodedPages)> {
     let len = bytes.len();
     if len < HEADER_SIZE + PAGE_HEADER_SIZE + 8 + TRAILER_SIZE {
         return Err(corrupt("file too short"));
@@ -437,7 +446,12 @@ pub fn decode_file(bytes: &[u8]) -> Result<DecodedFile> {
 
     // Walk the page block sequentially in write order.
     let mut off = HEADER_SIZE;
-    let mut pgnos = Vec::new();
+    let mut pgnos = Vec::with_capacity(index.len());
+    let mut pages = if retain_pages {
+        Vec::with_capacity(index.len())
+    } else {
+        Vec::new()
+    };
     let mut scratch = vec![0u8; page_size];
     while off < empty_header_off {
         let ph = PageHeader::parse(&bytes[off..off + PAGE_HEADER_SIZE])?;
@@ -462,6 +476,9 @@ pub fn decode_file(bytes: &[u8]) -> Result<DecodedFile> {
         // page bytes — decoder.go:177-180).
         decompress_page(&bytes[off + PAGE_HEADER_SIZE..off + sz], &mut scratch)?;
         crc.update(&scratch);
+        if retain_pages {
+            pages.push((ph.pgno, scratch.clone()));
+        }
 
         if track && ph.pgno != lock {
             rolling = CHECKSUM_FLAG | (rolling ^ checksum_page(ph.pgno, &scratch));
@@ -492,51 +509,23 @@ pub fn decode_file(bytes: &[u8]) -> Result<DecodedFile> {
         return Err(Error::ChecksumMismatch);
     }
 
-    Ok(DecodedFile {
-        header,
-        trailer,
-        page_count: pgnos.len(),
-        pgnos,
-    })
+    Ok((
+        DecodedFile {
+            header,
+            trailer,
+            pgnos,
+        },
+        pages,
+    ))
 }
 
 /// Decodes and verifies a complete LTX file, returning each page's
 /// `(pgno, decompressed_data)` in write order.
 ///
-/// This reuses [`decode_file`] for full verification (file checksum + page
-/// index) and then re-walks the page block to materialize the page bytes —
-/// needed by `DB.verify`'s `lastPageMatch` check (db.go:1457-1474), which
-/// compares a WAL page against the pages stored in the last LTX file.
+/// The decoder retains the pages from its verification pass, so it does not
+/// decompress the file a second time.
 pub fn decode_file_pages(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
-    // Full verification first (also guarantees the index/geometry are sound).
-    decode_file(bytes)?;
-
-    let len = bytes.len();
-    let header = Header::parse(bytes)?;
-    let page_size = header.page_size as usize;
-
-    let size_field_off = len - TRAILER_SIZE - 8;
-    let index_size = u64_be(&bytes[size_field_off..]) as usize;
-    let idx_start = size_field_off
-        .checked_sub(index_size)
-        .ok_or_else(|| corrupt("bad page index size"))?;
-    let index = parse_page_index(&bytes[idx_start..size_field_off])?;
-    let empty_header_off = idx_start - PAGE_HEADER_SIZE;
-
-    let mut out = Vec::new();
-    let mut off = HEADER_SIZE;
-    let mut scratch = vec![0u8; page_size];
-    while off < empty_header_off {
-        let ph = PageHeader::parse(&bytes[off..off + PAGE_HEADER_SIZE])?;
-        let elem = index
-            .get(&ph.pgno)
-            .ok_or_else(|| corrupt("page missing from index"))?;
-        let sz = elem.size as usize;
-        decompress_page(&bytes[off + PAGE_HEADER_SIZE..off + sz], &mut scratch)?;
-        out.push((ph.pgno, scratch.clone()));
-        off += sz;
-    }
-    Ok(out)
+    decode_file_with_pages(bytes).map(|(_, pages)| pages)
 }
 
 /// Reconstructs the full SQLite database image from a **snapshot** LTX file
@@ -546,17 +535,10 @@ pub fn decode_file_pages(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
 /// by the snapshot conformance test (the CRC64 of this image must equal the live
 /// DB's CRC64). Errors if the file is not a snapshot or a page is missing.
 pub fn decode_database_image(bytes: &[u8]) -> Result<Vec<u8>> {
-    // Verify the whole file FIRST. This mirrors Go's `DecodeDatabaseTo`, which
-    // calls `DecodeHeader` (and thus `Header.Validate`) before it computes
-    // `LockPgno` or touches `Commit` (decoder.go:224-236). Validating up front is
-    // what makes the steps below panic-free on adversarial input: a header with
-    // `page_size == 0` is rejected here, so `lock_pgno` (a `PENDING_BYTE / size`
-    // divide) and the `Header::parse` slice never see a degenerate header.
-    let pages = decode_file_pages(bytes)?;
-
-    // The header is now known-valid (decode_file_pages → decode_file validated
-    // it), so `Header::parse` cannot fail and `lock_pgno` cannot divide by zero.
-    let header = Header::parse(bytes)?;
+    // Verify the whole file before `lock_pgno` or `commit` is used. This rejects
+    // a zero page size and keeps the reconstruction panic-free on bad input.
+    let (decoded, pages) = decode_file_with_pages(bytes)?;
+    let header = decoded.header;
     if !header.is_snapshot() {
         return Err(corrupt(
             "cannot decode non-snapshot LTX file to SQLite database",
@@ -769,7 +751,7 @@ mod tests {
             assert_eq!(f.header.page_size, 4096, "{name}: page size");
             assert_eq!(f.header.min_txid, TXID(i), "{name}: min txid");
             assert_eq!(f.header.max_txid, TXID(i), "{name}: max txid");
-            assert!(f.page_count >= 1, "{name}: has pages");
+            assert!(!f.pgnos.is_empty(), "{name}: has pages");
             // ChecksumFlag must be set on the stored file checksum.
             assert_ne!(
                 f.trailer.file_checksum & CHECKSUM_FLAG,
@@ -894,7 +876,6 @@ mod tests {
         let encoded = encode_file(&header, &pages, rolling).expect("encode");
         let decoded = decode_file(&encoded).expect("decode");
         assert_eq!(decoded.header, header);
-        assert_eq!(decoded.page_count, 3);
         assert_eq!(decoded.pgnos, vec![1, 2, 3]);
         assert_eq!(decoded.trailer.post_apply_checksum, rolling);
     }
