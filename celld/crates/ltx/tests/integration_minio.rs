@@ -197,17 +197,10 @@ async fn object_store_multipart_upload_round_trips() {
 
     // Full read returns identical bytes.
     let got = client
-        .open_ltx_file(0, TXID(1), TXID(1), 0, 0)
+        .open_ltx_file(0, TXID(1), TXID(1))
         .await
         .expect("read back multipart object");
     assert_eq!(got, data, "multipart round-trip is byte-exact");
-
-    // Partial (byte-range) read still works on a multipart object.
-    let mid = client
-        .open_ltx_file(0, TXID(1), TXID(1), 100, 64)
-        .await
-        .expect("range read");
-    assert_eq!(mid.as_slice(), &data[100..164], "range read window");
 
     client.delete_all().await.expect("cleanup");
 }

@@ -35,7 +35,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjPath;
 use object_store::{
-    Attribute, AttributeValue, Attributes, ClientOptions, GetOptions, GetRange, ObjectStore,
+    Attribute, AttributeValue, Attributes, ClientOptions, GetOptions, ObjectStore,
     PutMultipartOpts, PutOptions, PutPayload,
 };
 
@@ -47,9 +47,6 @@ use crate::replica_url::{
 use crate::TXID;
 
 use super::ReplicaClient;
-
-/// The replica backend type string, matching `ReplicaClientType` ("s3").
-pub const REPLICA_CLIENT_TYPE: &str = "s3";
 
 /// S3 metadata key carrying the LTX-header timestamp (RFC3339Nano), so accurate
 /// timestamps survive across restores. Ported from `MetadataKeyTimestamp`
@@ -520,10 +517,6 @@ fn map_os_error(e: object_store::Error) -> Error {
 
 #[async_trait::async_trait]
 impl ReplicaClient for ObjectStoreClient {
-    fn type_name(&self) -> &str {
-        REPLICA_CLIENT_TYPE
-    }
-
     async fn ltx_files(&self, level: i32, seek: TXID, use_metadata: bool) -> Result<Vec<FileInfo>> {
         let store = self.store().await?;
         let prefix = ObjPath::from(self.level_prefix(level));
@@ -601,32 +594,11 @@ impl ReplicaClient for ObjectStoreClient {
         Ok(infos)
     }
 
-    async fn open_ltx_file(
-        &self,
-        level: i32,
-        min_txid: TXID,
-        max_txid: TXID,
-        offset: i64,
-        size: i64,
-    ) -> Result<Vec<u8>> {
+    async fn open_ltx_file(&self, level: i32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {
         let store = self.store().await?;
         let key = ObjPath::from(self.ltx_key(level, min_txid, max_txid));
 
-        // Range: bytes=offset-(offset+size-1) when size>0, else bytes=offset-
-        // (s3/replica_client.go:620-625).
-        let off = offset.max(0) as usize;
-        let range = if size > 0 {
-            GetRange::Bounded(off..(off + size as usize))
-        } else {
-            GetRange::Offset(off)
-        };
-
-        let opts = GetOptions {
-            range: Some(range),
-            ..Default::default()
-        };
-
-        let result = match store.get_opts(&key, opts).await {
+        let result = match store.get(&key).await {
             Ok(r) => r,
             Err(object_store::Error::NotFound { .. }) => {
                 return Err(Error::Io(std::io::Error::new(
@@ -634,17 +606,6 @@ impl ReplicaClient for ObjectStoreClient {
                     format!("s3: get object {key}: not found"),
                 )));
             }
-            // DECISION: an `offset >= object_size` range yields HTTP 416 from
-            // S3/MinIO (object_store surfaces it as a Generic "Range Not
-            // Satisfiable" error). The Go client would propagate that 416 as an
-            // error; our file client (T6) instead returns an empty slice when
-            // `offset >= len`. We mirror the *file client* here so both backends
-            // are interchangeable under `run_client_suite` (the T7 DoD). No real
-            // read path requests a past-EOF offset (restore reads the in-bounds
-            // page-index tail), so this only affects the degenerate case, and a
-            // genuine read error (anything not 416) still propagates below.
-            // Logged in OPEN_QUESTIONS.md.
-            Err(e) if is_range_not_satisfiable(&e) => return Ok(Vec::new()),
             Err(e) => return Err(map_os_error(e)),
         };
 
@@ -760,17 +721,6 @@ impl ReplicaClient for ObjectStoreClient {
         }
         Ok(())
     }
-}
-
-/// Returns `true` if the error is S3's "range not satisfiable" (HTTP 416),
-/// which object_store surfaces as a `Generic`/`NotModified`-shaped error when a
-/// requested range begins at or after the object's end.
-fn is_range_not_satisfiable(e: &object_store::Error) -> bool {
-    // object_store does not expose a dedicated variant; match on the rendered
-    // message, which includes the upstream status. This only affects the
-    // offset-past-EOF parity case; a real read error still propagates.
-    let msg = e.to_string();
-    msg.contains("Range Not Satisfiable") || msg.contains("416")
 }
 
 /// Delete a batch of keys via `delete_stream`, surfacing per-key errors.
@@ -1210,14 +1160,5 @@ mod tests {
         assert!(parse_rfc3339_nano("not-a-date").is_none());
         assert!(parse_rfc3339_nano("2021-01-01T00:00:00").is_none()); // missing Z
         assert!(parse_rfc3339_nano("2021-13-01T00:00:00Z").is_none()); // bad month
-    }
-
-    #[test]
-    fn type_name_is_s3() {
-        let client = ObjectStoreClient::new(ObjectStoreConfig {
-            bucket: "b".into(),
-            ..Default::default()
-        });
-        assert_eq!(client.type_name(), "s3");
     }
 }

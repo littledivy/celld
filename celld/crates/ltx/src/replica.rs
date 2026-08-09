@@ -356,7 +356,7 @@ impl<C: ReplicaClient> Replica<C> {
         let max_txid = replica_info.max_txid;
         let data = self
             .client
-            .open_ltx_file(0, min_txid, max_txid, 0, 0)
+            .open_ltx_file(0, min_txid, max_txid)
             .await
             .map_err(|e| Error::Other(format!("open remote L0 file: {e}").into()))?;
 
@@ -424,7 +424,7 @@ pub async fn restore<C: ReplicaClient>(
             ));
         }
         let data = client
-            .open_ltx_file(info.level, info.min_txid, info.max_txid, 0, 0)
+            .open_ltx_file(info.level, info.min_txid, info.max_txid)
             .await
             .map_err(|e| Error::Other(format!("open ltx file: {e}").into()))?;
         files.push(data);
@@ -1132,7 +1132,7 @@ mod tests {
         for info in &plan {
             datas.push(
                 client
-                    .open_ltx_file(info.level, info.min_txid, info.max_txid, 0, 0)
+                    .open_ltx_file(info.level, info.min_txid, info.max_txid)
                     .await
                     .unwrap(),
             );
@@ -1174,24 +1174,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReplicaClient for FaultyClient {
-        fn type_name(&self) -> &str {
-            "faulty"
-        }
         async fn ltx_files(&self, l: i32, s: TXID, m: bool) -> Result<Vec<FileInfo>> {
             if self.poison_list {
                 return Err(Error::Other("list poisoned".into()));
             }
             self.inner.ltx_files(l, s, m).await
         }
-        async fn open_ltx_file(
-            &self,
-            l: i32,
-            mn: TXID,
-            mx: TXID,
-            o: i64,
-            s: i64,
-        ) -> Result<Vec<u8>> {
-            self.inner.open_ltx_file(l, mn, mx, o, s).await
+        async fn open_ltx_file(&self, l: i32, mn: TXID, mx: TXID) -> Result<Vec<u8>> {
+            self.inner.open_ltx_file(l, mn, mx).await
         }
         async fn write_ltx_file(&self, l: i32, mn: TXID, mx: TXID, d: &[u8]) -> Result<FileInfo> {
             if let Some(e) = self.fail_first_write.lock().unwrap().take() {
