@@ -1990,11 +1990,13 @@ REMOTE
       else
         echo "reusing $image on $node"
       fi
-      ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s -- '$image' '$commit' '$expected'" <<'REMOTE'
+      ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+        "bash -s -- '$image' '$commit' '$expected' '$LAB_ESBUILD_VERSION'" <<'REMOTE'
 set -euo pipefail
 image=$1
 commit=$2
 expected=$3
+esbuild_version=$4
 archive="/tmp/celld-image-$commit.tar.zst"
 revision=$(sudo docker image inspect \
   --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
@@ -2013,14 +2015,26 @@ container=$(sudo docker create "$image")
 trap 'sudo docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 sudo rm -f "/tmp/celld-$commit" "/tmp/esbuild-$commit"
 sudo docker cp "$container:/usr/local/bin/celld" "/tmp/celld-$commit"
-sudo docker cp "$container:/usr/local/bin/esbuild" "/tmp/esbuild-$commit"
 remote_dir="/opt/cells-lab/dev/$commit"
 sudo install -d -o root -g root -m 755 "$remote_dir"
 sudo install -o root -g root -m 755 "/tmp/celld-$commit" "$remote_dir/celld"
-sudo install -o root -g root -m 755 "/tmp/esbuild-$commit" "$remote_dir/esbuild"
 sudo install -d -o root -g root -m 755 /opt/cells-lab/bin
 sudo ln -sfn "$remote_dir/celld" /usr/local/bin/celld
-sudo ln -sfn "$remote_dir/esbuild" /opt/cells-lab/bin/esbuild
+# The public image stopped bundling esbuild (377ba9be), so fall back to
+# the pinned npm install the gated upload path already uses.
+if sudo docker cp "$container:/usr/local/bin/esbuild" \
+  "/tmp/esbuild-$commit" 2>/dev/null; then
+  sudo install -o root -g root -m 755 "/tmp/esbuild-$commit" "$remote_dir/esbuild"
+  sudo ln -sfn "$remote_dir/esbuild" /opt/cells-lab/bin/esbuild
+else
+  if ! command -v npm >/dev/null 2>&1; then
+    sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
+    sudo DEBIAN_FRONTEND=noninteractive \
+      apt-get -o DPkg::Lock::Timeout=300 install -y -qq nodejs npm
+  fi
+  sudo npm install --global --prefix /opt/cells-lab \
+    "esbuild@$esbuild_version" >/dev/null
+fi
 sudo rm -f "/tmp/celld-$commit" "/tmp/esbuild-$commit"
 REMOTE
     ) &
