@@ -112,11 +112,11 @@ The decisive reason to seed from rustyriver rather than port fresh is its test
 suite: a `differential_xtool` oracle that checks our LTX read and write
 **byte-for-byte against the real Litestream binary** in three directions
 (our-write/their-restore, their-write/our-restore, byte-identical
-cross-restore), plus property and fuzz suites. Verified in-tree against a
-Litestream built from celld's pinned v0.5.15 line: 119 unit tests and all five
-differential tests pass; the differential tests self-skip when the Litestream
-binary is absent, so the fast CI stays green while the release gate runs the
-real oracle. That collapses the biggest risk in the port — the WAL-read and
+cross-restore), plus property and fuzz suites. The locked engine suite and all
+five differential tests pass against celld's pinned Litestream v0.5.11 binary.
+The differential tests self-skip when the Litestream binary is absent, so the
+fast CI stays green while the release gate runs the real oracle. That collapses
+the biggest risk in the port — the WAL-read and
 checkpoint state machine — because it is validated against the reference rather
 than merely written.
 

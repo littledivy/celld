@@ -28,10 +28,14 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, SecondsFormat};
 use futures_util::stream::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjPath;
-use object_store::{ClientOptions, ObjectStore, PutPayload};
+use object_store::{
+    Attribute, AttributeValue, Attributes, ClientOptions, ObjectStore, PutMultipartOpts,
+    PutOptions, PutPayload,
+};
 
 use crate::error::{Error, Result};
 use crate::ltx::{self, FileInfo};
@@ -41,6 +45,9 @@ use crate::replica_url::{
 use crate::TXID;
 
 use super::ReplicaClient;
+
+/// The standard Litestream S3 metadata key for an LTX header timestamp.
+const METADATA_KEY_TIMESTAMP: &str = "litestream-timestamp";
 
 /// Max keys S3 operates on per batch DELETE. `MaxKeys` (s3/replica_client.go:56).
 pub const MAX_KEYS: usize = 1000;
@@ -581,10 +588,17 @@ impl ReplicaClient for ObjectStoreClient {
     ) -> Result<FileInfo> {
         let store = self.store().await?;
 
-        // Return the LTX header timestamp in the write result.
+        // Preserve the LTX header timestamp in the standard Litestream object
+        // metadata. This costs no extra request and lets Litestream perform an
+        // accurate timestamp restore without downloading every candidate file.
         let header = ltx::Header::parse(data)?;
         let created_at = std::time::UNIX_EPOCH
             + std::time::Duration::from_millis(header.timestamp.max(0) as u64);
+        let mut attributes = Attributes::new();
+        attributes.insert(
+            Attribute::Metadata(METADATA_KEY_TIMESTAMP.into()),
+            AttributeValue::from(format_rfc3339_nano(header.timestamp)?),
+        );
         let key = ObjPath::from(self.ltx_key(level, min_txid, max_txid));
 
         // Multipart threshold: < 5 MiB → single PUT; ≥ 5 MiB → multipart with
@@ -593,13 +607,21 @@ impl ReplicaClient for ObjectStoreClient {
         let part_size = self.config.effective_part_size();
         if data.len() < MULTIPART_THRESHOLD {
             let payload = PutPayload::from(data.to_vec());
+            let options = PutOptions {
+                attributes,
+                ..Default::default()
+            };
             store
-                .put(&key, payload)
+                .put_opts(&key, payload, options)
                 .await
                 .map_err(|e| Error::Other(format!("s3: upload to {key}: {e}").into()))?;
         } else {
+            let options = PutMultipartOpts {
+                attributes,
+                ..Default::default()
+            };
             let mut upload = store
-                .put_multipart(&key)
+                .put_multipart_opts(&key, options)
                 .await
                 .map_err(|e| Error::Other(format!("s3: upload to {key}: {e}").into()))?;
             // Upload in fixed-size parts (each ≥ 5 MiB except possibly the last,
@@ -691,10 +713,95 @@ async fn delete_batch(
     Ok(())
 }
 
+/// Format a Unix-millisecond timestamp like Go's `time.RFC3339Nano`.
+fn format_rfc3339_nano(unix_millis: i64) -> Result<String> {
+    let mut timestamp = DateTime::from_timestamp_millis(unix_millis.max(0))
+        .ok_or_else(|| Error::Other("LTX timestamp is outside the RFC3339 range".into()))?
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
+
+    // Chrono keeps millisecond precision as three digits. Go removes trailing
+    // zeros, so `.500Z` becomes `.5Z`.
+    if timestamp.contains('.') {
+        debug_assert_eq!(timestamp.pop(), Some('Z'));
+        while timestamp.ends_with('0') {
+            timestamp.pop();
+        }
+        timestamp.push('Z');
+    }
+    Ok(timestamp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::replica_url::parse_replica_url_with_query;
+
+    #[test]
+    fn timestamp_metadata_matches_go_rfc3339_nano() {
+        assert_eq!(
+            format_rfc3339_nano(1_609_459_200_000).unwrap(),
+            "2021-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_rfc3339_nano(1_609_459_200_500).unwrap(),
+            "2021-01-01T00:00:00.5Z"
+        );
+        assert_eq!(
+            format_rfc3339_nano(1_609_459_200_123).unwrap(),
+            "2021-01-01T00:00:00.123Z"
+        );
+        assert!(format_rfc3339_nano(i64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn write_preserves_the_litestream_timestamp_metadata() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let client = ObjectStoreClient::with_store(
+            ObjectStoreConfig {
+                bucket: "bucket".into(),
+                path: "replica".into(),
+                ..Default::default()
+            },
+            store.clone(),
+        );
+        let data = ltx::Header {
+            version: ltx::VERSION,
+            flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+            page_size: 512,
+            commit: 1,
+            min_txid: TXID(1),
+            max_txid: TXID(1),
+            timestamp: 1_609_459_200_123,
+            pre_apply_checksum: 0,
+            wal_offset: 0,
+            wal_size: 0,
+            wal_salt1: 0,
+            wal_salt2: 0,
+            node_id: 0,
+        }
+        .marshal();
+
+        client
+            .write_ltx_file(0, TXID(1), TXID(1), &data)
+            .await
+            .expect("write LTX object");
+
+        let result = store
+            .get_opts(
+                &ObjPath::from("replica/0000/0000000000000001-0000000000000001.ltx"),
+                object_store::GetOptions {
+                    head: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("read object metadata");
+        let value = result
+            .attributes
+            .get(&Attribute::Metadata(METADATA_KEY_TIMESTAMP.into()))
+            .expect("litestream timestamp metadata");
+        assert_eq!(value.as_ref(), "2021-01-01T00:00:00.123Z");
+    }
 
     // ── ParseHost (port of TestParseHost, s3/replica_client_test.go:1071) ──────
     #[test]

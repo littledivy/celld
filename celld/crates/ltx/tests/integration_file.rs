@@ -73,7 +73,7 @@ fn litestream_usable(test: &str) -> bool {
         }
         Ok(o) => {
             let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if v.starts_with("v0.5") {
+            if v.starts_with("v0.5") || v.starts_with("0.5") {
                 true
             } else {
                 eprintln!(
