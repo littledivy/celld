@@ -37,7 +37,6 @@ fn shedding_config(high: usize, _low: usize) -> Config {
     Config {
         pressure: PressureConfig {
             rss_high_bytes: Some(high as u64),
-            cpu_high_x100: None,
         },
         ..config(high)
     }
@@ -49,7 +48,6 @@ fn load(resident_cells: usize) -> Load {
     Load {
         resident_cells,
         rss_bytes: 0,
-        cpu_percent_x100: 0,
     }
 }
 
@@ -60,7 +58,6 @@ fn rss_load(resident_cells: usize, rss_bytes: u64) -> Load {
     Load {
         resident_cells,
         rss_bytes,
-        cpu_percent_x100: 0,
     }
 }
 
@@ -100,7 +97,6 @@ fn ceiling_below_cap(max_resident: usize, high: usize, _low: usize) -> Config {
     Config {
         pressure: PressureConfig {
             rss_high_bytes: Some(high as u64),
-            cpu_high_x100: None,
         },
         ..config(max_resident)
     }
@@ -934,7 +930,7 @@ mod tests {
     /// residency/RSS split the cap doubled as a shed watermark, so a full node
     /// dropped a live cell it then had to place again elsewhere: the churn the
     /// runtime test `concurrentCapacityHandoffsReserveBeforeActivation` forbids.
-    /// Now residency is a pure cap and only RSS/CPU sheds, so a full-but-idle
+    /// Now residency is a pure cap and only RSS sheds, so a full-but-idle
     /// node with no resource pressure gives nothing back.
     #[test]
     fn a_node_filled_to_its_cap_does_not_pressure_shed_below_it() {
@@ -943,7 +939,7 @@ mod tests {
             resident_and_idle(&mut state, r, c);
         }
         assert_eq!(state.occupied(), 4, "filled to the cap by demand");
-        // A residency-only sample at the cap: no RSS, no CPU pressure.
+        // A residency-only sample at the cap: no RSS pressure.
         let effects = on_event(
             &mut state,
             Event::LoadSampled {

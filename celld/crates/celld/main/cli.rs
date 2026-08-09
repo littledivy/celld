@@ -231,7 +231,6 @@ TUNING:
   CELLD_RESIDENT_LOW_WATER        Deprecated and ignored
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
   CELLD_MAX_RSS_MB                RSS shed threshold (default: 80% of memory; 0 disables)
-  CELLD_MAX_CPU_PERCENT           CPU pressure-shedding threshold
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit

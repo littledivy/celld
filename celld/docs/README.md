@@ -223,7 +223,6 @@ For the full list, run `celld -h`. This table shows the primary settings:
 | `CELLD_MAX_LOADED_WORKERS` | The limit for concurrent loaded workers (default: 256) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding (default: 80% of the available memory; 0 disables it) |
-| `CELLD_MAX_CPU_PERCENT` | The CPU threshold for pressure shedding (off unless set) |
 | `CELLD_VAR_*`, `CELLD_VARS_FILE` | Worker variable overrides |
 | `RUST_LOG` | The runtime log filter |
 

@@ -128,24 +128,23 @@ and incompatible protocols. It also prints each node's coarse resident-cell,
 WebSocket, RSS, CPU, file-descriptor, pressure, and shedding sample. Pass one
 or more `--peer NODE_ID` options to restrict the check.
 
-Pressure shedding is opt-in while the first release's safe defaults are being
-measured. Set a resident-cell high and low watermark on loaded nodes:
+Set a hard resident-cell limit on each loaded node:
 
 ```sh
 CELLD_MAX_RESIDENT_CELLS=1000 \
-CELLD_RESIDENT_LOW_WATER=800 \
 celld --bucket s3://my-cells-bucket --listen 0.0.0.0:8080 \
   --advertise node-a.internal:8080
 ```
 
-On Linux, `CELLD_MAX_RSS_MB` and `CELLD_MAX_CPU_PERCENT` add process-memory and
-CPU triggers; the resident-cell watermark is portable. Under pressure, celld
-durably replicates and fences least-recently used idle cells, then publishes
-them as unowned without resetting their epoch. Those cells become inactive, and
-celld refuses to reacquire new unowned cells until the low watermark is
-reached. A spare receives no assignment: it
-acquires released cells through the same bucket protocol when normal traffic
-reaches it. Cells with active work or live host WebSockets are not shed.
+celld enables an RSS threshold at 80% of the available memory by default. Set
+`CELLD_MAX_RSS_MB` to change the threshold, or set it to `0` to disable memory
+pressure shedding. Under pressure, celld durably replicates and fences the
+least-recently used idle cells. It then publishes the cells as unowned without
+resetting their epochs. Those cells become inactive, and celld refuses to
+reacquire new unowned cells until RSS reaches 80% of the threshold. A spare
+receives no assignment. It acquires a released cell through the same bucket
+protocol when normal traffic reaches it. celld does not shed a cell with active
+work or a live host WebSocket.
 
 ## Contributions
 

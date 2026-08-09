@@ -7,7 +7,7 @@ branch too low): it was the resident-pressure latch. Filling to
 `CELLD_MAX_RESIDENT_CELLS` crossed `resident_high`, latched pressure
 shedding, and the walk-down toward the low watermark evicted the just-admitted
 cell with `rebalance` — publishing it unowned. The split (residency = hard cap
-at admission, pressure = RSS/CPU only) removes that trigger, and the A/B is
+at admission, pressure = RSS only) removes that trigger, and the A/B is
 clean: main's engine fails `3 !== 4`, the split engine passes, deterministic
 both ways. Landing the split against the conformance suites then surfaced two
 adjacent defects in demand shedding — shed-per-trigger nomination and the

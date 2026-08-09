@@ -125,8 +125,8 @@ bounded unattended lifetime. Capture evidence before changing failed state.
 authoritative current lists. Common variables are `CELLD_BUCKET`,
 `S3_ENDPOINT`, the standard AWS credential chain, `CELLD_ADDR`,
 `CELLD_ADVERTISE`, `CELLD_NODE`, `CELLD_WATCH`,
-`CELLD_ESBUILD`, `CELLD_WORKERS`, `CELLD_ACTIVATIONS`, the resident high/low
-watermarks, and Linux RSS/CPU pressure limits.
+`CELLD_ESBUILD`, `CELLD_WORKERS`, `CELLD_ACTIVATIONS`, the resident hard cap,
+and the RSS pressure limit.
 
 Do not copy old `CELLS_*` spellings from dated wiki reports into new services
 or tests.

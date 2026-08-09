@@ -829,7 +829,7 @@ impl State {
         // A node at its cell cap is at capacity, not overloaded: it refuses
         // more and holds what it has, rather than shedding a live cell it must
         // then place again elsewhere. The only sampled fact that refuses
-        // admission is genuine resource pressure (RSS/CPU), which a cell count
+        // admission is genuine memory pressure, which a cell count
         // cannot see.
         self.occupied_below(self.config.max_resident) && !self.shedding
     }
@@ -3243,14 +3243,9 @@ impl State {
     /// until every configured low watermark clears, so the node walks down to
     /// its target instead of oscillating around its ceiling.
     fn load_sampled(&mut self, load: pressure::Load, now_mono_ms: u64, effects: &mut Vec<Effect>) {
-        let state = self.config.pressure.state(load, self.shedding);
-        self.shedding = state.shedding;
-        self.shed_reason = self
-            .config
-            .pressure
-            .shedding_trigger(load, state.shedding)
-            .or(state.trigger);
-        if !state.shedding {
+        self.shedding = self.config.pressure.shedding(load, self.shedding);
+        self.shed_reason = self.shedding.then_some("rss");
+        if !self.shedding {
             // Relieved. Whatever was queued for capacity may proceed.
             self.shed_cut_rss = None;
             self.pump_capacity(effects);
@@ -3277,8 +3272,8 @@ impl State {
         }
         // How far this resource sample asks the node to come down: a proportion
         // of what was just measured, because the effect of an eviction on RSS
-        // or CPU is not visible until the next sample.
-        self.shed_floor = self.config.pressure.release_target(load.resident_cells);
+        // is not visible until the next sample.
+        self.shed_floor = pressure::PressureConfig::release_target(load.resident_cells);
         self.shed_cut_rss = Some(load.rss_bytes);
         self.shed_toward_floor(effects);
     }

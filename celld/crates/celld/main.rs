@@ -1059,12 +1059,11 @@ impl Actor {
                 // Counted once: it is a walk of every cell, and the latch and
                 // the number peers rank this node by must agree anyway.
                 let occupied = self.state.occupied();
+                let cpu = self.load_sampler.sample_cpu_percent_x100();
                 let load = celld_logic::pressure::Load {
                     resident_cells: occupied,
                     rss_bytes: resident_memory_bytes(),
-                    cpu_percent_x100: self.load_sampler.sample_cpu_percent_x100(),
                 };
-                let cpu = load.cpu_percent_x100;
                 let now_mono_ms = self.started_at.elapsed().as_millis() as u64;
                 self.drive(Event::LoadSampled { load, now_mono_ms }, in_flight);
                 // Republish what peers rank this node by. The same numbers the

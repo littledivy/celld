@@ -247,11 +247,7 @@ pub(crate) fn pressure_config_from_environment(
             }
         },
     };
-    Ok(celld_logic::pressure::PressureConfig {
-        rss_high_bytes,
-        cpu_high_x100: positive_environment::<u64>("CELLD_MAX_CPU_PERCENT")?
-            .map(|percent| percent.saturating_mul(100)),
-    })
+    Ok(celld_logic::pressure::PressureConfig { rss_high_bytes })
 }
 
 pub(crate) fn positive_environment<T>(name: &str) -> anyhow::Result<Option<T>>

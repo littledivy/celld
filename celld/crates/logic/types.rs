@@ -120,7 +120,7 @@ pub struct Config {
     /// `max_resident` is a hard cap on reservations; this is the softer,
     /// resource-aware question of whether the node is overloaded at all.
     /// Without it a node has only a cell count to reason about, so it meets
-    /// memory or CPU exhaustion by running into it rather than shedding.
+    /// memory exhaustion by running into it rather than shedding.
     pub pressure: pressure::PressureConfig,
 }
 

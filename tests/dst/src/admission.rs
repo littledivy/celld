@@ -2,7 +2,7 @@
 //
 // A node refuses a cell for one of two reasons, and they are not the same
 // reason. Sampled pressure — RSS and CPU, latched with hysteresis by
-// `PressureConfig::state` — means the node is overloaded and should shed. A
+// `PressureConfig::shedding` — means the node is overloaded and should shed. A
 // failed reservation means this particular request lost a race for the last
 // slot; it says nothing about the node.
 //
@@ -74,7 +74,7 @@ struct Node {
     /// The sampled hysteresis latch. Only the sampler may set this.
     sampled_pressure: bool,
     /// Genuinely overloaded, independent of the ceiling — the sim's stand-in
-    /// for an RSS or CPU ceiling being crossed.
+    /// for an RSS ceiling being crossed.
     overloaded: bool,
 }
 
@@ -105,7 +105,7 @@ fn run(seed: u64, bug: Bug) -> Result<(bool, bool), String> {
         // engine: it observes the node and latches with hysteresis.
         if tick % SAMPLE_EVERY == 0 {
             node.overloaded = genuinely_overloaded && tick >= SAMPLE_EVERY;
-            // Only RSS/CPU-shaped pressure is sampled. Residency is counted
+            // Only RSS-shaped pressure is sampled. Residency is counted
             // exactly at admission time, so latching a stale view of it would
             // keep refusing cells the node has already made room for.
             node.sampled_pressure = node.overloaded;

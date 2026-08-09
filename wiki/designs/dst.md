@@ -530,7 +530,7 @@ From the coordination-internals survey, easiest → hardest. Progress lives on t
 `dst-sansio` branch; the core is `celld/src/sansio/` (ports in `mod.rs`).
 
 1. ✅ **Prove the pattern on the pure bits** already sans-IO: `wake.rs`
-   alarm-truth core and `PressureConfig::state`. **Done** — both extracted to
+   alarm-truth core and `PressureConfig::shedding`. **Done** — both extracted to
    `sansio::{wake,pressure}` and *wired into production* (`WakeFlusher`
    delegates to `WakeCore`; `main.rs` uses `sansio::pressure`), so the shipping
    code runs the extracted core, not a copy. A deterministic in-memory

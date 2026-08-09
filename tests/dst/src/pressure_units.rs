@@ -1,6 +1,6 @@
-//! Unit tests for celld_logic::pressure. The classifier now answers only the
-//! resource question (RSS/CPU); residency is a hard cap enforced at admission,
-//! not a pressure watermark, so it is not exercised here.
+//! Unit tests for celld_logic::pressure. The classifier answers only the RSS
+//! question; residency is a hard cap enforced at admission, not a pressure
+//! watermark, so it is not exercised here.
 
 #[cfg(test)]
 mod tests {
@@ -10,7 +10,6 @@ mod tests {
     fn cfg() -> PressureConfig {
         PressureConfig {
             rss_high_bytes: Some(100),
-            cpu_high_x100: None,
         }
     }
 
@@ -18,7 +17,6 @@ mod tests {
         Load {
             resident_cells: 0,
             rss_bytes: rss,
-            cpu_percent_x100: 0,
         }
     }
 
@@ -30,21 +28,19 @@ mod tests {
         let c = cfg();
 
         // below high, never shed
-        assert!(!c.state(load(90), false).shedding);
+        assert!(!c.shedding(load(90), false));
 
         // cross high: shed
-        let s = c.state(load(100), false);
-        assert!(s.shedding);
-        assert_eq!(s.trigger, Some("rss"));
+        assert!(c.shedding(load(100), false));
 
         // drift back into the band while shedding: still latched
-        assert!(c.state(load(90), true).shedding);
+        assert!(c.shedding(load(90), true));
 
         // reach the low watermark (80% of 100): latch releases
-        assert!(!c.state(load(80), true).shedding);
+        assert!(!c.shedding(load(80), true));
 
         // the same in-band sample with the latch already off stays off
-        assert!(!c.state(load(90), false).shedding);
+        assert!(!c.shedding(load(90), false));
     }
 
     // A monotone climb then descent visits shed-on exactly once and shed-off
@@ -57,7 +53,7 @@ mod tests {
         let mut off_edges = 0;
         let ramp = (70..=110).chain((70..110).rev());
         for r in ramp {
-            let next = c.state(load(r), shedding).shedding;
+            let next = c.shedding(load(r), shedding);
             if next && !shedding {
                 on_edges += 1;
             }
@@ -76,11 +72,10 @@ mod tests {
     // that means nothing to memory pressure.
     #[test]
     fn release_target_is_a_proportional_cut_with_a_floor() {
-        let c = cfg();
-        assert_eq!(c.release_target(100), 90);
-        assert_eq!(c.release_target(90), 81);
+        assert_eq!(PressureConfig::release_target(100), 90);
+        assert_eq!(PressureConfig::release_target(90), 81);
         // The floor keeps a small node making progress rather than stalling.
-        assert_eq!(c.release_target(5), 4);
-        assert_eq!(c.release_target(1), 0);
+        assert_eq!(PressureConfig::release_target(5), 4);
+        assert_eq!(PressureConfig::release_target(1), 0);
     }
 }
