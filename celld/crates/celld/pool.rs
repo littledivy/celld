@@ -46,6 +46,9 @@ pub struct Slot {
     worker: tokio::sync::Mutex<Option<js::Worker>>,
     turns: AtomicUsize,
     requests: AtomicUsize,
+    /// The pool's admission bell, cloned into every slot so an
+    /// `Affiliation` drop can ring it without holding the pool.
+    freed: Arc<tokio::sync::Notify>,
     /// Cells whose realm lives in this isolate. Not a count of live work: a
     /// cell stays until it is evicted or handed to another node, which is
     /// why `retire` refuses an isolate holding any.
@@ -104,6 +107,7 @@ impl Slot {
             worker: tokio::sync::Mutex::new(Some(worker)),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
+            freed: Arc::new(tokio::sync::Notify::new()),
             cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
         })
@@ -133,6 +137,10 @@ impl Affiliation {
 impl Drop for Affiliation {
     fn drop(&mut self) {
         self.0.requests.fetch_sub(1, Ordering::Relaxed);
+        // Exactly one admission waiter per freed slot: `notify_one` hands
+        // the capacity to a single parked request, where waking them all
+        // would stampede `admit` on every release.
+        self.0.freed.notify_one();
     }
 }
 
@@ -161,14 +169,18 @@ pub struct Pool {
     slots: RwLock<Vec<Arc<Slot>>>,
     limits: PoolLimits,
     build: Build,
+    freed: Arc<tokio::sync::Notify>,
+    admission_wait: std::time::Duration,
 }
 
 impl Pool {
-    pub fn new(limits: PoolLimits, build: Build) -> Self {
+    pub fn new(limits: PoolLimits, admission_wait: std::time::Duration, build: Build) -> Self {
         Pool {
             slots: RwLock::new(Vec::new()),
             limits,
             build,
+            freed: Arc::new(tokio::sync::Notify::new()),
+            admission_wait,
         }
     }
 
@@ -220,6 +232,7 @@ impl Pool {
             worker: tokio::sync::Mutex::new(Some(worker)),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
+            freed: self.freed.clone(),
             cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
         });
@@ -258,6 +271,38 @@ impl Pool {
             .map_err(AdmitError::Build)
     }
 
+    /// [`admit`](Self::admit), except a request that finds the node full
+    /// waits — bounded — for a slot instead of being refused at once.
+    ///
+    /// The wait is the middle gear between "admit" and "refuse". At
+    /// overload the parse-and-503 path costs about half a served request,
+    /// so a node refusing 200k times a second spends its cores saying no.
+    /// A parked waiter costs nothing until an `Affiliation` drop hands it
+    /// the slot, and the excess load queues in kernel socket buffers
+    /// behind connections nobody is reading. `NodePressured` still
+    /// refuses at once: pressure means give resources back, not hold
+    /// callers.
+    pub async fn admit_or_wait(&self, shedding: bool) -> Result<Arc<Slot>, AdmitError> {
+        let deadline = tokio::time::Instant::now() + self.admission_wait;
+        loop {
+            // Armed before the check: a slot freed between a failed admit
+            // and the park would otherwise be a lost wakeup.
+            let freed = self.freed.notified();
+            match self.admit(shedding) {
+                Err(AdmitError::Refused(Refusal::NodeFull)) => {
+                    tokio::pin!(freed);
+                    tokio::select! {
+                        _ = &mut freed => {}
+                        _ = tokio::time::sleep_until(deadline) => {
+                            return Err(AdmitError::Refused(Refusal::NodeFull));
+                        }
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Give a cell a home, building an isolate if every one is full.
     ///
     /// The counterpart of [`admit`](Self::admit) and deliberately the same
@@ -266,7 +311,9 @@ impl Pool {
     /// it, so `celld_logic::isolate::place_cell` always answers.
     pub fn place_cell(&self) -> Result<Residency> {
         let placement = celld_logic::isolate::place_cell(&self.load());
-        Ok(self.resolve(placement, self.limits.max_cell_isolates)?.house())
+        Ok(self
+            .resolve(placement, self.limits.max_cell_isolates)?
+            .house())
     }
 
     /// One maintenance pass: give back an isolate the pool no longer needs,

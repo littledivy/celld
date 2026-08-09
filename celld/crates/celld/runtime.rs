@@ -41,6 +41,20 @@ fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
 /// `observe` reports it, and `isolate::admit` refuses against it. Unset
 /// means unbounded, not unwired — `engine/load-under-pressure.md` measures
 /// `CELLD_MAX_REQUESTS=32` admitting 641 rps against a theoretical 640.
+/// How long a stateless request may wait for a free `max_requests` slot
+/// before it is refused. Zero restores the old refuse-at-once behaviour.
+/// The default is one second: long enough that a saturated node converts
+/// its refusal storm into kernel-buffer queueing, short enough that a
+/// caller learns the truth before it matters.
+pub fn admission_wait() -> std::time::Duration {
+    // Not `env_usize`, which filters zero out — zero is meaningful here.
+    let ms = std::env::var("CELLD_ADMISSION_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1000u64);
+    std::time::Duration::from_millis(ms)
+}
+
 pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -396,6 +410,7 @@ impl RuntimeManager {
                             config.script_name.clone(),
                             Arc::new(crate::pool::Pool::new(
                                 pool_limits(),
+                                admission_wait(),
                                 Box::new(move || load_cell_isolate(build.clone())),
                             )),
                         )
@@ -1366,7 +1381,11 @@ impl StatelessRuntime {
             let config = config.clone();
             move || Worker::load_config(config.clone(), &[])
         };
-        let isolates = Arc::new(crate::pool::Pool::new(pool_limits(), Box::new(build)));
+        let isolates = Arc::new(crate::pool::Pool::new(
+            pool_limits(),
+            admission_wait(),
+            Box::new(build),
+        ));
         // Eagerly, so a script that does not load fails here rather than on
         // every request, and so the first request does not pay for compiling
         // it. Growth past this one stays lazy.
@@ -1415,7 +1434,7 @@ impl StatelessRuntime {
         request_id: Option<js::RequestId>,
     ) -> anyhow::Result<HttpResponse> {
         let shedding = crate::ownership_store::node_is_shedding();
-        let slot = self.isolates.admit(shedding)?;
+        let slot = self.isolates.admit_or_wait(shedding).await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Fetch {
             queued_at: Instant::now(),
@@ -1456,7 +1475,7 @@ impl StatelessRuntime {
         args: Vec<u8>,
     ) -> anyhow::Result<Vec<u8>> {
         let shedding = crate::ownership_store::node_is_shedding();
-        let slot = self.isolates.admit(shedding)?;
+        let slot = self.isolates.admit_or_wait(shedding).await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Rpc {
             entrypoint,
