@@ -13,8 +13,9 @@
 //   src/node/internal/validators.ts, internal_errors.ts (subsets)
 //
 // Types are stripped; the C++ `node-internal:crypto` builtin maps onto the
-// $$digest / $$hmacSign / $$pbkdf2 / $$hkdf / $$randomValues host ops, with
-// hash state buffered on the JS side (digest runs once, at finalization).
+// $$digest / $$hmacSign / $$pbkdf2 / $$hkdf / $$randomValues /
+// $$timingSafeEqual host ops, with hash state buffered on the JS side (digest
+// runs once, at finalization).
 // checkPrime/generatePrime are pure-JS BigInt Miller–Rabin, mirroring
 // Workerd's src/workerd/api/crypto/prime.c++ semantics (8192-bit cap, the
 // {12,11}/{24,23}/{60,59} add/rem allowlist, top-two-bits-set candidates).
@@ -1472,9 +1473,7 @@
     const ua = asU8(a), ub = asU8(b);
     if (ua.byteLength !== ub.byteLength)
       throw ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH();
-    let diff = 0;
-    for (let i = 0; i < ua.byteLength; i++) diff |= ua[i] ^ ub[i];
-    return diff === 0;
+    return $$timingSafeEqual(ua, ub);
   }
   // The digests Cells actually implements (Node returns its real list too);
   // hkdf/pbkdf2/hash/hmac accept exactly these.

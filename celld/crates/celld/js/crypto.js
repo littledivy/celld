@@ -230,9 +230,7 @@
         throw new TypeError(
           "Input buffers must have the same byte length");
       }
-      let diff = 0;
-      for (let i = 0; i < left.byteLength; i++) diff |= left[i] ^ right[i];
-      return diff === 0;
+      return $$timingSafeEqual(left, right);
     }
 
     // ECDH. `length` may be null or undefined, a recent spec change: the

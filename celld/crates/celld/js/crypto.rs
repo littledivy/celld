@@ -1402,6 +1402,21 @@ pub(super) fn op_node_hkdf(
     }
 }
 
+/// Constant-time equality for equal-length byte views. The JS surfaces own
+/// their distinct argument and length errors; one native primitive owns the
+/// security property both APIs promise.
+pub(super) fn op_timing_safe_equal(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use subtle::ConstantTimeEq;
+    let (Some(left), Some(right)) = (view_bytes(args.get(0)), view_bytes(args.get(1))) else {
+        return;
+    };
+    rv.set(v8::Boolean::new(scope, bool::from(left.ct_eq(&right))).into());
+}
+
 pub(super) fn op_webcrypto_hmac_verify(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
