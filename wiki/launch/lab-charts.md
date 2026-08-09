@@ -235,6 +235,153 @@ is durable, and that is the price.
 That makes the honest claim "fan-out is nearly free, durability costs
 ~500 ms", not "broadcast takes a second".
 
+### Hello world peaks at 197k rps served, then refusal work eats 37%
+
+![Shedding at scale: noop goodput against offered load](charts/07-shedding.svg)
+
+The shedding chart at the scale ry asked for, on the workload he
+asked for: wrk2 steps a constant offered rate from 20k to 320k rps
+against a noop handler, 20 s per step. Served rides the generator's
+own measured send line with essentially zero shed to ~170k, peaks at
+197k rps with the box at 99%, and then the honest part: goodput sags
+37% by 320k offered, because 185k refusals a second are themselves
+work and the 503s fight the 200s for cores. The served p99 strip
+runs 5 to 32 ms across the sweep.
+
+For a noop, `CELLD_MAX_REQUESTS=1024` is not a rate limiter — 1024
+slots of ~1 ms hold is a nominal million rps. It trips as an
+in-flight cap when saturation inflates latency, so the bound acts as
+a circuit breaker at the machine's own ceiling, converting queueing
+collapse into fast 503s. The companion sweep in the same data file
+runs a 5 ms handler whose slots do fill at rest: there the bound is
+a configured capacity — 1024 slots / ~7 ms hold ≈ 140k rps — served
+departs the sent line at it (peak 120k at 160k offered), and the
+same refusal tax drags it to 75k by 320k. One knob, two roles, and
+the same open question at the end of both curves: refusing needs to
+get cheaper (shed before the full parse), or gain a middle gear
+(a bounded wait). `engine/load-under-pressure.md` holds that thread.
+Both served curves were tried on one image; two stories buried each
+other, and the noop tells the one a reader can feel.
+
+The ledger discipline: 52,578,179 generated = 40,633,206 served +
+11,944,973 shed, zero unaccounted for, from wrk2's counts plus a
+300 rps sidecar per step. The sidecar exists because wrk2's latency
+percentiles mix 200s with 503s — a refusal is fast, so at deep
+overload the mixed p99 would flatter the server — and only a probe
+that separates statuses can state served latency.
+
+Harness traps recorded in the collector: the generator's default fd
+limit silently halved wrk2's connections (60k offered read as 27k
+achieved); cold curl probes overstate slot hold by a TCP handshake
+(light-load p50 over keep-alive connections is the honest hold); a
+closed-loop generator cannot draw an overload at all; and the
+sidecar must probe the same route as the bulk load. Earlier forms —
+a 640 rps open-loop ramp, stacked rate areas, a cumulative ledger
+panel — are in the git history of `charts/07-shedding.svg`.
+
+Collect and render:
+
+```sh
+tests/lab/chart/collect-shedding.sh \
+  <target-ssh> <target-vpc-ip> <driver-ssh> <plan>
+deno run -A tests/lab/chart/shedding.ts \
+  tests/lab/chart/data/shedding.json wiki/launch/charts/07-shedding.svg
+```
+
+### A resident cell costs 284 KB, and the cost stays flat
+
+![Resident cells against process RSS](charts/03-density.svg)
+
+The slope is the claim, and it holds to 4,000 cells on one 4-core node:
+26 MB with nothing resident, 1.16 GB with 4,000 cells live.
+
+Marginal cost is not quite constant, and the chart shows it rather than
+hiding it — the measured line sits above the constant-cost fit early on.
+The first 500 cells cost 335 KB each, and the marginal cost settles
+between 266 and 278 KB from about 1,500 on — isolate overhead amortising
+across the 32 cells each one holds. The 284 KB headline is the overall
+slope from zero, so it sits slightly above the settled marginal cost;
+both are stated rather than picking the flattering one.
+
+This is a memory measurement taken over loopback, so the shared-vCPU
+throttling that makes these nodes useless for throughput does not affect
+it.
+
+```sh
+deno run -A tests/lab/chart/collect-density.ts http://127.0.0.1:8080 /root/celld.pid 500 8
+deno run -A tests/lab/chart/density.ts \
+  tests/lab/chart/data/density.json wiki/launch/charts/03-density.svg
+```
+
+### A cell cold-starts in 3.2 ms, and 12 ms at the tail
+
+![Cold start latency CDF](charts/04-coldstart.svg)
+
+1,200 fresh cells, each one addressed for the first time, measured by
+celld's own `cell_isolate_startup_timing` event rather than by the
+client — so this is the runtime's cost, not the request's.
+
+p50 3.2 ms, p90 4.4 ms, p99 11.7 ms, slowest 14.2 ms. Every sample is
+plotted rather than summarised, which is why the shoulder at about the
+94th percentile is visible: most cells start in under 5 ms and a small
+group takes three times that. A mean would have reported 3.6 ms and hidden
+the entire tail.
+
+```sh
+deno run -A tests/lab/chart/coldstart.ts \
+  tests/lab/chart/data/coldstart.json wiki/launch/charts/04-coldstart.svg
+```
+
+### Fault injection — retracted, re-measurement preregistered
+
+The first fault chart is retracted (it lived at `charts/05-fault.svg`;
+see git history). Its collector addressed cells as `GET /?name=…`,
+which no deployed fixture read: every request landed on one default
+cell owned by one node, so the run measured a dead ingress port, not
+ownership moving, and the published subtitle claimed movement the
+data disproves — during the outage seconds the nine survivors held
+throughput without a wobble while the failures exactly replaced the
+victim's own dial share. The two "harness lesson" fixes recorded in
+the first version were themselves incomplete for the same reason: the
+5,000-cell spread they added never took effect.
+
+Its replacement is a stronger experiment with its instruments ruled
+out in advance — health-checked haproxy front door, full node reboot
+with the off-window measured by direct probes, load paced at a fixed
+fraction of measured capacity by sharded drivers, a control run, and
+a fail-stop body verifier. The procedure is frozen in
+`wiki/designs/fault-chart-protocol.md`; it needs the re-provisioned
+fleet, and the chart returns here with that run's data.
+
+### Fan-out is nearly free; durability is what costs
+
+Measured but **not yet charted** — the renderer is the remaining work.
+Data is in `tests/lab/chart/data/broadcast.json`.
+
+One message into a room, timed at every subscriber, with subscribers
+connected through all ten ingress nodes while the room lives on one — so
+most deliveries cross the overlay.
+
+| subscribers | p50 | p99 | undelivered |
+|---:|---:|---:|---:|
+| 10 | ~810 ms | ~918 ms | 0 |
+| 100 | ~890 ms | ~1,803 ms | 0 |
+| 500 | ~1,005 ms | ~1,030 ms | 0 |
+
+Delivery is **flat in room size** — fifty times the subscribers costs
+about 25% more — and every subscriber receives the message at nearly the
+same instant, which is why p50 and p99 sit on top of each other.
+
+The absolute number is not fan-out. Sending six messages into one warm
+room gives 470, 651, 574, 516, 528, 744 ms, so it is not cold start
+either: every broadcast pays it. The fixture appends a durable row
+before broadcasting, and the output gate holds the send until that row
+replicates — roughly an R2 round trip. Nobody sees a message before it
+is durable, and that is the price.
+
+That makes the honest claim "fan-out is nearly free, durability costs
+~500 ms", not "broadcast takes a second".
+
 ### Goodput peaks at 118k rps, then refusal work eats 37% of it
 
 ![Shedding at scale: goodput against offered load](charts/07-shedding.svg)

@@ -8,22 +8,22 @@
 // ~20k where one driver process becomes the instrument being measured.
 //
 // stdout: one JSON document, one bucket per elapsed second.
-const [base, durArg, fromArg, toArg, msArg, winArg] = Deno.args;
+const [base, durArg, fromArg, toArg, pathArg, winArg] = Deno.args;
 if (!base) {
   console.error(
-    "usage: drive-shed.ts <base-url> [durS] [from] [to] [ms] [windowS]",
+    "usage: drive-shed.ts <base-url> [durS] [from] [to] [path] [windowS]",
   );
   Deno.exit(2);
 }
 const durS = Number(durArg ?? 600);
 const rateFrom = Number(fromArg ?? 100);
 const rateTo = Number(toArg ?? 1300);
-const ms = Number(msArg ?? 50);
+const path = pathArg ?? "/w/slow?ms=50";
 // Counts are bucketed per window, not per second: a one-second bucket at a
 // few hundred rps is a noisy estimate, a ten-second one at the plateau
 // holds thousands of requests.
 const windowS = Number(winArg ?? 10);
-const url = `${base}/w/slow?ms=${ms}`;
+const url = `${base}${path}`;
 
 interface Bucket {
   s: number;
@@ -91,7 +91,7 @@ console.log(JSON.stringify({
   durS,
   rateFrom,
   rateTo,
-  ms,
+  path,
   windowS,
   buckets: buckets.map((b) => {
     const sorted = [...b.latencies].sort((x, y) => x - y);

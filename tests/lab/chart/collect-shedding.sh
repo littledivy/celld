@@ -72,19 +72,22 @@ hold_ms=$("${SSH[@]}" "root@$DRIVER_SSH" "
       'http://$TARGET_IP:$PORT/w/slow?ms=$SLOW_MS'
   done | sort -n | awk 'NR==4 {printf \"%.1f\", \$1 * 1000}'" </dev/null)
 
-steps=()
-for R in "${RATES[@]}"; do
+# measure <name> <url> — one full stepped sweep, steps into $steps.
+measure() {
+  local name=$1 url=$2
+  steps=()
+  for R in "${RATES[@]}"; do
   "${SSH[@]}" "root@$TARGET_SSH" \
     'sleep 5; /root/cpubusy.sh 10 > /root/busy.out' </dev/null &
   busypid=$!
   "${SSH[@]}" "root@$DRIVER_SSH" \
     "deno run --allow-net /root/drive-shed.ts http://$TARGET_IP:$PORT \
-      $STEP_S $SIDECAR_RPS $SIDECAR_RPS $SLOW_MS $STEP_S 2>/dev/null \
-      > /root/sidecar.json" </dev/null &
+      $STEP_S $SIDECAR_RPS $SIDECAR_RPS '$side_path' $STEP_S \
+      2>/dev/null > /root/sidecar.json" </dev/null &
   sidepid=$!
   wrk_out=$("${SSH[@]}" "root@$DRIVER_SSH" \
     "ulimit -n 65536; wrk2 -t16 -c$CONNS -R $R -d${STEP_S}s \
-      'http://$TARGET_IP:$PORT/w/slow?ms=$SLOW_MS' 2>&1" </dev/null)
+      '$url' 2>&1" </dev/null)
   wait "$busypid" "$sidepid"
   requests=$(awk '/requests in/ {print $1}' <<<"$wrk_out")
   non2xx=$(awk '/Non-2xx/ {print $NF}' <<<"$wrk_out")
@@ -103,12 +106,22 @@ for R in "${RATES[@]}"; do
       sockErrors: $sockerr, serverBusyPct: $busy,
       sidecar: ($side.buckets[0])}')
   steps+=("$step")
-  echo "R=$R served=$(( (requests - ${non2xx:-0}) / STEP_S ))/s" \
+  echo "$name R=$R served=$(( (requests - ${non2xx:-0}) / STEP_S ))/s" \
     "shed=$(( ${non2xx:-0} / STEP_S ))/s busy=${busy}%" >&2
-done
+  done
+}
+
+# The sidecar probes the same route as the bulk load, so its latencies
+# and bodies describe the traffic being charted.
+side_path="/w/slow?ms=$SLOW_MS"
+measure slow "http://$TARGET_IP:$PORT/w/slow?ms=$SLOW_MS"
+slow_steps=$(printf '%s\n' "${steps[@]}" | jq -s .)
+side_path="/w/noop?seed=1"
+measure noop "http://$TARGET_IP:$PORT/w/noop?seed=1"
+noop_steps=$(printf '%s\n' "${steps[@]}" | jq -s .)
 
 commit=$(git -C "$(dirname "$0")" rev-parse --short HEAD)
-printf '%s\n' "${steps[@]}" | jq -s \
+jq -n \
   --arg collected "$(date -u +%FT%TZ)" \
   --arg commit "$commit" \
   --arg plan "$PLAN" \
@@ -118,9 +131,14 @@ printf '%s\n' "${steps[@]}" | jq -s \
   --argjson holdMs "$hold_ms" \
   --argjson stepS "$STEP_S" \
   --argjson sidecarRps "$SIDECAR_RPS" \
+  --argjson slow "$slow_steps" \
+  --argjson noop "$noop_steps" \
   '{collected: $collected, commit: $commit, maxRequests: $maxRequests,
     ms: $ms, holdMs: $holdMs, stepS: $stepS, sidecarRps: $sidecarRps,
     generator: "wrk2, stepped constant-rate, plus a deno sidecar",
-    network: "private VPC addresses",
-    host: ($host + {plan: $plan}), steps: .}' > "$OUT"
+    network: "private VPC addresses", host: ($host + {plan: $plan}),
+    workloads: [
+      {name: "slow", steps: $slow},
+      {name: "noop", steps: $noop}
+    ]}' > "$OUT"
 echo "wrote $OUT" >&2

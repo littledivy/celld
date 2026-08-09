@@ -1,12 +1,19 @@
-// The shedding chart at fleet scale: goodput against offered load.
+// The shedding chart at fleet scale: hello-world goodput against offered
+// load. One dot per 20 s step of wrk2's constant-rate offered load,
+// straight segments between. A noop handler never fills the admission
+// slots at rest — 1024 slots of ~1 ms hold is a nominal million rps — so
+// the bound binds only when saturation inflates latency enough that
+// in-flight requests cross it: it acts as a circuit breaker at the
+// machine's own ceiling, converting queueing collapse into fast 503s.
+// What happens past the peak is drawn rather than assumed: refusal work
+// eats goodput, and the title says by how much.
 //
-// One dot per 20 s step of wrk2's constant-rate offered load, straight
-// segments between — served hugs the everything-served diagonal until the
-// admission bound, and what happens past it is drawn rather than assumed:
-// if refusal work eats into goodput at deep overload, the served curve
-// sags and the title says so. Server busy % and the served set's p99
-// (from a sidecar that separates 200s from 503s — wrk2's percentiles mix
-// them) run as number rows under the axis.
+// The collector also sweeps a 5 ms handler whose slots fill at rest, so
+// the configured-bound story lives in the same data file; the chart shows
+// one workload because two served curves on one plot buried both. The
+// served p99 strip comes from a sidecar that separates 200s from 503s —
+// wrk2's percentiles mix them, and a refusal is fast, so the mixed
+// figure would flatter the server at exactly the loads that matter.
 import { chrome, document, FRAME, legend, Plot, SERIES, THEME } from "./svg.ts";
 
 interface Sidecar {
@@ -27,15 +34,19 @@ interface Step {
   sidecar: Sidecar;
 }
 
+interface Workload {
+  name: string;
+  steps: Step[];
+}
+
 interface Shedding {
   collected: string;
   maxRequests: number;
   ms: number;
-  holdMs: number;
   stepS: number;
   sidecarRps: number;
   host: { cpu: string; ghz: number; cores: number; memGb: number };
-  steps: Step[];
+  workloads: Workload[];
 }
 
 const [input, output, version] = Deno.args;
@@ -45,15 +56,10 @@ if (!input || !output) {
 }
 const data: Shedding = JSON.parse(await Deno.readTextFile(input));
 
-const steps = data.steps;
-// The slot hold time comes from the sidecar's light-load p50 — measured
-// over keep-alive connections under the first step, not the collector's
-// cold curl probes, which pay a TCP handshake per request and overstate
-// the hold enough to put the "capacity" line under the measured peak.
-const holdMs = steps[0].sidecar.p50!;
-const capacity = data.maxRequests / (holdMs / 1000);
+const steps = data.workloads.find((w) => w.name === "noop")!.steps;
 const served = (s: Step) => (s.requests - s.non2xx + s.sidecar.ok) / data.stepS;
 const shed = (s: Step) => (s.non2xx + s.sidecar.shed) / data.stepS;
+const sent = (s: Step) => (s.requests + s.sidecar.offered) / data.stepS;
 const totals = {
   generated: steps.reduce((n, s) => n + s.requests + s.sidecar.offered, 0),
   served: steps.reduce((n, s) => n + s.requests - s.non2xx + s.sidecar.ok, 0),
@@ -67,17 +73,16 @@ if (totals.lost > totals.generated * 0.001) {
   );
 }
 
-// Every printed claim, derived. The peak is the best 20 s of goodput; the
-// sag is the last step measured against it.
+// Every printed claim, derived: the peak is the best 20 s of goodput, and
+// the sag is the last step measured against it.
 const peakStep = steps.reduce((a, b) => (served(b) > served(a) ? b : a));
 const last = steps[steps.length - 1];
 const peakK = Math.round(served(peakStep) / 1000);
 const sagPct = Math.round((1 - served(last) / served(peakStep)) * 100);
 const title = sagPct >= 10
-  ? `Goodput peaks at ${peakK}k rps, then refusal work eats ${sagPct}% ` +
-    `of it by ${(last.rate / capacity).toFixed(0)}x overload`
-  : `Goodput holds at ${peakK}k rps through ` +
-    `${(last.rate / capacity).toFixed(1)}x overload`;
+  ? `Hello world peaks at ${peakK}k rps served, then refusal work eats ` +
+    `${sagPct}% of it`
+  : `Hello world serves ${peakK}k rps and holds it through overload`;
 
 const W = FRAME.width;
 const H = 730;
@@ -99,58 +104,35 @@ const plot = new Plot(
 );
 
 const body: string[] = [chrome(plot)];
-// The generator's own sent count per step — measured, not the nominal
-// y = x diagonal: wrk2 can fall short of its scheduled rate, and the
-// dashed line should say what actually left the second machine.
-const sent = (s: Step) => (s.requests + s.sidecar.offered) / data.stepS;
-plot.line(steps.map((s) => [s.rate, sent(s)]), THEME.ink, 1.5, "5 4");
-plot.dots(steps.map((s) => [s.rate, sent(s)]), THEME.ink, 2.6);
-body.push(
-  `<line x1="${plot.x0}" y1="${plot.py(capacity).toFixed(1)}" ` +
-    `x2="${plot.x1}" y2="${plot.py(capacity).toFixed(1)}" ` +
-    `stroke="${THEME.mute}" stroke-width="1" stroke-dasharray="2 3"/>`,
-  `<text x="${plot.x0 + 10}" y="${(plot.py(capacity) - 6).toFixed(1)}" ` +
-    `font-size="11" fill="${THEME.mute}">` +
-    `${data.maxRequests} slots / ${holdMs.toFixed(1)} ms light-load hold ` +
-    `= ${Math.round(capacity / 1000)}k rps</text>`,
-);
-const pts = (f: (s: Step) => number): [number, number][] => steps.map((s) => [s.rate, f(s)]);
-plot.line(pts(served), SERIES[0]);
-plot.dots(pts(served), SERIES[0], 3);
-plot.line(pts(shed), SERIES[1]);
-plot.dots(pts(shed), SERIES[1], 3);
+// The generator's own sent count per step — measured, not a y = x
+// diagonal: wrk2 can fall short of its schedule, and the dashed line
+// should say what actually left the second machine.
+const line = (f: (s: Step) => number, colour: string, dash?: string) => {
+  const pts: [number, number][] = steps.map((s) => [s.rate, f(s)]);
+  plot.line(pts, colour, dash ? 1.5 : 2, dash);
+  plot.dots(pts, colour, dash ? 2.6 : 3);
+};
+line(sent, THEME.ink, "5 4");
+line(served, SERIES[0]);
+line(shed, SERIES[1]);
 body.push(...plot.parts);
 
-// Busy and served-p99 rows under the axis: the numbers behind the title.
-const row = (
-  y: number,
-  colour: string,
-  label: string,
-  value: (s: Step) => string,
-) => {
-  body.push(
-    `<text x="${plot.x0 - 9}" y="${y}" text-anchor="end" font-size="10" ` +
-      `fill="${colour}">${label}</text>`,
-    ...steps.map((s) =>
-      `<text x="${plot.px(s.rate).toFixed(1)}" y="${y}" ` +
-      `text-anchor="middle" font-size="10" fill="${THEME.mute}">` +
-      `${value(s)}</text>`
-    ),
-  );
-};
-row(plot.y0 + 36, THEME.ink, "cpu busy", (s) => `${s.serverBusyPct}%`);
-
-// The served set's p99 as a vertically thin bar strip under the main
-// plot: one bar per step, its value on top, sharing the x mapping so a
-// bar sits under its point.
+// Busy row, then the served p99 as a vertically thin bar strip sharing
+// the x mapping, so a bar sits under its point.
+body.push(
+  `<text x="${plot.x0 - 9}" y="${plot.y0 + 36}" text-anchor="end" ` +
+    `font-size="10" fill="${THEME.ink}">cpu busy</text>`,
+  ...steps.map((s) =>
+    `<text x="${plot.px(s.rate).toFixed(1)}" y="${plot.y0 + 36}" ` +
+    `text-anchor="middle" font-size="10" fill="${THEME.mute}">` +
+    `${s.serverBusyPct}%</text>`
+  ),
+);
 const sTop = plot.y0 + 56;
 const sBot = sTop + 64;
-// 30% of headroom, so the tallest bar's value label stays inside the
-// strip's frame.
-const p99Max = Math.ceil(
-  (Math.max(...steps.map((s) => s.sidecar.p99 ?? 0)) * 1.3) / 10,
-) * 10;
-const py99 = (v: number) => sBot - (v / p99Max) * (sBot - sTop);
+// 30% of headroom, so the tallest bar's value label stays framed.
+const p99Max = Math.ceil((Math.max(...steps.map((s) => s.sidecar.p99 ?? 0)) * 1.3) / 10) *
+  10;
 body.push(
   `<rect x="${plot.x0}" y="${sTop}" width="${plot.x1 - plot.x0}" ` +
     `height="${sBot - sTop}" fill="none" stroke="${THEME.ink}" ` +
@@ -158,30 +140,33 @@ body.push(
   `<text x="${plot.x0 - 9}" y="${((sTop + sBot) / 2 + 4).toFixed(1)}" ` +
     `text-anchor="end" font-size="10" fill="${SERIES[2]}">p99</text>`,
 );
-for (const s_ of steps) {
-  if (s_.sidecar.p99 === null) continue;
-  const x = plot.px(s_.rate);
-  const y = py99(s_.sidecar.p99);
+for (const s of steps) {
+  if (s.sidecar.p99 === null) continue;
+  const x = plot.px(s.rate);
+  const y = sBot - (s.sidecar.p99 / p99Max) * (sBot - sTop);
   body.push(
     `<rect x="${(x - 9).toFixed(1)}" y="${y.toFixed(1)}" width="18" ` +
       `height="${(sBot - y).toFixed(1)}" fill="${SERIES[2]}" ` +
       `fill-opacity="0.75"/>`,
     `<text x="${x.toFixed(1)}" y="${(y - 4).toFixed(1)}" ` +
       `text-anchor="middle" font-size="9.5" fill="${SERIES[2]}">` +
-      `${s_.sidecar.p99.toFixed(0)}</text>`,
+      `${s.sidecar.p99.toFixed(0)}</text>`,
   );
 }
 body.push(
   `<text x="${((plot.x0 + plot.x1) / 2).toFixed(1)}" y="${sBot + 26}" ` +
     `text-anchor="middle" font-size="12" fill="${THEME.ink}">` +
     `offered load (rps), each point one ${data.stepS} s constant-rate ` +
-    `step</text>`,
+    `step; p99 in ms</text>`,
   `<text x="${plot.x0 + 12}" y="${plot.y1 + 22}" font-size="12" ` +
     `font-weight="600" fill="${THEME.ink}">` +
     `${totals.generated.toLocaleString("en-US")} generated = ` +
     `${totals.served.toLocaleString("en-US")} served + ` +
     `${totals.shed.toLocaleString("en-US")} shed, ` +
     `${totals.lost} unaccounted for</text>`,
+  `<text x="${plot.x0 + 12}" y="${plot.y1 + 40}" font-size="12" ` +
+    `fill="${THEME.ink}">peak ${peakK}k rps served at ` +
+    `${peakStep.rate / 1000}k offered, ${peakStep.serverBusyPct}% busy</text>`,
   legend(
     [
       { name: "served (200 with the expected body)", colour: SERIES[0] },
@@ -189,7 +174,7 @@ body.push(
       { name: "requests sent by the generator", colour: THEME.ink, dash: true },
     ],
     plot.x0 + 12,
-    plot.y1 + 44,
+    plot.y1 + 62,
   ),
 );
 
@@ -200,9 +185,9 @@ await Deno.writeTextFile(
   output,
   document({ width: W, height: H, pad: FRAME.pad }, {
     title,
-    subtitle: `Offered load steps ${steps[0].rate / 1000}k to ` +
-      `${last.rate / 1000}k rps against ${data.maxRequests} admission ` +
-      `slots of ~${holdMs.toFixed(1)} ms work`,
+    subtitle: `Offered load steps 20k to ${last.rate / 1000}k rps against ` +
+      `a noop handler; CELLD_MAX_REQUESTS=${data.maxRequests} trips only ` +
+      `when the machine itself saturates`,
     version: version ?? "celld 0.2",
     date: data.collected.slice(0, 10),
     conditions: [
@@ -219,15 +204,14 @@ await Deno.writeTextFile(
       ],
       [
         "request",
-        `a stateless HTTP GET (no cell in the path); the JS handler ` +
-        `awaits a ${data.ms} ms timer and ` +
-        `holds one admission slot for ${holdMs.toFixed(1)} ms measured ` +
-        `at light load`,
+        "a stateless HTTP GET (no cell in the path); the JS handler does " +
+        "no work and returns a small JSON body",
       ],
       [
         "shedding",
-        `CELLD_MAX_REQUESTS=${data.maxRequests}; a request past the bound ` +
-        `is refused with a 503 at once, and refusing is itself work`,
+        `${data.maxRequests} slots never fill for a noop at rest; they ` +
+        `trip as an in-flight cap when saturation inflates latency — a ` +
+        `503 circuit breaker`,
       ],
       [
         "sampling",
