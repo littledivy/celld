@@ -19,6 +19,9 @@ interface Fault {
   timeoutMs: number;
   durationMs: number;
   lb: string | null;
+  bodyChecks?: number;
+  driverBusyMax?: number | null;
+  lbBusyMax?: number | null;
   faults: { victim: string; atSecond: number; kind: "pkill" | "reboot" }[];
   nodes: string[];
   buckets: {
@@ -168,7 +171,9 @@ const key = legend(
 
 const reboots = faults.filter((f) => f.kind === "reboot").length;
 const maxOff = Math.max(0, ...offBands.map((x) => x.to - x.from));
-const title = faults.length === 1 && reboots === 1
+const title = faults.length === 0
+  ? `Control: ${minutes} minutes under the same load, no faults injected`
+  : faults.length === 1 && reboots === 1
   ? `A node rebooted and was off ${maxOff}s; clients saw ${degraded}s of errors`
   : faults.length === 1
   ? `Killing 1 of ${d.nodes.length} nodes costs ${degraded} seconds, not the fleet`
@@ -222,8 +227,22 @@ const conditions: [string, string][] = [
       `closed loop, ${(d.concurrency ?? 0) / d.nodes.length} connections per node, ` +
       `${d.timeoutMs / 1000} s timeout — a ~${rps(steady)} rps probe, not a capacity test`,
     ],
-  ["fault", `${schedule}; off-windows measured by 1 s health probes`],
 ];
+if (faults.length) {
+  conditions.push(
+    ["fault", `${schedule}; off-windows measured by 1 s health probes`],
+  );
+}
+// The row that rules the instruments out, present only when the run
+// recorded the evidence for it.
+if (d.driverBusyMax != null) {
+  conditions.push([
+    "harness",
+    `driver peaked at ${d.driverBusyMax}% busy` +
+    (d.lbBusyMax != null ? `, haproxy at ${d.lbBusyMax}%` : "") +
+    `; ${(d.bodyChecks ?? 0).toLocaleString("en-US")} sampled bodies verified`,
+  ]);
+}
 
 await Deno.writeTextFile(
   output,

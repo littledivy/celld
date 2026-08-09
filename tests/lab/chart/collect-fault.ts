@@ -371,12 +371,31 @@ const faulter = async (f: Fault) => {
 };
 
 const host = await hostInfo(nodes[0].ssh);
+// The commit is recorded when the collector runs inside the repo; a copy on
+// a driver box records null and the protocol says to note it by hand.
+const commit = await new Deno.Command("git", {
+  args: ["rev-parse", "--short", "HEAD"],
+  cwd: new URL(".", import.meta.url).pathname,
+}).output().then((o) => new TextDecoder().decode(o.stdout).trim() || null)
+  .catch(() => null);
+
+const driverBusy: number[] = [];
+const lbBusy: number[] = [];
+const stopSamplers = [
+  sampleBusy(["bash", "-c", busyLoop], driverBusy),
+  ...(flags["lb-ssh"]
+    ? [sampleBusy(["ssh", ...SSH, `root@${flags["lb-ssh"]}`, busyLoop], lbBusy)]
+    : []),
+];
 const faulters = faults.map((f) => faulter(f));
-await Promise.all([...shards, ...nodes.map(prober), ...faulters]);
+await Promise.all([...shards, ...nodes.map(prober), verifier(), ...faulters]);
+stopSamplers.forEach((stop) => stop());
 
 const rows = [...buckets.values()].sort((a, b) => a.second - b.second);
 console.log(JSON.stringify({
   collected: new Date().toISOString(),
+  commit,
+  fixture: "rpo-writer",
   host,
   cells,
   threads,
@@ -385,6 +404,11 @@ console.log(JSON.stringify({
   timeoutMs: 1000,
   durationMs,
   lb,
+  bodyChecks,
+  driverBusyMax: driverBusy.length ? Math.max(...driverBusy) : null,
+  lbBusyMax: lbBusy.length ? Math.max(...lbBusy) : null,
+  driverBusy,
+  lbBusy,
   faults: await Promise.all(faulters),
   nodes: nodes.map((n) => n.name),
   buckets: rows,
