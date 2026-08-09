@@ -5,9 +5,9 @@
 use crate::bucket::Bucket;
 use crate::deploy;
 use crate::js::{ModuleSource, WorkerConfigOptions};
+use crate::ownership_store::NodeLeaseWire;
 use crate::protocol::{DeployPointer, Manifest, ModuleKind};
 use anyhow::{bail, Context};
-use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tracing::info;
@@ -113,19 +113,6 @@ async fn validate_managed_bucket_once(bucket: &Bucket, report: bool) -> anyhow::
             })
         }
     }
-}
-
-#[derive(Deserialize)]
-pub(crate) struct DiagnosticNode {
-    pub(crate) node: String,
-    pub(crate) expires_ms: u64,
-    pub(crate) addr: String,
-    #[serde(default)]
-    pub(crate) probe_public_key: String,
-    #[serde(default)]
-    pub(crate) peer_protocol: u16,
-    #[serde(default)]
-    pub(crate) load: crate::ownership_store::NodeLoadWire,
 }
 
 pub async fn diagnose(
@@ -244,9 +231,9 @@ pub async fn diagnose(
     Ok(())
 }
 
-async fn diagnostic_node(bucket: &Bucket, peer: &str) -> anyhow::Result<Option<DiagnosticNode>> {
+async fn diagnostic_node(bucket: &Bucket, peer: &str) -> anyhow::Result<Option<NodeLeaseWire>> {
     let key = format!("nodes/{peer}.json");
-    let node: DiagnosticNode = serde_json::from_str(&get_string(bucket, &key).await?)
+    let node: NodeLeaseWire = serde_json::from_str(&get_string(bucket, &key).await?)
         .with_context(|| format!("decode s3://{}/{key}", bucket.name))?;
     if node.node != peer {
         bail!(

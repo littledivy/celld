@@ -30,19 +30,19 @@ struct OwnerWireOwned {
 }
 
 #[derive(Deserialize, Serialize)]
-struct NodeLeaseWire {
-    node: String,
-    expires_ms: u64,
+pub(crate) struct NodeLeaseWire {
+    pub(crate) node: String,
+    pub(crate) expires_ms: u64,
     #[serde(default)]
-    addr: String,
+    pub(crate) addr: String,
     #[serde(default)]
-    probe_public_key: String,
+    pub(crate) probe_public_key: String,
     #[serde(default)]
-    peer_protocol: u16,
+    pub(crate) peer_protocol: u16,
     #[serde(default, rename = "ownership_index_generation")]
     generation: String,
     #[serde(default)]
-    load: NodeLoadWire,
+    pub(crate) load: NodeLoadWire,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
