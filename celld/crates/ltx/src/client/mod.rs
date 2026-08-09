@@ -29,11 +29,6 @@ pub trait ReplicaClient: Send + Sync {
     /// The backend type string (e.g. `"file"`, `"s3"`).
     fn type_name(&self) -> &str;
 
-    /// Initializes the client (idempotent; default no-op).
-    async fn init(&self) -> Result<()> {
-        Ok(())
-    }
-
     /// Returns all LTX files for `level`, sorted ascending by `min_txid`, that
     /// start at or after `seek`. `use_metadata=true` requests accurate header
     /// timestamps (for timestamp-based restore) rather than fast listing times.

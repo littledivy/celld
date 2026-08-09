@@ -116,12 +116,6 @@ async fn object_store_passes_conformance_suite_vs_minio() {
     }
 
     let client = make_client(unique_path("conformance"));
-    // Surface a build/connect failure clearly instead of a generic panic.
-    client
-        .init()
-        .await
-        .expect("init ObjectStoreClient against MinIO");
-
     run_client_suite(&client).await;
 
     // Leave no residue behind.

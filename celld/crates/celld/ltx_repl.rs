@@ -664,6 +664,5 @@ fn node_config(
         session_token,
         skip_verify: false,
         part_size: 0,
-        concurrency: 0,
     }
 }

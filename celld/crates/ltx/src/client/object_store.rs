@@ -20,8 +20,8 @@
 //!   * batch DELETE up to 1000 keys per call with per-key error surfacing
 //!     (s3/replica_client.go:1028-1101).
 //!
-//! The provider-defaults table (`ParseHost`, R2 concurrency, path-style flags,
-//! endpoint env var) is a faithful port of `NewReplicaClientFromURL`
+//! The provider-defaults table (`ParseHost`, path-style flags, endpoint env
+//! var) is a faithful port of `NewReplicaClientFromURL`
 //! (s3/replica_client.go:133-314) so a `s3://…` URL configures the same way.
 //!
 //! This whole module is gated behind `#[cfg(feature = "s3")]` because it needs
@@ -35,8 +35,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjPath;
 use object_store::{
-    Attribute, AttributeValue, Attributes, GetOptions, GetRange, ObjectStore, PutMultipartOpts,
-    PutOptions, PutPayload,
+    Attribute, AttributeValue, Attributes, ClientOptions, GetOptions, GetRange, ObjectStore,
+    PutMultipartOpts, PutOptions, PutPayload,
 };
 
 use crate::error::{Error, Result};
@@ -65,10 +65,6 @@ pub const DEFAULT_REGION: &str = "us-east-1";
 /// Default parallel `head` calls for timestamp-based restore.
 /// `DefaultMetadataConcurrency` (s3/replica_client.go:64).
 pub const DEFAULT_METADATA_CONCURRENCY: usize = 50;
-
-/// Default concurrent multipart parts for Cloudflare R2 (strict limits).
-/// `DefaultR2Concurrency` (s3/replica_client.go:68).
-pub const DEFAULT_R2_CONCURRENCY: usize = 2;
 
 /// Multipart upload threshold: data at or above this size is uploaded with
 /// `put_multipart`; below it, a single `put`. Matches the Go uploader's 5 MiB
@@ -105,8 +101,6 @@ pub struct ObjectStoreConfig {
     pub skip_verify: bool,
     /// Multipart part size in bytes; 0 = default (5 MiB).
     pub part_size: u64,
-    /// Concurrent multipart parts; 0 = default. R2 endpoints default to 2.
-    pub concurrency: usize,
 }
 
 impl ObjectStoreConfig {
@@ -114,8 +108,8 @@ impl ObjectStoreConfig {
     /// (s3/replica_client.go:133-314): host → bucket/region/endpoint/path-style
     /// (or ARN), query-param overrides (camelCase ↔ hyphenated aliases), the
     /// `AWS_*`/`LITESTREAM_*` env credentials, the `LITESTREAM_S3_ENDPOINT` env
-    /// fallback, and the provider-specific defaults (R2 concurrency; path-style
-    /// for MinIO/Backblaze/Filebase/Supabase).
+    /// fallback, and the provider-specific path-style defaults for
+    /// MinIO/Backblaze/Filebase/Supabase.
     pub fn from_url(parsed: &ParsedReplicaUrl) -> Result<Self> {
         let host = &parsed.host;
         let query = &parsed.query;
@@ -152,15 +146,6 @@ impl ObjectStoreConfig {
             skip_verify = v;
         }
 
-        let mut concurrency: usize = 0;
-        let v = query.get("concurrency");
-        if !v.is_empty() {
-            if let Ok(n) = v.parse::<usize>() {
-                if n > 0 {
-                    concurrency = n;
-                }
-            }
-        }
         let mut part_size: u64 = 0;
         let v = query.get("partSize");
         let v2 = query.get("part-size");
@@ -220,14 +205,8 @@ impl ObjectStoreConfig {
         let is_backblaze = replica_url::is_backblaze_endpoint(&endpoint);
         let is_minio = replica_url::is_minio_endpoint(&endpoint);
         let is_supabase = replica_url::is_supabase_endpoint(&endpoint);
-        let is_r2 = replica_url::is_cloudflare_r2_endpoint(&endpoint);
-
         if !force_path_style_set && (is_filebase || is_backblaze || is_minio || is_supabase) {
             force_path_style = true;
-        }
-        if is_r2 {
-            // R2 has strict per-bucket multipart concurrency limits.
-            concurrency = DEFAULT_R2_CONCURRENCY;
         }
 
         Ok(ObjectStoreConfig {
@@ -241,14 +220,9 @@ impl ObjectStoreConfig {
             force_path_style,
             skip_verify,
             part_size,
-            concurrency,
         })
     }
 
-    /// Build the configured `AmazonS3` store. Ported from the relevant subset of
-    /// `Init` (s3/replica_client.go:322-477): bucket validation, region default,
-    /// custom endpoint, path-style toggle, static credentials, and `allow_http`
-    /// for plaintext/local endpoints.
     /// Build the backing `Arc<dyn ObjectStore>` for this config. Public so a host
     /// can build one store for a bucket and share it across many
     /// [`ObjectStoreClient::with_store`] clients that differ only by key prefix
@@ -277,15 +251,16 @@ impl ObjectStoreConfig {
             .with_conditional_put(object_store::aws::S3ConditionalPut::ETagMatch);
 
         if !self.endpoint.is_empty() {
-            // A plaintext (http://) or local endpoint must allow non-TLS, and
-            // skip_verify likewise permits http (object_store gates http behind
-            // allow_http rather than a TLS-verify toggle).
+            // A plaintext or local endpoint must allow HTTP. skip_verify applies
+            // only to TLS certificate validation.
             let allow_http = self.endpoint.starts_with("http://")
-                || self.skip_verify
                 || replica_url::is_local_endpoint(&self.endpoint);
+            let client_options = ClientOptions::new()
+                .with_allow_http(allow_http)
+                .with_allow_invalid_certificates(self.skip_verify);
             builder = builder
                 .with_endpoint(&self.endpoint)
-                .with_allow_http(allow_http);
+                .with_client_options(client_options);
         }
 
         if !self.access_key_id.is_empty() {
@@ -504,17 +479,6 @@ impl ObjectStoreClient {
         }
     }
 
-    /// The configuration this client was built with.
-    pub fn config(&self) -> &ObjectStoreConfig {
-        &self.config
-    }
-
-    /// Force early initialisation; idempotent (mirrors `Init`,
-    /// s3/replica_client.go:322-477).
-    pub async fn init(&self) -> Result<()> {
-        self.store().await.map(|_| ())
-    }
-
     /// Get-or-build the inner store, once.
     async fn store(&self) -> Result<&Arc<dyn ObjectStore>> {
         self.store
@@ -558,10 +522,6 @@ fn map_os_error(e: object_store::Error) -> Error {
 impl ReplicaClient for ObjectStoreClient {
     fn type_name(&self) -> &str {
         REPLICA_CLIENT_TYPE
-    }
-
-    async fn init(&self) -> Result<()> {
-        ObjectStoreClient::init(self).await
     }
 
     async fn ltx_files(&self, level: i32, seek: TXID, use_metadata: bool) -> Result<Vec<FileInfo>> {
@@ -1092,28 +1052,6 @@ mod tests {
         ObjectStoreConfig::from_url(&parsed).unwrap()
     }
 
-    // ── R2 concurrency default (port of TestReplicaClient_R2ConcurrencyDefault,
-    //    s3/replica_client_test.go:1795) ─────────────────────────────────────────
-    #[test]
-    fn r2_concurrency_default() {
-        assert_eq!(
-            cfg_from_url("s3://mybucket/path?endpoint=https://account123.r2.cloudflarestorage.com")
-                .concurrency,
-            2,
-            "R2 endpoint defaults concurrency to 2"
-        );
-        assert_eq!(
-            cfg_from_url("s3://mybucket/path").concurrency,
-            0,
-            "AWS: no concurrency override"
-        );
-        assert_eq!(
-            cfg_from_url("s3://mybucket/path?endpoint=http://localhost:9000").concurrency,
-            0,
-            "MinIO: no concurrency override"
-        );
-    }
-
     // ── URL query param aliases (port of
     //    TestNewReplicaClientFromURL_QueryParamAliases, test:1940) ───────────────
     #[test]
@@ -1134,20 +1072,16 @@ mod tests {
         let c = cfg_from_url("s3://mybucket/path?skip-verify=true");
         assert!(c.skip_verify);
 
-        let c = cfg_from_url("s3://mybucket/path?concurrency=3");
-        assert_eq!(c.concurrency, 3);
-
         let c = cfg_from_url("s3://mybucket/path?part-size=10485760");
         assert_eq!(c.part_size, 10_485_760);
         let c = cfg_from_url("s3://mybucket/path?partSize=10485760");
         assert_eq!(c.part_size, 10_485_760);
 
         let c = cfg_from_url(
-            "s3://mybucket/path?force-path-style=true&skip-verify=true&concurrency=4&part-size=8388608",
+            "s3://mybucket/path?force-path-style=true&skip-verify=true&part-size=8388608",
         );
         assert!(c.force_path_style);
         assert!(c.skip_verify);
-        assert_eq!(c.concurrency, 4);
         assert_eq!(c.part_size, 8_388_608);
     }
 
@@ -1206,14 +1140,6 @@ mod tests {
             Some(v) => std::env::set_var("LITESTREAM_S3_ENDPOINT", v),
             None => std::env::remove_var("LITESTREAM_S3_ENDPOINT"),
         }
-    }
-
-    // ── Bucket validation (port of TestReplicaClient_Init_BucketValidation,
-    //    test:468). Empty bucket → build error. ────────────────────────────────
-    #[tokio::test]
-    async fn empty_bucket_errors_on_init() {
-        let client = ObjectStoreClient::new(ObjectStoreConfig::default());
-        assert!(client.init().await.is_err(), "empty bucket must error");
     }
 
     // ── Key construction (wire-compat requirement D-1, test:629/677/1040) ─────
