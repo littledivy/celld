@@ -1,12 +1,12 @@
 // The brownout chart: an open-loop overload ramp against a node with a
-// hard admission bound.
-//
-// Top panel: admitted and shed as stacked per-window rates, with the
-// served set's p99 as a line on its own right-hand scale — the flat line
-// while the shed area grows is the claim. Bottom panel: the same run as
-// cumulative counts, generated = served + shed, so the generator's own
-// ledger reconciles against the server's responses and a vanished request
-// would be visible as a gap between the curves.
+// hard admission bound, drawn as a ledger of cumulative counts —
+// generated = served + shed — so the generator's own total reconciles
+// against the server's responses and a vanished request would be visible
+// as a gap between the curves. The served curve going straight exactly at
+// the capacity crossing, while generated keeps accelerating, is the
+// admission decision drawn as geometry. An earlier version stacked
+// per-window rates above this panel; the rates said nothing the ledger
+// does not, and the image read better without them.
 import { chrome, document, FRAME, legend, Plot, SERIES, THEME } from "./svg.ts";
 
 interface Bucket {
@@ -73,82 +73,11 @@ const p99Claim = p99Pre.toFixed(0) === p99Post.toFixed(0)
 const title = `A ${overload}x overload is refused, not queued: served p99 ${p99Claim}`;
 
 const W = FRAME.width;
-const H = 1080;
+const H = 690;
+const body: string[] = [];
 
-// ---- top panel: rates ----
-const peak = Math.max(...buckets.map((b) => rate(b.offered)));
-const rates = new Plot(
-  { width: W, height: H, pad: { top: 92, right: 76, bottom: H - 500, left: 92 } },
-  { label: "", min: buckets[0].s, max: buckets[buckets.length - 1].s + win },
-  {
-    label: "requests per second",
-    min: 0,
-    max: Math.ceil((peak * 1.06) / 100) * 100,
-    format: (v) => String(v),
-  },
-);
-
-const area = (lower: (b: Bucket) => number, upper: (b: Bucket) => number, colour: string) => {
-  const up = buckets.map((b) =>
-    `${rates.px(mid(b)).toFixed(1)},${rates.py(rate(upper(b))).toFixed(1)}`
-  );
-  const down = [...buckets].reverse().map((b) =>
-    `${rates.px(mid(b)).toFixed(1)},${rates.py(rate(lower(b))).toFixed(1)}`
-  );
-  return `<polygon points="${up.join(" ")} ${down.join(" ")}" ` +
-    `fill="${colour}" fill-opacity="0.55" stroke="none"/>`;
-};
-
-const body: string[] = [
-  chrome(rates, true),
-  area(() => 0, (b) => b.ok, SERIES[0]),
-  area((b) => b.ok, (b) => b.ok + b.shed, SERIES[1]),
-];
-
-// The served p99, on its own right-hand scale so 50 ms is legible against
-// a thousand rps.
-const latMax = Math.ceil(Math.max(...buckets.map((b) => b.p99 ?? 0)) / 25) * 25;
-const latY = (v: number) => rates.y0 - (v / latMax) * (rates.y0 - rates.y1);
-body.push(
-  `<path d="${
-    buckets.filter((b) => b.p99 !== null).map((b, i) =>
-      `${i ? "L" : "M"}${rates.px(mid(b)).toFixed(1)},${latY(b.p99!).toFixed(1)}`
-    ).join("")
-  }" fill="none" stroke="${SERIES[2]}" stroke-width="2"/>`,
-);
-for (let v = 0; v <= latMax; v += 25) {
-  body.push(
-    `<text x="${rates.x1 + 9}" y="${(latY(v) + 4).toFixed(1)}" ` +
-      `font-size="11" fill="${SERIES[2]}">${v}</text>`,
-  );
-}
-body.push(
-  `<text x="${rates.x1 + 44}" y="${((rates.y0 + rates.y1) / 2).toFixed(1)}" ` +
-    `text-anchor="middle" font-size="12" fill="${SERIES[2]}" ` +
-    `transform="rotate(90 ${rates.x1 + 44} ${((rates.y0 + rates.y1) / 2).toFixed(1)})">` +
-    `served p99 (ms)</text>`,
-);
-rates.event(cross.s, `offered = capacity (${capacity} rps)`);
-body.push(
-  ...rates.parts,
-  `<text x="${rates.x0 + 12}" y="${rates.y1 + 22}" font-size="12" ` +
-    `font-weight="600" fill="${THEME.ink}">past the crossing the node ` +
-    `admits ${admitted.toFixed(0)} rps against a theoretical ` +
-    `${capacity.toFixed(0)}</text>`,
-  legend(
-    [
-      { name: "admitted (200)", colour: SERIES[0] },
-      { name: "shed (503)", colour: SERIES[1] },
-      { name: "served p99, right scale", colour: SERIES[2] },
-    ],
-    rates.x0 + 12,
-    rates.y1 + 44,
-  ),
-);
-
-// ---- bottom panel: the ledger ----
 const cum = new Plot(
-  { width: W, height: H, pad: { top: 572, right: 76, bottom: H - 900, left: 92 } },
+  { width: W, height: H, pad: { top: 92, right: 76, bottom: 198, left: 92 } },
   {
     label: "time (s)",
     min: buckets[0].s,
@@ -166,9 +95,15 @@ const series = (pick: (b: Bucket) => number): [number, number][] => {
   return buckets.map((b) => [b.s + win, run += pick(b)]);
 };
 body.push(chrome(cum));
+cum.event(cross.s, `offered = capacity (${capacity} rps)`);
+// A dot per 10 s window on every curve: sixty measurements each, so the
+// line reads as counted rather than drawn.
 cum.line([[buckets[0].s, 0], ...series((b) => b.offered)], THEME.ink, 2, "5 4");
+cum.dots(series((b) => b.offered), THEME.ink, 2.4);
 cum.line([[buckets[0].s, 0], ...series((b) => b.ok)], SERIES[0]);
+cum.dots(series((b) => b.ok), SERIES[0], 2.4);
 cum.line([[buckets[0].s, 0], ...series((b) => b.shed)], SERIES[1]);
+cum.dots(series((b) => b.shed), SERIES[1], 2.4);
 body.push(
   ...cum.parts,
   `<text x="${cum.x0 + 12}" y="${cum.y1 + 22}" font-size="12" ` +
@@ -177,6 +112,10 @@ body.push(
     `${totals.ok.toLocaleString("en-US")} served + ` +
     `${totals.shed.toLocaleString("en-US")} shed, ` +
     `${totals.other} unaccounted for</text>`,
+  `<text x="${cum.x0 + 12}" y="${cum.y1 + 40}" font-size="12" ` +
+    `fill="${THEME.ink}">the node admits ${admitted.toFixed(0)} rps past ` +
+    `the crossing against a theoretical ${capacity.toFixed(0)}, and the ` +
+    `served p99 ${p99Claim}</text>`,
   legend(
     [
       { name: "generated by the driver", colour: THEME.ink, dash: true },
@@ -184,7 +123,7 @@ body.push(
       { name: "shed (503) — the gap between the two above", colour: SERIES[1] },
     ],
     cum.x0 + 12,
-    cum.y1 + 44,
+    cum.y1 + 62,
   ),
 );
 

@@ -273,21 +273,24 @@ That makes the honest claim "fan-out is nearly free, durability costs
 
 ![Shedding brownout: admitted vs shed with flat p99](charts/07-shedding.svg)
 
-The brownout chart from the catalog, measured on the fleet: offered
-load ramps 100 to 1,300 rps over ten minutes against a node holding
-`CELLD_MAX_REQUESTS=32` slots of 50 ms work — a hard capacity of 640
-rps. The admitted area flattens at the crossing, the shed area takes
-all further growth, and the served set's p99 holds at 54 ms through
-a 2x overload. That flat green line is the entire claim:
-backpressure protects the requests the node accepts.
+The shedding chart, measured on the fleet and drawn as a ledger at
+ry's prompting: offered load ramps 100 to 1,300 rps over ten minutes
+against a node holding `CELLD_MAX_REQUESTS=32` slots of 50 ms work —
+a hard capacity of 640 rps — and the image is the run as cumulative
+counts. The generator's own total reconciles against the server's
+responses: 407,101 generated = 293,658 served + 113,443 shed, zero
+unaccounted for. Shed is literally generated minus served, and a
+vanished request would appear as a gap no legend explains. The served
+curve going straight exactly at the capacity crossing, while
+generated keeps accelerating, is the admission decision drawn as
+geometry; the served p99 holding at 54 ms through the 2x overload is
+the callout, derived from the same windows. Every curve carries a dot
+per 10 s window — sixty measurements of thousands of requests each,
+so the line reads as counted rather than drawn.
 
-The second panel is the ledger, at ry's prompting: the same run as
-cumulative counts, where the generator's own total reconciles against
-the server's responses — 407,101 generated = 293,658 served + 113,443
-shed, zero unaccounted for. Shed is literally generated minus served,
-and a vanished request would appear as a gap no legend explains. Each
-rate point is a 10 s window holding thousands of requests, not a
-one-second estimate.
+An earlier version stacked per-window rate areas above the ledger;
+the rates said nothing the ledger does not, and the image read
+better without them.
 
 The driver is open loop, and that is not a detail. A closed-loop
 generator's offered load is a function of latency, so the moment the
