@@ -185,37 +185,26 @@ deno run -A tests/lab/chart/coldstart.ts \
   tests/lab/chart/data/coldstart.json wiki/launch/charts/04-coldstart.svg
 ```
 
-### Killing 1 of 10 nodes costs 4 seconds, not the fleet
+### Fault injection — retracted, re-measurement preregistered
 
-![Fault injection timeline](charts/05-fault.svg)
+The first fault chart is retracted (it lived at `charts/05-fault.svg`;
+see git history). Its collector addressed cells as `GET /?name=…`,
+which no deployed fixture read: every request landed on one default
+cell owned by one node, so the run measured a dead ingress port, not
+ownership moving, and the published subtitle claimed movement the
+data disproves — during the outage seconds the nine survivors held
+throughput without a wobble while the failures exactly replaced the
+victim's own dial share. The two "harness lesson" fixes recorded in
+the first version were themselves incomplete for the same reason: the
+5,000-cell spread they added never took effect.
 
-`pkill -9 celld` on one node of ten, under ~515 rps, with no warning
-and no drain. 122 requests fail out of 45,802 — **0.3%** — throughput
-dips about 10% for three seconds, and steady state is back by t=35s.
-
-The first two versions of this experiment produced dramatic results
-that were **entirely my measurement**, and both are worth recording
-because the chart would have been a lie:
-
-1. **A shared connection pool across all nodes.** When the victim died,
-   every worker that dialled it parked until the 5-second timeout, so
-   within two seconds the whole pool was stuck on one dead node and the
-   graph showed a total fleet outage. The gap width was my timeout, not
-   celld's recovery. Fixed with one pool per node and a 1-second
-   timeout.
-2. **Every pool walking the same cell-name sequence.** All ten pools
-   then asked for the same cell at the same instant, so when its owner
-   went away they all failed together — a fleet-wide outage that was
-   really one cell. Fixed by giving each worker its own slice of the
-   5,000-cell space.
-
-Only after both fixes does the measurement answer the question it was
-supposed to: what happens to the nine nodes that are still alive.
-
-```sh
-deno run -A tests/lab/chart/fault.ts \
-  tests/lab/chart/data/fault.json wiki/launch/charts/05-fault.svg
-```
+Its replacement is a stronger experiment with its instruments ruled
+out in advance — health-checked haproxy front door, full node reboot
+with the off-window measured by direct probes, load paced at a fixed
+fraction of measured capacity by sharded drivers, a control run, and
+a fail-stop body verifier. The procedure is frozen in
+`wiki/designs/fault-chart-protocol.md`; it needs the re-provisioned
+fleet, and the chart returns here with that run's data.
 
 ### Fan-out is nearly free; durability is what costs
 
