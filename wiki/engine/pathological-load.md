@@ -121,6 +121,53 @@ default-policy decision, not a mechanism change, so it is recorded here
 rather than taken: the safe default depends on the memory a suspended
 request pins, which pathology 1's fix changes.
 
+## 3. Slowloris — connections held open forever on no timeout
+
+**The pathology.** Open many connections, send a partial request head — the
+request line and a `Host`, but never the terminating blank line — and
+dribble a bogus header every few seconds so the request never completes.
+The classic connection-exhaustion attack.
+
+**What it does to the node.** Less than expected, and then suddenly
+everything. celld shrugs off thousands of stuck connections: at 3,000 held
+open, and again at ~22,000, normal traffic still served at full speed
+(20k+ rps, 2 ms) and RSS barely moved (121-173 MB). A stuck connection is
+a cheap async task holding no admission slot, no worker, and no isolate —
+it just waits. That resilience is real and worth keeping in mind.
+
+The cliff is the file-descriptor limit. Every held connection is one
+descriptor, nothing reclaims it, and at `ulimit -n` (65,536 here)
+`accept()` starts failing with EMFILE — at which point the node stops
+taking any new connection at all, a total outage that does not clear
+because the stuck connections never time out. Reaching it takes ~65k
+concurrent connections, which one source cannot mount (ephemeral-port
+exhaustion caps a single client near 28k), but a small botnet or a
+persistent slow accumulation gets there, and once there it stays.
+
+**Why.** `http1::Builder::new().serve_connection(...)` was built with no
+timeouts — no `header_read_timeout`, no idle bound, no connection cap. A
+connection that never finishes its head is never closed.
+
+**The fix, landed.** The serve builder now sets
+`header_read_timeout(30 s)` (with a `TokioTimer`, which hyper requires for
+any timeout since it is runtime-agnostic — omitting it panics the worker
+on the first connection). A connection that has not sent a complete
+request head within 30 s is closed. Verified on the fleet: 3,000 slowloris
+connections stand at t=12 s and are **back to zero by t=45 s**, reclaimed
+after the timeout, while `wrk2` streaming 40k rps over 256 keep-alive
+connections runs clean throughout — zero socket errors, zero non-2xx —
+because a healthy request completes in microseconds and never approaches
+the bound. 30 s also bounds an idle keep-alive between requests; a client
+that idles longer reconnects, which is standard (nginx defaults to 75 s)
+and cheaper than the alternative.
+
+Not fixed, and recorded as an open question: there is still no hard cap on
+concurrent connections, so a burst that opens 65k inside the 30 s window
+can still momentarily exhaust descriptors. A `max-connections` bound on
+the accept loop would close that, but it is a policy knob with its own
+denial-of-service footgun (a low cap is itself an outage), so it is left
+for a human decision.
+
 ---
 
 _Rig: `tests/lab/chart/` collectors plus the ad-hoc drivers in the loop's

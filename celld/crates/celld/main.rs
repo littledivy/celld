@@ -4142,6 +4142,20 @@ async fn async_main() -> anyhow::Result<()> {
                         handle(request, app.clone(), shutdown.clone())
                     });
                     if let Err(error) = http1::Builder::new()
+                        // header_read_timeout needs a timer: hyper is runtime
+                        // agnostic and will not assume tokio's.
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        // Reclaim a connection that opens but never sends a
+                        // complete request head. Without this a slowloris —
+                        // partial headers, dribbled forever — holds its
+                        // connection and file descriptor for the life of the
+                        // process, and enough of them exhaust the descriptor
+                        // limit until accept() fails and the node stops
+                        // serving entirely. 30 s is far longer than any real
+                        // client needs to send a header block, and it also
+                        // bounds an idle keep-alive waiting for its next
+                        // request (engine/pathological-load.md).
+                        .header_read_timeout(std::time::Duration::from_secs(30))
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
                         .await
