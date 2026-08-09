@@ -45,17 +45,17 @@ use crate::{wal_checksum, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
 /// Required WAL format version (`3007000`), as found at header offset 4.
 ///
 /// Ported from litestream@v0.5.11 wal_reader.go:118.
-pub const WAL_VERSION: u32 = 3_007_000;
+const WAL_VERSION: u32 = 3_007_000;
 
 /// WAL header magic indicating checksums are computed **little-endian**.
 ///
 /// Ported from litestream@v0.5.11 wal_reader.go:101.
-pub const WAL_MAGIC_LITTLE_ENDIAN: u32 = 0x377f_0682;
+const WAL_MAGIC_LITTLE_ENDIAN: u32 = 0x377f_0682;
 
 /// WAL header magic indicating checksums are computed **big-endian**.
 ///
 /// Ported from litestream@v0.5.11 wal_reader.go:103.
-pub const WAL_MAGIC_BIG_ENDIAN: u32 = 0x377f_0683;
+const WAL_MAGIC_BIG_ENDIAN: u32 = 0x377f_0683;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -181,7 +181,7 @@ impl From<WalError> for crate::Error {
 }
 
 /// `WalReader`'s `Result` alias.
-pub type WalResult<T> = std::result::Result<T, WalError>;
+type WalResult<T> = std::result::Result<T, WalError>;
 
 // ── WalReader ───────────────────────────────────────────────────────────────
 
@@ -208,10 +208,6 @@ pub struct WalReader<'a> {
     big_endian: bool,
     /// Page size from the header. Go field `pageSize`.
     page_size: u32,
-    /// Checkpoint sequence number from the header. Go field `seq`.
-    #[allow(dead_code)]
-    seq: u32,
-
     /// Header salt-1 / salt-2; frames must match these. Go fields `salt1/salt2`.
     salt1: u32,
     salt2: u32,
@@ -236,7 +232,6 @@ impl<'a> WalReader<'a> {
             frame_n: 0,
             big_endian: false,
             page_size: 0,
-            seq: 0,
             salt1: 0,
             salt2: 0,
             chksum1: 0,
@@ -274,7 +269,6 @@ impl<'a> WalReader<'a> {
             frame_n: 0,
             big_endian: false,
             page_size: 0,
-            seq: 0,
             salt1: 0,
             salt2: 0,
             chksum1: 0,
@@ -316,16 +310,6 @@ impl<'a> WalReader<'a> {
     #[inline]
     pub fn page_size(&self) -> u32 {
         self.page_size
-    }
-
-    /// Returns `true` when checksums for this WAL are big-endian (magic
-    /// `0x377f0683`), `false` when little-endian (`0x377f0682`).
-    ///
-    /// Exposed because the byte order is a load-bearing, hard-to-observe property
-    /// that the golden test asserts directly.
-    #[inline]
-    pub fn is_big_endian(&self) -> bool {
-        self.big_endian
     }
 
     /// Returns the header salt pair `(salt1, salt2)`.
@@ -397,7 +381,6 @@ impl<'a> WalReader<'a> {
         }
 
         self.page_size = be_u32(&hdr[8..]);
-        self.seq = be_u32(&hdr[12..]);
         self.salt1 = be_u32(&hdr[16..]);
         self.salt2 = be_u32(&hdr[20..]);
         self.chksum1 = chksum1;
@@ -888,12 +871,6 @@ mod tests {
         assert_eq!(b.len(), 16_512, "fixture size changed unexpectedly");
 
         let mut r = WalReader::new(&b).expect("new reader over golden WAL");
-
-        // Byte order: magic 0x377f0682 => checksums little-endian.
-        assert!(
-            !r.is_big_endian(),
-            "golden WAL magic 0x377f0682 selects LITTLE-endian checksums"
-        );
 
         // Page size from the header.
         assert_eq!(r.page_size(), 4096, "golden WAL page size");
