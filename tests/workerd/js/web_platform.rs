@@ -1165,6 +1165,12 @@ fn workerd_node_buffer_concat_suite_runs_through_raw_v8() {
 }
 
 #[test]
+fn node_zlib_sync_round_trips_through_raw_v8() {
+    let results = run_suite(include_str!("node-zlib-test.js"));
+    check_suite(&results, &[]);
+}
+
+#[test]
 fn workerd_crypto_hash_suite_runs_through_raw_v8() {
     let results = run_suite(include_str!("crypto-hash-test.js"));
     check_suite(&results, CRYPTO_HASH_KNOWN_FAILURES);
@@ -1901,5 +1907,4 @@ fn node_crypto_asymmetric_keys_import_and_export() {
     );
     check_suite(&results, &[]);
 }
-
 

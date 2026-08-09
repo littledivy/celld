@@ -10,12 +10,11 @@ use super::*;
 pub(super) fn op_zlib(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
     use std::io::{Read, Write};
     let mode = args.get(0).to_rust_string_lossy(scope);
-    let bytes: Vec<u8> =
-        serde_json::from_str(&args.get(1).to_rust_string_lossy(scope)).unwrap_or_default();
+    let bytes = view_bytes(args.get(1)).unwrap_or_default();
     let result = (|| -> Result<Vec<u8>> {
         match mode.as_str() {
             "gzip" => {
@@ -58,10 +57,7 @@ pub(super) fn op_zlib(
         }
     })();
     match result {
-        Ok(bytes) => {
-            let json = serde_json::to_string(&bytes).unwrap();
-            rv.set(v8::String::new(scope, &json).unwrap().into());
-        }
+        Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
         Err(error) => {
             let message = v8::String::new(scope, &format!("zlib: {error}")).unwrap();
             let exception = v8::Exception::error(scope, message);

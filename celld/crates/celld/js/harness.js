@@ -4600,10 +4600,8 @@ if (!globalThis.structuredClone) {
 // Web Crypto is installed after the rest of the harness so it can use
 // DOMException, structuredClone, and Buffer.
 // `Buffer` is read at call time, which materializes the lazy global.
-const __zlibSync = (mode, data) => Buffer.from(JSON.parse(__zlib(
-  mode,
-  JSON.stringify(Array.from(Buffer.from(data))),
-)));
+const __zlibSync = (mode, data) =>
+  Buffer.from(__zlib(mode, Buffer.from(data)));
 globalThis.__zlibModule = {
   constants: {
     Z_NO_FLUSH: 0,
