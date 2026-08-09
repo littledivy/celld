@@ -722,7 +722,10 @@ fn format_rfc3339_nano(unix_millis: i64) -> Result<String> {
     // Chrono keeps millisecond precision as three digits. Go removes trailing
     // zeros, so `.500Z` becomes `.5Z`.
     if timestamp.contains('.') {
-        debug_assert_eq!(timestamp.pop(), Some('Z'));
+        // The pop must stay outside debug_assert!, which vanishes in release
+        // builds and would leave the Z in place to be doubled below.
+        let suffix = timestamp.pop();
+        debug_assert_eq!(suffix, Some('Z'));
         while timestamp.ends_with('0') {
             timestamp.pop();
         }
