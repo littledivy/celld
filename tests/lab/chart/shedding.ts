@@ -99,9 +99,12 @@ const plot = new Plot(
 );
 
 const body: string[] = [chrome(plot)];
-// The everything-served diagonal, and the admission bound derived from
-// measured hold time.
-plot.line([[0, 0], [xMax, xMax]], THEME.mute, 1.5, "5 4");
+// The generator's own sent count per step — measured, not the nominal
+// y = x diagonal: wrk2 can fall short of its scheduled rate, and the
+// dashed line should say what actually left the second machine.
+const sent = (s: Step) => (s.requests + s.sidecar.offered) / data.stepS;
+plot.line(steps.map((s) => [s.rate, sent(s)]), THEME.ink, 1.5, "5 4");
+plot.dots(steps.map((s) => [s.rate, sent(s)]), THEME.ink, 2.6);
 body.push(
   `<line x1="${plot.x0}" y1="${plot.py(capacity).toFixed(1)}" ` +
     `x2="${plot.x1}" y2="${plot.py(capacity).toFixed(1)}" ` +
@@ -157,7 +160,7 @@ body.push(
     [
       { name: "served (200 with the expected body)", colour: SERIES[0] },
       { name: "shed (503)", colour: SERIES[1] },
-      { name: "everything-served diagonal", colour: THEME.mute, dash: true },
+      { name: "requests sent by the generator", colour: THEME.ink, dash: true },
     ],
     plot.x0 + 12,
     plot.y1 + 44,

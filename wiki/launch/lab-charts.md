@@ -276,8 +276,9 @@ That makes the honest claim "fan-out is nearly free, durability costs
 The shedding chart at the scale ry asked for: wrk2 steps a constant
 offered rate from 20k to 320k rps, 20 s per step, against
 `CELLD_MAX_REQUESTS=1024` slots of ~7.4 ms work — a 139k rps
-admission bound. Served hugs the everything-served diagonal to ~100k,
-peaks at 117.7k with the box 92% busy, and then the honest part:
+admission bound. The dashed line is the generator's own measured send count, not an
+ideal diagonal. Served hugs it to ~100k, peaks at 117.7k with the box
+92% busy, and then the honest part:
 goodput *sags* to 74k by 320k offered, because at 234k refusals a
 second the machine spends itself saying no. Refusing costs an accept,
 a parse, and a response, and at this scale that is no longer nearly
