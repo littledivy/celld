@@ -541,7 +541,7 @@ pub struct WsTarget {
     pub peer_epoch: Option<u64>,
 }
 
-/// Encode a cell/service response for the JS side. A text body crosses as a
+/// Encode a host response for the JS side. A text body crosses as a
 /// JS string (cheap, lossless), binary as a byte array, and a streaming body
 /// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
 /// for real DO responses. `ws_target` is carried only by the DO path.
@@ -569,8 +569,7 @@ fn encode_http_response(mut response: HttpResponse, ws_target: bool) -> String {
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
-    /// A final Worker response that directly forwards an outbound fetch body.
-    /// Main hands this reqwest stream to Axum without materializing it.
+    /// A response body forwarded without materializing it in memory.
     pub stream: Option<HttpChunkStream>,
     pub headers: Vec<(String, String)>,
     pub ws: Option<WsTarget>,
@@ -4387,21 +4386,7 @@ fn op_asset_fetch(
             return Err("no asset resolver channel".to_string());
         }
         match rx.await {
-            Ok(Ok(response)) => {
-                let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-                let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
-                if !response.body.is_empty() {
-                    let _ = body_tx.send(Ok(response.body)).await;
-                }
-                drop(body_tx);
-                register_http_stream(stream_id, HttpStreamSource::Receiver(body_rx));
-                Ok(serde_json::json!({
-                    "status": response.status,
-                    "streamId": stream_id,
-                    "headers": response.headers,
-                })
-                .to_string())
-            }
+            Ok(Ok(response)) => Ok(encode_http_response(response, false)),
             Ok(Err(error)) => Err(format!("asset fetch: {error}")),
             Err(error) => Err(format!("asset resolver dropped: {error}")),
         }

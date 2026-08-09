@@ -332,9 +332,6 @@ impl AssetResolver {
             });
         }
         let path = url::Url::parse(url).context("invalid assets binding URL")?;
-        let encoded_path = path.path().to_string();
-        let query = path.query().map(str::to_string);
-        let host = path.host_str().map(str::to_string);
         let mut request_headers = HeaderMap::new();
         for (name, value) in headers {
             let Ok(name) = name.parse::<axum::http::HeaderName>() else {
@@ -347,9 +344,9 @@ impl AssetResolver {
         }
         let response = match self
             .response(
-                &encoded_path,
-                query.as_deref(),
-                host.as_deref(),
+                path.path(),
+                path.query(),
+                path.host_str(),
                 method == "HEAD",
                 &request_headers,
                 true,
@@ -363,14 +360,14 @@ impl AssetResolver {
                 .body(Body::from("Not found"))?,
         };
         let (parts, body) = response.into_parts();
-        let body = axum::body::to_bytes(body, 25 * 1024 * 1024 + 1)
-            .await
-            .context("buffer assets binding response")?
-            .to_vec();
         Ok(js::HttpResponse {
             status: parts.status.as_u16(),
-            body,
-            stream: None,
+            body: Vec::new(),
+            stream: Some(Box::pin(body.into_data_stream().map(|chunk| {
+                chunk
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(|error| format!("asset response stream: {error}"))
+            }))),
             headers: parts
                 .headers
                 .iter()
