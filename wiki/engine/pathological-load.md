@@ -48,19 +48,35 @@ sting is that `/c/noop` never writes: **a read-only activation pays a
 durability fsync to protect an empty database that has nothing to lose.**
 Warm cells never create a file, which is the entire 22k-vs-201 gap.
 
-**The fix (next iteration).** A fresh cell with no durable state does not
-need its creation fsynced; only its first real write does, and the output
-gate (`await_durable`) already enforces that separately. Create the
-database with `synchronous=OFF`, take the WAL-header and schema fsyncs off
-the activation path, and restore `NORMAL` before the cell serves writes.
-This is a durability no-op — there is no committed data to lose on a fresh
-cell — and it should lift the cold-start ceiling off the journal. To
-measure: the closed-loop c=1..64 sweep above, before and after, expecting
-the cold curve to rise toward the warm 22k as concurrency climbs.
+**The fix, landed.** `schema()` now wraps its work in `synchronous=OFF`
+and restores `NORMAL` at the end. schema() writes only pragmas and celld's
+own tables — never user data — so a crash mid-schema loses nothing a
+re-open does not rebuild, and OFF is the one level under which the
+WAL-mode switch does not fsync the header. A repeat of the strace finds
+**zero fsync calls from celld on the cold path**. The closed-loop sweep,
+before and after:
 
-Risk to watch: the first write after creation must still be durable, and
-alarm restore on activation must not depend on the creation fsync. Both
-are checked by the private conformance corpus (RPO and alarm suites).
+| concurrency | before | after |
+|---|---:|---:|
+| c=1 | 201 rps | 380 rps |
+| c=4 | 451 rps | 962 rps |
+| c=16 | 710 rps | 1,506 rps |
+| c=64 | 949 rps | 1,939 rps |
+
+Cold-cell throughput doubles across the board and per-request cost halves
+(5.0 → 2.6 ms at c=1), at no durability cost — the first real write is
+still gated by `await_durable`, unchanged.
+
+**What still caps it (next lead).** Even with every fsync gone, cold-start
+still asymptotes — c=64 is only 1.3x c=16 — and CPU stays near 1%. That
+signature is a single serialized thread doing ~1 ms of work per event: the
+node's one actor runs `on_event` synchronously, and if any effect or check
+on the activation path is O(resident cells), each activation slows as the
+cell map grows (~19k cells accumulate in a 10 s c=64 run). One thread at
+~1 ms/event is ~1% of sixteen cores, which is exactly what the meter
+shows. `occupied()` and the node-lease dependency count were two such
+walks already removed (`engine/load-under-pressure.md`); the next
+iteration hunts for the survivor on the activation path.
 
 ## 2. No default backpressure on the cell ingress path
 

@@ -253,15 +253,16 @@ impl Drop for SqlCursor {
 }
 
 fn schema(c: &Connection) -> anyhow::Result<()> {
+    // OFF while schema() runs, then NORMAL for the steady state. schema()
+    // writes only pragmas and celld's own tables, never user data, so a
+    // crash mid-schema loses nothing a re-open does not rebuild. The point
+    // is the fsync the next line would otherwise force: switching a fresh
+    // database to WAL is durable, so SQLite fsyncs the header under every
+    // synchronous level except OFF — and that lone fsync, serialized by the
+    // filesystem journal, capped cold-cell creation near 1,000/s at idle
+    // CPU while warm cells ran at 22k (engine/pathological-load.md).
+    c.pragma_update(None, "synchronous", "OFF")?;
     c.pragma_update(None, "journal_mode", "WAL")?;
-    // NORMAL, not the FULL default: with WAL, commits then skip the
-    // per-commit WAL fsync (measured 1.4ms -> 19us per put on cloud
-    // disks; the fsync was the entire single-cell write budget).
-    // Process crashes lose nothing. An OS/power crash may lose the
-    // last commits locally — celld's durability boundary for node
-    // loss is LTX replication either way, and replicated-WAL setups
-    // conventionally run NORMAL.
-    c.pragma_update(None, "synchronous", "NORMAL")?;
     // celld shipped these as `kv`, `alarms` and `cell_metadata` until
     // 2026-08-06 -- names a userland table can collide with, and which a
     // library that drops everything except `_cf_*` will happily delete
@@ -321,6 +322,14 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
             [],
         )?;
     }
+    // NORMAL, not the FULL default: with WAL, commits then skip the
+    // per-commit WAL fsync (measured 1.4ms -> 19us per put on cloud
+    // disks; the fsync was the entire single-cell write budget).
+    // Process crashes lose nothing. An OS/power crash may lose the
+    // last commits locally — celld's durability boundary for node
+    // loss is LTX replication either way, and replicated-WAL setups
+    // conventionally run NORMAL.
+    c.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(())
 }
 
