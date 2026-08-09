@@ -269,6 +269,184 @@ is durable, and that is the price.
 That makes the honest claim "fan-out is nearly free, durability costs
 ~500 ms", not "broadcast takes a second".
 
+### Goodput peaks at 118k rps, then refusal work eats 37% of it
+
+![Shedding at scale: goodput against offered load](charts/07-shedding.svg)
+
+The shedding chart at the scale ry asked for: wrk2 steps a constant
+offered rate from 20k to 320k rps, 20 s per step, against
+`CELLD_MAX_REQUESTS=1024` slots of ~7.4 ms work — a 139k rps
+admission bound. Served hugs the everything-served diagonal to ~100k,
+peaks at 117.7k with the box 92% busy, and then the honest part:
+goodput *sags* to 74k by 320k offered, because at 234k refusals a
+second the machine spends itself saying no. Refusing costs an accept,
+a parse, and a response, and at this scale that is no longer nearly
+free — the 503s and the 200s are fighting for the same cores. The
+served p99 row rises 9 to 30 ms across the sweep, so the protection
+the bound buys is real but not absolute.
+
+The ledger discipline survives the scale: 52,514,071 generated =
+27,439,538 served + 25,074,533 shed, zero unaccounted for, summed
+from wrk2's own counts plus a 300 rps sidecar. The sidecar exists
+because wrk2's latency percentiles mix 200s with 503s — a refusal is
+fast, so at deep overload the mixed p99 would flatter the server —
+and only a probe that separates statuses can state served latency.
+
+Three harness traps are recorded in the collector. The generator's
+default fd limit silently halved wrk2's connections and made 60k
+offered read as 27k achieved. Cold curl probes overstated the slot
+hold time by a TCP handshake, putting the "capacity" line below the
+measured peak — the light-load p50 over keep-alive connections is
+the honest hold. And a closed-loop generator cannot draw this chart
+at all: its offered rate is a function of latency, so the overload
+axis has to come from a constant-rate tool.
+
+`engine/load-under-pressure.md` records the open design question the
+sag makes concrete: refusal has no middle gear, and both a bounded
+wait and a cheaper refusal path (shedding before the full parse)
+would move the right side of this curve up.
+
+The 640-rps version of this chart — 32 slots of 50 ms work, an
+open-loop Deno ramp, the same flat-p99 story at small scale — is in
+the git history of `charts/07-shedding.svg`, superseded by this one.
+
+Collect and render:
+
+```sh
+tests/lab/chart/collect-shedding.sh \
+  <target-ssh> <target-vpc-ip> <driver-ssh> <plan>
+deno run -A tests/lab/chart/shedding.ts \
+  tests/lab/chart/data/shedding.json wiki/launch/charts/07-shedding.svg
+```
+
+### A resident cell costs 284 KB, and the cost stays flat
+
+![Resident cells against process RSS](charts/03-density.svg)
+
+The slope is the claim, and it holds to 4,000 cells on one 4-core node:
+26 MB with nothing resident, 1.16 GB with 4,000 cells live.
+
+Marginal cost is not quite constant, and the chart shows it rather than
+hiding it — the measured line sits above the constant-cost fit early on.
+The first 500 cells cost 335 KB each, and the marginal cost settles
+between 266 and 278 KB from about 1,500 on — isolate overhead amortising
+across the 32 cells each one holds. The 284 KB headline is the overall
+slope from zero, so it sits slightly above the settled marginal cost;
+both are stated rather than picking the flattering one.
+
+This is a memory measurement taken over loopback, so the shared-vCPU
+throttling that makes these nodes useless for throughput does not affect
+it.
+
+```sh
+deno run -A tests/lab/chart/collect-density.ts http://127.0.0.1:8080 /root/celld.pid 500 8
+deno run -A tests/lab/chart/density.ts \
+  tests/lab/chart/data/density.json wiki/launch/charts/03-density.svg
+```
+
+### A cell cold-starts in 3.2 ms, and 12 ms at the tail
+
+![Cold start latency CDF](charts/04-coldstart.svg)
+
+1,200 fresh cells, each one addressed for the first time, measured by
+celld's own `cell_isolate_startup_timing` event rather than by the
+client — so this is the runtime's cost, not the request's.
+
+p50 3.2 ms, p90 4.4 ms, p99 11.7 ms, slowest 14.2 ms. Every sample is
+plotted rather than summarised, which is why the shoulder at about the
+94th percentile is visible: most cells start in under 5 ms and a small
+group takes three times that. A mean would have reported 3.6 ms and hidden
+the entire tail.
+
+```sh
+deno run -A tests/lab/chart/coldstart.ts \
+  tests/lab/chart/data/coldstart.json wiki/launch/charts/04-coldstart.svg
+```
+
+### Killing 1 of 10 nodes costs 4 seconds, not the fleet
+
+![Fault injection timeline](charts/05-fault.svg)
+
+`pkill -9 celld` on one node of ten, under ~515 rps, with no warning
+and no drain. 122 requests fail out of 45,802 — **0.3%** — throughput
+dips about 10% for three seconds, and steady state is back by t=35s.
+
+The first two versions of this experiment produced dramatic results
+that were **entirely my measurement**, and both are worth recording
+because the chart would have been a lie:
+
+1. **A shared connection pool across all nodes.** When the victim died,
+   every worker that dialled it parked until the 5-second timeout, so
+   within two seconds the whole pool was stuck on one dead node and the
+   graph showed a total fleet outage. The gap width was my timeout, not
+   celld's recovery. Fixed with one pool per node and a 1-second
+   timeout.
+2. **Every pool walking the same cell-name sequence.** All ten pools
+   then asked for the same cell at the same instant, so when its owner
+   went away they all failed together — a fleet-wide outage that was
+   really one cell. Fixed by giving each worker its own slice of the
+   5,000-cell space.
+
+Only after both fixes does the measurement answer the question it was
+supposed to: what happens to the nine nodes that are still alive.
+
+```sh
+deno run -A tests/lab/chart/fault.ts \
+  tests/lab/chart/data/fault.json wiki/launch/charts/05-fault.svg
+```
+
+### 0 acknowledged writes lost when the owner was killed
+
+![RPO ack ledger](charts/06-rpo.svg)
+
+`pkill -9 celld` on the owning node mid-write, no warning and no drain.
+1,012 writes attempted across 200 cells; celld answered 200 to enough of
+them to give every cell a high-water sequence, and after ownership moved
+**every one of those sequences was still there**.
+
+45 writes were refused or timed out. Those are excluded, and that
+exclusion is the whole discipline of the chart: celld never acknowledged
+them, so counting them either as lost or as survived would make the
+result meaningless. RPO=0 is a claim about promises kept, not about
+requests attempted.
+
+The fixture makes the promise explicit — a 200 on `/w/<cell>/write`
+means the output gate proved the row replicated before answering.
+
+```sh
+deno run -A tests/lab/chart/rpo.ts \
+  tests/lab/chart/data/rpo.json wiki/launch/charts/06-rpo.svg
+```
+
+### Fan-out is nearly free; durability is what costs
+
+Measured but **not yet charted** — the renderer is the remaining work.
+Data is in `tests/lab/chart/data/broadcast.json`.
+
+One message into a room, timed at every subscriber, with subscribers
+connected through all ten ingress nodes while the room lives on one — so
+most deliveries cross the overlay.
+
+| subscribers | p50 | p99 | undelivered |
+|---:|---:|---:|---:|
+| 10 | ~810 ms | ~918 ms | 0 |
+| 100 | ~890 ms | ~1,803 ms | 0 |
+| 500 | ~1,005 ms | ~1,030 ms | 0 |
+
+Delivery is **flat in room size** — fifty times the subscribers costs
+about 25% more — and every subscriber receives the message at nearly the
+same instant, which is why p50 and p99 sit on top of each other.
+
+The absolute number is not fan-out. Sending six messages into one warm
+room gives 470, 651, 574, 516, 528, 744 ms, so it is not cold start
+either: every broadcast pays it. The fixture appends a durable row
+before broadcasting, and the output gate holds the send until that row
+replicates — roughly an R2 round trip. Nobody sees a message before it
+is durable, and that is the price.
+
+That makes the honest claim "fan-out is nearly free, durability costs
+~500 ms", not "broadcast takes a second".
+
 ### A 2x overload is refused, not queued
 
 ![Shedding brownout: admitted vs shed with flat p99](charts/07-shedding.svg)

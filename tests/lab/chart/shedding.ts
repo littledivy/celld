@@ -1,17 +1,15 @@
-// The brownout chart: an open-loop overload ramp against a node with a
-// hard admission bound, drawn as measured rates — one dot per 10 s
-// window, thousands of requests each, joined by straight segments, so
-// the lines read as counted rather than drawn. Served follows generated
-// until the capacity crossing and then goes flat while shed takes all
-// further growth; the callout reconciles the generator's own total
-// against the server's responses, so a vanished request would show as
-// counts that do not add up. Two earlier forms died in review: stacked
-// rate areas (too smooth to look measured) and a cumulative ledger
-// (harder to read than rps).
+// The shedding chart at fleet scale: goodput against offered load.
+//
+// One dot per 20 s step of wrk2's constant-rate offered load, straight
+// segments between — served hugs the everything-served diagonal until the
+// admission bound, and what happens past it is drawn rather than assumed:
+// if refusal work eats into goodput at deep overload, the served curve
+// sags and the title says so. Server busy % and the served set's p99
+// (from a sidecar that separates 200s from 503s — wrk2's percentiles mix
+// them) run as number rows under the axis.
 import { chrome, document, FRAME, legend, Plot, SERIES, THEME } from "./svg.ts";
 
-interface Bucket {
-  s: number;
+interface Sidecar {
   offered: number;
   ok: number;
   shed: number;
@@ -20,16 +18,24 @@ interface Bucket {
   p99: number | null;
 }
 
+interface Step {
+  rate: number;
+  requests: number;
+  non2xx: number;
+  sockErrors: number;
+  serverBusyPct: number;
+  sidecar: Sidecar;
+}
+
 interface Shedding {
   collected: string;
   maxRequests: number;
-  durS: number;
-  rateFrom: number;
-  rateTo: number;
   ms: number;
-  windowS: number;
+  holdMs: number;
+  stepS: number;
+  sidecarRps: number;
   host: { cpu: string; ghz: number; cores: number; memGb: number };
-  buckets: Bucket[];
+  steps: Step[];
 }
 
 const [input, output, version] = Deno.args;
@@ -39,89 +45,122 @@ if (!input || !output) {
 }
 const data: Shedding = JSON.parse(await Deno.readTextFile(input));
 
-const win = data.windowS;
-// Drop the last window: it is partial by construction.
-const buckets = data.buckets.slice(0, -1);
-const capacity = data.maxRequests / (data.ms / 1000);
+const steps = data.steps;
+// The slot hold time comes from the sidecar's light-load p50 — measured
+// over keep-alive connections under the first step, not the collector's
+// cold curl probes, which pay a TCP handshake per request and overstate
+// the hold enough to put the "capacity" line under the measured peak.
+const holdMs = steps[0].sidecar.p50!;
+const capacity = data.maxRequests / (holdMs / 1000);
+const served = (s: Step) => (s.requests - s.non2xx + s.sidecar.ok) / data.stepS;
+const shed = (s: Step) => (s.non2xx + s.sidecar.shed) / data.stepS;
 const totals = {
-  offered: buckets.reduce((n, b) => n + b.offered, 0),
-  ok: buckets.reduce((n, b) => n + b.ok, 0),
-  shed: buckets.reduce((n, b) => n + b.shed, 0),
-  other: buckets.reduce((n, b) => n + b.other, 0),
+  generated: steps.reduce((n, s) => n + s.requests + s.sidecar.offered, 0),
+  served: steps.reduce((n, s) => n + s.requests - s.non2xx + s.sidecar.ok, 0),
+  shed: steps.reduce((n, s) => n + s.non2xx + s.sidecar.shed, 0),
+  lost: steps.reduce((n, s) => n + s.sockErrors + s.sidecar.other, 0),
 };
-if (totals.other > totals.offered * 0.001) {
+if (totals.lost > totals.generated * 0.001) {
   throw new Error(
-    `${totals.other} of ${totals.offered} requests were ` +
-      `neither 200 nor 503 — the run is not clean enough to chart`,
+    `${totals.lost} of ${totals.generated} requests are ` +
+      `unaccounted for — the run is not clean enough to chart`,
   );
 }
 
-// The crossing, and every printed claim, derived from the windows. Post-
-// crossing windows get one window of settle before they are measured.
-const mid = (b: Bucket) => b.s + win / 2;
-const rate = (n: number) => n / win;
-const cross = buckets.find((b) => rate(b.offered) >= capacity)!;
-const post = buckets.filter((b) => b.s >= cross.s + win);
-const pre = buckets.filter((b) => b.s < cross.s && b.p99 !== null);
-const med = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
-const admitted = rate(post.reduce((n, b) => n + b.ok, 0) / post.length);
-const p99Pre = med(pre.map((b) => b.p99!));
-const p99Post = med(post.filter((b) => b.p99 !== null).map((b) => b.p99!));
-const overload = (data.rateTo / capacity).toFixed(1);
-const p99Claim = p99Pre.toFixed(0) === p99Post.toFixed(0)
-  ? `holds at ${p99Post.toFixed(0)} ms`
-  : `moves ${p99Pre.toFixed(0)} to ${p99Post.toFixed(0)} ms`;
-const title = `A ${overload}x overload is refused, not queued: served p99 ${p99Claim}`;
+// Every printed claim, derived. The peak is the best 20 s of goodput; the
+// sag is the last step measured against it.
+const peakStep = steps.reduce((a, b) => (served(b) > served(a) ? b : a));
+const last = steps[steps.length - 1];
+const peakK = Math.round(served(peakStep) / 1000);
+const sagPct = Math.round((1 - served(last) / served(peakStep)) * 100);
+const title = sagPct >= 10
+  ? `Goodput peaks at ${peakK}k rps, then refusal work eats ${sagPct}% ` +
+    `of it by ${(last.rate / capacity).toFixed(0)}x overload`
+  : `Goodput holds at ${peakK}k rps through ` +
+    `${(last.rate / capacity).toFixed(1)}x overload`;
 
 const W = FRAME.width;
 const H = 690;
-const body: string[] = [];
-
-const peak = Math.max(...buckets.map((b) => rate(b.offered)));
+const xMax = Math.ceil((last.rate * 1.04) / 20_000) * 20_000;
 const plot = new Plot(
-  { width: W, height: H, pad: { top: 92, right: 76, bottom: 198, left: 92 } },
+  { width: W, height: H, pad: { top: 92, right: 40, bottom: 210, left: 92 } },
   {
-    label: "time (s)",
-    min: buckets[0].s,
-    max: buckets[buckets.length - 1].s + win,
+    label: "",
+    min: 0,
+    max: xMax,
+    format: (v) => `${(v / 1000).toFixed(0)}k`,
   },
   {
     label: "requests per second",
     min: 0,
-    max: Math.ceil((peak * 1.06) / 100) * 100,
-    format: (v) => String(v),
+    max: xMax,
+    format: (v) => `${(v / 1000).toFixed(0)}k`,
   },
 );
-const series = (pick: (b: Bucket) => number): [number, number][] =>
-  buckets.map((b) => [mid(b), rate(pick(b))]);
-body.push(chrome(plot));
-plot.event(cross.s, `offered = capacity (${capacity} rps)`);
-plot.line(series((b) => b.offered), THEME.ink, 2, "5 4");
-plot.dots(series((b) => b.offered), THEME.ink, 2.6);
-plot.line(series((b) => b.ok), SERIES[0]);
-plot.dots(series((b) => b.ok), SERIES[0], 2.6);
-plot.line(series((b) => b.shed), SERIES[1]);
-plot.dots(series((b) => b.shed), SERIES[1], 2.6);
+
+const body: string[] = [chrome(plot)];
+// The everything-served diagonal, and the admission bound derived from
+// measured hold time.
+plot.line([[0, 0], [xMax, xMax]], THEME.mute, 1.5, "5 4");
 body.push(
-  ...plot.parts,
+  `<line x1="${plot.x0}" y1="${plot.py(capacity).toFixed(1)}" ` +
+    `x2="${plot.x1}" y2="${plot.py(capacity).toFixed(1)}" ` +
+    `stroke="${THEME.mute}" stroke-width="1" stroke-dasharray="2 3"/>`,
+  `<text x="${plot.x0 + 10}" y="${(plot.py(capacity) - 6).toFixed(1)}" ` +
+    `font-size="11" fill="${THEME.mute}">` +
+    `${data.maxRequests} slots / ${holdMs.toFixed(1)} ms light-load hold ` +
+    `= ${Math.round(capacity / 1000)}k rps</text>`,
+);
+const pts = (f: (s: Step) => number): [number, number][] => steps.map((s) => [s.rate, f(s)]);
+plot.line(pts(served), SERIES[0]);
+plot.dots(pts(served), SERIES[0], 3);
+plot.line(pts(shed), SERIES[1]);
+plot.dots(pts(shed), SERIES[1], 3);
+body.push(...plot.parts);
+
+// Busy and served-p99 rows under the axis: the numbers behind the title.
+const row = (
+  y: number,
+  colour: string,
+  label: string,
+  value: (s: Step) => string,
+) => {
+  body.push(
+    `<text x="${plot.x0 - 9}" y="${y}" text-anchor="end" font-size="10" ` +
+      `fill="${colour}">${label}</text>`,
+    ...steps.map((s) =>
+      `<text x="${plot.px(s.rate).toFixed(1)}" y="${y}" ` +
+      `text-anchor="middle" font-size="10" fill="${THEME.mute}">` +
+      `${value(s)}</text>`
+    ),
+  );
+};
+row(plot.y0 + 36, THEME.ink, "cpu busy", (s) => `${s.serverBusyPct}%`);
+row(
+  plot.y0 + 52,
+  SERIES[2],
+  "served p99 ms",
+  (s) => s.sidecar.p99 === null ? "—" : s.sidecar.p99.toFixed(0),
+);
+body.push(
+  `<text x="${((plot.x0 + plot.x1) / 2).toFixed(1)}" y="${plot.y0 + 74}" ` +
+    `text-anchor="middle" font-size="12" fill="${THEME.ink}">` +
+    `offered load (rps), each point one ${data.stepS} s constant-rate ` +
+    `step</text>`,
   `<text x="${plot.x0 + 12}" y="${plot.y1 + 22}" font-size="12" ` +
     `font-weight="600" fill="${THEME.ink}">` +
-    `${totals.offered.toLocaleString("en-US")} generated = ` +
-    `${totals.ok.toLocaleString("en-US")} served + ` +
+    `${totals.generated.toLocaleString("en-US")} generated = ` +
+    `${totals.served.toLocaleString("en-US")} served + ` +
     `${totals.shed.toLocaleString("en-US")} shed, ` +
-    `${totals.other} unaccounted for</text>`,
-  `<text x="${plot.x0 + 12}" y="${plot.y1 + 40}" font-size="12" ` +
-    `fill="${THEME.ink}">the node admits ${admitted.toFixed(0)} rps past ` +
-    `the crossing against a theoretical ${capacity.toFixed(0)}, and the ` +
-    `served p99 ${p99Claim}</text>`,
+    `${totals.lost} unaccounted for</text>`,
   legend(
     [
-      { name: "generated by the driver", colour: THEME.ink, dash: true },
-      { name: "served (200)", colour: SERIES[0] },
+      { name: "served (200 with the expected body)", colour: SERIES[0] },
       { name: "shed (503)", colour: SERIES[1] },
+      { name: "everything-served diagonal", colour: THEME.mute, dash: true },
     ],
     plot.x0 + 12,
-    plot.y1 + 62,
+    plot.y1 + 44,
   ),
 );
 
@@ -132,9 +171,9 @@ await Deno.writeTextFile(
   output,
   document({ width: W, height: H, pad: FRAME.pad }, {
     title,
-    subtitle: `Offered load ramps ${data.rateFrom} to ${data.rateTo} rps ` +
-      `over ${data.durS / 60} minutes against a node that can hold ` +
-      `${data.maxRequests} requests of ${data.ms} ms each`,
+    subtitle: `Offered load steps ${steps[0].rate / 1000}k to ` +
+      `${last.rate / 1000}k rps against ${data.maxRequests} admission ` +
+      `slots of ~${holdMs.toFixed(1)} ms work`,
     version: version ?? "celld 0.2",
     date: data.collected.slice(0, 10),
     conditions: [
@@ -145,25 +184,25 @@ await Deno.writeTextFile(
       ],
       [
         "generator",
-        `an open-loop driver on a second ${data.host.cores}-core node — ` +
-        `it fires at the scheduled rate no matter what comes back, which ` +
-        `is what an overload is`,
+        `wrk2 on a second ${data.host.cores}-core node, constant rate per ` +
+        `step over no public hop; a ${data.sidecarRps} rps sidecar ` +
+        `separates served latency from refusals`,
       ],
       [
         "request",
-        `an HTTP GET; the JS handler awaits a ${data.ms} ms timer, so ` +
-        `each admitted request holds one of the ${data.maxRequests} slots`,
+        `an HTTP GET; the JS handler awaits a ${data.ms} ms timer and ` +
+        `holds one admission slot for ${holdMs.toFixed(1)} ms measured ` +
+        `at light load`,
       ],
       [
         "shedding",
         `CELLD_MAX_REQUESTS=${data.maxRequests}; a request past the bound ` +
-        `is refused with a 503 at once — theoretical capacity ` +
-        `${capacity.toFixed(0)} rps`,
+        `is refused with a 503 at once, and refusing is itself work`,
       ],
       [
         "sampling",
-        `counts in ${win} s windows, thousands of requests per point; ` +
-        `served means a 200 with the expected body`,
+        `${data.stepS} s per step, hundreds of thousands of requests per ` +
+        `point; served means a 200, verified against the sidecar's bodies`,
       ],
     ],
   }, body.join("")),
