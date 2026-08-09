@@ -31,6 +31,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, SecondsFormat};
 use futures_util::stream::{FuturesUnordered, StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjPath;
@@ -811,126 +812,30 @@ async fn head_timestamp(
 //
 // Go stores `time.UnixMilli(hdr.Timestamp).UTC().Format(time.RFC3339Nano)` in
 // the metadata (s3/replica_client.go:671-681) and parses it back with
-// `time.Parse(time.RFC3339Nano, ts)` (s3/replica_client.go:1435). We don't pull
-// in a date crate (AGENTS.md rule 7); these two helpers round-trip the exact
-// shape we write — `YYYY-MM-DDTHH:MM:SS[.fffffffff]Z` — which is all the
-// `use_metadata` restore path needs, since it only ever reads timestamps that
-// this same client wrote.
+// `time.Parse(time.RFC3339Nano, ts)` (s3/replica_client.go:1435).
 
 /// Format `unix_millis` as an RFC3339Nano UTC string (`…Z`, fractional seconds
 /// trimmed of trailing zeros, matching Go's `time.RFC3339Nano`).
 fn format_rfc3339_nano(unix_millis: i64) -> String {
-    // Decompose into whole seconds + millisecond remainder (>= 0).
-    let millis = unix_millis.max(0);
-    let secs = millis / 1000;
-    let ms = (millis % 1000) as u32;
+    let mut timestamp = DateTime::from_timestamp_millis(unix_millis.max(0))
+        .expect("non-negative LTX timestamp must fit RFC3339")
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
 
-    let (year, month, day, hour, min, sec) = civil_from_unix_secs(secs);
-    if ms == 0 {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
-    } else {
-        // RFC3339Nano trims trailing zeros; milliseconds → up to 3 digits.
-        let mut frac = format!("{ms:03}");
-        while frac.ends_with('0') {
-            frac.pop();
+    // Chrono selects three digits for millisecond precision. Go removes every
+    // trailing zero, so `.500Z` must become `.5Z`.
+    if timestamp.contains('.') {
+        debug_assert_eq!(timestamp.pop(), Some('Z'));
+        while timestamp.ends_with('0') {
+            timestamp.pop();
         }
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{frac}Z")
+        timestamp.push('Z');
     }
+    timestamp
 }
 
-/// Parse an RFC3339Nano UTC string (as produced by [`format_rfc3339_nano`])
-/// back into a `SystemTime`. Returns `None` on any shape we don't recognise.
+/// Parse an RFC3339Nano string back into a `SystemTime`.
 fn parse_rfc3339_nano(s: &str) -> Option<std::time::SystemTime> {
-    // Expect: YYYY-MM-DDTHH:MM:SS[.fraction]Z
-    let s = s.strip_suffix('Z')?;
-    let (date, time) = s.split_once('T')?;
-    let mut dparts = date.split('-');
-    let year: i64 = dparts.next()?.parse().ok()?;
-    let month: u32 = dparts.next()?.parse().ok()?;
-    let day: u32 = dparts.next()?.parse().ok()?;
-    if dparts.next().is_some() {
-        return None;
-    }
-
-    let (hms, frac) = match time.split_once('.') {
-        Some((hms, frac)) => (hms, Some(frac)),
-        None => (time, None),
-    };
-    let mut tparts = hms.split(':');
-    let hour: u32 = tparts.next()?.parse().ok()?;
-    let min: u32 = tparts.next()?.parse().ok()?;
-    let sec: u32 = tparts.next()?.parse().ok()?;
-    if tparts.next().is_some() {
-        return None;
-    }
-
-    let secs = unix_secs_from_civil(year, month, day, hour, min, sec)?;
-    let nanos: u32 = match frac {
-        Some(frac) => {
-            if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let mut padded = frac.to_string();
-            while padded.len() < 9 {
-                padded.push('0');
-            }
-            padded.parse().ok()?
-        }
-        None => 0,
-    };
-
-    if secs < 0 {
-        return None;
-    }
-    Some(std::time::UNIX_EPOCH + std::time::Duration::new(secs as u64, nanos))
-}
-
-/// Convert a Unix timestamp (whole seconds, >= 0) to a civil
-/// `(year, month, day, hour, min, sec)` in UTC. Uses Howard Hinnant's
-/// days-from-civil inverse (public-domain algorithm), exact for all dates.
-fn civil_from_unix_secs(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = (rem / 3600) as u32;
-    let min = ((rem % 3600) / 60) as u32;
-    let sec = (rem % 60) as u32;
-
-    // civil_from_days (days since 1970-01-01).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m, d, hour, min, sec)
-}
-
-/// Inverse of [`civil_from_unix_secs`]: civil UTC → Unix seconds. Returns `None`
-/// for an out-of-range month/day. Uses Howard Hinnant's days_from_civil.
-fn unix_secs_from_civil(
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    min: u32,
-    sec: u32,
-) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let m = month as i64;
-    let d = day as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64)
+    DateTime::parse_from_rfc3339(s).ok().map(Into::into)
 }
 
 #[cfg(test)]
