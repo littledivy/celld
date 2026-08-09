@@ -26,8 +26,8 @@ RUN rustup component add clippy
 RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=celld-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=celld-target-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo test --release --locked && \
-    cargo clippy --release --all-targets --locked -- -D warnings
+    cargo test --profile "${CELLD_PROFILE}" --locked && \
+    cargo clippy --profile "${CELLD_PROFILE}" --all-targets --locked -- -D warnings
 
 FROM debian:bookworm-slim
 RUN apt-get update && \
