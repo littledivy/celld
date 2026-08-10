@@ -44,6 +44,7 @@ fn owner_node() -> State {
                 addr: "127.0.0.1:8787".into(),
                 peer_protocol: 2,
                 generation: "generation-1".into(),
+                resume_generation: None,
                 ttl_ms: TTL_MS,
                 mode: NodeLeaseMode::Continuous,
                 linger_ms: 0,

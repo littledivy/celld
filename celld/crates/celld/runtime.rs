@@ -13,6 +13,8 @@ use crate::replication::{ActivationOptions, StorageCredentials, SyncWait};
 use crate::wake::WakeFlusher;
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -28,6 +30,44 @@ const REAP_INTERVAL: Duration = Duration::from_secs(30);
 /// blocking run loop's own cap, which exists for the same reason: a client
 /// disconnect is raised on another thread and has nothing to wake this one.
 const CANCELLATION_TICK: Duration = Duration::from_millis(10);
+const CLEAN_RELOAD_MARKER: &str = ".clean-reload.json";
+
+#[derive(Deserialize, Serialize)]
+struct CleanReloadMarker<'a> {
+    node: &'a str,
+    generation: &'a str,
+}
+
+#[derive(Deserialize)]
+struct OwnedCleanReloadMarker {
+    node: String,
+    generation: String,
+}
+
+/// Read the fixed-size certificate left by a clean local shutdown. The node
+/// lease state machine still decides whether the named generation is live and
+/// can be replaced; this local value grants no authority by itself.
+pub fn take_clean_reload_generation(data_dir: &Path, node: &str) -> Option<String> {
+    let path = data_dir.join(CLEAN_RELOAD_MARKER);
+    let bytes = std::fs::read(&path).ok()?;
+    let _ = std::fs::remove_file(path);
+    let marker: OwnedCleanReloadMarker = serde_json::from_slice(&bytes).ok()?;
+    (marker.node == node).then_some(marker.generation)
+}
+
+pub fn write_clean_reload_marker(
+    data_dir: &Path,
+    node: &str,
+    generation: &str,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let marker = data_dir.join(CLEAN_RELOAD_MARKER);
+    let temporary = data_dir.join(".clean-reload.tmp");
+    let body = serde_json::to_vec(&CleanReloadMarker { node, generation })?;
+    std::fs::write(&temporary, body)?;
+    std::fs::rename(temporary, marker)?;
+    Ok(())
+}
 
 fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
     aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
@@ -240,6 +280,7 @@ impl Replication {
             epoch: spec.epoch,
             fresh: spec.fresh,
             took_over: spec.took_over,
+            resume_local: spec.resume_local,
         };
         let activated = self.ltx.activate(options).await?;
         Ok((activated.path, activated.restored))
@@ -263,6 +304,18 @@ impl Replication {
     /// blocking executor rather than the runtime's serving thread.
     pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
         self.ltx.prune_local_cache(max_bytes)
+    }
+
+    pub fn close_for_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        self.ltx.close_for_reload(cell, epoch)
+    }
+
+    pub fn local_cells(&self) -> Vec<celld_logic::LocalCell> {
+        self.ltx.local_cells()
+    }
+
+    pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
+        self.ltx.prune_stale_live(keep)
     }
 
     /// Copy the exact published epoch into a private read-only snapshot.
@@ -640,6 +693,52 @@ impl RuntimeManager {
 
     pub fn replication(&self) -> Option<Replication> {
         self.replication.clone()
+    }
+
+    /// Read the filesystem inventory after the core has replaced the exact
+    /// clean predecessor lease generation.
+    pub fn local_reload_cells(&self) -> anyhow::Result<Vec<celld_logic::LocalCell>> {
+        let replication = self
+            .replication
+            .as_ref()
+            .context("local reload requires replication")?;
+        Ok(replication.local_cells())
+    }
+
+    /// Close every resident runtime, retain its exact database path, remove
+    /// stale live-named epochs, and publish one node-level local certificate.
+    /// The caller has already stopped admission and drained request effects.
+    pub async fn prepare_clean_reload(
+        &self,
+        cells: &[celld_logic::PresenceCell],
+    ) -> anyhow::Result<usize> {
+        let replication = self
+            .replication
+            .as_ref()
+            .context("clean reload requires replication")?;
+        let keep: BTreeSet<_> = cells
+            .iter()
+            .map(|cell| (cell.id.clone(), cell.epoch))
+            .collect();
+        anyhow::ensure!(
+            keep.len() == cells.len(),
+            "clean reload resident inventory contains duplicates"
+        );
+        let mut closes = futures_util::stream::iter(cells.iter().cloned())
+            .map(|cell| {
+                let runtime = self.clone();
+                let replication = replication.clone();
+                async move {
+                    runtime.stop_cell(&cell.id, cell.epoch, false, true).await;
+                    replication.close_for_reload(&cell.id, cell.epoch)
+                }
+            })
+            .buffer_unordered(128);
+        while let Some(result) = closes.next().await {
+            result?;
+        }
+        let pruned = replication.prune_stale_live(&keep)?;
+        Ok(pruned)
     }
 
     pub fn replication_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {

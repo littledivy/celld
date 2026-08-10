@@ -180,6 +180,10 @@ pub struct NodeLeaseSpec {
     pub addr: String,
     pub peer_protocol: u16,
     pub generation: String,
+    /// The generation named by a clean local reload certificate. An initial
+    /// lease CAS can resume local cells only when it replaces this exact,
+    /// still-live generation.
+    pub resume_generation: Option<String>,
     pub ttl_ms: u64,
     pub mode: NodeLeaseMode,
     pub linger_ms: u64,
@@ -357,6 +361,12 @@ pub enum Event {
         op: OpId,
         now_mono_ms: u64,
         result: Result<LeaseCasOutcome, Failure>,
+    },
+    /// The executor scanned the local paths after an exact node-generation
+    /// handoff. These cells retain their existing ownership epochs, so the
+    /// core can materialize them without reading or changing each owner.
+    LocalCellsRead {
+        result: Result<Vec<LocalCell>, Failure>,
     },
     TimerFired {
         timer: Timer,
@@ -582,6 +592,9 @@ pub enum Effect {
         guard: CasGuard,
         record: NodeLeaseRecord,
     },
+    /// Read the local cell inventory. This is emitted only after the initial
+    /// node lease CAS replaced the exact certified predecessor generation.
+    ReadLocalCells,
     /// Shadow mode proposed the lazy release but deliberately retained
     /// authority. The shell only records this decision; it performs no I/O.
     ObserveNodeLeaseShadowRelease {
@@ -702,6 +715,13 @@ pub enum Effect {
         code: i32,
         reason: HaltReason,
     },
+}
+
+/// One database encoded by the local cell path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LocalCell {
+    pub id: CellId,
+    pub epoch: Epoch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

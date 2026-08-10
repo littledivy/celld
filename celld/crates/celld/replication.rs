@@ -66,6 +66,9 @@ pub struct ActivationOptions<'a> {
     /// has written the cell since we evicted it and our preserved local
     /// state is authoritative.
     pub took_over: bool,
+    /// Open the exact existing local epoch after a certified node-level
+    /// handoff. This path performs no remote discovery or restore.
+    pub resume_local: bool,
 }
 
 pub struct ActivationResult {

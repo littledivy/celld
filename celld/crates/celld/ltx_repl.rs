@@ -297,6 +297,7 @@ impl LtxRepl {
             epoch,
             fresh,
             took_over,
+            resume_local,
         } = options;
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
@@ -320,12 +321,19 @@ impl LtxRepl {
                 Some(legacy(&path)).filter(is_file)
             }
         };
-        let local_snapshot = (!fresh)
+        let local_snapshot = (!fresh && !resume_local)
             .then(|| first_present(same_epoch.clone()).or_else(|| previous.and_then(first_present)))
             .flatten();
 
-        let mut restored = false;
-        if let Some(snapshot) = local_snapshot {
+        let mut restored = resume_local;
+        if resume_local {
+            anyhow::ensure!(
+                dst.is_file(),
+                "clean reload database is missing: {}",
+                dst.display()
+            );
+            info!(cell, epoch, "resumed clean local replica");
+        } else if let Some(snapshot) = local_snapshot {
             std::fs::rename(&snapshot, &dst)?;
             info!(cell, epoch, "reused local eviction snapshot");
             restored = true;
@@ -506,6 +514,94 @@ impl LtxRepl {
 
     pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
         prune_watch(&self.watch, max_bytes)
+    }
+
+    /// Close the replicator handle while retaining the live database and WAL
+    /// exactly where the local path encodes them.
+    pub fn close_for_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        self.cells
+            .lock()
+            .unwrap()
+            .remove(&(cell.to_string(), epoch));
+        let path = self.db_path(cell, epoch);
+        anyhow::ensure!(
+            path.is_file(),
+            "resident database is missing: {}",
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Enumerate live-named databases. Cached `.evicted` files are separate
+    /// and remain under the ordinary cache byte limit.
+    pub fn local_cells(&self) -> Vec<celld_logic::LocalCell> {
+        let mut cells = Vec::new();
+        let Ok(cell_dirs) = std::fs::read_dir(&self.watch) else {
+            return cells;
+        };
+        for cell_dir in cell_dirs.flatten() {
+            let Ok(kind) = cell_dir.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let Some(cell) = cell_dir.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(epochs) = std::fs::read_dir(cell_dir.path().join("ltx")) else {
+                continue;
+            };
+            for epoch_dir in epochs.flatten() {
+                let Some(epoch) = epoch_dir
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix('e'))
+                    .and_then(|epoch| epoch.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if epoch_dir.path().join("db.sqlite").is_file() {
+                    cells.push(celld_logic::LocalCell {
+                        id: cell.clone(),
+                        epoch,
+                    });
+                }
+            }
+        }
+        cells.sort();
+        cells.dedup();
+        cells
+    }
+
+    /// Delete stale live-named epochs after the runtime has identified and
+    /// closed its exact resident set. Remote replicas remain authoritative.
+    pub fn prune_stale_live(
+        &self,
+        keep: &std::collections::BTreeSet<(String, u64)>,
+    ) -> anyhow::Result<usize> {
+        let stale: Vec<_> = self
+            .local_cells()
+            .into_iter()
+            .filter(|cell| !keep.contains(&(cell.id.clone(), cell.epoch)))
+            .collect();
+        for cell in &stale {
+            if let Some(parent) = self.db_path(&cell.id, cell.epoch).parent() {
+                std::fs::remove_dir_all(parent)?;
+            }
+        }
+        let remaining: std::collections::BTreeSet<_> = self
+            .local_cells()
+            .into_iter()
+            .map(|cell| (cell.id, cell.epoch))
+            .collect();
+        anyhow::ensure!(
+            &remaining == keep,
+            "clean reload inventory mismatch after pruning: expected {}, found {}",
+            keep.len(),
+            remaining.len()
+        );
+        Ok(stale.len())
     }
 
     /// No external process to watch: the in-process replicator is healthy as

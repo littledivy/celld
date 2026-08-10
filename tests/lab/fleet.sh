@@ -2299,6 +2299,7 @@ configure() {
       printf '%s\n' \
         "CELLD_CLOUD=off" \
         "CELLD_NODE=$node" \
+        "CELLD_WATCH=/var/lib/celld/sessions/celld-1" \
         "TMPDIR=/var/lib/celld/sessions" \
         "CELLD_TTL_MS=$LAB_TTL_MS" \
         "CELLD_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \

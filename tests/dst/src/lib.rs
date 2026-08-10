@@ -64,7 +64,8 @@ use celld_logic::{
 };
 #[cfg(test)]
 use celld_logic::{
-    peer, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, Phase, StopCause, Timer, WebSocketKind,
+    peer, LeaseCasOutcome, LocalCell, NodeLeaseRecord, NodeLeaseSpec, Phase, StopCause, Timer,
+    WebSocketKind,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -155,6 +156,7 @@ fn node_spec(ttl_ms: u64) -> NodeLeaseSpec {
         addr: "127.0.0.1:8787".into(),
         peer_protocol: 2,
         generation: "generation-1".into(),
+        resume_generation: None,
         ttl_ms,
         mode: celld_logic::NodeLeaseMode::Continuous,
         linger_ms: 0,
@@ -234,6 +236,7 @@ fn op(effect: &Effect) -> OpId {
         | Effect::StopRuntime { op, .. }
         | Effect::FireAlarm { op, .. } => *op,
         Effect::ScheduleTimer { .. }
+        | Effect::ReadLocalCells
         | Effect::ObserveNodeLeaseShadowRelease { .. }
         | Effect::ObserveNodeLeaseReleased
         | Effect::Complete { .. }
@@ -439,6 +442,7 @@ fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
                 epoch: 8,
                 fresh: false,
                 took_over: true,
+                resume_local: false,
             },
             ..
         }
@@ -587,6 +591,7 @@ fn ambiguous_cas_is_reconciled_without_advancing_the_epoch_twice() {
                 epoch: 1,
                 fresh: true,
                 took_over: false,
+                resume_local: false,
             },
             ..
         }
@@ -1821,6 +1826,163 @@ fn a_configured_node_restart_replaces_its_prior_process_generation() {
 }
 
 #[test]
+fn a_clean_generation_handoff_resumes_local_epochs_without_owner_io() {
+    let mut config = node_config(8);
+    config.max_activations = 2;
+    let mut state = State::new("n1", config);
+    let mut spec = node_spec(90);
+    spec.resume_generation = Some("prior-process".into());
+    let read = one(on_event(
+        &mut state,
+        Event::StartNodeLease {
+            now_ms: 1_000,
+            spec,
+        },
+    ));
+    let replace = one(on_event(
+        &mut state,
+        Event::SelfNodeLeaseRead {
+            op: op(&read),
+            now_ms: 1_000,
+            now_mono_ms: 0,
+            result: Ok(Some(NodeLeaseRecord {
+                node: "n1".into(),
+                addr: "127.0.0.1:8787".into(),
+                expires_ms: 1_090,
+                peer_protocol: 2,
+                generation: "prior-process".into(),
+                etag: "prior-etag".into(),
+            })),
+        },
+    ));
+    let acquired = on_event(
+        &mut state,
+        Event::NodeLeaseCasCompleted {
+            op: op(&replace),
+            now_mono_ms: 0,
+            result: Ok(LeaseCasOutcome::Applied {
+                etag: "new-etag".into(),
+            }),
+        },
+    );
+    assert!(acquired.contains(&Effect::ReadLocalCells));
+    assert!(!state.ready_to_serve());
+
+    let cells: Vec<_> = (0..8)
+        .map(|index| LocalCell {
+            id: format!("cell-{index}"),
+            epoch: index + 1,
+        })
+        .collect();
+    let mut effects = on_event(
+        &mut state,
+        Event::LocalCellsRead {
+            result: Ok(cells.clone()),
+        },
+    );
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Restore { .. }))
+            .count(),
+        2,
+        "local adoption must obey the activation ceiling"
+    );
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::ReadOwner { .. } | Effect::CasOwner { .. })));
+
+    let mut pending: VecDeque<_> = effects
+        .drain(..)
+        .filter(|effect| matches!(effect, Effect::Restore { .. }))
+        .collect();
+    let mut restored = 0;
+    while restored < cells.len() {
+        let restore = pending
+            .pop_front()
+            .expect("the bounded pump must keep advancing local cells");
+        let Effect::Restore {
+            op: restore_op,
+            spec,
+            ..
+        } = restore
+        else {
+            unreachable!()
+        };
+        assert!(spec.resume_local);
+        let start = one(on_event(
+            &mut state,
+            Event::RestoreCompleted {
+                op: restore_op,
+                result: Ok(RestoreOutcome {
+                    restored: true,
+                    alarm: None,
+                }),
+            },
+        ));
+        let publish = one(on_event(
+            &mut state,
+            Event::RuntimeStarted {
+                op: op(&start),
+                result: Ok(()),
+            },
+        ));
+        pending.extend(on_event(
+            &mut state,
+            Event::Published {
+                op: op(&publish),
+                result: Ok(()),
+            },
+        ));
+        restored += 1;
+    }
+    assert!(state.ready_to_serve());
+    assert_eq!(state.residents().len(), cells.len());
+}
+
+#[test]
+fn an_expired_clean_generation_never_resumes_local_cells() {
+    let mut state = State::new("n1", node_config(1));
+    let mut spec = node_spec(90);
+    spec.resume_generation = Some("prior-process".into());
+    let read = one(on_event(
+        &mut state,
+        Event::StartNodeLease {
+            now_ms: 1_000,
+            spec,
+        },
+    ));
+    let replace = one(on_event(
+        &mut state,
+        Event::SelfNodeLeaseRead {
+            op: op(&read),
+            now_ms: 1_000,
+            now_mono_ms: 0,
+            result: Ok(Some(NodeLeaseRecord {
+                node: "n1".into(),
+                addr: "127.0.0.1:8787".into(),
+                expires_ms: 1_000,
+                peer_protocol: 2,
+                generation: "prior-process".into(),
+                etag: "prior-etag".into(),
+            })),
+        },
+    ));
+    let acquired = on_event(
+        &mut state,
+        Event::NodeLeaseCasCompleted {
+            op: op(&replace),
+            now_mono_ms: 0,
+            result: Ok(LeaseCasOutcome::Applied {
+                etag: "new-etag".into(),
+            }),
+        },
+    );
+    assert!(!acquired.contains(&Effect::ReadLocalCells));
+    assert!(state.ready_to_serve());
+}
+
+#[test]
 fn hung_renewal_cannot_block_the_monotonic_fence() {
     let mut state = State::new("n1", node_config(1));
     establish_node_lease(&mut state, 90);
@@ -2468,6 +2630,7 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             | Effect::ScheduleTimer { .. }
             | Effect::ReadSelfNodeLease { .. }
             | Effect::CasNodeLease { .. }
+            | Effect::ReadLocalCells
             | Effect::ObserveNodeLeaseShadowRelease { .. }
             | Effect::ObserveNodeLeaseReleased
             | Effect::CompleteWorker { .. }

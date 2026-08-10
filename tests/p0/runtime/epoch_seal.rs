@@ -43,6 +43,7 @@ async fn activate(
         epoch,
         fresh,
         took_over,
+        resume_local: false,
     })
     .await
     .expect("activate")

@@ -1521,7 +1521,14 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
   const node = "planned-reload-owner";
   const source = `
     export class TestObject {
-      fetch() { return new Response("preserved"); }
+      constructor(state) { this.storage = state.storage; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.searchParams.has("put")) {
+          await this.storage.put("value", url.searchParams.get("put"));
+        }
+        return new Response(String(await this.storage.get("value")));
+      }
     }
     export default {
       async fetch(request, env) {
@@ -1559,6 +1566,7 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
       ],
       env: {
         TMPDIR: runtimeDirectory,
+        CELLD_WATCH: runtimeDirectory,
         CELLD_NODE: node,
         CELLD_SHUTDOWN_DRAIN_MS: "5000",
         AWS_ACCESS_KEY_ID: "standalone-access",
@@ -1577,13 +1585,19 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
     const scope = await (await fetch(`http://127.0.0.1:${port}/scope`)).text();
     assert.match(scope, /^TestObject:/);
     assert.equal(
-      await (await fetch(`http://127.0.0.1:${port}/`)).text(),
+      await (await fetch(`http://127.0.0.1:${port}/?put=preserved`)).text(),
       "preserved",
     );
     const ownershipKey = `cells/${scope}/own.json`;
     const before = bucket.readText(ownershipKey);
     assert.ok(before, "the request must establish cell ownership");
     assert.equal(JSON.parse(before).node, node);
+    const stale = `${runtimeDirectory}/Stale:orphan/ltx/e9/db.sqlite`;
+    await Deno.mkdir(stale.slice(0, -"/db.sqlite".length), {
+      recursive: true,
+    });
+    await Deno.writeTextFile(stale, "stale");
+    const restartRequestsAt = bucket.requests.length;
 
     const response = await fetch(
       `http://127.0.0.1:${port}/shutdown?handoff=preserve`,
@@ -1615,9 +1629,29 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
     const after = bucket.readText(ownershipKey);
     assert.ok(after);
     assert.equal(JSON.parse(after).node, node);
-    assert.ok(
-      JSON.parse(after).epoch > JSON.parse(before).epoch,
-      "the replacement must advance the epoch to fence the old process",
+    assert.equal(
+      JSON.parse(after).epoch,
+      JSON.parse(before).epoch,
+      "the node-level generation handoff must retain each cell epoch",
+    );
+    assert.equal(
+      await Deno.stat(stale).then(() => true).catch(() => false),
+      false,
+      "the clean predecessor must prune stale live-named databases",
+    );
+    const reloadRequests = bucket.requests.slice(restartRequestsAt);
+    const requestTarget = (request: (typeof reloadRequests)[number]) =>
+      decodeURIComponent(`${request.pathname}${request.search ?? ""}`);
+    assert.equal(
+      reloadRequests.filter((request) => requestTarget(request).includes(ownershipKey)).length,
+      0,
+      "a clean reload must perform no per-cell owner operations",
+    );
+    assert.equal(
+      reloadRequests.filter((request) => requestTarget(request).includes(`cells/${scope}/ltx/`))
+        .length,
+      0,
+      "a clean reload must not discover or restore the cell through R2",
     );
     await fetch(
       `http://127.0.0.1:${port}/shutdown?handoff=preserve`,
@@ -2743,6 +2777,7 @@ if (selectedSuite === "pressure-sticky") {
   await replicationGateHoldsConsumeDelete("reject");
   await replicationGateHoldsConsumeDelete("ok");
 } else if (selectedSuite === "local-reuse") {
+  await plannedReloadPreservesCellOwnership();
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
 } else if (selectedSuite === "lazy") {

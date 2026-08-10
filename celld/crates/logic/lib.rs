@@ -47,6 +47,9 @@ pub struct RestoreSpec {
     /// Ownership was seized from a different node (or a released record), so
     /// a previous local eviction cache is not authoritative.
     pub took_over: bool,
+    /// The node-level lease handoff proved that this exact local epoch remains
+    /// authoritative. The adapter must not consult the remote replica.
+    pub resume_local: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +177,8 @@ struct Cell {
     evict_rebalance: bool,
     alarm: Option<AlarmState>,
     alarm_wake: bool,
+    /// Startup, rather than a request or alarm, demands this activation.
+    resume_demand: bool,
     /// When this cell's eviction was last refused, if it has been.
     ///
     /// A cell that cannot prove its replica durable goes back to residency,
@@ -238,6 +243,9 @@ struct PendingNodeLease {
     /// after every peer is entitled to declare it dead -- the store is under
     /// no obligation to answer quickly, so that window is unbounded.
     anchor_mono_ms: u64,
+    /// This initial CAS replaces the exact live generation certified by the
+    /// clean local shutdown. Renewals never set this bit.
+    resume_local: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +294,7 @@ impl Default for Cell {
             evict_rebalance: false,
             alarm: None,
             alarm_wake: false,
+            resume_demand: false,
             eviction_refused_mono_ms: None,
             last_used_mono_ms: 0,
         }
@@ -301,6 +310,11 @@ pub struct State {
     /// released, pumped at most `max_releases` at a time. Sticky -- a
     /// draining node never goes back to serving.
     draining: bool,
+    /// An exact clean predecessor was replaced and its local inventory is
+    /// being scanned or materialized. Readiness remains false until every
+    /// discovered cell either publishes or fails closed.
+    resuming: bool,
+    resuming_cells: BTreeSet<CellId>,
     next_op: OpId,
     next_timer_generation: u64,
     cells: BTreeMap<CellId, Cell>,
@@ -431,6 +445,8 @@ impl State {
             config,
             fenced: false,
             draining: false,
+            resuming: false,
+            resuming_cells: BTreeSet::new(),
             next_op: 1,
             next_timer_generation: 1,
             cells: BTreeMap::new(),
@@ -504,7 +520,7 @@ impl State {
     /// even though it intentionally holds no authority: a DO request first
     /// acquires the lease, while stateless Worker traffic needs none.
     pub fn ready_to_serve(&self) -> bool {
-        if self.fenced {
+        if self.fenced || self.resuming {
             return false;
         }
         self.node_authoritative()
@@ -1216,7 +1232,7 @@ impl State {
                 self.cells.insert(id, cell);
                 continue;
             };
-            if cell.requests.is_empty() && !cell.alarm_wake {
+            if cell.requests.is_empty() && !cell.alarm_wake && !cell.resume_demand {
                 set_phase(
                     &mut self.occupied,
                     &mut cell,
@@ -1230,6 +1246,60 @@ impl State {
                 self.begin_cold_route(&id, &mut cell, start, effects);
             }
             self.cells.insert(id, cell);
+        }
+    }
+
+    /// Adopt the exact epochs encoded by a clean predecessor's local paths.
+    /// The node lease CAS that caused this event is the ownership proof, so
+    /// this path deliberately emits no per-cell ownership effects.
+    fn local_cells_read(
+        &mut self,
+        result: Result<Vec<LocalCell>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !self.resuming {
+            return;
+        }
+        let Ok(mut cells) = result else {
+            self.resuming = false;
+            return;
+        };
+        cells.sort();
+        cells.dedup();
+        if cells.len() > self.config.max_resident || !self.cells.is_empty() {
+            self.resuming = false;
+            return;
+        }
+        for local in cells {
+            let mut cell = Cell {
+                resume_demand: true,
+                ..Cell::default()
+            };
+            self.resuming_cells.insert(local.id.clone());
+            self.admit_or_queue_activation(
+                &local.id,
+                &mut cell,
+                ColdStart::Restore(RestoreSpec {
+                    epoch: local.epoch,
+                    fresh: false,
+                    took_over: false,
+                    resume_local: true,
+                }),
+                effects,
+            );
+            self.cells.insert(local.id, cell);
+        }
+        if self.resuming_cells.is_empty() {
+            self.resuming = false;
+        }
+    }
+
+    fn settle_local_resume(&mut self, id: &str) {
+        if self.resuming_cells.remove(id) && self.resuming_cells.is_empty() {
+            self.resuming = false;
+        }
+        if let Some(cell) = self.cells.get_mut(id) {
+            cell.resume_demand = false;
         }
     }
 
@@ -1286,7 +1356,7 @@ impl State {
         activation: Activation,
         effects: &mut Vec<Effect>,
     ) {
-        if cell.requests.is_empty() && !cell.alarm_wake {
+        if cell.requests.is_empty() && !cell.alarm_wake && !cell.resume_demand {
             set_phase(
                 &mut self.occupied,
                 cell,
@@ -1321,7 +1391,7 @@ impl State {
                 self.cells.insert(id, cell);
                 continue;
             };
-            if cell.requests.is_empty() && !cell.alarm_wake {
+            if cell.requests.is_empty() && !cell.alarm_wake && !cell.resume_demand {
                 set_phase(
                     &mut self.occupied,
                     &mut cell,
@@ -1372,6 +1442,7 @@ impl State {
             prior: None,
             readback_only: false,
             anchor_mono_ms: self.now_mono_ms,
+            resume_local: false,
         };
         let op = self.op();
         self.node_authority = NodeAuthority::Reading { op, pending };
@@ -1457,11 +1528,13 @@ impl State {
                 }
             }
         }
+        let resume_local = pending.resume_local;
         self.hold_node_lease(
             pending.spec,
             record,
             pending.prior,
             pending.anchor_mono_ms,
+            resume_local,
             effects,
         );
     }
@@ -1475,6 +1548,7 @@ impl State {
         record: NodeLeaseRecord,
         prior: Option<HeldNodeLease>,
         anchor_mono_ms: u64,
+        resume_local: bool,
         effects: &mut Vec<Effect>,
     ) {
         let generation = self.next_timer_generation;
@@ -1511,6 +1585,10 @@ impl State {
             idle_since_mono_ms,
             shadow_release_reported,
         });
+        if resume_local {
+            self.resuming = true;
+            effects.push(Effect::ReadLocalCells);
+        }
         self.drain_node_lease_waiters(effects);
     }
 
@@ -1554,7 +1632,7 @@ impl State {
     fn read_self_node_lease(
         &mut self,
         op: OpId,
-        _now_ms: u64,
+        now_ms: u64,
         now_mono_ms: u64,
         result: Result<Option<NodeLeaseRecord>, Failure>,
         effects: &mut Vec<Effect>,
@@ -1613,6 +1691,12 @@ impl State {
                 // node replaces its prior process generation immediately. The
                 // ETag still serializes competing replacements, and a process
                 // which loses that CAS never becomes authoritative.
+                let mut pending = pending;
+                pending.resume_local = pending.prior.is_none()
+                    && !pending.readback_only
+                    && record.expires_ms > now_ms
+                    && pending.spec.resume_generation.as_deref()
+                        == Some(record.generation.as_str());
                 self.begin_node_lease_write(pending, CasGuard::Match(record.etag), effects);
             }
             Ok(None) => self.begin_node_lease_write(pending, CasGuard::Absent, effects),
@@ -1901,6 +1985,7 @@ impl State {
                         prior: Some(prior),
                         readback_only: false,
                         anchor_mono_ms: now_mono_ms,
+                        resume_local: false,
                     },
                     guard,
                     effects,
@@ -2060,6 +2145,7 @@ impl State {
                         epoch,
                         fresh: false,
                         took_over: false,
+                        resume_local: false,
                     }),
                     effects,
                 );
@@ -2300,6 +2386,7 @@ impl State {
                                 epoch,
                                 fresh: false,
                                 took_over: false,
+                                resume_local: false,
                             }),
                             effects,
                         );
@@ -2341,6 +2428,7 @@ impl State {
                     epoch,
                     fresh: false,
                     took_over: false,
+                    resume_local: false,
                 }),
                 effects,
             ),
@@ -2493,6 +2581,7 @@ impl State {
                     took_over: reconciling_claim
                         .as_ref()
                         .is_some_and(|claim| claim.takeover),
+                    resume_local: false,
                 };
                 self.record_acquisition(&spec);
                 self.activate_or_wait(&id, &mut cell, Activation::Restore(spec), effects);
@@ -2813,6 +2902,7 @@ impl State {
                     epoch: claim.epoch,
                     fresh: matches!(claim.guard, CasGuard::Absent),
                     took_over: claim.takeover,
+                    resume_local: false,
                 };
                 self.record_acquisition(&spec);
                 set_phase(
@@ -2890,6 +2980,7 @@ impl State {
             unreachable!()
         };
         let epoch = spec.epoch;
+        let mut resume_failed = false;
         match result {
             Ok(outcome) => {
                 if outcome.restored {
@@ -2934,9 +3025,13 @@ impl State {
             Err(_) => {
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::RestoreFailed), effects);
+                resume_failed = cell.resume_demand;
             }
         }
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        if resume_failed {
+            self.settle_local_resume(&id);
+        }
         self.pump_capacity(effects);
     }
 
@@ -2957,6 +3052,7 @@ impl State {
         let Phase::Starting { epoch, .. } = cell.phase else {
             unreachable!()
         };
+        let mut resume_failed = false;
         match result {
             Ok(()) => {
                 let next = self.cell_op(&id);
@@ -2974,9 +3070,13 @@ impl State {
             Err(_) => {
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
+                resume_failed = cell.resume_demand;
             }
         }
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        if resume_failed {
+            self.settle_local_resume(&id);
+        }
         self.pump_capacity(effects);
     }
 
@@ -2992,6 +3092,7 @@ impl State {
         let Phase::Publishing { epoch, .. } = cell.phase else {
             unreachable!()
         };
+        let completing_resume = cell.resume_demand;
         match result {
             Ok(()) => {
                 set_phase(&mut self.occupied, &mut cell, Phase::Resident { epoch });
@@ -3016,7 +3117,10 @@ impl State {
                 });
             }
         }
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        if completing_resume {
+            self.settle_local_resume(&id);
+        }
     }
 
     /// A release either published the cell as unowned or did not. Ownership
@@ -3101,6 +3205,7 @@ impl State {
                         epoch,
                         fresh: false,
                         took_over: false,
+                        resume_local: false,
                     }),
                     effects,
                 );
@@ -3826,6 +3931,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             now_mono_ms,
             result,
         } => state.node_lease_cas_completed(op, now_mono_ms, result, &mut effects),
+        Event::LocalCellsRead { result } => state.local_cells_read(result, &mut effects),
         Event::TimerFired {
             timer,
             now_ms,

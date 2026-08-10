@@ -199,12 +199,53 @@ orchestrator easing offered load during the deploy (belt-and-suspenders, and
 trivial once readiness gates the pace); backpressure or coalescing on
 concurrent cold restores so a restore burst cannot outrun the object store
 ([[fleet-cold-activation-r2-storm]] is the same root cause); or preserved
-warmth across the swap. Warmth preservation is the deepest and is out of scope
-here: committed cell state is already safe via `restore_cell`, but the
-in-memory V8 isolate and open SQLite handles are lost on any process swap,
-including the existing exec-in-place re-exec (control_plane.rs:76). Preserving
-them would need a new successor-handoff or shared-memory mechanism and is its
-own design.
+warmth across the swap.
+
+## Clean same-node reload
+
+The first preserve implementation retained the owner records and files but did
+not reconnect them. A replacement handled the first request for each cell as a
+normal same-node acquisition: read `own.json`, advance the epoch with a CAS,
+and restore from R2 because the old live `db.sqlite` was not an `.evicted`
+snapshot. The loaded-fleet trial therefore preserved placement but produced the
+same cold-rematerialization failure wave. It also exposed an unbounded local
+leak: the cache pruner counts `.evicted` files, not live-named databases left by
+process exits. One node held 30,539 `db.sqlite` files for about 2,200 residents.
+
+The corrected protocol uses the existing filesystem layout as the cell
+inventory and one fixed-size certificate as the clean-shutdown proof. It does
+not write a manifest of cell IDs:
+
+1. The old process stops every ingress source, drains active work and output
+   gates, and blocks background wake and pressure admissions.
+2. It takes the exact `(cell, epoch)` resident projection from the decision
+   core, closes those runtimes and replication handles, and retains their live
+   database and WAL paths.
+3. It deletes every other live-named database. This first clean stop repairs
+   the historical leak; `.evicted` snapshots remain a separate bounded cache.
+4. Only after the resulting filesystem inventory exactly equals the resident
+   projection does it atomically write `.clean-reload.json`. The certificate
+   contains the stable node ID and the old process generation, not cell IDs.
+5. The replacement consumes that certificate. Its initial node-lease CAS must
+   replace the exact named generation while the prior lease is still live. A
+   missing, expired, or competing generation disables local adoption.
+6. After that CAS succeeds, the core scans the paths and reopens each cell at
+   the existing epoch. The ordinary activation ceiling bounds isolate startup,
+   and readiness stays false until every local activation settles.
+
+The restart therefore performs a fixed number of R2 lease operations. It does
+no per-cell owner read, owner CAS, replica listing, or replica restore. Local
+work remains proportional to the resident count because the replacement must
+reopen each SQLite database and V8 realm.
+
+The safety boundary is deliberate. A local path grants no authority. Only the
+conditional replacement of the exact live node generation enables adoption.
+After an unclean stop, an expired lease, a failed cleanup, a missing resident
+path, or an inventory mismatch, no certificate is published or accepted and
+the existing per-cell recovery path remains authoritative. The output gate
+still re-reads `own.json` before acknowledging a write, so a clock-skew
+takeover cannot turn a late upload to the resumed epoch into an acknowledged
+lost write.
 
 ## Phasing
 
@@ -215,8 +256,10 @@ own design.
    (`restoring`) in its lease. The first exact-zero fleet gate fails safe under
    continuous load, so a baseline-relative backlog and ownership-balance gate
    remain. This is not a `/health` gate — see section 3.
-3. **Restore backpressure and/or warmth preservation.** Removes the last cost,
-   the cold re-warm, so a roll is safe even under full load without easing it.
+3. **Clean same-node reload.** Reopen the certified local resident set under a
+   single node-generation CAS, with no per-cell remote recovery.
+4. **Restore backpressure.** Bound the hard-crash and failed-fast-path cold
+   recovery that a clean reload cannot remove.
 
 Phase 1 alone would have turned both of the 2026-08-09 incidents from
 collapses into bounded, drained restarts, and it is measurable against tonight's

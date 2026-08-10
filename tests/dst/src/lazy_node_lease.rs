@@ -13,6 +13,7 @@ fn spec(mode: NodeLeaseMode) -> NodeLeaseSpec {
         addr: "127.0.0.1:8787".into(),
         peer_protocol: 2,
         generation: "lazy-generation".into(),
+        resume_generation: None,
         ttl_ms: 90,
         mode,
         linger_ms: 0,

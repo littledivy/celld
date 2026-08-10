@@ -264,6 +264,10 @@ enum Message {
     /// A periodic resource sample. The measuring is the shell's job; every
     /// decision that follows belongs to the core.
     SampleLoad,
+    /// Stop new internal routing while a clean same-node reload drains. The
+    /// request shell has already stopped admission; this closes wake and
+    /// service paths that do not pass through the HTTP gate.
+    BeginPreserve,
     /// Graceful shutdown: release every resident cell's ownership so peers
     /// take over immediately. Fire and forget — the release writes run as
     /// effects while the shutdown drain window is open.
@@ -936,6 +940,7 @@ struct Actor {
     fence: mpsc::UnboundedSender<i32>,
     timers: DelayQueue<Timer>,
     timer_keys: BTreeMap<TimerSlot, delay_queue::Key>,
+    preserving: bool,
 }
 
 struct AdmissionLimits {
@@ -960,6 +965,7 @@ impl Actor {
         runtime: Option<RuntimeManager>,
         ownership: Option<Ownership>,
         identity: ActorIdentity,
+        resume_generation: Option<String>,
     ) -> anyhow::Result<Self> {
         let ActorIdentity {
             node,
@@ -1008,6 +1014,7 @@ impl Actor {
             addr: std::env::var("CELLD_ADVERTISE").unwrap_or(advertise),
             peer_protocol: peer_auth::PROTOCOL_VERSION,
             generation: std::env::var("CELLD_TEST_GENERATION").unwrap_or(process_generation),
+            resume_generation,
             ttl_ms,
             mode: lease_mode,
             linger_ms: lease_linger_ms,
@@ -1073,6 +1080,7 @@ impl Actor {
             fence,
             timers: DelayQueue::new(),
             timer_keys: BTreeMap::new(),
+            preserving: false,
         })
     }
 
@@ -1102,6 +1110,9 @@ impl Actor {
                 Some(expired) = self.timers.next(), if !self.timers.is_empty() => {
                     let timer = expired.into_inner();
                     self.timer_keys.remove(&TimerSlot::of(&timer));
+                    if self.preserving && matches!(timer, Timer::CellAlarm { .. }) {
+                        continue;
+                    }
                     self.drive(Event::TimerFired {
                         timer,
                         now_ms: now_ms(),
@@ -1135,6 +1146,10 @@ impl Actor {
 
     fn handle_message(&mut self, message: Message, in_flight: &mut FuturesUnordered<EffectFuture>) {
         match message {
+            Message::BeginPreserve => self.preserving = true,
+            Message::Request { reply, .. } if self.preserving => {
+                let _ = reply.send(Err(RequestError::NodeFenced));
+            }
             Message::Request {
                 request,
                 cell,
@@ -1181,6 +1196,12 @@ impl Actor {
                 }
                 self.drive(Event::Cancel { request }, in_flight);
             }
+            Message::WorkerRequest { reply } if self.preserving => {
+                let _ = reply.send(WorkerRouted {
+                    request: next_core_request(),
+                    route: None,
+                });
+            }
             Message::WorkerRequest { reply } => {
                 let request = next_core_request();
                 self.pending_workers.insert(request, reply);
@@ -1194,6 +1215,7 @@ impl Actor {
                     evicting: self.state.evicting(),
                 });
             }
+            Message::SampleLoad if self.preserving => {}
             Message::SampleLoad => {
                 // Counted once: it is a walk of every cell, and the latch and
                 // the number peers rank this node by must agree anyway.
@@ -1352,6 +1374,7 @@ impl Actor {
                     }
                 }
             }
+            Message::WakeHint { .. } if self.preserving => {}
             Message::WakeHint { cell } => {
                 self.drive(
                     Event::WakeHintAt {
@@ -1555,6 +1578,23 @@ impl Actor {
                         now_mono_ms: started_at.elapsed().as_millis() as u64,
                         result,
                     })
+                }));
+            }
+            Effect::ReadLocalCells => {
+                let runtime = self.runtime.clone();
+                in_flight.push(Box::pin(async move {
+                    let result = match runtime {
+                        Some(runtime) => tokio::task::spawn_blocking(move || {
+                            runtime.local_reload_cells().map_err(|error| {
+                                eprintln!("celld local reload scan failed: {error:#}");
+                                Failure::Definite
+                            })
+                        })
+                        .await
+                        .unwrap_or(Err(Failure::Definite)),
+                        None => Err(Failure::Definite),
+                    };
+                    CompletedEffect::plain(Event::LocalCellsRead { result })
                 }));
             }
             Effect::ObserveNodeLeaseShadowRelease { sequence } => {
@@ -3871,6 +3911,7 @@ async fn async_main() -> anyhow::Result<()> {
     });
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
     let node = std::env::var("CELLD_NODE").unwrap_or_else(|_| random_node_session_id());
+    let clean_reload_node = node.clone();
     celld::control_plane::install_reexec_node_session_id(&node)?;
     let probe_public_key = celld::peer_probe::install_signer()?;
     let workers = std::env::var("CELLD_WORKERS")
@@ -3996,7 +4037,7 @@ async fn async_main() -> anyhow::Result<()> {
                 loader_binding: worker_loader_binding(),
                 cohosted,
                 workers,
-                data_dir,
+                data_dir: data_dir.clone(),
                 replication,
                 wake: Some(wake.clone()),
                 alarm_observer: alarm_observer.clone(),
@@ -4090,7 +4131,7 @@ async fn async_main() -> anyhow::Result<()> {
                     loader_binding: worker_loader_binding(),
                     cohosted: Vec::new(),
                     workers,
-                    data_dir,
+                    data_dir: data_dir.clone(),
                     replication: None,
                     wake: wake.clone(),
                     alarm_observer: alarm_observer.clone(),
@@ -4169,6 +4210,8 @@ async fn async_main() -> anyhow::Result<()> {
         celld::telemetry::init(config, sink_bucket, node.clone(), settings.region.clone())?;
     }
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
+    let resume_generation = celld::runtime::take_clean_reload_generation(&data_dir, &node);
+    let clean_reload_candidate = resume_generation.is_some();
     let actor = Actor::from_environment(
         AdmissionLimits {
             resident: max_resident,
@@ -4186,8 +4229,10 @@ async fn async_main() -> anyhow::Result<()> {
             region: settings.region.clone(),
             managed: settings.control_plane,
         },
+        resume_generation,
     )
     .await?;
+    let process_generation = actor.lease_spec.generation.clone();
     let ownership_name = actor.ownership.name();
     let explorer_replication = runtime.as_ref().and_then(RuntimeManager::replication);
     let local_cache_replication = explorer_replication.clone();
@@ -4260,7 +4305,8 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     if let Some((client, wake)) = wake_scan {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let authority_wait_seconds = if clean_reload_candidate { 60 } else { 10 };
+        let deadline = Instant::now() + std::time::Duration::from_secs(authority_wait_seconds);
         while !app.healthy().await {
             if Instant::now() >= deadline {
                 anyhow::bail!("node authority was not established before wake scan");
@@ -4531,6 +4577,8 @@ async fn async_main() -> anyhow::Result<()> {
     let _ = connection_drain_tx.send(true);
     if shutdown_mode == ShutdownMode::Handoff {
         let _ = app.tx.send(Message::ReleaseAll);
+    } else {
+        let _ = app.tx.send(Message::BeginPreserve);
     }
     let drain_ms: u64 = positive_environment("CELLD_SHUTDOWN_DRAIN_MS")
         .ok()
@@ -4547,12 +4595,15 @@ async fn async_main() -> anyhow::Result<()> {
             && websockets.is_empty();
         // The actor can be busy driving an immediate-effect failure loop, so
         // a status request is not itself allowed to bypass the drain deadline.
-        let core_drained = if shell_drained && shutdown_mode == ShutdownMode::Handoff {
+        let core_drained = if shell_drained {
             tokio::time::timeout(std::time::Duration::from_millis(50), app.drain_status())
                 .await
-                .is_ok_and(|status| status.occupied == 0)
+                .is_ok_and(|status| match shutdown_mode {
+                    ShutdownMode::Handoff => status.occupied == 0,
+                    ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
+                })
         } else {
-            shell_drained
+            false
         };
         if shell_drained && core_drained {
             break true;
@@ -4593,6 +4644,50 @@ async fn async_main() -> anyhow::Result<()> {
             asset_calls.len(),
             websockets.len(),
         );
+    }
+    if drained && shutdown_mode == ShutdownMode::Preserve {
+        let prepared = match (&app.runtime, app.presence().await) {
+            (Some(runtime), Some(presence)) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::timeout(remaining, runtime.prepare_clean_reload(&presence.cells)).await
+            }
+            _ => Ok(Err(anyhow::anyhow!(
+                "clean reload requires a runtime and a resident snapshot"
+            ))),
+        };
+        match prepared {
+            Ok(Ok(pruned)) if app.healthy().await => {
+                match celld::runtime::write_clean_reload_marker(
+                    &data_dir,
+                    &clean_reload_node,
+                    &process_generation,
+                ) {
+                    Ok(()) => tracing::info!(
+                        event = "clean_reload_prepared",
+                        stale_live_databases_pruned = pruned,
+                        "prepared local cells for an exact-generation reload"
+                    ),
+                    Err(error) => tracing::warn!(
+                        event = "clean_reload_abandoned",
+                        %error,
+                        "could not publish the clean local reload certificate"
+                    ),
+                }
+            }
+            Ok(Ok(_)) => tracing::warn!(
+                event = "clean_reload_abandoned",
+                "node authority was lost while local cells were closing"
+            ),
+            Ok(Err(error)) => tracing::warn!(
+                event = "clean_reload_abandoned",
+                %error,
+                "local reload preparation failed; replacement will use normal recovery"
+            ),
+            Err(_) => tracing::warn!(
+                event = "clean_reload_abandoned",
+                "local reload preparation exceeded the shutdown deadline"
+            ),
+        }
     }
     // Exit without unwinding. Returning from here drops the tokio runtime
     // and the V8 platform underneath tasks and isolates that are still
