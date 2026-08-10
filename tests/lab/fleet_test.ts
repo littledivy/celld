@@ -120,7 +120,7 @@ Deno.test("release lab requires stable cold readiness and one mutating controlle
   assert.match(fleet, /command -v flock[\s\S]*command -v shlock/);
   assert.match(
     fleet,
-    /restart-loaded \| kill-loaded[\s\S]*acquire_fleet_operation_lock "\$command"/,
+    /restart-loaded \| reload-loaded \| kill-loaded[\s\S]*acquire_fleet_operation_lock "\$command"/,
   );
   assert.match(
     fleet,
@@ -139,6 +139,26 @@ Deno.test("release lab gives staged binaries an explicit serial restart path", a
     /restart_loaded\(\) \{[\s\S]*for node in "\$\{LOADED_NODES\[@\]\}"; do[\s\S]*systemctl restart celld[\s\S]*wait_ready 180 "\$\{#LOADED_NODES\[@\]\}"/,
   );
   assert.match(fleet, /restart-loaded\) restart_loaded ;;/);
+});
+
+Deno.test("release lab reloads stable logical nodes without ownership handoff", async () => {
+  const fleet = await Deno.readTextFile(
+    new URL("./fleet.sh", import.meta.url),
+  );
+  assert.match(fleet, /"CELLD_NODE=\$node"/);
+  assert.match(
+    fleet,
+    /reload-loaded\s+reload the same logical nodes without ownership handoff/,
+  );
+  assert.match(
+    fleet,
+    /reload_loaded\(\) \{[\s\S]*shutdown\?handoff=preserve[\s\S]*wait_reloaded_node/,
+  );
+  assert.match(
+    fleet,
+    /wait_reloaded_node\(\)[\s\S]*resident >= resident_floor[\s\S]*restoring <= restore_ceiling[\s\S]*ready_samples >= 2/,
+  );
+  assert.match(fleet, /reload-loaded\) reload_loaded ;;/);
 });
 
 Deno.test("release lab faults loaded processes serially and waits for new authority", async () => {

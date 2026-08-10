@@ -1517,6 +1517,129 @@ async function idleKeepAliveDoesNotPinShutdown(): Promise<void> {
   );
 }
 
+async function plannedReloadPreservesCellOwnership(): Promise<void> {
+  const node = "planned-reload-owner";
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("preserved"); }
+    }
+    export default {
+      async fetch(request, env) {
+        const id = env.OBJECT.idFromName("planned-reload");
+        if (new URL(request.url).pathname === "/scope") {
+          return new Response("TestObject:" + id.toString());
+        }
+        return env.OBJECT.get(id).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "celld-planned-reload-",
+  });
+  const port = availableLoopbackPort();
+  const spawn = () =>
+    new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        TMPDIR: runtimeDirectory,
+        CELLD_NODE: node,
+        CELLD_SHUTDOWN_DRAIN_MS: "5000",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+  let child = spawn();
+  let exited = false;
+  try {
+    await waitForBody(port, '{"ok":true}', "/__celld/health");
+    const scope = await (await fetch(`http://127.0.0.1:${port}/scope`)).text();
+    assert.match(scope, /^TestObject:/);
+    assert.equal(
+      await (await fetch(`http://127.0.0.1:${port}/`)).text(),
+      "preserved",
+    );
+    const ownershipKey = `cells/${scope}/own.json`;
+    const before = bucket.readText(ownershipKey);
+    assert.ok(before, "the request must establish cell ownership");
+    assert.equal(JSON.parse(before).node, node);
+
+    const response = await fetch(
+      `http://127.0.0.1:${port}/shutdown?handoff=preserve`,
+      { method: "POST" },
+    );
+    assert.equal(response.status, 200);
+    const status = await Promise.race([
+      child.status,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("planned reload did not exit")), 5_000)
+      ),
+    ]);
+    exited = true;
+    assert.equal(status.success, true);
+    assert.equal(
+      bucket.readText(ownershipKey),
+      before,
+      "a planned same-node reload must not release or advance ownership",
+    );
+
+    child = spawn();
+    exited = false;
+    await waitForBody(port, '{"ok":true}', "/__celld/health");
+    assert.equal(
+      await (await fetch(`http://127.0.0.1:${port}/`)).text(),
+      "preserved",
+      "the replacement must resume the preserved cell",
+    );
+    const after = bucket.readText(ownershipKey);
+    assert.ok(after);
+    assert.equal(JSON.parse(after).node, node);
+    assert.ok(
+      JSON.parse(after).epoch > JSON.parse(before).epoch,
+      "the replacement must advance the epoch to fence the old process",
+    );
+    await fetch(
+      `http://127.0.0.1:${port}/shutdown?handoff=preserve`,
+      { method: "POST" },
+    );
+    const replacementStatus = await child.status;
+    exited = true;
+    assert.equal(replacementStatus.success, true);
+  } finally {
+    if (!exited) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // The process may already have exited after a failed assertion.
+      }
+      await child.status.catch(() => null);
+    }
+    await bucket.server.shutdown().catch(() => {});
+    await Deno.remove(runtimeDirectory, { recursive: true }).catch(() => {});
+  }
+}
+
 async function activationWaitsForIsolateStartup(): Promise<void> {
   if (!requiresDebugBuild("activationWaitsForIsolateStartup")) return;
   const source = `
@@ -2577,6 +2700,7 @@ if (selectedSuite === "pressure-sticky") {
 } else if (selectedSuite === "activation-cancel") {
   await cancelledColdRoutesReleaseActivationAdmission();
   await idleKeepAliveDoesNotPinShutdown();
+  await plannedReloadPreservesCellOwnership();
 } else if (selectedSuite === "activation-startup") {
   await activationWaitsForIsolateStartup();
   await failedIsolateStartupDoesNotPoisonIngress();
@@ -2678,6 +2802,7 @@ if (selectedSuite === "all") {
   await coldActivationsRespectDedicatedBudget();
   await cancelledColdRoutesReleaseActivationAdmission();
   await idleKeepAliveDoesNotPinShutdown();
+  await plannedReloadPreservesCellOwnership();
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();

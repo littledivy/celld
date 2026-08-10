@@ -75,6 +75,7 @@ Commands:
   deploy-example NAME          deploy an exact public celld example to R2
   start-loaded                 start the configured loaded nodes
   restart-loaded               restart loaded nodes serially and wait ready
+  reload-loaded                reload the same logical nodes without ownership handoff
   kill-loaded                  SIGKILL loaded nodes serially and wait ready
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
@@ -2297,6 +2298,7 @@ configure() {
       ); fi
       printf '%s\n' \
         "CELLD_CLOUD=off" \
+        "CELLD_NODE=$node" \
         "TMPDIR=/var/lib/celld/sessions" \
         "CELLD_TTL_MS=$LAB_TTL_MS" \
         "CELLD_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
@@ -2471,6 +2473,123 @@ REMOTE
   # an already-running process, so this is what stops a rollout silently
   # measuring the old binary.
   wait_ready 180 "${#LOADED_NODES[@]}" >/dev/null
+}
+
+# A planned binary or application update replaces the process, not the logical
+# node. The preserve shutdown drains requests but keeps owner records and the
+# local replica cache. A stable CELLD_NODE lets the replacement resume that
+# authority, so a serial update does not turn every warm cell into a fleet-wide
+# handoff and does not leave the replacement permanently empty.
+reload_loaded() {
+  local node output line baseline_residents baseline_restoring resident_floor restore_ceiling
+  local t0 t1 t2
+  for node in "${LOADED_NODES[@]}"; do
+    output=$(diagnose 2>&1)
+    line=$(node_diagnose_line "$node" "$output")
+    if [[ -z "$line" ]]; then
+      echo "cannot establish a pre-reload baseline for $node" >&2
+      printf '%s\n' "$output" >&2
+      exit 1
+    fi
+    baseline_residents=$(load_field "$line" resident_cells)
+    baseline_restoring=$(fleet_restoring "$output")
+    resident_floor=$((baseline_residents * 9 / 10))
+    # Continuous demand keeps a small healthy restore population. Compare the
+    # replacement with its measured baseline instead of waiting for an exact
+    # zero that a busy fleet may never publish.
+    restore_ceiling=$((baseline_restoring + 32))
+
+    echo "reloading $node (resident floor $resident_floor, restore ceiling $restore_ceiling)"
+    t0=$SECONDS
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s" <<REMOTE
+set -euo pipefail
+curl -fsS --max-time 2 -X POST \
+  "http://127.0.0.1:${LAB_PORT}/shutdown?handoff=preserve" >/dev/null
+for _ in \$(seq 1 150); do
+  if ! systemctl is-active --quiet celld; then
+    break
+  fi
+  sleep 0.2
+done
+if systemctl is-active --quiet celld; then
+  echo "celld did not exit after the preserve drain" >&2
+  exit 1
+fi
+sudo systemctl start celld
+for _ in \$(seq 1 300); do
+  if curl -fsS --max-time 1 \
+    "http://127.0.0.1:${LAB_PORT}/__celld/health" >/dev/null 2>&1; then
+    exit 0
+  fi
+  sleep 0.2
+done
+echo "celld did not report healthy after reload" >&2
+exit 1
+REMOTE
+    t1=$SECONDS
+    wait_reloaded_node "$node" "$resident_floor" "$restore_ceiling" 180
+    t2=$SECONDS
+    echo "  reload+health=$((t1 - t0))s warm-gate=$((t2 - t1))s"
+  done
+}
+
+node_diagnose_line() {
+  local node=$1 output=$2 advertise
+  advertise=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .ip' \
+    "$STATE/overlay.json")
+  grep -F " at $advertise:$LAB_PORT " <<<"$output" | head -n 1 || true
+}
+
+load_field() {
+  local line=$1 field=$2 value
+  value=$(grep -oE "${field}=[0-9]+" <<<"$line" | head -n 1 | cut -d= -f2)
+  if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+    echo "missing numeric $field in diagnose line: $line" >&2
+    exit 1
+  fi
+  printf '%s\n' "$value"
+}
+
+fleet_restoring() {
+  local output=$1
+  awk '/^ok peer / { for (i = 1; i <= NF; i++) if ($i ~ /^restoring=[0-9]+$/) { split($i, v, "="); total += v[2] } } END { print total + 0 }' <<<"$output"
+}
+
+wait_reloaded_node() {
+  local node=$1 resident_floor=$2 restore_ceiling=$3 timeout=${4:-180}
+  local deadline output line peer_count resident restoring diagnose_ok ready_samples=0
+  deadline=$((SECONDS + timeout))
+  while ((SECONDS < deadline)); do
+    diagnose_ok=0
+    if output=$(diagnose 2>&1); then
+      diagnose_ok=1
+    fi
+    peer_count=$(grep -c '^ok peer ' <<<"$output" || true)
+    line=$(node_diagnose_line "$node" "$output")
+    if [[ -n "$line" ]]; then
+      resident=$(load_field "$line" resident_cells)
+    else
+      resident=0
+    fi
+    restoring=$(fleet_restoring "$output")
+    if [[ "$diagnose_ok" -eq 1 ]] &&
+      [[ "$peer_count" -eq "${#LOADED_NODES[@]}" ]] &&
+      [[ "$line" == "ok peer $node "* ]] &&
+      ((resident >= resident_floor)) &&
+      ((restoring <= restore_ceiling)) &&
+      ! grep -Eq 'load_age_ms=unknown|rss_bytes=(0|unknown)|pressured=true' <<<"$output"; then
+      ((ready_samples += 1))
+      if ((ready_samples >= 2)); then
+        return
+      fi
+    else
+      ready_samples=0
+    fi
+    sleep 2
+  done
+  printf '%s\n' "$output" >&2
+  echo "$node did not recover resident warmth within ${timeout}s" >&2
+  exit 1
 }
 
 # Block while any peer's lease reports restoring>0: cold demand is queued
@@ -3071,7 +3190,7 @@ case "$command" in
         deploy-density | deploy-chat | deploy-rpo-writer | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | deploy-worker-bench | \
         deploy-stateful-cutover | deploy-example | deploy-assets | start-loaded | \
-        restart-loaded | kill-loaded | start-spare | start-all | listener-backlog | \
+        restart-loaded | reload-loaded | kill-loaded | start-spare | start-all | listener-backlog | \
         stop-all | fresh-local-state | destroy)
         acquire_fleet_operation_lock "$command"
         ;;
@@ -3080,7 +3199,7 @@ case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-rpo-writer | deploy-actor-bench | \
         deploy-stream-probe | deploy-services | \
-        deploy-worker-bench | deploy-stateful-cutover | deploy-example | start-loaded | restart-loaded | kill-loaded | start-spare | start-all | \
+        deploy-worker-bench | deploy-stateful-cutover | deploy-example | start-loaded | restart-loaded | reload-loaded | kill-loaded | start-spare | start-all | \
         wait-ready | listener-backlog | stop-all | \
         fresh-local-state | status | diagnose | collect)
         select_provisioned_nodes
@@ -3143,6 +3262,7 @@ case "$command" in
         ;;
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       restart-loaded) restart_loaded ;;
+      reload-loaded) reload_loaded ;;
       kill-loaded) kill_loaded ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then

@@ -356,6 +356,16 @@ enum Message {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownMode {
+    /// The logical node is leaving. Release every owner record so another
+    /// node can take over without waiting for the node lease to expire.
+    Handoff,
+    /// The same logical node will start again at the same address. Drain the
+    /// request shell, but keep ownership and the local replica cache intact.
+    Preserve,
+}
+
 struct Routed {
     request: u64,
     route: Route,
@@ -3434,10 +3444,14 @@ async fn internal_probe(request: Request<Incoming>, app: AppHandle) -> HttpReply
 async fn handle(
     request: Request<Incoming>,
     app: AppHandle,
-    shutdown: mpsc::UnboundedSender<()>,
+    shutdown: mpsc::UnboundedSender<ShutdownMode>,
     connection: ConnectionWorkerRequests,
 ) -> Result<HttpReply, Infallible> {
     let path = request.uri().path().to_string();
+    let preserve_ownership = request
+        .uri()
+        .query()
+        .is_some_and(|query| query.split('&').any(|part| part == "handoff=preserve"));
     let draining = app.is_draining();
     // A draining node accepts no new work: a request for a cell it just
     // released would re-claim the cell and undo the handoff, so everything
@@ -3499,7 +3513,12 @@ async fn handle(
         }
         "/state" => response(StatusCode::OK, app.snapshot().await),
         "/shutdown" => {
-            let _ = shutdown.send(());
+            let mode = if preserve_ownership {
+                ShutdownMode::Preserve
+            } else {
+                ShutdownMode::Handoff
+            };
+            let _ = shutdown.send(mode);
             response(StatusCode::OK, "{\"ok\":true}")
         }
         _ if path.starts_with("/__abort/") && app.runtime.is_some() => {
@@ -4332,7 +4351,7 @@ async fn async_main() -> anyhow::Result<()> {
         LOCAL_CACHE_PRUNE_PERIOD,
     );
     local_cache_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
+    let shutdown_mode = loop {
         tokio::select! {
             connection = listener.accept() => {
                 let (stream, _) = connection?;
@@ -4479,9 +4498,9 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                 }));
             }
-            _ = shutdown_rx.recv() => break,
-            _ = sigterm.recv() => break,
-            _ = sigint.recv() => break,
+            mode = shutdown_rx.recv() => break mode.unwrap_or(ShutdownMode::Handoff),
+            _ = sigterm.recv() => break ShutdownMode::Handoff,
+            _ = sigint.recv() => break ShutdownMode::Handoff,
             code = fence_rx.recv() => {
                 std::process::exit(code.unwrap_or(3));
             }
@@ -4501,19 +4520,18 @@ async fn async_main() -> anyhow::Result<()> {
                 }
             }
         }
-    }
+    };
     // Graceful shutdown. Stop accepting (the loop is already exited), report
-    // unhealthy so a load balancer sheds this node, refuse new requests so
-    // nothing re-claims a released cell, then hand every resident cell to a
-    // peer while in-flight work finishes. The release writes run as effects
-    // on the still-running actor task, `max_releases` at a time, and the
-    // loop below exits the moment both the handoff and the in-flight work
-    // are done -- the deadline only bounds a stuck request or a stuck
-    // release so neither can outlast the orchestrator's stop grace.
+    // unhealthy so a load balancer sheds this node, and refuse new requests.
+    // A node removal hands every resident cell to a peer. A planned same-node
+    // replacement preserves ownership and its local replica cache, so the
+    // replacement does not create a fleet-wide cold handoff or lasting skew.
     app.draining
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = connection_drain_tx.send(true);
-    let _ = app.tx.send(Message::ReleaseAll);
+    if shutdown_mode == ShutdownMode::Handoff {
+        let _ = app.tx.send(Message::ReleaseAll);
+    }
     let drain_ms: u64 = positive_environment("CELLD_SHUTDOWN_DRAIN_MS")
         .ok()
         .flatten()
@@ -4529,12 +4547,12 @@ async fn async_main() -> anyhow::Result<()> {
             && websockets.is_empty();
         // The actor can be busy driving an immediate-effect failure loop, so
         // a status request is not itself allowed to bypass the drain deadline.
-        let core_drained = if shell_drained {
+        let core_drained = if shell_drained && shutdown_mode == ShutdownMode::Handoff {
             tokio::time::timeout(std::time::Duration::from_millis(50), app.drain_status())
                 .await
                 .is_ok_and(|status| status.occupied == 0)
         } else {
-            false
+            shell_drained
         };
         if shell_drained && core_drained {
             break true;
@@ -4550,7 +4568,7 @@ async fn async_main() -> anyhow::Result<()> {
             Some(_) = websockets.next(), if !websockets.is_empty() => {}
         }
     };
-    if !drained {
+    if !drained && shutdown_mode == ShutdownMode::Handoff {
         match tokio::time::timeout(
             std::time::Duration::from_millis(50),
             app.drain_status(),
@@ -4565,6 +4583,16 @@ async fn async_main() -> anyhow::Result<()> {
                 "celld shutdown drain reached its {drain_ms}ms deadline: core status unavailable"
             ),
         }
+    } else if !drained {
+        eprintln!(
+            "celld preserve drain reached its {drain_ms}ms deadline: connections={} do_calls={} gate_calls={} service_calls={} asset_calls={} websockets={}",
+            connections.len(),
+            do_calls.len(),
+            gate_calls.len(),
+            service_calls.len(),
+            asset_calls.len(),
+            websockets.len(),
+        );
     }
     // Exit without unwinding. Returning from here drops the tokio runtime
     // and the V8 platform underneath tasks and isolates that are still
