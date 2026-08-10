@@ -2,9 +2,13 @@
 //
 // `/cN?heap_kb=100` activates cell N and commits that much retained heap.
 // `/cN?heap_kb=100&write_id=42` also performs one idempotent SQLite-backed
-// storage write. The release-lab driver rotates through the population and
-// advances write_id on a fixed cadence, so resident memory and replication are
-// exercised without introducing another application.
+// storage write. Add `console_log=1` to emit one structured, trace-correlated
+// diagnostic record. The standing workload omits this flag, so a high-rate run
+// cannot turn application logging into a second workload by accident.
+//
+// The release-lab driver rotates through the population and advances write_id
+// on a fixed cadence, so resident memory and replication are exercised without
+// introducing another application.
 export class Cell {
   constructor(state, env) {
     this.state = state;
@@ -27,6 +31,7 @@ export class Cell {
 
     const writeId = url.searchParams.get("write_id");
     let writes = null;
+    let writeApplied = false;
     if (writeId !== null) {
       const previous = await this.state.storage.get("last_write_id");
       if (previous !== writeId) {
@@ -34,9 +39,21 @@ export class Cell {
         writes = (await this.state.storage.get("writes")) ?? 0;
         await this.state.storage.put("writes", writes + 1);
         writes++;
+        writeApplied = true;
       } else {
         writes = (await this.state.storage.get("writes")) ?? 0;
       }
+    }
+
+    if (url.searchParams.get("console_log") === "1") {
+      console.log(JSON.stringify({
+        event: "density.request",
+        path: url.pathname,
+        heap_kb: this.heapKb,
+        write_id: writeId,
+        write_applied: writeApplied,
+        writes,
+      }));
     }
 
     return Response.json({ heap_kb: this.heapKb, writes, write_id: writeId });
