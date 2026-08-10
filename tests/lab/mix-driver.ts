@@ -9,6 +9,7 @@
 //   MIX_CELLS        read space size (default 40000)
 //   MIX_HOT_CELLS    hot write set size (default 50)
 //   MIX_WRITE_RATE   durable logical writes per second (default 100)
+//   MIX_ATTEMPT_TIMEOUT_MS  one transport attempt (default 5000)
 //   MIX_LOGICAL_TIMEOUT_MS  complete retry deadline (default 30000)
 //   MIX_MAX_ATTEMPTS bounded attempts per logical operation (default 30)
 //
@@ -27,7 +28,7 @@ const threads = Number(
 const cells = Number(Deno.env.get("MIX_CELLS") ?? 40_000);
 const hotCells = Number(Deno.env.get("MIX_HOT_CELLS") ?? 50);
 const writeRate = Number(Deno.env.get("MIX_WRITE_RATE") ?? 100);
-const timeoutMs = Number(Deno.env.get("MIX_ATTEMPT_TIMEOUT_MS") ?? 1_000);
+const timeoutMs = Number(Deno.env.get("MIX_ATTEMPT_TIMEOUT_MS") ?? 5_000);
 const logicalDeadlineMs = Number(Deno.env.get("MIX_LOGICAL_TIMEOUT_MS") ?? 30_000);
 const maxAttempts = Number(Deno.env.get("MIX_MAX_ATTEMPTS") ?? 30);
 const driverId = Deno.env.get("MIX_DRIVER_ID") ?? Deno.env.get("HOSTNAME") ?? "unknown";
