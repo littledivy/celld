@@ -1,39 +1,63 @@
 /// <reference lib="deno.worker" />
-// One shard of the standing workload mix. Paced open loop, runs until
-// killed. Reads spread uniformly over the cell space; durable writes
-// concentrate on a small hot set so acknowledged writes are continuous but
-// the R2 segment-upload rate stays inside its budget. Per-second summaries
-// post to the orchestrator; the fleet's own telemetry is the instrument of
-// record, so the driver keeps only enough accounting to prove itself sane.
+// One shard of the standing workload mix. The worker keeps separate ledgers
+// for logical operations and transport attempts. A retry can therefore hide
+// a brief backend outage without hiding that outage from the measurements.
+
+import { executeWithRetry, operationId, retryableFailure } from "./mix-policy.ts";
 
 interface Start {
   shard: number;
+  driverId: string;
+  runId: string;
   targets: string[];
   cells: number;
   hotCells: number;
   rate: number;
   writeRate: number;
   timeoutMs: number;
+  logicalDeadlineMs: number;
+  maxAttempts: number;
   rampSeconds: number;
   t0: number;
 }
 
-interface Summary {
+export interface MixSummary {
   second: number;
-  ok: number;
-  failed: number;
-  kinds: Record<string, number>;
+  logicalOffered: number;
+  logicalOk: number;
+  logicalFirstAttemptOk: number;
+  logicalRetryOk: number;
+  logicalFailed: number;
+  logicalFailureKinds: Record<string, number>;
+  attempts: number;
+  attemptsFailed: number;
+  attemptKinds: Record<string, number>;
+  logicalLatencyUsSum: number;
+  logicalLatencyUsMax: number;
 }
 
 let cfg: Start;
-const summaries = new Map<number, Summary>();
+const summaries = new Map<number, MixSummary>();
 
-const summary = (): Summary => {
+const summary = (): MixSummary => {
   const second = Math.floor((Date.now() - cfg.t0) / 1000);
-  let s = summaries.get(second);
-  if (!s) {
-    s = { second, ok: 0, failed: 0, kinds: {} };
-    summaries.set(second, s);
+  let value = summaries.get(second);
+  if (!value) {
+    value = {
+      second,
+      logicalOffered: 0,
+      logicalOk: 0,
+      logicalFirstAttemptOk: 0,
+      logicalRetryOk: 0,
+      logicalFailed: 0,
+      logicalFailureKinds: {},
+      attempts: 0,
+      attemptsFailed: 0,
+      attemptKinds: {},
+      logicalLatencyUsSum: 0,
+      logicalLatencyUsMax: 0,
+    };
+    summaries.set(second, value);
     for (const [past, done] of summaries) {
       if (past < second) {
         self.postMessage(done);
@@ -41,60 +65,93 @@ const summary = (): Summary => {
       }
     }
   }
-  return s;
+  return value;
 };
 
-const fail = (kind: string) => {
-  const s = summary();
-  s.failed++;
-  s.kinds[kind] = (s.kinds[kind] ?? 0) + 1;
+const increment = (values: Record<string, number>, key: string) => {
+  values[key] = (values[key] ?? 0) + 1;
 };
 
 let writeSeq = 0;
 const request = async () => {
-  const target = cfg.targets[Math.floor(Math.random() * cfg.targets.length)];
+  summary().logicalOffered++;
   const write = Math.random() < cfg.writeRate / cfg.rate;
-  const url = write
-    ? `${target}/w/hot-${Math.floor(Math.random() * cfg.hotCells)}` +
-      `/write?seq=${cfg.shard}_${writeSeq++}`
-    : `${target}/w/mix-${Math.floor(Math.random() * cfg.cells)}`;
-  try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(cfg.timeoutMs) });
-    await r.body?.cancel();
-    if (r.status === 200) summary().ok++;
-    else fail(`http_${r.status}`);
-  } catch (e) {
-    fail(
-      e instanceof DOMException && e.name === "TimeoutError" ? "timeout" : "connect",
-    );
+  const path = write
+    ? `/w/hot-${Math.floor(Math.random() * cfg.hotCells)}/write?op=${
+      encodeURIComponent(operationId(cfg.driverId, cfg.runId, cfg.shard, writeSeq++))
+    }`
+    : `/w/mix-${Math.floor(Math.random() * cfg.cells)}`;
+
+  const result = await executeWithRetry({
+    deadlineMs: cfg.logicalDeadlineMs,
+    maxAttempts: cfg.maxAttempts,
+    attempt: async (_number, remainingMs) => {
+      const target = cfg.targets[Math.floor(Math.random() * cfg.targets.length)];
+      try {
+        const response = await fetch(`${target}${path}`, {
+          signal: AbortSignal.timeout(Math.max(1, Math.min(cfg.timeoutMs, remainingMs))),
+        });
+        await response.body?.cancel();
+        if (response.status === 200) return { ok: true };
+        const kind = `http_${response.status}`;
+        return { ok: false, kind, retryable: retryableFailure(kind) };
+      } catch (error) {
+        const kind = error instanceof DOMException && error.name === "TimeoutError"
+          ? "timeout"
+          : "connect";
+        return { ok: false, kind, retryable: true };
+      }
+    },
+    onAttempt: (attempt) => {
+      const value = summary();
+      value.attempts++;
+      if (!attempt.ok) {
+        value.attemptsFailed++;
+        increment(value.attemptKinds, attempt.kind ?? "unknown");
+      }
+    },
+  });
+
+  const value = summary();
+  const latencyUs = Math.round(result.elapsedMs * 1_000);
+  value.logicalLatencyUsSum += latencyUs;
+  value.logicalLatencyUsMax = Math.max(value.logicalLatencyUsMax, latencyUs);
+  if (result.ok) {
+    value.logicalOk++;
+    if (result.attempts === 1) value.logicalFirstAttemptOk++;
+    else value.logicalRetryOk++;
+  } else {
+    value.logicalFailed++;
+    increment(value.logicalFailureKinds, result.finalKind ?? "deadline");
   }
 };
 
-self.onmessage = async (e: MessageEvent<Start>) => {
-  cfg = e.data;
-  const cap = Math.max(64, Math.ceil(cfg.rate * 2 * (cfg.timeoutMs / 1000)));
+self.onmessage = async (event: MessageEvent<Start>) => {
+  cfg = event.data;
+  const cap = Math.max(64, Math.ceil(cfg.rate * 2 * (cfg.timeoutMs / 1_000)));
   const inflight = new Set<Promise<void>>();
-  let k = 0;
-  // The ramp keeps a driver restart from detonating tens of thousands of
-  // cold activations in the same second.
+  let count = 0;
+  // The ramp keeps a driver restart from activating the whole working set in
+  // one second.
   const interval = () => {
-    const up = Math.min(1, (Date.now() - cfg.t0) / (cfg.rampSeconds * 1000));
-    return 1000 / (cfg.rate * Math.max(0.1, up));
+    const up = Math.min(1, (Date.now() - cfg.t0) / (cfg.rampSeconds * 1_000));
+    return 1_000 / (cfg.rate * Math.max(0.1, up));
   };
-  // The schedule accumulates interval by interval, so a shrinking interval
-  // speeds the pace up rather than triggering a catch-up burst.
   let next = cfg.t0;
   while (true) {
     next += interval();
     const wait = next - Date.now();
-    if (wait > 1) await new Promise((r) => setTimeout(r, wait));
-    else if (k % 64 === 0) await new Promise((r) => setTimeout(r));
-    k++;
+    if (wait > 1) await new Promise((resolve) => setTimeout(resolve, wait));
+    else if (count % 64 === 0) await new Promise((resolve) => setTimeout(resolve));
+    count++;
     if (inflight.size >= cap) {
-      fail("overrun");
+      const value = summary();
+      value.logicalOffered++;
+      value.logicalFailed++;
+      increment(value.logicalFailureKinds, "overrun");
       continue;
     }
-    const p: Promise<void> = request().finally(() => inflight.delete(p));
-    inflight.add(p);
+    const promise: Promise<void> = request().finally(() => inflight.delete(promise));
+    inflight.add(promise);
   }
 };

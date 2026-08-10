@@ -12,6 +12,8 @@ import {
   sameLedger,
 } from "./fault-probe.ts";
 import { createLocalCredentials } from "./r2-local-credentials.ts";
+import { executeWithRetry, operationId, retryableFailure } from "./mix-policy.ts";
+import { Writer as RpoWriter } from "./rpo-writer/index.js";
 import { assessDriverPortCapacity, peakConnectionsPerIngress } from "./run-chat.ts";
 import {
   durableMessageIds,
@@ -33,6 +35,82 @@ import {
   seedMessage,
 } from "./working-set.ts";
 import { summarizeWorkingSet } from "./summarize-working-set.ts";
+
+Deno.test("standing mix operation IDs are unique across drivers and runs", () => {
+  const id = operationId("driver-1", "run-a", 2, 3);
+  assert.equal(id, "driver-1:run-a:2:3");
+  assert.notEqual(id, operationId("driver-2", "run-a", 2, 3));
+  assert.notEqual(id, operationId("driver-1", "run-b", 2, 3));
+  assert.notEqual(id, operationId("driver-1", "run-a", 3, 3));
+});
+
+Deno.test("standing mix retries transport and server failures only", () => {
+  assert.equal(retryableFailure("connect"), true);
+  assert.equal(retryableFailure("timeout"), true);
+  assert.equal(retryableFailure("http_500"), true);
+  assert.equal(retryableFailure("http_503"), true);
+  assert.equal(retryableFailure("http_409"), false);
+});
+
+Deno.test("standing mix preserves attempt failures when a retry succeeds", async () => {
+  let now = 0;
+  const attempts: string[] = [];
+  const result = await executeWithRetry({
+    deadlineMs: 1_000,
+    maxAttempts: 4,
+    now: () => now,
+    random: () => 0.5,
+    sleep: (delayMs) => {
+      now += delayMs;
+      return Promise.resolve();
+    },
+    attempt: (number) => {
+      const value = number < 3 ? { ok: false, kind: "connect", retryable: true } : { ok: true };
+      return Promise.resolve(value);
+    },
+    onAttempt: (attempt) => attempts.push(attempt.ok ? "ok" : attempt.kind!),
+  });
+  assert.deepEqual(result, {
+    ok: true,
+    attempts: 3,
+    finalKind: null,
+    elapsedMs: 150,
+  });
+  assert.deepEqual(attempts, ["connect", "connect", "ok"]);
+});
+
+Deno.test("standing mix does not retry a client failure", async () => {
+  const result = await executeWithRetry({
+    deadlineMs: 1_000,
+    maxAttempts: 12,
+    attempt: () =>
+      Promise.resolve({
+        ok: false,
+        kind: "http_404",
+        retryable: false,
+      }),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.attempts, 1);
+  assert.equal(result.finalKind, "http_404");
+});
+
+Deno.test("standing mix durable writes are idempotent by operation ID", async () => {
+  const operations = new Set<string>();
+  const sql = {
+    exec(statement: string, binding?: string) {
+      if (statement.startsWith("INSERT OR IGNORE INTO mix_ops")) {
+        operations.add(binding!);
+      }
+      return { toArray: () => [] };
+    },
+  };
+  const writer = new RpoWriter({ storage: { sql } });
+  const request = new Request("http://fixture/w/hot-1/write?op=driver%3Arun%3A0%3A1");
+  assert.equal(await (await writer.fetch(request)).text(), "driver:run:0:1");
+  assert.equal(await (await writer.fetch(request)).text(), "driver:run:0:1");
+  assert.deepEqual([...operations], ["driver:run:0:1"]);
+});
 
 Deno.test("release chat controller rejects a driver with too few ephemeral ports", () => {
   assert.deepEqual(

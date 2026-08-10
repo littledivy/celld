@@ -1,22 +1,23 @@
-// The standing workload: a paced, sharded mix of cell reads and durable
-// writes, offered to the fleet around the clock. This is the baseline every
-// episode chart is judged against, so it logs one summary line per ten
-// seconds and otherwise stays out of the way — the fleet's telemetry is the
-// instrument of record.
+// The standing workload records logical operation outcomes separately from
+// individual transport attempts. Each ten-second JSON event is an exact
+// client-side ledger that can be exported to Parquet.
 //
-//   MIX_NODES        path to [{name, ip}, ...]; load goes to ip:8080
-//   MIX_RATE         offered rps for this driver process (default 15000)
+//   MIX_ORIGIN       one health-checked front door, for example HAProxy
+//   MIX_NODES        fallback path to [{name, ip}, ...] for direct traffic
+//   MIX_RATE         offered logical operations per second (default 15000)
 //   MIX_THREADS      worker shards (default: cpu count - 2)
 //   MIX_CELLS        read space size (default 40000)
 //   MIX_HOT_CELLS    hot write set size (default 50)
-//   MIX_WRITE_RATE   durable writes per second (default 100) — bounded by
-//                    the R2 segment budget, so raise it deliberately
+//   MIX_WRITE_RATE   durable logical writes per second (default 100)
 //
 // usage: deno run -A mix-driver.ts
 
-const nodes: { name: string; ip: string }[] = JSON.parse(
+import type { MixSummary } from "./mix-worker.ts";
+
+const origin = Deno.env.get("MIX_ORIGIN");
+const targets = origin ? [origin.replace(/\/$/, "")] : (JSON.parse(
   await Deno.readTextFile(Deno.env.get("MIX_NODES") ?? "/root/mix/nodes.json"),
-);
+) as { name: string; ip: string }[]).map((node) => `http://${node.ip}:8080`);
 const rate = Number(Deno.env.get("MIX_RATE") ?? 15_000);
 const threads = Number(
   Deno.env.get("MIX_THREADS") ?? Math.max(2, navigator.hardwareConcurrency - 2),
@@ -24,71 +25,151 @@ const threads = Number(
 const cells = Number(Deno.env.get("MIX_CELLS") ?? 40_000);
 const hotCells = Number(Deno.env.get("MIX_HOT_CELLS") ?? 50);
 const writeRate = Number(Deno.env.get("MIX_WRITE_RATE") ?? 100);
-const targets = nodes.map((n) => `http://${n.ip}:8080`);
+const timeoutMs = Number(Deno.env.get("MIX_ATTEMPT_TIMEOUT_MS") ?? 1_000);
+const logicalDeadlineMs = Number(Deno.env.get("MIX_LOGICAL_TIMEOUT_MS") ?? 12_000);
+const maxAttempts = Number(Deno.env.get("MIX_MAX_ATTEMPTS") ?? 12);
+const driverId = Deno.env.get("MIX_DRIVER_ID") ?? Deno.env.get("HOSTNAME") ?? "unknown";
+const region = Deno.env.get("MIX_REGION") ?? "unknown";
+const commit = Deno.env.get("MIX_COMMIT") ?? "unknown";
+const runId = crypto.randomUUID();
 
-interface Summary {
-  second: number;
-  ok: number;
-  failed: number;
-  kinds: Record<string, number>;
-}
+const emptySummary = (second: number): MixSummary => ({
+  second,
+  logicalOffered: 0,
+  logicalOk: 0,
+  logicalFirstAttemptOk: 0,
+  logicalRetryOk: 0,
+  logicalFailed: 0,
+  logicalFailureKinds: {},
+  attempts: 0,
+  attemptsFailed: 0,
+  attemptKinds: {},
+  logicalLatencyUsSum: 0,
+  logicalLatencyUsMax: 0,
+});
+
+const addKinds = (into: Record<string, number>, from: Record<string, number>) => {
+  for (const [kind, count] of Object.entries(from)) {
+    into[kind] = (into[kind] ?? 0) + count;
+  }
+};
 
 const t0 = Date.now() + 250;
-const merged = new Map<number, Summary>();
+const merged = new Map<number, MixSummary>();
 for (let shard = 0; shard < threads; shard++) {
   const worker = new Worker(new URL("./mix-worker.ts", import.meta.url), {
     type: "module",
   });
-  worker.onmessage = (e: MessageEvent<Summary>) => {
-    const w = e.data;
-    let s = merged.get(w.second);
-    if (!s) {
-      s = { second: w.second, ok: 0, failed: 0, kinds: {} };
-      merged.set(w.second, s);
+  worker.onmessage = (event: MessageEvent<MixSummary>) => {
+    const source = event.data;
+    let value = merged.get(source.second);
+    if (!value) {
+      value = emptySummary(source.second);
+      merged.set(source.second, value);
     }
-    s.ok += w.ok;
-    s.failed += w.failed;
-    for (const [k, v] of Object.entries(w.kinds)) {
-      s.kinds[k] = (s.kinds[k] ?? 0) + v;
-    }
+    value.logicalOffered += source.logicalOffered;
+    value.logicalOk += source.logicalOk;
+    value.logicalFirstAttemptOk += source.logicalFirstAttemptOk;
+    value.logicalRetryOk += source.logicalRetryOk;
+    value.logicalFailed += source.logicalFailed;
+    addKinds(value.logicalFailureKinds, source.logicalFailureKinds);
+    value.attempts += source.attempts;
+    value.attemptsFailed += source.attemptsFailed;
+    addKinds(value.attemptKinds, source.attemptKinds);
+    value.logicalLatencyUsSum += source.logicalLatencyUsSum;
+    value.logicalLatencyUsMax = Math.max(
+      value.logicalLatencyUsMax,
+      source.logicalLatencyUsMax,
+    );
   };
   worker.postMessage({
     shard,
+    driverId,
+    runId,
     targets,
     cells,
     hotCells,
     rate: rate / threads,
     writeRate: writeRate / threads,
-    timeoutMs: 1_000,
+    timeoutMs,
+    logicalDeadlineMs,
+    maxAttempts,
     rampSeconds: 120,
     t0,
   });
 }
 
-console.error(
-  `mix-driver: ${rate} rps over ${threads} shards, ${cells} cells, ` +
-    `${writeRate} writes/s on ${hotCells} hot cells, ${targets.length} targets`,
-);
+console.error(JSON.stringify({
+  event: "mix_start",
+  schema: 1,
+  time_unix_us: Date.now() * 1_000,
+  driver_id: driverId,
+  run_id: runId,
+  region,
+  commit,
+  origin: targets.join(","),
+  logical_rate: rate,
+  threads,
+  cells,
+  hot_cells: hotCells,
+  write_rate: writeRate,
+  attempt_timeout_ms: timeoutMs,
+  logical_timeout_ms: logicalDeadlineMs,
+  max_attempts: maxAttempts,
+}));
 
-// One line per ten seconds: enough to prove the driver sane, cheap enough
-// to run forever under journald.
+let emittedThrough = -1;
 setInterval(() => {
-  const now = Math.floor((Date.now() - t0) / 1000);
-  const window = [...merged.values()].filter(
-    (s) => s.second >= now - 10 && s.second < now,
-  );
+  const now = Math.floor((Date.now() - t0) / 1_000);
+  // Leave one complete second for every worker to publish its shard summary.
+  const through = now - 2;
+  const from = emittedThrough + 1;
+  if (through < from) return;
+  const value = emptySummary(from);
+  for (let second = from; second <= through; second++) {
+    const source = merged.get(second);
+    if (!source) continue;
+    value.logicalOffered += source.logicalOffered;
+    value.logicalOk += source.logicalOk;
+    value.logicalFirstAttemptOk += source.logicalFirstAttemptOk;
+    value.logicalRetryOk += source.logicalRetryOk;
+    value.logicalFailed += source.logicalFailed;
+    addKinds(value.logicalFailureKinds, source.logicalFailureKinds);
+    value.attempts += source.attempts;
+    value.attemptsFailed += source.attemptsFailed;
+    addKinds(value.attemptKinds, source.attemptKinds);
+    value.logicalLatencyUsSum += source.logicalLatencyUsSum;
+    value.logicalLatencyUsMax = Math.max(
+      value.logicalLatencyUsMax,
+      source.logicalLatencyUsMax,
+    );
+  }
+  emittedThrough = through;
   for (const [second] of merged) {
-    if (second < now - 20) merged.delete(second);
+    if (second <= emittedThrough) merged.delete(second);
   }
-  if (!window.length) return;
-  const ok = window.reduce((a, s) => a + s.ok, 0);
-  const failed = window.reduce((a, s) => a + s.failed, 0);
-  const kinds: Record<string, number> = {};
-  for (const s of window) {
-    for (const [k, v] of Object.entries(s.kinds)) kinds[k] = (kinds[k] ?? 0) + v;
-  }
-  console.error(
-    `t=${now}s rps=${Math.round(ok / window.length)} ` +
-      `failed=${failed}${failed ? ` (${JSON.stringify(kinds)})` : ""}`,
-  );
+  console.error(JSON.stringify({
+    event: "mix_window",
+    schema: 1,
+    time_unix_us: Date.now() * 1_000,
+    window_start_second: from,
+    window_end_second: through,
+    window_seconds: through - from + 1,
+    driver_id: driverId,
+    run_id: runId,
+    region,
+    commit,
+    origin: targets.join(","),
+    logical_offered: value.logicalOffered,
+    logical_ok: value.logicalOk,
+    logical_first_attempt_ok: value.logicalFirstAttemptOk,
+    logical_retry_ok: value.logicalRetryOk,
+    logical_failed: value.logicalFailed,
+    logical_failure_kinds: value.logicalFailureKinds,
+    attempts_total: value.attempts,
+    attempts_failed: value.attemptsFailed,
+    attempt_kinds: value.attemptKinds,
+    logical_latency_us_sum: value.logicalLatencyUsSum,
+    logical_latency_us_max: value.logicalLatencyUsMax,
+  }));
 }, 10_000);
