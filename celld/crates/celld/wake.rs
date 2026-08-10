@@ -102,7 +102,7 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
 /// Mirrors each resident cell's committed next-alarm into the bucket. One
 /// instance per node, driven from the eviction sweep tick. The pure transition
 /// (`decide` / `covered` / `due_cells` / `adopt`) is the sans-IO
-/// `celld_logic::wake::WakeCore`; this facade adds the lock, the async S3
+/// `celld_logic::wake::WakeCore`; this facade adds the lock, the async bucket
 /// executor, and the shadow-pin log.
 pub struct WakeFlusher {
     core: Mutex<WakeCore>,
@@ -145,7 +145,7 @@ impl WakeFlusher {
         self.core.lock().unwrap().tracks(cell)
     }
 
-    /// Reconcile one cell against S3 — the async executor for `WakeCore::decide`.
+    /// Reconcile one cell against the bucket — the async executor for `WakeCore::decide`.
     /// Failed PUTs keep local state unchanged so the next tick retries (an entry
     /// may be late, never silently absent); failed deletes drop matching state
     /// anyway — a stale entry is one spurious wake. `consume_durable` gates the
@@ -157,8 +157,8 @@ impl WakeFlusher {
         next_alarm_ms: i64,
         consume_durable: bool,
     ) {
-        // A PUT must never race an in-flight delete for the same cell: S3
-        // gives concurrent same-key writes no order, so the PUT can lose and
+        // A PUT must never race an in-flight delete for the same cell: the
+        // bucket gives concurrent same-key writes no order, so the PUT can lose and
         // leave a confirmed belief with no entry. Sequence behind any delete
         // a previous reconcile still has on the wire.
         self.await_no_inflight_delete(cell).await;

@@ -6,7 +6,7 @@ receive fixes.
 
 ## Trust starts at your bucket
 
-The S3-compatible bucket is the root of authority for the fleet. The
+The fleet bucket is the root of authority for the fleet. The
 ownership of each cell is a compare-and-swap lease in that bucket, which
 also holds the deployments, the cell state, the node leases, and the
 shared peer-authentication secret. The person who holds the bucket

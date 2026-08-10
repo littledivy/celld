@@ -15,7 +15,7 @@ use celld::js::{
     ArmGate, AssetCallReq, Compat, DoCallReq, HttpResponse, RpcCallReq, SvcCallReq, SvcRpcReq,
     WorkerConfigOptions, WsOut,
 };
-use celld::ownership_store::{now_ms, S3Ownership};
+use celld::ownership_store::{now_ms, BucketOwnership};
 use celld::peer_auth::{self, PeerAuth};
 use celld::runtime::{CohostedWorker, Replication, RuntimeFetch, RuntimeManager, RuntimeOptions};
 use celld_logic::{
@@ -94,14 +94,14 @@ struct MemoryOwnership {
 #[derive(Clone)]
 enum Ownership {
     Memory(Arc<Mutex<MemoryOwnership>>),
-    S3(Arc<S3Ownership>),
+    Bucket(Arc<BucketOwnership>),
 }
 
 impl Ownership {
     async fn read_owner(&self, cell: &str) -> Result<Option<OwnerRecord>, Failure> {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.owners.get(cell).cloned()),
-            Self::S3(s3) => s3.read_owner(cell).await.map_err(|error| {
+            Self::Bucket(bucket) => bucket.read_owner(cell).await.map_err(|error| {
                 eprintln!("celld ownership read failed: {error:#}");
                 Failure::Definite
             }),
@@ -111,7 +111,7 @@ impl Ownership {
     async fn read_node_lease(&self, owner: &str) -> Result<Option<NodeLeaseRecord>, Failure> {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.leases.get(owner).cloned()),
-            Self::S3(s3) => s3.read_node_lease(owner).await.map_err(|error| {
+            Self::Bucket(bucket) => bucket.read_node_lease(owner).await.map_err(|error| {
                 eprintln!("celld node lease read failed: {error:#}");
                 Failure::Definite
             }),
@@ -123,7 +123,7 @@ impl Ownership {
             // The in-memory adapter is a single-node development mode. It has
             // no external membership enumeration to offer.
             Self::Memory(_) => Ok(Vec::new()),
-            Self::S3(s3) => s3.read_capacity_peers().await.map_err(|error| {
+            Self::Bucket(bucket) => bucket.read_capacity_peers().await.map_err(|error| {
                 eprintln!("celld capacity peer read failed: {error:#}");
                 Failure::Definite
             }),
@@ -133,7 +133,7 @@ impl Ownership {
     async fn read_self_node_lease(&self, node: &str) -> Result<Option<NodeLeaseRecord>, Failure> {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.leases.get(node).cloned()),
-            Self::S3(s3) => s3.read_self_node_lease(node).await.map_err(|error| {
+            Self::Bucket(bucket) => bucket.read_self_node_lease(node).await.map_err(|error| {
                 eprintln!("celld self node lease read failed: {error:#}");
                 Failure::Definite
             }),
@@ -175,9 +175,10 @@ impl Ownership {
                     CasOutcome::Rejected
                 })
             }
-            Self::S3(s3) => s3.cas_owner(cell, guard, epoch).await.map_err(|error| {
-                // Any transport or 5xx failure may have happened after S3
-                // committed. The core reconciles by reading the owner again.
+            Self::Bucket(bucket) => bucket.cas_owner(cell, guard, epoch).await.map_err(|error| {
+                // Any transport or 5xx failure may have happened after the
+                // store committed. The core reconciles by reading the owner
+                // again.
                 eprintln!("celld ownership CAS ambiguous: {error:#}");
                 Failure::Ambiguous
             }),
@@ -214,7 +215,7 @@ impl Ownership {
             // reconciliation: the record either still names this node, and the
             // next eviction releases it again, or it does not, and the cell is
             // already free. Either way nothing is owed.
-            Self::S3(s3) => s3.release_owner(cell, epoch).await.map_err(|error| {
+            Self::Bucket(bucket) => bucket.release_owner(cell, epoch).await.map_err(|error| {
                 eprintln!("celld ownership release failed: {error:#}");
                 Failure::Definite
             }),
@@ -245,17 +246,20 @@ impl Ownership {
                 memory.leases.insert(record.node.clone(), record);
                 Ok(LeaseCasOutcome::Applied { etag })
             }
-            Self::S3(s3) => s3.cas_node_lease(guard, &record).await.map_err(|error| {
-                eprintln!("celld node-lease CAS ambiguous: {error:#}");
-                Failure::Ambiguous
-            }),
+            Self::Bucket(bucket) => bucket
+                .cas_node_lease(guard, &record)
+                .await
+                .map_err(|error| {
+                    eprintln!("celld node-lease CAS ambiguous: {error:#}");
+                    Failure::Ambiguous
+                }),
         }
     }
 
     fn name(&self) -> &'static str {
         match self {
             Self::Memory(_) => "memory",
-            Self::S3(_) => "s3",
+            Self::Bucket(bucket) => bucket.storage_scheme(),
         }
     }
 }
@@ -984,14 +988,14 @@ impl Actor {
             })))
         };
         let live_load = match &ownership {
-            Ownership::S3(s3) => Some(s3.live()),
+            Ownership::Bucket(bucket) => Some(bucket.live()),
             Ownership::Memory(_) => None,
         };
         if let Some(live) = &live_load {
             celld::ownership_store::set_node_load(live.clone());
         }
         let process_generation = match &ownership {
-            Ownership::S3(s3) => s3
+            Ownership::Bucket(bucket) => bucket
                 .process_generation()
                 .map(str::to_owned)
                 .unwrap_or_else(random_process_generation),
@@ -1050,7 +1054,7 @@ impl Actor {
                         // node's disk, keyed to an epoch a re-acquire will
                         // step past, so releasing would lose the cell.
                         Ownership::Memory(_) => OwnershipOnEvict::Sticky,
-                        Ownership::S3(_) => ownership_on_evict_from_environment()?,
+                        Ownership::Bucket(_) => ownership_on_evict_from_environment()?,
                     },
                 },
             ),
@@ -3822,7 +3826,7 @@ async fn async_main() -> anyhow::Result<()> {
             let bucket = settings
                 .bucket
                 .ok_or_else(|| anyhow::anyhow!("celld diagnose requires --bucket"))?;
-            let client = fleet::s3_client_with_credentials(
+            let client = fleet::bucket_client_with_credentials(
                 &bucket,
                 settings.endpoint.as_deref(),
                 &settings.region,
@@ -3854,6 +3858,18 @@ async fn async_main() -> anyhow::Result<()> {
     let listener = bound.listener;
     let mut adapter_credential_version = None;
     let managed_storage = if settings.control_plane {
+        // The control plane issues and validates S3-compatible storage
+        // only; celld's GCS client authenticates with OAuth, which the
+        // control plane's S3-shaped credentials cannot provide.
+        if settings
+            .bucket
+            .as_deref()
+            .is_some_and(|b| b.starts_with("gs://"))
+        {
+            anyhow::bail!(
+                "--control-plane storage is S3-compatible; a gs:// bucket runs without it"
+            );
+        }
         // The control plane issues one bucket per fleet and its enrollment
         // API rejects a bucket name holding a slash, so a prefix has neither
         // a purpose nor a path through. Say so instead of failing enrollment.
@@ -3944,7 +3960,7 @@ async fn async_main() -> anyhow::Result<()> {
     let mut deploy_agent = None;
     let (runtime, ownership, peer_key, wake_scan, assets, asset_script) =
         if let Some(bucket) = settings.bucket.clone().filter(|_| settings.load_deployment) {
-            let client = fleet::s3_client_with_credentials(
+            let client = fleet::bucket_client_with_credentials(
                 &bucket,
                 settings.endpoint.as_deref(),
                 &settings.region,
@@ -3955,7 +3971,7 @@ async fn async_main() -> anyhow::Result<()> {
             } else {
                 fleet::validate_bucket(&client).await?;
             }
-            let lease_client = fleet::s3_lease_client_with_credentials(
+            let lease_client = fleet::lease_bucket_client_with_credentials(
                 &bucket,
                 settings.endpoint.as_deref(),
                 &settings.region,
@@ -4045,8 +4061,8 @@ async fn async_main() -> anyhow::Result<()> {
                 region: settings.region.clone(),
             })?;
             let wake_scan = Some((client.clone(), wake.clone()));
-            let ownership = Ownership::S3(Arc::new(
-                S3Ownership::new(client, lease_client, node.clone(), probe_public_key.clone())
+            let ownership = Ownership::Bucket(Arc::new(
+                BucketOwnership::new(client, lease_client, node.clone(), probe_public_key.clone())
                     .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
             ));
             (
@@ -4087,13 +4103,13 @@ async fn async_main() -> anyhow::Result<()> {
             };
             let (ownership, peer_key, wake, wake_scan) = match settings.bucket.clone() {
                 Some(bucket) => {
-                    let client = fleet::s3_client_with_credentials(
+                    let client = fleet::bucket_client_with_credentials(
                         &bucket,
                         settings.endpoint.as_deref(),
                         &settings.region,
                         managed_storage.as_ref(),
                     )?;
-                    let lease_client = fleet::s3_lease_client_with_credentials(
+                    let lease_client = fleet::lease_bucket_client_with_credentials(
                         &bucket,
                         settings.endpoint.as_deref(),
                         &settings.region,
@@ -4107,8 +4123,8 @@ async fn async_main() -> anyhow::Result<()> {
                     });
                     let wake_scan = Some((client.clone(), wake.clone()));
                     (
-                        Some(Ownership::S3(Arc::new(
-                            S3Ownership::new(
+                        Some(Ownership::Bucket(Arc::new(
+                            BucketOwnership::new(
                                 client,
                                 lease_client,
                                 node.clone(),
@@ -4147,13 +4163,13 @@ async fn async_main() -> anyhow::Result<()> {
         } else {
             let (ownership, peer_key) = match settings.bucket.clone() {
                 Some(bucket) => {
-                    let client = fleet::s3_client_with_credentials(
+                    let client = fleet::bucket_client_with_credentials(
                         &bucket,
                         settings.endpoint.as_deref(),
                         &settings.region,
                         managed_storage.as_ref(),
                     )?;
-                    let lease_client = fleet::s3_lease_client_with_credentials(
+                    let lease_client = fleet::lease_bucket_client_with_credentials(
                         &bucket,
                         settings.endpoint.as_deref(),
                         &settings.region,
@@ -4161,8 +4177,8 @@ async fn async_main() -> anyhow::Result<()> {
                     )?;
                     let peer_key = peer_auth::load_or_create(&client).await?;
                     (
-                        Some(Ownership::S3(Arc::new(
-                            S3Ownership::new(
+                        Some(Ownership::Bucket(Arc::new(
+                            BucketOwnership::new(
                                 client,
                                 lease_client,
                                 node.clone(),
@@ -4197,7 +4213,7 @@ async fn async_main() -> anyhow::Result<()> {
                 // Its own client even for the fleet bucket: each open is its
                 // own transport (bucket.rs), so telemetry PUT bursts never
                 // share a connection pool with ownership traffic.
-                Some(fleet::s3_client_with_credentials(
+                Some(fleet::bucket_client_with_credentials(
                     config.bucket_override.as_deref().unwrap_or(&bucket),
                     settings.endpoint.as_deref(),
                     &settings.region,

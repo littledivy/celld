@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tracing::info;
 
-pub fn s3_client(bucket: &str, endpoint: Option<&str>, region: &str) -> anyhow::Result<Bucket> {
-    s3_client_with_credentials(bucket, endpoint, region, None)
+pub fn bucket_client(bucket: &str, endpoint: Option<&str>, region: &str) -> anyhow::Result<Bucket> {
+    bucket_client_with_credentials(bucket, endpoint, region, None)
 }
 
 /// Build the authority-heartbeat client on its own HTTP connection pool.
@@ -22,7 +22,7 @@ pub fn s3_client(bucket: &str, endpoint: Option<&str>, region: &str) -> anyhow::
 /// or replica requests. Every `Bucket::open` builds its own transport, so a
 /// dedicated instance keeps the safety lane isolated, and the `celld-lease`
 /// app tag labels it in black-box storage traces.
-pub fn s3_lease_client_with_credentials(
+pub fn lease_bucket_client_with_credentials(
     bucket: &str,
     endpoint: Option<&str>,
     region: &str,
@@ -31,7 +31,7 @@ pub fn s3_lease_client_with_credentials(
     open(bucket, endpoint, region, managed, Some("celld-lease"))
 }
 
-pub fn s3_client_with_credentials(
+pub fn bucket_client_with_credentials(
     bucket: &str,
     endpoint: Option<&str>,
     region: &str,
@@ -56,10 +56,13 @@ fn open(
 }
 
 pub async fn validate_bucket(bucket: &Bucket) -> anyhow::Result<()> {
-    bucket
-        .validate()
-        .await
-        .with_context(|| format!("bucket unavailable or inaccessible: s3://{}", bucket.name))
+    bucket.validate().await.with_context(|| {
+        format!(
+            "bucket unavailable or inaccessible: {}://{}",
+            bucket.scheme(),
+            bucket.name
+        )
+    })
 }
 
 /// Validate storage issued by the Managed Control Plane and preserve the
@@ -93,12 +96,14 @@ async fn validate_managed_bucket_once(bucket: &Bucket, report: bool) -> anyhow::
                     crate::control_plane::ManagedRuntimeState::CredentialRevoked,
                 );
                 bail!(
-                    "managed storage credential was rejected or revoked for s3://{}",
+                    "managed storage credential was rejected or revoked for {}://{}",
+                    bucket.scheme(),
                     bucket.name
                 );
             }
             bail!(
-                "managed storage credential was not accepted yet for s3://{}",
+                "managed storage credential was not accepted yet for {}://{}",
+                bucket.scheme(),
                 bucket.name
             );
         }
@@ -109,7 +114,11 @@ async fn validate_managed_bucket_once(bucket: &Bucket, report: bool) -> anyhow::
                 );
             }
             Err(error).with_context(|| {
-                format!("bucket unavailable or inaccessible: s3://{}", bucket.name)
+                format!(
+                    "bucket unavailable or inaccessible: {}://{}",
+                    bucket.scheme(),
+                    bucket.name
+                )
             })
         }
     }
@@ -121,7 +130,7 @@ pub async fn diagnose(
     unsafe_public_advertise: bool,
 ) -> anyhow::Result<()> {
     validate_bucket(bucket).await?;
-    println!("ok bucket s3://{}", bucket.name);
+    println!("ok bucket {}://{}", bucket.scheme(), bucket.name);
 
     let enumerated = peers.is_empty();
     let peers = if enumerated {
@@ -235,7 +244,7 @@ pub async fn diagnose(
 async fn diagnostic_node(bucket: &Bucket, peer: &str) -> anyhow::Result<Option<NodeLeaseWire>> {
     let key = format!("nodes/{peer}.json");
     let node: NodeLeaseWire = serde_json::from_str(&get_string(bucket, &key).await?)
-        .with_context(|| format!("decode s3://{}/{key}", bucket.name))?;
+        .with_context(|| format!("decode {}://{}/{key}", bucket.scheme(), bucket.name))?;
     if node.node != peer {
         bail!(
             "node lease {key} identifies unexpected node {:?}",
@@ -293,7 +302,7 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         options.endpoint = env("S3_ENDPOINT");
     }
     if !options.dry_run && options.bucket.is_none() {
-        bail!("celld deploy requires --bucket s3://NAME (or CELLD_BUCKET)");
+        bail!("celld deploy requires --bucket s3://NAME or gs://NAME (or CELLD_BUCKET)");
     }
     let built = deploy::build(&options)?;
     built.report();
@@ -311,7 +320,7 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         .or_else(|| env("AWS_REGION"))
         .or_else(|| env("AWS_DEFAULT_REGION"))
         .unwrap_or_else(|| "us-east-1".to_string());
-    let store = s3_client(&bucket, options.endpoint.as_deref(), &region)?;
+    let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
     validate_bucket(&store).await?;
     let started = std::time::Instant::now();
     deploy::write(&store, &built).await?;
@@ -320,7 +329,13 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         built.script_name,
         started.elapsed().as_secs_f64()
     );
-    println!("  s3://{bucket}/{}", built.prefix);
+    println!(
+        "  {}://{}/{}{}",
+        store.scheme(),
+        store.name,
+        store.prefix,
+        built.prefix
+    );
     println!("Current Version ID: {}", built.version);
     println!("Nodes load a deployment at startup; restart them to serve this version.");
     Ok(())
@@ -332,10 +347,13 @@ async fn get_string(bucket: &Bucket, key: &str) -> anyhow::Result<String> {
 }
 
 async fn get_bytes(bucket: &Bucket, key: &str) -> anyhow::Result<bytes::Bytes> {
-    let (bytes, _) = bucket
-        .get(key)
-        .await?
-        .with_context(|| format!("read s3://{}/{key}: no such key", bucket.name))?;
+    let (bytes, _) = bucket.get(key).await?.with_context(|| {
+        format!(
+            "read {}://{}/{key}: no such key",
+            bucket.scheme(),
+            bucket.name
+        )
+    })?;
     Ok(bytes)
 }
 

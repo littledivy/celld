@@ -261,6 +261,7 @@ impl Replication {
         Ok(Self {
             ltx: Arc::new(LtxRepl::start(
                 watch,
+                bucket.backend(),
                 bucket.name,
                 bucket.prefix,
                 endpoint,

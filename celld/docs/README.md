@@ -1,9 +1,9 @@
 # celld documentation
 
 celld is a stateful distributed system. It runs server-side JavaScript on
-your machines and keeps all shared data in an S3-compatible bucket that
-you own. The JavaScript API is the same API that Cloudflare Workers and
-Durable Objects supply.
+your machines. It keeps all shared data in an S3-compatible or Google
+Cloud Storage bucket that you own. The JavaScript API is the same API
+that Cloudflare Workers and Durable Objects supply.
 
 In Cloudflare terms, a cell is a Durable Object: a small server with a
 name and a private SQLite database. You make one cell for each user, each
@@ -21,8 +21,8 @@ memory: it is **active** while it does work, and **idle** when it waits.
 celld removes an idle cell from memory. A cell that then keeps its
 hibernatable WebSocket clients, and stays on its node, is **hibernated**.
 A cell that no node holds is **inactive**. An inactive cell is only an
-object in S3, so it costs almost zero, and every cell starts in this
-state.
+object in the bucket, so it costs almost zero, and every cell starts in
+this state.
 
 Memory holds nothing across these transitions, so the constructor runs
 again on the next event. A hibernated cell therefore starts as a cold
@@ -97,9 +97,9 @@ correct, run `gh attestation verify <asset> --repo denoland/celld`.
 
 ## Configure object storage
 
-celld uses the standard AWS credential chain. For Cloudflare R2, do these
-steps. Create a bucket. Create an S3 API token that has access to that
-bucket. Then set these variables:
+For an S3-compatible bucket, celld uses the standard AWS credential
+chain. For Cloudflare R2, do these steps. Create a bucket. Create an S3
+API token that has access to that bucket. Then set these variables:
 
 ```sh
 export AWS_ACCESS_KEY_ID=...
@@ -108,6 +108,18 @@ export AWS_REGION=auto
 export S3_ENDPOINT=https://ACCOUNT_ID.r2.cloudflarestorage.com
 export CELLD_BUCKET=s3://YOUR-BUCKET
 ```
+
+For Google Cloud Storage, celld uses Application Default Credentials.
+Create a bucket. Then authenticate with `gcloud auth application-default
+login`, or point `GOOGLE_APPLICATION_CREDENTIALS` at a service-account
+key that has access to the bucket. Then set the bucket:
+
+```sh
+export CELLD_BUCKET=gs://YOUR-BUCKET
+```
+
+A `gs://` bucket takes no `S3_ENDPOINT` and no `AWS_*` credentials, and
+celld ignores the storage region.
 
 The bucket credentials give full control of the fleet. Keep them safe. The
 bucket contains the deployments, the SQLite replicas, the ownership
@@ -244,6 +256,7 @@ For the full list, run `celld -h`. This table shows the primary settings:
 | `S3_ENDPOINT` | The S3-compatible endpoint. The same as `--endpoint` |
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | The storage region |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Explicit AWS credentials. The standard AWS credential chain is also available |
+| `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT_KEY` | Google credentials for a `gs://` bucket. Application Default Credentials are also available |
 | `CELLD_ADDR` | The listener. The same as `--listen` |
 | `CELLD_ADVERTISE` | The address that peers can reach. The same as `--advertise` |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `on` to permit a public peer IP |

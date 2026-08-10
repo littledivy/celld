@@ -1,6 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-//! S3-compatible ownership effect adapter.
+//! Bucket ownership effect adapter, over either conditional-write dialect.
 //!
 //! This module deliberately contains serialization, wall-clock sampling, SDK
 //! configuration and error classification only. Ownership decisions remain in
@@ -84,8 +84,8 @@ pub fn now_ms() -> u64 {
 
 /// The production-compatible conditional object store used by ownership
 /// effects. A failed write is always reported to the core as ambiguous unless
-/// S3 definitively returned HTTP 412.
-pub struct S3Ownership {
+/// the store definitively returned HTTP 412.
+pub struct BucketOwnership {
     bucket: Bucket,
     lease_bucket: Bucket,
     node: String,
@@ -132,7 +132,7 @@ pub struct LiveLoad {
     pub restoring: AtomicU64,
 }
 
-impl S3Ownership {
+impl BucketOwnership {
     /// Creates an adapter with an isolated lease pool and the process key
     /// advertised for challenge-bound direct probes.
     pub fn new(
@@ -161,6 +161,12 @@ impl S3Ownership {
     /// The counters this node publishes to its peers.
     pub fn live(&self) -> Arc<LiveLoad> {
         self.live.clone()
+    }
+
+    /// The storage scheme this adapter coordinates through (`s3` or `gs`),
+    /// for the startup banner.
+    pub fn storage_scheme(&self) -> &'static str {
+        self.bucket.scheme()
     }
 
     /// Stable identity for this exact lease-writing process.
@@ -353,7 +359,7 @@ async fn load_json<T: for<'de> Deserialize<'de>>(
         return Ok(None);
     };
     let value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("decode s3://{}/{key}", bucket.name))?;
+        .with_context(|| format!("decode {}://{}/{key}", bucket.scheme(), bucket.name))?;
     Ok(Some((value, etag)))
 }
 

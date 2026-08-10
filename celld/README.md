@@ -3,10 +3,11 @@
 Self-hosted, distributed **Durable Objects**.
 
 celld is an open-source daemon that runs Cloudflare Workers and Durable
-Objects on your own machines. Each object is its own SQLite database,
-addressed by name and replicated to an
-S3-compatible bucket you own; nodes coordinate through that bucket alone, with
-no control plane or consensus. Because every object is its own small database,
+Objects on your own machines. Each object is its own SQLite database.
+celld addresses an object by name and replicates it to a bucket that you
+own. The bucket can be S3-compatible or Google Cloud Storage. The nodes
+coordinate through that bucket alone, with no control plane and no
+consensus. Because every object is its own small database,
 applications shard by construction — the contention and blast-radius failures
 of one shared database are designed out, not managed. A cell that no node
 holds is inactive, and an inactive cell costs nearly nothing. Learn more at
@@ -15,9 +16,9 @@ holds is inactive, and an inactive cell costs nearly nothing. Learn more at
 
 ## How it works
 
-Every `celld` node embeds V8 and executes Wrangler bundles. The fleet shares an
-S3-compatible bucket containing deployments, cell state, and small ownership
-records. Object-storage compare-and-swap ensures that exactly one node owns a
+Every `celld` node embeds V8 and executes Wrangler bundles. The fleet shares
+one bucket, which contains deployments, cell state, and small ownership
+records. The bucket can be S3-compatible or Google Cloud Storage. Object-storage compare-and-swap ensures that exactly one node owns a
 cell at a time, without a membership protocol, failure detector, or consensus
 service.
 
@@ -95,7 +96,18 @@ celld \
 ```
 
 Use `--endpoint` for another S3-compatible service and `--region` when it
-cannot be inferred. A fleet runs one application, and every node loads its
+cannot be inferred. A `gs://` bucket selects Google Cloud Storage. celld then
+uses the Cloud Storage XML API with generation preconditions. Authentication
+uses Application Default Credentials. celld rejects an S3 `--endpoint` for a
+`gs://` bucket, and it ignores the storage region:
+
+```sh
+celld deploy . --bucket gs://my-cells-bucket
+celld --bucket gs://my-cells-bucket --listen 0.0.0.0:8080 \
+  --advertise 10.0.0.12:8080
+```
+
+A fleet runs one application, and every node loads its
 latest successfully committed deployment from `deploy/current.json`. Run
 `celld --help` for the complete command line.
 Deployment objects use the documented types in `crates/celld/protocol.rs`. `celld

@@ -181,16 +181,20 @@ pub(crate) fn print_help() {
         r#"celld — self-hosted, distributed Durable Objects
 
 USAGE:
-  celld --bucket s3://NAME[/PREFIX] [OPTIONS]
-  celld deploy [PROJECT] --bucket s3://NAME[/PREFIX] [OPTIONS]
-  celld diagnose --bucket s3://NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
+  celld --bucket [s3://|gs://]NAME[/PREFIX] [OPTIONS]
+  celld deploy [PROJECT] --bucket [s3://|gs://]NAME[/PREFIX] [OPTIONS]
+  celld diagnose --bucket [s3://|gs://]NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
 
 Production install: celld --bucket s3://NAME [OPTIONS]
+                    celld --bucket gs://NAME [OPTIONS]
 
 OPTIONS:
-  --bucket s3://NAME[/PREFIX]
-                         Fleet bucket; uses the standard AWS credential chain.
-                         A PREFIX puts every object under it, so several fleets
+  --bucket [s3://|gs://]NAME[/PREFIX]
+                         Fleet bucket; s3:// (or no scheme) uses the standard
+                         AWS credential chain, gs:// selects Google Cloud
+                         Storage via Application Default Credentials (celld
+                         then rejects --endpoint and ignores --region). A
+                         PREFIX puts every object under it, so several fleets
                          can share one bucket
   --endpoint URL         Optional S3-compatible endpoint
   --region REGION        Storage region (default: AWS_REGION or us-east-1)

@@ -91,6 +91,7 @@ Shipped and recorded: [`celld.md`](designs/celld.md) (the deterministic core),
 [`worker-loader.md`](designs/worker-loader.md),
 [`binary-size.md`](designs/binary-size.md),
 [`s3-client-dedup.md`](designs/s3-client-dedup.md),
+[`gcs-support.md`](designs/gcs-support.md),
 [`arm-time-wake.md`](designs/arm-time-wake.md),
 [`deploy-without-cmcp.md`](designs/deploy-without-cmcp.md),
 [`placement-sheds-at-the-watermark.md`](designs/placement-sheds-at-the-watermark.md).

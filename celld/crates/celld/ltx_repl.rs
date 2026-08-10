@@ -109,17 +109,25 @@ impl LtxRepl {
         }
     }
 
-    pub fn start(
+    pub(crate) fn start(
         watch: &Path,
+        backend: crate::bucket::StorageBackend,
         bucket: String,
         prefix: String,
         endpoint: Option<String>,
         region: String,
         credentials: Option<StorageCredentials>,
     ) -> anyhow::Result<Self> {
-        let store = node_config(&bucket, endpoint.as_deref(), &region, credentials.as_ref())
-            .build_store()
-            .map_err(|error| anyhow!("build shared object store: {error}"))?;
+        // Everything downstream of the store is backend-agnostic already,
+        // so the dialect decides construction and nothing else.
+        let store = match backend {
+            crate::bucket::StorageBackend::Gcs => crate::bucket::gcs_replica_store(&bucket)?,
+            crate::bucket::StorageBackend::S3 => {
+                node_config(&bucket, endpoint.as_deref(), &region, credentials.as_ref())
+                    .build_store()
+                    .map_err(|error| anyhow!("build shared object store: {error}"))?
+            }
+        };
         let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
         let dirty = Arc::new(Notify::new());
         // Bound how many cells upload at once so one slow cell cannot stall the
@@ -195,7 +203,7 @@ impl LtxRepl {
     /// Restore's rule is "highest non-empty epoch", so if a takeover's new
     /// epoch stays empty (it dies before its first sync) while the fenced old
     /// owner keeps uploading into the old prefix — its PUTs are unconditional
-    /// and S3 checks nothing — the *next* activation restores the old prefix
+    /// and the bucket checks nothing — the *next* activation restores the old prefix
     /// again, now including the zombie's tail: writes no client was ever
     /// acknowledged (the ownership re-read refuses the zombie's acks), and
     /// possibly writes a client was told had definitively failed, resurrect.

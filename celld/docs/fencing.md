@@ -78,17 +78,25 @@ page](testing.md) shows the kill tests that exercise this path.
 
 celld needs three properties from the object store:
 
-- A conditional create (`If-None-Match: *`). The create must fail when
-  the object already exists.
-- A conditional overwrite (`If-Match`). The write must fail when the
-  object changed after the read.
+- A conditional create. The create must fail when the object already
+  exists.
+- A conditional overwrite. The write must fail when the object changed
+  after the read.
 - Read-after-write consistency. A read after a successful write must
   return that write.
 
-Amazon S3, Cloudflare R2, Google Cloud Storage, Azure Blob Storage,
-and Tigris document these operations. celld's release tests run
-against Cloudflare R2, and the AWS S3 path uses the same client and
-the same headers.
+On an S3-compatible bucket, celld sends the `If-None-Match: *` and
+`If-Match` headers, and the condition compares the etag. Amazon S3,
+Cloudflare R2, and Tigris document these operations. celld's release
+tests run against Cloudflare R2, and the AWS S3 path uses the same
+client and the same headers.
+
+A `gs://` bucket selects Google Cloud Storage. celld then uses the
+Cloud Storage XML API with the `x-goog-if-generation-match`
+precondition and OAuth credentials, and the condition compares the
+object generation. celld does not send the S3 request dialect to
+Cloud Storage, because Cloud Storage does not apply `If-Match` to a
+PUT.
 
 Some S3-compatible stores do not qualify. MinIO (the community
 edition), Backblaze B2, Hetzner Object Storage, and DigitalOcean

@@ -429,7 +429,10 @@ fn match_filebase(host: &str) -> Option<String> {
 // ── Client ────────────────────────────────────────────────────────────────────
 
 /// Concrete S3/R2/MinIO backend, wrapping a lazily-initialised
-/// `Arc<dyn ObjectStore>`.
+/// `Arc<dyn ObjectStore>`. The config-driven path builds an S3 store, but
+/// [`Self::with_store`] accepts any prebuilt `ObjectStore` — the five
+/// replica operations are provider-neutral, and a host can inject e.g. a
+/// GCS or in-memory store.
 ///
 /// Mirrors Go `ReplicaClient` (s3/replica_client.go:78-116). The inner store is
 /// created on the first call that needs it (`OnceCell`, mirroring `Init`,
@@ -569,7 +572,7 @@ impl ReplicaClient for ObjectStoreClient {
             Err(object_store::Error::NotFound { .. }) => {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    format!("s3: get object {key}: not found"),
+                    format!("replica: get object {key}: not found"),
                 )));
             }
             Err(e) => return Err(map_os_error(e)),
@@ -614,7 +617,7 @@ impl ReplicaClient for ObjectStoreClient {
             store
                 .put_opts(&key, payload, options)
                 .await
-                .map_err(|e| Error::Other(format!("s3: upload to {key}: {e}").into()))?;
+                .map_err(|e| Error::Other(format!("replica: upload to {key}: {e}").into()))?;
         } else {
             let options = PutMultipartOpts {
                 attributes,
@@ -623,19 +626,20 @@ impl ReplicaClient for ObjectStoreClient {
             let mut upload = store
                 .put_multipart_opts(&key, options)
                 .await
-                .map_err(|e| Error::Other(format!("s3: upload to {key}: {e}").into()))?;
+                .map_err(|e| Error::Other(format!("replica: upload to {key}: {e}").into()))?;
             // Upload in fixed-size parts (each ≥ 5 MiB except possibly the last,
             // matching object_store's part-size requirement).
             for chunk in data.chunks(part_size.max(MULTIPART_THRESHOLD)) {
                 upload
                     .put_part(PutPayload::from(chunk.to_vec()))
                     .await
-                    .map_err(|e| Error::Other(format!("s3: upload part to {key}: {e}").into()))?;
+                    .map_err(|e| {
+                        Error::Other(format!("replica: upload part to {key}: {e}").into())
+                    })?;
             }
-            upload
-                .complete()
-                .await
-                .map_err(|e| Error::Other(format!("s3: complete upload to {key}: {e}").into()))?;
+            upload.complete().await.map_err(|e| {
+                Error::Other(format!("replica: complete upload to {key}: {e}").into())
+            })?;
         }
 
         Ok(FileInfo {
