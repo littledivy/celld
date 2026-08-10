@@ -1,5 +1,7 @@
 # Cells monorepo
 
+Read raw/llm-wiki.md
+
 This repo is the single working repo (raw/cells-monorepo-design.md):
 
 - `celld/` — the Apache-2.0 engine, a cargo workspace: `crates/celld` is the engine (a lib + a thin
