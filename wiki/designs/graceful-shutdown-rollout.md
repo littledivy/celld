@@ -1,8 +1,8 @@
 # Graceful shutdown and fast, safe rollout
 
-**Status: phases 1 and 2 implemented; loaded-fleet corrections await
-validation, 2026-08-10.** Signal-triggered drain, node-wide lease handoff,
-and the draining health gate are built
+**Status: phase 1 implemented; phase 2 telemetry implemented, but loaded-roll
+pacing remains unresolved, 2026-08-10.** Signal-triggered drain, node-wide
+lease handoff, and the draining health gate are built
 (`Event::ReleaseAll` in the core, SIGTERM/SIGINT wiring and the drain loop in
 the shell, DST coverage in `tests/dst/src/timed_release.rs`). Phase 2 paces the
 roll on the cold-activation backlog rather than a warmth-gated health check
@@ -123,11 +123,33 @@ three: it fanned out an eviction per resident in one event (an instant
 drain so active cells were skipped forever, and its DST test used one cell,
 which hid all of it.
 
-Loaded validation on 2026-08-10 exposed two shell gaps. Hyper can end a failed
+Loaded validation on 2026-08-10 exposed two adapter gaps. Hyper can end a failed
 connection without dropping its service future, so the connection now aborts
 its active Worker requests explicitly. A cancelled Worker also drops its
 ordinary host ops while preserving explicit `waitUntil` work. These changes
 let a dropped Worker-to-Durable-Object route reach the core's `Event::Cancel`.
+
+### Loaded-fleet result
+
+A same-binary restart at 3,000 rps tested the complete shutdown contract on an
+18-node fleet. The first node stopped without a panic or SIGKILL, but its drain
+used the complete 25-second deadline. It exited with 574 residents still
+occupied and 128 evictions in flight. The two drivers peaked near 300 failures
+per second and recovered to zero failures after approximately 140 seconds.
+
+The safety gate stopped before node 2. The restarted node held 122 residents,
+while each peer held 2,283-2,425. The fleet never reported `restoring=0` during
+the 180-second gate because ordinary cold misses continued under healthy load.
+The pre-roll baseline itself had 1-7 restores per node. Exact zero therefore
+does not distinguish a drained restart burst from a healthy active fleet.
+
+An unloaded serial reset returned all 18 nodes to zero residents. The unchanged
+3,000 rps ramp then converged to 40,050 residents, with 2,179-2,300 per node,
+and produced nine consecutive zero-failure ten-second windows. This recovery
+proves that the runtime correction can sustain balanced load. It does not prove
+that a loaded serial rollout is safe. Do not continue such a rollout after one
+node until the orchestrator accounts for both a relative restore backlog and
+persistent ownership skew.
 
 ### 3. Readiness paces the roll — on the restore backlog, not a health gate
 
@@ -148,15 +170,19 @@ queued behind the activation ceiling (`State::activation_backlog`,
 `activation_permits` + `activation_waiters`) — into its lease load record
 (`NodeLoadWire.restoring`). A capacity waiter already holds a permit, so this
 counts every admitted or queued cold route exactly once. The backlog is zero
-only when the node has finished its cold work.
+only when the node has no cold work at that instant. A healthy active fleet can
+keep a small nonzero backlog because new cold misses continue to arrive.
 
 The orchestrator reads it. The restarted node itself is empty, so its own
 backlog is ~0 at once; but the burst lands on its **peers**, and the rollout
-already waits on every peer through `celld diagnose`. `fleet.sh wait_ready` now
-requires every peer to report `restoring=0` twice before it restarts the next
-node, so an initial zero sample cannot advance the roll before new cold work
-arrives. This keeps the split clean: celld owns the mechanism (it exposes the
-backlog), and the orchestrator owns the pacing (it waits on it).
+already waits on every peer through `celld diagnose`. `fleet.sh wait_ready`
+currently requires every peer to report `restoring=0` twice before it restarts
+the next node, so an initial zero sample cannot advance the roll before new cold
+work arrives. The loaded-fleet result above shows that this condition fails safe
+but can remain false forever. The next gate must compare the post-restart
+backlog with the healthy pre-restart baseline and must also reject ownership
+skew. This keeps the split clean: celld owns the mechanism, and the orchestrator
+owns the pacing policy.
 
 ## The honest limit: handoff is necessary, not sufficient
 
@@ -186,8 +212,9 @@ own design.
    change. Turns a deploy from a fleet-wide crash into a drained handoff with
    immediate takeover. This is the one to build first.
 2. **Restore-backlog pacing.** The node publishes its cold-activation backlog
-   (`restoring`) in its lease; `wait_ready` waits for every peer's backlog to
-   drain before the next restart. Not a `/health` gate — see section 3.
+   (`restoring`) in its lease. The first exact-zero fleet gate fails safe under
+   continuous load, so a baseline-relative backlog and ownership-balance gate
+   remain. This is not a `/health` gate — see section 3.
 3. **Restore backpressure and/or warmth preservation.** Removes the last cost,
    the cold re-warm, so a roll is safe even under full load without easing it.
 

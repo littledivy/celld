@@ -1,10 +1,11 @@
 # Fleet cold-activation overload spiral
 
-**Status: correction implemented, fleet validation pending; observed
-2026-08-09 and refined 2026-08-10.** A rolling restart under load can leave cold-route work alive
-after every caller has disconnected. A resident ceiling then turns that work
-into a long activation queue and eviction churn. Object-store latency can
-trigger the overload, but it did not sustain the 2026-08-10 recurrence.
+**Status: cancellation correction validated on the fleet; a loaded serial
+rollout remains unsafe; observed 2026-08-09 and refined 2026-08-10.** A rolling
+restart under load can leave cold-route work alive after every caller has
+disconnected. A resident ceiling then turns that work into a long activation
+queue and eviction churn. Object-store latency can trigger the overload, but
+it did not sustain the 2026-08-10 recurrence.
 
 This is an availability failure. The incident found no acknowledged write
 loss and did not test RPO=0. A correction must preserve the existing rules for
@@ -38,6 +39,34 @@ This run separates two properties. Placement distributed abandoned work
 evenly, so an even resident count did not mean healthy load distribution.
 The missing cancellation alone can create the positive-feedback queue from a
 balanced start.
+
+## Fleet validation of the correction
+
+The corrected binary repeated the balanced cold-start procedure on the same
+18-node fleet. At 39 seconds, it served 206 successful requests per second,
+recorded approximately 621 timeout failures per second, held approximately
+15,300 residents, and reported approximately 2,300 restores. At 79 seconds,
+it served 873 successful requests per second, recorded approximately 960
+timeout failures per second, held approximately 30,000 residents, and reported
+approximately 3,000 restores. The old binary served 156 and 235 successful
+requests per second at the same checkpoints, while its restore backlog grew
+from 3,495 to 11,606.
+
+The corrected fleet converged instead of entering positive feedback. It held
+2,169-2,307 residents per node, served 3,000 successful requests per second,
+and reported zero failures for more than 70 seconds. A second empty-fleet ramp
+ended with all 40,050 cells distributed at 2,179-2,300 per node and nine
+consecutive zero-failure ten-second windows. No node reported pressure or
+shedding in either steady observation.
+
+A same-binary loaded restart then exposed a separate rollout limit. The first
+node exited cleanly but reached its 25-second deadline with 574 residents still
+occupied and 128 evictions in flight. Driver failures peaked near 300 per
+second and returned to zero after approximately 140 seconds. The restarted
+node then held only 122 residents while peers held 2,283-2,425, so the rollout
+stopped before node 2. The cancellation correction prevents the unbounded
+orphan-work spiral. It does not preserve warmth or balanced ownership across a
+loaded process restart.
 
 ## The 2026-08-10 incident was not a clean capacity test
 
