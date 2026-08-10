@@ -7,13 +7,33 @@ const assertEquals = (actual: unknown, expected: unknown, message: string) => {
 };
 
 Deno.test("density emits a structured console record only when requested", async () => {
-  const values = new Map<string, unknown>();
+  const operations = new Map<string, number>();
+  let writes = 0;
   const state = {
     storage: {
-      get: (key: string) => Promise.resolve(values.get(key)),
-      put: (key: string, value: unknown) => {
-        values.set(key, value);
-        return Promise.resolve();
+      transactionSync(callback: () => void) {
+        callback();
+      },
+      sql: {
+        exec(statement: string, ...bindings: unknown[]) {
+          const sql = statement.replaceAll(/\s+/g, " ").trim();
+          let rowsWritten = 0;
+          if (sql.startsWith("INSERT OR IGNORE INTO mix_ops")) {
+            const operation = String(bindings[0]);
+            if (!operations.has(operation)) {
+              operations.set(operation, Number(bindings[1]));
+              rowsWritten = 1;
+            }
+          } else if (sql.startsWith("UPDATE mix_state")) {
+            writes++;
+            rowsWritten = 1;
+          } else if (sql.startsWith("DELETE FROM mix_ops")) {
+            for (const [operation, seen] of operations) {
+              if (seen < Number(bindings[0])) operations.delete(operation);
+            }
+          }
+          return { rowsWritten, one: () => ({ writes }) };
+        },
       },
     },
   };
@@ -23,6 +43,11 @@ Deno.test("density emits a structured console record only when requested", async
   console.log = (...parts: unknown[]) => records.push(parts.join(" "));
   try {
     await cell.fetch(new Request("https://density.test/w/hot-0/write?write_id=1"));
+    const duplicate = await cell.fetch(
+      new Request("https://density.test/w/hot-0/write?write_id=1"),
+    );
+    const duplicateBody = await duplicate.json() as { writes: number };
+    assertEquals(duplicateBody.writes, 1, "a retry must not repeat the write");
     assertEquals(records, [], "ordinary workload requests must stay silent");
 
     const response = await cell.fetch(

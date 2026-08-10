@@ -5,16 +5,10 @@ export class Writer {
   constructor(state) {
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS log(seq INTEGER PRIMARY KEY)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS mix_ops(op TEXT PRIMARY KEY)");
   }
   fetch(request) {
     const url = new URL(request.url);
     if (url.pathname.endsWith("/write")) {
-      const op = url.searchParams.get("op");
-      if (op !== null) {
-        this.sql.exec("INSERT OR IGNORE INTO mix_ops(op) VALUES (?)", op);
-        return new Response(op);
-      }
       const seq = Number(url.searchParams.get("seq") ?? "0");
       this.sql.exec("INSERT OR IGNORE INTO log(seq) VALUES (?)", seq);
       return new Response(String(seq));

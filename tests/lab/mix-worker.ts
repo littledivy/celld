@@ -77,7 +77,7 @@ const request = async () => {
   summary().logicalOffered++;
   const write = Math.random() < cfg.writeRate / cfg.rate;
   const path = write
-    ? `/w/hot-${Math.floor(Math.random() * cfg.hotCells)}/write?op=${
+    ? `/w/hot-${Math.floor(Math.random() * cfg.hotCells)}/write?write_id=${
       encodeURIComponent(operationId(cfg.driverId, cfg.runId, cfg.shard, writeSeq++))
     }`
     : `/w/mix-${Math.floor(Math.random() * cfg.cells)}`;

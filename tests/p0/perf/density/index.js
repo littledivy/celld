@@ -12,8 +12,18 @@
 export class Cell {
   constructor(state, env) {
     this.state = state;
+    this.storage = state.storage;
+    this.sql = state.storage.sql;
     this.heap = new Uint8Array();
     this.heapKb = 0;
+    this.operationsSinceSweep = 0;
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS mix_ops(op TEXT PRIMARY KEY, seen_ms INTEGER NOT NULL)",
+    );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS mix_state(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), writes INTEGER NOT NULL)",
+    );
+    this.sql.exec("INSERT OR IGNORE INTO mix_state(singleton, writes) VALUES (1, 0)");
   }
 
   async fetch(request) {
@@ -33,16 +43,26 @@ export class Cell {
     let writes = null;
     let writeApplied = false;
     if (writeId !== null) {
-      const previous = await this.state.storage.get("last_write_id");
-      if (previous !== writeId) {
-        await this.state.storage.put("last_write_id", writeId);
-        writes = (await this.state.storage.get("writes")) ?? 0;
-        await this.state.storage.put("writes", writes + 1);
-        writes++;
-        writeApplied = true;
-      } else {
-        writes = (await this.state.storage.get("writes")) ?? 0;
-      }
+      const now = Date.now();
+      this.storage.transactionSync(() => {
+        writeApplied = this.sql.exec(
+          "INSERT OR IGNORE INTO mix_ops(op, seen_ms) VALUES (?, ?)",
+          writeId,
+          now,
+        ).rowsWritten === 1;
+        if (writeApplied) {
+          this.sql.exec("UPDATE mix_state SET writes = writes + 1 WHERE singleton = 1");
+          this.operationsSinceSweep++;
+        }
+        writes = this.sql.exec("SELECT writes FROM mix_state WHERE singleton = 1").one().writes;
+        // The client retries for at most 12 seconds. Keep five times that
+        // horizon, then bound the idempotency table without adding a delete to
+        // every write transaction.
+        if (this.operationsSinceSweep >= 128) {
+          this.sql.exec("DELETE FROM mix_ops WHERE seen_ms < ?", now - 60_000);
+          this.operationsSinceSweep = 0;
+        }
+      });
     }
 
     if (url.searchParams.get("console_log") === "1") {

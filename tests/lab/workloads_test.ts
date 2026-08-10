@@ -13,7 +13,6 @@ import {
 } from "./fault-probe.ts";
 import { createLocalCredentials } from "./r2-local-credentials.ts";
 import { executeWithRetry, operationId, retryableFailure } from "./mix-policy.ts";
-import { Writer as RpoWriter } from "./rpo-writer/index.js";
 import { assessDriverPortCapacity, peakConnectionsPerIngress } from "./run-chat.ts";
 import {
   durableMessageIds,
@@ -93,23 +92,6 @@ Deno.test("standing mix does not retry a client failure", async () => {
   assert.equal(result.ok, false);
   assert.equal(result.attempts, 1);
   assert.equal(result.finalKind, "http_404");
-});
-
-Deno.test("standing mix durable writes are idempotent by operation ID", async () => {
-  const operations = new Set<string>();
-  const sql = {
-    exec(statement: string, binding?: string) {
-      if (statement.startsWith("INSERT OR IGNORE INTO mix_ops")) {
-        operations.add(binding!);
-      }
-      return { toArray: () => [] };
-    },
-  };
-  const writer = new RpoWriter({ storage: { sql } });
-  const request = new Request("http://fixture/w/hot-1/write?op=driver%3Arun%3A0%3A1");
-  assert.equal(await (await writer.fetch(request)).text(), "driver:run:0:1");
-  assert.equal(await (await writer.fetch(request)).text(), "driver:run:0:1");
-  assert.deepEqual([...operations], ["driver:run:0:1"]);
 });
 
 Deno.test("release chat controller rejects a driver with too few ephemeral ports", () => {
