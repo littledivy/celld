@@ -38,7 +38,7 @@ while IFS=$'\t' read -r name ip; do
   raw="$scratch/$name.log"
   ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes \
     "root@$ip" journalctl -u mix-driver --since "$FROM" --until "$TO" \
-      --no-pager -o cat >"$raw"
+      --no-pager -o cat >"$raw" </dev/null
   jq -Rrc --arg source_vm "$name" '
     fromjson?
     | select(.event == "mix_window")
