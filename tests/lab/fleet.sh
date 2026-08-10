@@ -206,6 +206,48 @@ need_config() {
   done
 }
 
+# One controller can mutate a fleet at a time across every worktree. The lock
+# lives beside the shared inventory, so a second checkout cannot start a load-
+# affecting rollout while the first one is still changing ownership.
+acquire_fleet_operation_lock() {
+  local operation=$1 owner
+  FLEET_OPERATION_LOCK="$STATE/fleet-operation-$LAB_PREFIX.lock"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>>"$FLEET_OPERATION_LOCK"
+    if ! flock -n 9; then
+      owner=$(head -n 1 "$FLEET_OPERATION_LOCK" 2>/dev/null || true)
+      echo "fleet operation '$operation' refused: lock held at $FLEET_OPERATION_LOCK${owner:+ by $owner}" >&2
+      exit 1
+    fi
+    printf 'pid=%s command=%s started=%s\n' "$$" "$operation" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$FLEET_OPERATION_LOCK"
+    FLEET_OPERATION_LOCK_KIND=flock
+  elif command -v shlock >/dev/null 2>&1; then
+    if ! shlock -p "$$" -f "$FLEET_OPERATION_LOCK"; then
+      owner=$(head -n 1 "$FLEET_OPERATION_LOCK" 2>/dev/null || true)
+      echo "fleet operation '$operation' refused: lock held at $FLEET_OPERATION_LOCK${owner:+ by pid $owner}" >&2
+      exit 1
+    fi
+    FLEET_OPERATION_LOCK_KIND=shlock
+  else
+    FLEET_OPERATION_LOCK="$FLEET_OPERATION_LOCK.d"
+    if ! mkdir "$FLEET_OPERATION_LOCK"; then
+      echo "fleet operation '$operation' refused: lock held at $FLEET_OPERATION_LOCK" >&2
+      exit 1
+    fi
+    FLEET_OPERATION_LOCK_KIND=directory
+  fi
+  trap release_fleet_operation_lock EXIT
+}
+
+release_fleet_operation_lock() {
+  case "${FLEET_OPERATION_LOCK_KIND:-}" in
+    flock) flock -u 9 || true ;;
+    shlock) rm -f "$FLEET_OPERATION_LOCK" ;;
+    directory) rmdir "$FLEET_OPERATION_LOCK" 2>/dev/null || true ;;
+  esac
+  FLEET_OPERATION_LOCK_KIND=
+}
+
 target() {
   local node=$1 ip
   if [[ "${LAB_SSH_VIA_OVERLAY:-0}" == 1 ]]; then
@@ -2435,13 +2477,18 @@ REMOTE
 # behind an activation ceiling somewhere, so a restore burst is still
 # draining and a rollout must not restart the next node yet.
 wait_backlog_drained() {
-  local timeout=${1:-180} deadline output
+  local timeout=${1:-180} deadline output ready_samples=0
   deadline=$((SECONDS + timeout))
   while ((SECONDS < deadline)); do
     output=$(diagnose 2>&1) || true
     if grep -q '^ok peer ' <<<"$output" &&
       ! grep -Eq 'restoring=[1-9]' <<<"$output"; then
-      return
+      ((ready_samples += 1))
+      if ((ready_samples >= 2)); then
+        return
+      fi
+    else
+      ready_samples=0
     fi
     sleep 2
   done
@@ -2483,7 +2530,7 @@ REMOTE
 wait_ready() {
   local timeout=${1:-120}
   local expected=${2:-${#LOADED_NODES[@]}}
-  local deadline output peer_count diagnose_ok remaining attempt_timeout
+  local deadline output peer_count diagnose_ok remaining attempt_timeout ready_samples=0
   if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]]; then
     echo "wait-ready timeout must be a positive integer" >&2
     exit 2
@@ -2504,14 +2551,19 @@ wait_ready() {
       diagnose_ok=1
     fi
     peer_count=$(grep -c '^ok peer ' <<<"$output" || true)
-    # restoring>0 means a peer still has cold demand queued behind its
-    # activation ceiling: a restore burst is draining, so a rollout must not
-    # restart the next node yet.
+    # restoring>0 means a peer still has admitted or queued cold work. Require
+    # two clean observations so a replacement cannot publish one zero sample
+    # before its first requests arrive and advance the rollout prematurely.
     if [[ "$diagnose_ok" -eq 1 ]] &&
        [[ "$peer_count" -eq "$expected" ]] &&
        ! grep -Eq 'load_age_ms=unknown|rss_bytes=(0|unknown)|restoring=[1-9]' <<<"$output"; then
-      printf '%s\n' "$output"
-      return
+      ((ready_samples += 1))
+      if ((ready_samples >= 2)); then
+        printf '%s\n' "$output"
+        return
+      fi
+    else
+      ready_samples=0
     fi
     sleep 2
   done
@@ -3013,6 +3065,17 @@ case "$command" in
     ;;
   *)
     need_config
+    case "$command" in
+      provision-reaper | provision | provision-step | renew-lease | setup | overlay | \
+        upload | upload-celld | upload-image | pull-image | configure | deploy | \
+        deploy-density | deploy-chat | deploy-rpo-writer | deploy-actor-bench | \
+        deploy-stream-probe | deploy-services | deploy-worker-bench | \
+        deploy-stateful-cutover | deploy-example | deploy-assets | start-loaded | \
+        restart-loaded | kill-loaded | start-spare | start-all | listener-backlog | \
+        stop-all | fresh-local-state | destroy)
+        acquire_fleet_operation_lock "$command"
+        ;;
+    esac
     case "$command" in
       setup | overlay | overlay-status | upload | upload-celld | upload-image | \
         pull-image | configure | deploy | deploy-density | deploy-chat | deploy-rpo-writer | deploy-actor-bench | \

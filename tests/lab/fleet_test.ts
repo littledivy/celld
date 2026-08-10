@@ -109,6 +109,26 @@ Deno.test("release lab bounds every readiness diagnosis by the remaining deadlin
   );
 });
 
+Deno.test("release lab requires stable cold readiness and one mutating controller", async () => {
+  const fleet = await Deno.readTextFile(
+    new URL("./fleet.sh", import.meta.url),
+  );
+  assert.match(
+    fleet,
+    /FLEET_OPERATION_LOCK="\$STATE\/fleet-operation-\$LAB_PREFIX\.lock"/,
+  );
+  assert.match(fleet, /command -v flock[\s\S]*command -v shlock/);
+  assert.match(
+    fleet,
+    /restart-loaded \| kill-loaded[\s\S]*acquire_fleet_operation_lock "\$command"/,
+  );
+  assert.match(
+    fleet,
+    /wait_backlog_drained\(\)[\s\S]*ready_samples >= 2/,
+  );
+  assert.match(fleet, /restoring=\[1-9\]/);
+});
+
 Deno.test("release lab gives staged binaries an explicit serial restart path", async () => {
   const fleet = await Deno.readTextFile(
     new URL("./fleet.sh", import.meta.url),
@@ -906,7 +926,7 @@ case "$*" in
 esac
 printf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}
 case "$*" in
-  *"bash -s") cat > ${JSON.stringify(setupScript)} ;;
+  *"bash -s"*) cat > ${JSON.stringify(setupScript)} ;;
 esac
 `,
     );
@@ -1016,7 +1036,7 @@ Deno.test("release lab prepares provisioned nodes concurrently", async () => {
       `#!/bin/sh
 case "$*" in
   *" true") exit 0 ;;
-  *"bash -s")
+  *"bash -s"*)
     target=$(printf '%s\\n' "$*" | sed -n 's/.*root@\\([^ ]*\\).*/\\1/p')
     cat > ${JSON.stringify(state)}/setup-"$target".sh
     touch ${JSON.stringify(state)}/started-"$target"
