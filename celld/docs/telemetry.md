@@ -90,29 +90,33 @@ that reads one day therefore touches only that day's files.
 
 ## File size and compaction
 
-celld writes one Parquet file for each flush. A frequent flush makes
-many small files, and DuckDB opens every file a query reads, so many
-small files make a query slow. celld therefore flushes on a time
-limit and a size limit, and it uses the limit it reaches first. The
-defaults are 300 seconds and 5 MB, so a busy node writes few large
-files and an idle node writes one small file every 300 seconds.
+celld writes one Parquet file for each flush, on a time limit or a
+size limit, whichever it reaches first. The defaults are 5 minutes
+(`CELLD_OTEL_FLUSH_MS=300000`) and 5 MB (`CELLD_OTEL_FLUSH_BYTES=5242880`).
 
-The flush interval also controls how soon a query sees an event. A
-sink writes a batch only at a flush, so a query cannot see an event
-until the next flush, up to one interval later. The bucket sink wants
-a long interval for large files, therefore it suits an analysis of
-past events, not a view of the current second. The `otlp` sink wants a
-short interval, because a collector expects frequent small batches,
-therefore it suits a live view. A short `CELLD_OTEL_FLUSH_MS` gives the
-bucket sink a live view too, but it makes many small files, so the two
-goals pull against each other.
+Keep the defaults if you run no compaction job. They make files large
+enough for a fast query with no other moving part. A query sees an
+event up to 5 minutes after the request, so the default suits an
+investigation after the fact.
 
-celld does not compact old files, so compaction is a separate task.
-The serving path must not do storage maintenance, and each node writes
-only its own files, therefore a node never rewrites the store while it
-serves. A maintenance job outside celld reads the many files of a past
-hour and writes one file in their place. DuckDB can do this compaction
-itself:
+Set `CELLD_OTEL_FLUSH_MS=10000` for a near-live view, such as a
+dashboard or an active debug session: a query then sees an event
+within 10 seconds. A short flush makes many small files, and DuckDB
+opens every file a query reads, so you must also run the compaction
+job below. Turn on the compaction job first, then shorten the flush,
+or queries grow slow within hours.
+
+The `otlp` sink is the other route to a near-live view. It sends each
+batch to a collector, so set the same short `CELLD_OTEL_FLUSH_MS`.
+
+## Compaction
+
+Run a compaction job on a maintenance node, not on a celld node. celld
+does not compact its own files, because the serving path must not do
+storage maintenance and each node writes only the files it produced.
+
+The job rewrites one past hour of small files into one large file.
+DuckDB does the work:
 
 ```sql
 COPY (
@@ -123,8 +127,8 @@ COPY (
   (FORMAT parquet, COMPRESSION zstd);
 ```
 
-The compaction also shrinks the data, because zstd compresses one
-large sorted batch better than many small files. The job must delete
-the source files after it writes the compacted file. The job must
-compact only a past hour, because a node still writes to the current
-hour.
+Run the job once an hour, for the hour that just ended. Do not compact
+the current hour, because a node still writes to it. Delete the source
+files after DuckDB writes the compacted file. The compacted file is
+also smaller, because zstd compresses one sorted batch better than
+many separate files.
