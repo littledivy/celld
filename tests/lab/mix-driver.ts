@@ -8,6 +8,7 @@
 //   MIX_THREADS      worker shards (default: cpu count - 2)
 //   MIX_CELLS        read space size (default 40000)
 //   MIX_HOT_CELLS    hot write set size (default 50)
+//   MIX_HOT_PREFIX   versioned durable write set (default hot-v2)
 //   MIX_WRITE_RATE   durable logical writes per second (default 10)
 //   MIX_ATTEMPT_TIMEOUT_MS  one transport attempt (default 25000)
 //   MIX_LOGICAL_TIMEOUT_MS  complete retry deadline (default 30000)
@@ -27,6 +28,7 @@ const threads = Number(
 );
 const cells = Number(Deno.env.get("MIX_CELLS") ?? 40_000);
 const hotCells = Number(Deno.env.get("MIX_HOT_CELLS") ?? 50);
+const hotPrefix = Deno.env.get("MIX_HOT_PREFIX") ?? "hot-v2";
 const writeRate = Number(Deno.env.get("MIX_WRITE_RATE") ?? 10);
 const timeoutMs = Number(Deno.env.get("MIX_ATTEMPT_TIMEOUT_MS") ?? 25_000);
 const logicalDeadlineMs = Number(Deno.env.get("MIX_LOGICAL_TIMEOUT_MS") ?? 30_000);
@@ -92,6 +94,7 @@ for (let shard = 0; shard < threads; shard++) {
     targets,
     cells,
     hotCells,
+    hotPrefix,
     rate: rate / threads,
     writeRate: writeRate / threads,
     timeoutMs,
@@ -115,6 +118,7 @@ console.error(JSON.stringify({
   threads,
   cells,
   hot_cells: hotCells,
+  hot_prefix: hotPrefix,
   write_rate: writeRate,
   attempt_timeout_ms: timeoutMs,
   logical_timeout_ms: logicalDeadlineMs,

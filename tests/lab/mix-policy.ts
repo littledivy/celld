@@ -30,6 +30,10 @@ export function operationId(
   return `${driverId}:${runId}:${shard}:${sequence}`;
 }
 
+export function writePath(prefix: string, index: number, writeId: string): string {
+  return `/w/${encodeURIComponent(prefix)}-${index}/write?write_id=${encodeURIComponent(writeId)}`;
+}
+
 export function retryableFailure(kind: string): boolean {
   if (kind === "connect" || kind === "timeout") return true;
   const status = /^http_(\d+)$/.exec(kind);

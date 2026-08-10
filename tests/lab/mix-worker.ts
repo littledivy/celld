@@ -3,7 +3,7 @@
 // for logical operations and transport attempts. A retry can therefore hide
 // a brief backend outage without hiding that outage from the measurements.
 
-import { executeWithRetry, operationId, retryableFailure } from "./mix-policy.ts";
+import { executeWithRetry, operationId, retryableFailure, writePath } from "./mix-policy.ts";
 
 interface Start {
   shard: number;
@@ -12,6 +12,7 @@ interface Start {
   targets: string[];
   cells: number;
   hotCells: number;
+  hotPrefix: string;
   rate: number;
   writeRate: number;
   timeoutMs: number;
@@ -77,9 +78,11 @@ const request = async () => {
   summary().logicalOffered++;
   const write = Math.random() < cfg.writeRate / cfg.rate;
   const path = write
-    ? `/w/hot-${Math.floor(Math.random() * cfg.hotCells)}/write?write_id=${
-      encodeURIComponent(operationId(cfg.driverId, cfg.runId, cfg.shard, writeSeq++))
-    }`
+    ? writePath(
+      cfg.hotPrefix,
+      Math.floor(Math.random() * cfg.hotCells),
+      operationId(cfg.driverId, cfg.runId, cfg.shard, writeSeq++),
+    )
     : `/w/mix-${Math.floor(Math.random() * cfg.cells)}`;
 
   const result = await executeWithRetry({

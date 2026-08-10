@@ -12,7 +12,7 @@ import {
   sameLedger,
 } from "./fault-probe.ts";
 import { createLocalCredentials } from "./r2-local-credentials.ts";
-import { executeWithRetry, operationId, retryableFailure } from "./mix-policy.ts";
+import { executeWithRetry, operationId, retryableFailure, writePath } from "./mix-policy.ts";
 import { assessDriverPortCapacity, peakConnectionsPerIngress } from "./run-chat.ts";
 import {
   durableMessageIds,
@@ -51,6 +51,13 @@ Deno.test("standing mix operation IDs are unique across drivers and runs", () =>
   assert.notEqual(id, operationId("driver-2", "run-a", 2, 3));
   assert.notEqual(id, operationId("driver-1", "run-b", 2, 3));
   assert.notEqual(id, operationId("driver-1", "run-a", 3, 3));
+});
+
+Deno.test("standing mix isolates each versioned durable write set", () => {
+  assert.equal(
+    writePath("hot retry/v1", 7, "driver:run:0:1"),
+    "/w/hot%20retry%2Fv1-7/write?write_id=driver%3Arun%3A0%3A1",
+  );
 });
 
 Deno.test("standing mix retries transport and server failures only", () => {
