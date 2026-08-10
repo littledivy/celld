@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Install haproxy on one node (the spare) and point it at the loaded fleet,
 # so the fault timeline can be measured through the front door a real
-# deployment has. Round robin, active health checks against /health, and the
-# check cadence is printed so the chart's conditions row can quote it.
+# deployment has. Round robin, active checks against celld's node-local health
+# endpoint, and the check cadence is printed for the chart conditions row.
 #
 # usage: lb-setup.sh <lb-ssh> <nodes-json> [listen-port]
 # nodes-json is the same [{name, ip, ssh}, ...] the collector takes; the ip
@@ -39,7 +39,9 @@ frontend fleet
 
 backend celld
   balance roundrobin
-  option httpchk GET /health
+  # An application path can route to one cell owner. Its failure would then
+  # mark every backend down together instead of checking each process.
+  option httpchk GET /__celld/health
 $servers
 CFG
   systemctl restart haproxy

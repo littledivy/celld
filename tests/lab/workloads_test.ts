@@ -35,6 +35,14 @@ import {
 } from "./working-set.ts";
 import { summarizeWorkingSet } from "./summarize-working-set.ts";
 
+Deno.test("standing HAProxy checks each celld process without routing a cell", async () => {
+  const setup = await Deno.readTextFile(
+    fileURLToPath(new URL("./chart/lb-setup.sh", import.meta.url)),
+  );
+  assert.match(setup, /option httpchk GET \/__celld\/health/);
+  assert.doesNotMatch(setup, /^\s*option httpchk GET \/health\s*$/m);
+});
+
 Deno.test("standing mix operation IDs are unique across drivers and runs", () => {
   const id = operationId("driver-1", "run-a", 2, 3);
   assert.equal(id, "driver-1:run-a:2:3");
