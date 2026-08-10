@@ -55,11 +55,11 @@ export class Cell {
           this.operationsSinceSweep++;
         }
         writes = this.sql.exec("SELECT writes FROM mix_state WHERE singleton = 1").one().writes;
-        // The client retries for at most 12 seconds. Keep five times that
+        // The client retries for at most 30 seconds. Keep five times that
         // horizon, then bound the idempotency table without adding a delete to
         // every write transaction.
         if (this.operationsSinceSweep >= 128) {
-          this.sql.exec("DELETE FROM mix_ops WHERE seen_ms < ?", now - 60_000);
+          this.sql.exec("DELETE FROM mix_ops WHERE seen_ms < ?", now - 150_000);
           this.operationsSinceSweep = 0;
         }
       });
