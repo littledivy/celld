@@ -97,6 +97,16 @@ limit and a size limit, and it uses the limit it reaches first. The
 defaults are 300 seconds and 5 MB, so a busy node writes few large
 files and an idle node writes one small file every 300 seconds.
 
+The flush interval also controls how soon a query sees an event. A
+sink writes a batch only at a flush, so a query cannot see an event
+until the next flush, up to one interval later. The bucket sink wants
+a long interval for large files, therefore it suits an analysis of
+past events, not a view of the current second. The `otlp` sink wants a
+short interval, because a collector expects frequent small batches,
+therefore it suits a live view. A short `CELLD_OTEL_FLUSH_MS` gives the
+bucket sink a live view too, but it makes many small files, so the two
+goals pull against each other.
+
 celld does not compact old files, so compaction is a separate task.
 The serving path must not do storage maintenance, and each node writes
 only its own files, therefore a node never rewrites the store while it
