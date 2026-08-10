@@ -52,6 +52,7 @@ import {
 } from "./modes_waker_gc.ts";
 import { workerdCompatibilityRunsAcrossRuntimeModes } from "./modes_workerd.ts";
 import {
+  abandonedCapacityWaitIsCancelledNotRetained,
   capacitySamplingOutrunsSlowMaintenanceSweep,
   concurrentCapacityHandoffsReserveBeforeActivation,
   fullNodeDeclinesPlacementsToSpare,
@@ -2705,6 +2706,7 @@ if (selectedSuite === "pressure-sticky") {
 } else if (selectedSuite === "capacity") {
   await concurrentCapacityHandoffsReserveBeforeActivation();
   await transientCapacityWaitsForPressureShedding();
+  await abandonedCapacityWaitIsCancelledNotRetained();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await fullNodeDeclinesPlacementsToSpare();
@@ -2713,6 +2715,7 @@ if (selectedSuite === "pressure-sticky") {
 } else if (selectedSuite === "capacity-admission") {
   await concurrentCapacityHandoffsReserveBeforeActivation();
   await transientCapacityWaitsForPressureShedding();
+  await abandonedCapacityWaitIsCancelledNotRetained();
 } else if (selectedSuite === "sampling") {
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
@@ -2848,6 +2851,7 @@ if (selectedSuite === "all") {
   await socketFramesStayOrderedPerSocket();
   await concurrentCapacityHandoffsReserveBeforeActivation();
   await transientCapacityWaitsForPressureShedding();
+  await abandonedCapacityWaitIsCancelledNotRetained();
   await capacitySamplingOutrunsSlowMaintenanceSweep();
   await idleEvictionRechecksAfterSlowReplicaVerification();
   await fullNodeDeclinesPlacementsToSpare();

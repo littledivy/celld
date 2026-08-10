@@ -1510,3 +1510,141 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     await stop([child], [bucket.server], [runtime]);
   }
 }
+
+/// The black-box regression for disconnect cancellation
+/// ([[engine/fleet-cold-activation-r2-storm]]): block activation with a
+/// pinned resident, disconnect a queued cold request, then prove the
+/// abandoned cell never claims, restores, starts, or displaces another
+/// cell -- and that a live request for it afterwards still works.
+export async function abandonedCapacityWaitIsCancelledNotRetained(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.state = state; }
+      fetch(request) {
+        if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+          const pair = new WebSocketPair();
+          // A plain accept keeps the pin non-hibernatable, so the resident
+          // holds the node's only slot for the whole test.
+          pair[0].accept();
+          return new Response(null, { status: 101, webSocket: pair[1] });
+        }
+        return new Response("served");
+      }
+    }
+    export default {
+      fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") return new Response("cap-cancel-ready");
+        const name = url.searchParams.get("name") ?? "missing";
+        return env.OBJECT.getByName(name).fetch(new Request(
+          "http://object/?name=" + encodeURIComponent(name),
+          request,
+        ));
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtime = await Deno.makeTempDir({ prefix: "cap-cancel-runtime-" });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+      "--advertise",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtime,
+      CELLD_NODE: "cap-cancel-node",
+      CELLD_WORKERS: "4",
+      CELLD_TTL_MS: "10000",
+      CELLD_IDLE_EVICT_S: "3600",
+      CELLD_MAX_RESIDENT_CELLS: "1",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  const abandonedScope = "TestObject:cap-cancel-abandoned";
+  const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  let pin: WebSocket | undefined;
+  try {
+    await waitForBody(port, "cap-cancel-ready", "/health");
+    pin = new WebSocket(`ws://127.0.0.1:${port}/?name=cap-cancel-pin`);
+    await new Promise<void>((resolve, reject) => {
+      pin!.onopen = () => resolve();
+      pin!.onerror = () => reject(new Error("pin websocket failed"));
+    });
+
+    // A cold request queues behind the pinned resident, then its client
+    // disconnects while the route is still resolving.
+    const controller = new AbortController();
+    const abandoned = fetch(
+      `http://127.0.0.1:${port}/do/cap-cancel-abandoned`,
+      { signal: controller.signal },
+    ).then((response) => response.text(), () => "aborted");
+    await settle(400);
+    controller.abort();
+    assert.equal(await abandoned, "aborted");
+
+    // The abandoned cell must never claim, restore, start, or publish.
+    await settle(1500);
+    assert.deepEqual(
+      bucket.keys().filter((key) => key.startsWith(`cells/${abandonedScope}/`)),
+      [],
+      "an abandoned capacity wait must write nothing for its cell",
+    );
+
+    // Freeing the slot must not resurrect it: with the pin closed the cell
+    // is evictable, and a retained waiter would displace it now.
+    pin.close();
+    pin = undefined;
+    await settle(800);
+    assert.equal(
+      bucket.keys().some((key) => key.startsWith(`cells/${abandonedScope}/`)),
+      false,
+      "freed capacity must not activate a request whose caller is gone",
+    );
+    const state = JSON.parse(
+      await (await fetch(`http://127.0.0.1:${port}/state`)).text(),
+    );
+    assert.equal(
+      state.residents.includes(abandonedScope),
+      false,
+      "the abandoned cell must not become resident",
+    );
+
+    // A live request afterwards still activates the cell normally.
+    const revived = await fetch(
+      `http://127.0.0.1:${port}/do/cap-cancel-abandoned`,
+    );
+    assert.equal(revived.status, 200);
+    assert.equal(await revived.text(), "served");
+    assert.equal(
+      bucket.keys().includes(`cells/${abandonedScope}/own.json`),
+      true,
+      "a live request after the cancellation claims the cell normally",
+    );
+  } finally {
+    pin?.close();
+    await stop([child], [bucket.server], [runtime]);
+  }
+}

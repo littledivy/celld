@@ -431,4 +431,36 @@ mod tests {
             "a capacity waiter is part of the restore backlog"
         );
     }
+
+    /// A caller that hangs up takes its capacity wait with it. The shell
+    /// now delivers `Event::Cancel` when a client disconnects mid-route;
+    /// this is the state that must unwind -- abandoned capacity waiters
+    /// were the backlog that congested the 2026-08-10 fleet incident.
+    #[test]
+    fn a_cancelled_capacity_wait_is_unqueued_not_retained() {
+        let mut sim = crowded(Stall::EnsureDurable);
+        sim.deliver(Event::Cancel { request: 2 });
+        assert!(
+            sim.state.waiting().is_empty(),
+            "the abandoned request must leave the capacity queue"
+        );
+        assert_eq!(
+            sim.state.activation_backlog(),
+            0,
+            "an abandoned wait must not read as restore backlog"
+        );
+        assert!(
+            !matches!(sim.phase("b"), Some(Phase::WaitingCapacity)),
+            "the cell must not stay parked for a caller that is gone, got {:?}",
+            sim.phase("b")
+        );
+        // And the cancel must not strand the node: the stalled eviction of
+        // `a` still expires on its deadline and returns the cell.
+        sim.run_until(DEADLINE_MS * 4);
+        assert!(
+            matches!(sim.phase("a"), Some(Phase::Resident { .. })),
+            "the eviction deadline path is unaffected, got {:?}",
+            sim.phase("a")
+        );
+    }
 }
