@@ -636,13 +636,12 @@ impl State {
         self.eviction_permits.len()
     }
 
-    /// Cold demand this node has admitted but not started: cells queued
-    /// behind the activation ceiling plus cells waiting for a residency
-    /// slot. Zero in steady state -- in-flight restores below the ceiling
-    /// are normal -- so a rollout reads any positive value as a restore
-    /// burst that has not finished draining.
+    /// Cold routes that have not finished: cells that hold an activation
+    /// permit plus cells queued behind the activation ceiling. A capacity
+    /// waiter already holds a permit, so this counts every cell once. A
+    /// rollout waits for zero before it removes more warm capacity.
     pub fn activation_backlog(&self) -> usize {
-        self.activation_waiters.len() + self.capacity_waiters.len()
+        self.activation_permits.len() + self.activation_waiters.len()
     }
 
     /// Cheap internal consistency gate run by both executors after every event.

@@ -6,6 +6,8 @@ if (!binary) {
   throw new Error("usage: celld.ts /path/to/celld");
 }
 
+const childStderr = new WeakMap<Deno.ChildProcess, Promise<string>>();
+
 function freePort(): number {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const port = (listener.addr as Deno.NetAddr).port;
@@ -33,6 +35,10 @@ async function start(
     stdout: "null",
     stderr: "piped",
   }).spawn();
+  // Drain immediately. A child that repeatedly reports an injected storage
+  // failure can fill the OS pipe before stop() waits for its exit.
+  const stderr = new Response(child.stderr).text();
+  childStderr.set(child, stderr);
   const origin = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -49,15 +55,14 @@ async function start(
     if (!(error instanceof TypeError)) throw error;
   }
   const status = await child.status;
-  const stderr = await new Response(child.stderr).text();
-  throw new Error(`celld did not become ready (exit ${status.code}): ${stderr}`);
+  throw new Error(`celld did not become ready (exit ${status.code}): ${await stderr}`);
 }
 
 async function stop(child: Deno.ChildProcess, origin: string) {
   await fetch(`${origin}/shutdown`).catch(() => {});
   const status = await child.status;
   if (!status.success) {
-    const stderr = await new Response(child.stderr).text();
+    const stderr = await childStderr.get(child) ?? "stderr unavailable";
     throw new Error(`celld exited ${status.code}: ${stderr}`);
   }
 }
@@ -2435,6 +2440,8 @@ Deno.test("celld sheds an idle resident when capacity is exhausted", async () =>
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
+      evicting: 0,
+      restoring: 0,
       shedding: null,
       residents: ["b"],
       published: ["b"],
@@ -3161,10 +3168,24 @@ Deno.test("celld resets a cell rather than keep state it cannot prove durable", 
     assertEquals(await (await fetch(`${origin}/counter?name=gated`)).text(), "1");
     // Break replication and commit one more. Its gate can never open, so the
     // caller is abandoned without an acknowledgement.
+    const replicaWrites = () =>
+      s3.requests.filter(({ method, key }) => method === "PUT" && key.includes("/ltx/"))
+        .length;
+    const writesBeforeFailure = replicaWrites();
     s3.failReplicaWrites = true;
-    fetch(`${origin}/counter?name=gated`, {
+    const unproven = fetch(`${origin}/counter?name=gated`, {
       signal: AbortSignal.timeout(2_000),
     }).then((response) => response.body?.cancel()).catch(() => {});
+    // The first request can hibernate before this fetch reaches the cell. Do
+    // not mistake that earlier occupied=0 for the failed write's reset.
+    const attemptedDeadline = Date.now() + 5_000;
+    while (replicaWrites() === writesBeforeFailure && Date.now() < attemptedDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(
+      replicaWrites() > writesBeforeFailure,
+      "the injected replica failure was never exercised",
+    );
     // The failed proof resets the cell -- no eviction was asked for.
     const deadline = Date.now() + 15_000;
     let occupied = 1;
@@ -3179,6 +3200,7 @@ Deno.test("celld resets a cell rather than keep state it cannot prove durable", 
       "a cell holding state it could not prove durable must reset, not stay \
        resident serving that state",
     );
+    await unproven;
     // Replication heals; the next request restores from the bucket. "2" is
     // the acked history plus this request; "3" would be the node serving a
     // write it told no one about.
@@ -3697,6 +3719,8 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
     assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 0,
+      evicting: 0,
+      restoring: 0,
       shedding: null,
       residents: [],
       published: [],
@@ -3709,6 +3733,8 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
+      evicting: 0,
+      restoring: 0,
       shedding: null,
       residents: ["Counter:counter-a"],
       published: ["Counter:counter-a"],
@@ -4107,6 +4133,8 @@ Deno.test("celld releases residency when cell storage cannot open", async () => 
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 0,
+      evicting: 0,
+      restoring: 0,
       shedding: null,
       residents: [],
       published: [],
@@ -4129,6 +4157,8 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
     assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 1,
+      evicting: 0,
+      restoring: 0,
       shedding: null,
       residents: ["a"],
       published: ["a"],
@@ -4144,6 +4174,8 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
     assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 0,
+      evicting: 0,
+      restoring: 0,
       shedding: null,
       residents: [],
       published: [],
@@ -4168,6 +4200,8 @@ Deno.test("celld publish failure never leaks a resident route and retries cleanl
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 0,
+      evicting: 0,
+      restoring: 0,
       shedding: null,
       residents: [],
       published: [],
@@ -4181,6 +4215,8 @@ Deno.test("celld publish failure never leaks a resident route and retries cleanl
     assertEquals((await json(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
+      evicting: 0,
+      restoring: 0,
       shedding: null,
       residents: ["x"],
       published: ["x"],

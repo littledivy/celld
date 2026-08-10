@@ -20,6 +20,11 @@ fn cold_routes_are_admitted_fifo_before_the_first_io() {
         },
     ));
     assert!(matches!(first, Effect::ReadOwner { ref cell, .. } if cell == "first"));
+    assert_eq!(
+        state.activation_backlog(),
+        1,
+        "the rollout signal must include admitted ownership reads",
+    );
 
     assert!(on_event(
         &mut state,
@@ -39,6 +44,7 @@ fn cold_routes_are_admitted_fifo_before_the_first_io() {
     .is_empty());
     assert_eq!(state.activating(), 1);
     assert_eq!(state.activation_waiting(), ["second", "third"]);
+    assert_eq!(state.activation_backlog(), 3);
     assert_eq!(state.phase("second"), Some(&Phase::WaitingActivation));
 
     let released = on_event(
@@ -56,6 +62,7 @@ fn cold_routes_are_admitted_fifo_before_the_first_io() {
     ));
     assert_eq!(state.activating(), 1);
     assert_eq!(state.activation_waiting(), ["third"]);
+    assert_eq!(state.activation_backlog(), 2);
 }
 
 #[test]

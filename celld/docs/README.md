@@ -227,12 +227,12 @@ report identifies expired records, unsafe or incorrect advertised
 addresses, peers that it cannot reach, authentication failures, and
 protocol versions that do not agree.
 
-Each node line also shows `restoring`. This is the count of cells that
-wait to cold-restore because the node is at its activation ceiling. The
-value is zero in a steady state, and it rises only while a restore burst
-saturates the node. During a rolling update, you can wait for every node
-to report `restoring=0` before you restart the next node, so one restart's
-restore burst drains before the next begins.
+Each node line also shows `restoring`. This value counts each cold route that
+holds an activation permit or waits for one. A capacity waiter already holds
+a permit, so the value counts each cold route once. During a rolling update,
+you must wait for every node to report `restoring=0` before you restart the
+next node. Therefore, one restart's cold work finishes before the next restart
+removes more warm capacity.
 
 ## Environment variables
 

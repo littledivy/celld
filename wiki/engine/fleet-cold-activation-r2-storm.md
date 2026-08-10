@@ -1,7 +1,7 @@
 # Fleet cold-activation overload spiral
 
-**Status: open engine failure mode, observed 2026-08-09 and refined
-2026-08-10.** A rolling restart under load can leave cold-route work alive
+**Status: correction implemented, fleet validation pending; observed
+2026-08-09 and refined 2026-08-10.** A rolling restart under load can leave cold-route work alive
 after every caller has disconnected. A resident ceiling then turns that work
 into a long activation queue and eviction churn. Object-store latency can
 trigger the overload, but it did not sustain the 2026-08-10 recurrence.
@@ -9,6 +9,35 @@ trigger the overload, but it did not sustain the 2026-08-10 recurrence.
 This is an availability failure. The incident found no acknowledged write
 loss and did not test RPO=0. A correction must preserve the existing rules for
 an ambiguous ownership CAS and an output-gated write.
+
+## A balanced reproduction isolated cancellation from skew
+
+At 04:58Z, the same fleet reached 3,001 successful requests per second with
+approximately 0.7 timeout failures per second. All 18 nodes held between
+2,148 and 2,305 cells. No node reported pressure, shedding, or queued cold
+work. This result corrected the earlier skewed baseline: a balanced fleet can
+serve the 3,000 rps workload.
+
+A serial binary rollout then restarted two loaded nodes. Each stop consumed
+the complete 30-second Docker grace. The first node logged 37 failed
+ownership releases and 10 Tokio shutdown panics. The second logged 26 failed
+releases and seven panics. The rollout advanced while failures were still
+10-16% because `restoring=0` excluded cold work that already held an
+activation permit. Failures returned to zero approximately two minutes after
+the rollout stopped.
+
+A later full restart removed almost all residency. A new load ramp reproduced
+the cancellation spiral from a balanced empty fleet. At 39 seconds, the fleet
+held 18,355 cells with a range of 932-1,124 per node, but it served only 156
+rps and recorded 6,656 timeouts in the ten-second driver windows.
+`restoring` reached 3,495. At 79 seconds, it reached 11,606 and the two driver
+windows contained 15,951 timeouts. The drivers stopped before the ramp
+reached 3,000 rps.
+
+This run separates two properties. Placement distributed abandoned work
+evenly, so an even resident count did not mean healthy load distribution.
+The missing cancellation alone can create the positive-feedback queue from a
+balanced start.
 
 ## The 2026-08-10 incident was not a clean capacity test
 
@@ -128,13 +157,33 @@ resident budget, start another cold request, disconnect it before its first
 route effect, and prove that it causes no later restore, startup, publication,
 or capacity replacement.
 
+The implemented black-box regression creates 32 Worker-to-Durable-Object cold
+routes with one activation slot and delays every ownership operation. It waits
+until all 32 routes enter admission, disconnects every caller, and then submits
+a live sentinel. The test leaves 31 routes queued on `fcfdc8fb`. The corrected
+binary leaves at most the one ownership operation already in flight and passes
+three consecutive runs. A separate test keeps an idle HTTP/1 connection open
+and proves that shutdown closes it and exits in less than five seconds.
+
+The correction changes the rollout signal too. `restoring` now counts every
+cell that holds an activation permit plus every cell queued for one. A
+capacity waiter already holds a permit, so the count includes active and
+queued cold work exactly once. The fleet gate requires two consecutive zero
+observations before another restart.
+
 ## Correction boundaries
 
-The first correction is to propagate a dropped route waiter into
-`Event::Cancel`. Cancellation before an ownership mutation can remove all
-work. Cancellation after an ambiguous CAS can still require reconciliation,
-but it must not retain a caller or execute its handler. Any deliberate warming
-after cancellation needs a separate bounded background budget.
+The first correction gives each HTTP connection ownership of its active Worker
+request IDs. A transport close aborts those requests even when Hyper retains a
+service future. A cancelled Worker with no `waitUntil` work drops its host ops,
+and every Durable Object host op owns an internal cancellation channel. Dropping
+that route waiter emits `Event::Cancel`.
+
+Cancellation in an admission queue removes all work. An ownership operation
+that is already in flight can still finish because an ambiguous CAS requires
+reconciliation, but it does not retain the caller or execute its handler. Any
+deliberate warming after cancellation needs a separate bounded background
+budget.
 
 The resident-cap path also needs isolation from ordinary route resolution.
 A capacity waiter must not consume every permit needed to discover that an

@@ -75,6 +75,7 @@ if (
     "managed-failover",
     "origins",
     "explorer",
+    "activation-cancel",
     "activation-startup",
     "lease-authority",
     "owner-routing",
@@ -102,7 +103,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|origins|explorer|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 async function publicHelpListsConfigurationSurface(): Promise<void> {
@@ -1348,6 +1349,174 @@ async function coldActivationsRespectDedicatedBudget(): Promise<void> {
   }
 }
 
+async function cancelledColdRoutesReleaseActivationAdmission(): Promise<void> {
+  const source = `
+    export class TestObject {
+      fetch() { return new Response("ok"); }
+    }
+    export default {
+      fetch(request, env) {
+        const name = new URL(request.url).searchParams.get("name") ?? "one";
+        return env.OBJECT.getByName(name).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    cellOwnershipDelayMs: 2_000,
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "celld-activation-cancel-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      CELLD_NODE: "activation-cancel",
+      CELLD_WORKERS: "32",
+      CELLD_ACTIVATIONS: "1",
+      CELLD_TTL_MS: "10000",
+      CELLD_IDLE_EVICT_S: "60",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  try {
+    await waitForBody(port, '{"ok":true}', "/__celld/health");
+    const controllers = Array.from({ length: 32 }, () => new AbortController());
+    const abandoned = controllers.map((controller, index) =>
+      fetch(`http://127.0.0.1:${port}/?name=abandoned-${index}`, {
+        signal: controller.signal,
+      }).catch(() => null)
+    );
+    const admissionDeadline = Date.now() + 10_000;
+    let restoring = 0;
+    while (restoring < controllers.length && Date.now() < admissionDeadline) {
+      const state = await fetch(`http://127.0.0.1:${port}/state`, {
+        signal: AbortSignal.timeout(1_000),
+      });
+      restoring = Number(
+        ((await state.json()) as { restoring: number }).restoring,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(
+      restoring,
+      controllers.length,
+      "every abandoned Worker route must reach cold-route admission",
+    );
+    assert.equal(
+      bucket.maxConcurrentCellOwnershipRequests(),
+      1,
+      "the abandoned requests must reach cold-route admission",
+    );
+    for (const controller of controllers) {
+      controller.abort(new Error("test caller disconnected"));
+    }
+    await Promise.allSettled(abandoned);
+
+    const cancellationDeadline = Date.now() + 5_000;
+    while (restoring > 1 && Date.now() < cancellationDeadline) {
+      const state = await fetch(`http://127.0.0.1:${port}/state`, {
+        signal: AbortSignal.timeout(1_000),
+      });
+      restoring = Number(
+        ((await state.json()) as { restoring: number }).restoring,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(
+      restoring <= 1,
+      `disconnected Worker routes must leave cold admission; ${restoring} remain`,
+    );
+
+    const started = Date.now();
+    const sentinel = await fetch(
+      `http://127.0.0.1:${port}/?name=live-sentinel`,
+      { signal: AbortSignal.timeout(10_000) },
+    );
+    const text = await sentinel.text();
+    assert.equal(sentinel.status, 200, text);
+    assert.equal(text, "ok");
+    assert.ok(
+      Date.now() - started < 10_000,
+      "a live route must not wait behind disconnected cold callers",
+    );
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // The process may already have exited after a failed assertion.
+    }
+    await child.status.catch(() => null);
+    await bucket.server.shutdown().catch(() => {});
+    await Deno.remove(runtimeDirectory, { recursive: true }).catch(() => {});
+  }
+}
+
+async function idleKeepAliveDoesNotPinShutdown(): Promise<void> {
+  const bucket = managedBucket(
+    `export default { fetch() { return new Response("ok"); } };`,
+  );
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "celld-idle-keepalive-drain-",
+  });
+  const port = availableLoopbackPort();
+  const child = new Deno.Command(binary, {
+    args: [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      origin(bucket.server),
+      "--listen",
+      `127.0.0.1:${port}`,
+    ],
+    env: {
+      TMPDIR: runtimeDirectory,
+      CELLD_NODE: "idle-keepalive-drain",
+      AWS_ACCESS_KEY_ID: "standalone-access",
+      AWS_SECRET_ACCESS_KEY: "standalone-secret",
+      AWS_REGION: "auto",
+      AWS_EC2_METADATA_DISABLED: "true",
+      RUST_LOG: "error",
+    },
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  let stopStarted = 0;
+  try {
+    await waitForBody(port, '{"ok":true}', "/__celld/health");
+    stopStarted = Date.now();
+  } finally {
+    await stop([child], [bucket.server], [runtimeDirectory]);
+  }
+  const stopElapsed = Date.now() - stopStarted;
+  assert.ok(
+    stopElapsed < 5_000,
+    `an idle keep-alive must not pin graceful shutdown; took ${stopElapsed}ms`,
+  );
+}
+
 async function activationWaitsForIsolateStartup(): Promise<void> {
   if (!requiresDebugBuild("activationWaitsForIsolateStartup")) return;
   const source = `
@@ -2405,6 +2574,9 @@ if (selectedSuite === "pressure-sticky") {
   await socketFramesStayOrderedPerSocket();
 } else if (selectedSuite === "explorer") {
   await sqliteExplorerReadsHibernatedReplica();
+} else if (selectedSuite === "activation-cancel") {
+  await cancelledColdRoutesReleaseActivationAdmission();
+  await idleKeepAliveDoesNotPinShutdown();
 } else if (selectedSuite === "activation-startup") {
   await activationWaitsForIsolateStartup();
   await failedIsolateStartupDoesNotPoisonIngress();
@@ -2478,6 +2650,7 @@ if (
   selectedSuite !== "managed-startup" &&
   selectedSuite !== "managed-failover" &&
   selectedSuite !== "explorer" &&
+  selectedSuite !== "activation-cancel" &&
   selectedSuite !== "activation-startup" &&
   selectedSuite !== "lease-authority" &&
   selectedSuite !== "owner-routing" &&
@@ -2503,6 +2676,8 @@ if (selectedSuite === "all") {
   await activationWaitsForIsolateStartup();
   await failedIsolateStartupDoesNotPoisonIngress();
   await coldActivationsRespectDedicatedBudget();
+  await cancelledColdRoutesReleaseActivationAdmission();
+  await idleKeepAliveDoesNotPinShutdown();
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();

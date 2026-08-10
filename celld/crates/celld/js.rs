@@ -38,6 +38,10 @@ macro_rules! exc {
 pub struct DoCallReq {
     pub request_id: Option<RequestId>,
     pub cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// An explicit JavaScript AbortSignal must reach the target handler, even
+    /// when it fires before cold routing completes. Transport cancellation has
+    /// no handler contract and can stop the cold route immediately.
+    pub deliver_abort_to_handler: bool,
     pub scope: String,
     pub name: Option<String>,
     pub url: String,
@@ -415,11 +419,28 @@ pub fn parse_request_id(value: &str) -> Option<RequestId> {
     u128::from_str_radix(value, 16).ok()
 }
 
-struct DoCallCancelGuard(RequestId);
+struct DoCallCancelGuard(Option<RequestId>);
+
+impl DoCallCancelGuard {
+    fn new(request: RequestId) -> Self {
+        Self(Some(request))
+    }
+
+    fn disarm(&mut self) {
+        if let Some(request) = self.0.take() {
+            do_call_cancels().lock().unwrap().remove(&request);
+        }
+    }
+}
 
 impl Drop for DoCallCancelGuard {
     fn drop(&mut self) {
-        do_call_cancels().lock().unwrap().remove(&self.0);
+        let Some(request) = self.0.take() else {
+            return;
+        };
+        if let Some(cancel) = do_call_cancels().lock().unwrap().remove(&request) {
+            let _ = cancel.send(());
+        }
     }
 }
 
@@ -2826,6 +2847,12 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight) {
     entry.background = background.map(|promise| v8::Global::new(tc, promise));
     drop(guard);
     entry.fail(anyhow!("The client has disconnected"));
+    // A cancelled handler with no waitUntil work has nothing left to drive.
+    // Drop its host ops now, so their guards cancel routed work. Explicit
+    // waitUntil work keeps its ops and continues after the client disconnects.
+    if entry.background.is_none() {
+        entry.abandon();
+    }
 }
 
 /// Answer a request whose handler promise has settled, and retire its
@@ -3662,7 +3689,7 @@ fn op_svc_call_impl(
         (
             Some(request_id),
             Some(cancel_receiver),
-            Some(DoCallCancelGuard(request_id)),
+            Some(DoCallCancelGuard::new(request_id)),
         )
     } else {
         (None, None, None)
@@ -3678,13 +3705,17 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let id = asyncrt::enqueue(async move {
-        let _cancel_guard = cancel_guard;
+        let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
-        match rx.await {
+        let result = match rx.await {
             Ok(Ok(response)) => Ok(encode_http_response(response, false)),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
+        };
+        if let Some(cancel_guard) = cancel_guard.as_mut() {
+            cancel_guard.disarm();
         }
+        result
     });
     let promise = promise_for(scope, id);
     if let Some(request_id) = request_id {
@@ -4157,25 +4188,21 @@ fn op_do_call_impl(
     // Taken here and nowhere later: this is the last point that still runs
     // in the order the script made the calls.
     let order = Some(enter_call_order(current_context(), &cell));
-    let (request_id, cancel, cancel_guard) = if cancellable {
-        let request_id = next_do_request_id();
-        let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
-        (
-            Some(request_id),
-            Some(cancel_receiver),
-            Some(DoCallCancelGuard(request_id)),
-        )
-    } else {
-        (None, None, None)
-    };
+    // Every host op needs an internal cancellation channel. A caller without
+    // an AbortSignal cannot cancel from JavaScript, but its enclosing Worker
+    // can still disappear and drop this op before routing completes.
+    let request_id = next_do_request_id();
+    let (cancel_sender, cancel) = tokio::sync::oneshot::channel();
+    do_call_cancels()
+        .lock()
+        .unwrap()
+        .insert(request_id, cancel_sender);
+    let mut cancel_guard = DoCallCancelGuard::new(request_id);
     let gate = egress_gate_pending();
     let request = DoCallReq {
-        request_id,
-        cancel,
+        request_id: Some(request_id),
+        cancel: Some(cancel),
+        deliver_abort_to_handler: cancellable,
         scope: cell,
         name,
         url,
@@ -4187,16 +4214,17 @@ fn op_do_call_impl(
         parent: current_trace_ids(scope),
     };
     let id = asyncrt::enqueue(async move {
-        let _cancel_guard = cancel_guard;
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
-        match rx.await {
+        let result = match rx.await {
             Ok(Ok(response)) => Ok(encode_http_response(response, true)),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
-        }
+        };
+        cancel_guard.disarm();
+        result
     });
     let p = promise_for(scope, id);
-    if let Some(request_id) = request_id {
+    if cancellable {
         if let Some(promise) = p.to_object(scope) {
             let key = v8::String::new(scope, "__celldCancelId").unwrap();
             let request_id = v8::String::new(scope, &request_id_string(request_id)).unwrap();

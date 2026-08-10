@@ -36,10 +36,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::time::{delay_queue, DelayQueue};
 
 // glibc's malloc serializes its arenas behind futexes, and under load the
@@ -49,6 +49,16 @@ use tokio_util::time::{delay_queue, DelayQueue};
 // that arena-lock sleeps reported as idle.
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Process-wide request identities shared by the HTTP shell and the actor.
+/// The shell allocates an identity before it submits a cold route, so dropping
+/// that route can cancel the exact core request without waiting for routing to
+/// finish first.
+static NEXT_CORE_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+fn next_core_request() -> u64 {
+    NEXT_CORE_REQUEST.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum TimerSlot {
@@ -263,12 +273,19 @@ enum Message {
     /// loop polls this to exit as soon as the handoff completes instead of
     /// sitting out the full drain window.
     Drained {
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<DrainStatus>,
     },
     Request {
+        request: u64,
         cell: String,
         capacity_handoff: bool,
         reply: oneshot::Sender<Result<Routed, RequestError>>,
+    },
+    /// A caller disappeared before routing finished. The request identity is
+    /// allocated by the shell, so the actor can remove it from either cold
+    /// admission queue immediately.
+    CancelRoute {
+        request: u64,
     },
     WorkerRequest {
         reply: oneshot::Sender<WorkerRouted>,
@@ -344,6 +361,13 @@ struct Routed {
     route: Route,
 }
 
+#[derive(Clone, Copy, Default)]
+struct DrainStatus {
+    occupied: usize,
+    activating: usize,
+    evicting: usize,
+}
+
 // Read only by the orphaned `worker_route`; removed with the landing-cell
 // machinery in the DO-dispatch refactor ([[designs/do-fast-path]]).
 #[allow(dead_code)]
@@ -352,24 +376,82 @@ struct WorkerRouted {
     route: Option<WorkerRoute>,
 }
 
-/// Cancels a Worker request when Hyper drops the ingress future before the
-/// response is published. The isolate observes this through its existing
-/// event-loop poll, so cancellation adds no task to the request path.
-struct IngressAbortGuard(Option<celld::js::RequestId>);
+/// Worker requests owned by one HTTP connection. Hyper can finish a failed
+/// connection without dropping its service future, so the connection also
+/// aborts these requests explicitly when its transport ends.
+#[derive(Clone, Default)]
+struct ConnectionWorkerRequests(Arc<std::sync::Mutex<BTreeSet<celld::js::RequestId>>>);
+
+impl ConnectionWorkerRequests {
+    fn register(&self, request: celld::js::RequestId) {
+        self.0.lock().unwrap().insert(request);
+    }
+
+    fn complete(&self, request: celld::js::RequestId) {
+        self.0.lock().unwrap().remove(&request);
+    }
+
+    fn abort_all(&self) {
+        let requests = std::mem::take(&mut *self.0.lock().unwrap());
+        for request in requests {
+            celld::js::abort_request(request);
+        }
+    }
+}
+
+struct IngressAbortGuard {
+    request: Option<celld::js::RequestId>,
+    connection: ConnectionWorkerRequests,
+}
 
 impl IngressAbortGuard {
-    fn new(request: celld::js::RequestId) -> Self {
-        Self(Some(request))
+    fn new(request: celld::js::RequestId, connection: ConnectionWorkerRequests) -> Self {
+        connection.register(request);
+        Self {
+            request: Some(request),
+            connection,
+        }
     }
 
     fn disarm(&mut self) {
-        self.0 = None;
+        if let Some(request) = self.request.take() {
+            self.connection.complete(request);
+        }
+    }
+}
+
+/// Cancels a core route when the future awaiting it is dropped. A normal
+/// route disarms the guard before returning its result.
+struct RouteCancelGuard {
+    tx: mpsc::UnboundedSender<Message>,
+    request: Option<u64>,
+}
+
+impl RouteCancelGuard {
+    fn new(tx: mpsc::UnboundedSender<Message>, request: u64) -> Self {
+        Self {
+            tx,
+            request: Some(request),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.request = None;
+    }
+}
+
+impl Drop for RouteCancelGuard {
+    fn drop(&mut self) {
+        if let Some(request) = self.request {
+            let _ = self.tx.send(Message::CancelRoute { request });
+        }
     }
 }
 
 impl Drop for IngressAbortGuard {
     fn drop(&mut self) {
-        if let Some(request) = self.0 {
+        if let Some(request) = self.request.take() {
+            self.connection.complete(request);
             celld::js::abort_request(request);
         }
     }
@@ -559,10 +641,12 @@ impl AppHandle {
         cell: String,
         capacity_handoff: bool,
     ) -> Result<Routed, RequestError> {
+        let request = next_core_request();
         let (reply, receive) = oneshot::channel();
         if self
             .tx
             .send(Message::Request {
+                request,
                 cell,
                 capacity_handoff,
                 reply,
@@ -571,7 +655,10 @@ impl AppHandle {
         {
             return Err(RequestError::NodeFenced);
         }
-        receive.await.unwrap_or(Err(RequestError::NodeFenced))
+        let mut cancel = RouteCancelGuard::new(self.tx.clone(), request);
+        let result = receive.await.unwrap_or(Err(RequestError::NodeFenced));
+        cancel.disarm();
+        result
     }
 
     // Orphaned by the always-pool Worker entry below. The whole landing-cell
@@ -597,6 +684,7 @@ impl AppHandle {
         method: String,
         body: Vec<u8>,
         headers: Vec<(String, String)>,
+        connection: ConnectionWorkerRequests,
     ) -> anyhow::Result<HttpResponse> {
         let runtime = self
             .runtime
@@ -615,7 +703,7 @@ impl AppHandle {
         // round-trip is paid for nothing — on top of the DO call's own routing.
         // A DO call reaches its owning cell (with fencing and the output gate) on
         // the host path, so one routing round-trip per request, never two.
-        let mut abort = IngressAbortGuard::new(js_request);
+        let mut abort = IngressAbortGuard::new(js_request, connection);
         let result = runtime
             .fetch_worker_pool(url, method, body, headers, js_request)
             .await;
@@ -751,12 +839,12 @@ impl AppHandle {
 
     /// A dead actor has nothing left to hand off, so channel failure
     /// reports drained rather than wedging shutdown.
-    async fn drained(&self) -> bool {
+    async fn drain_status(&self) -> DrainStatus {
         let (reply, receive) = oneshot::channel();
         if self.tx.send(Message::Drained { reply }).is_err() {
-            return true;
+            return DrainStatus::default();
         }
-        receive.await.unwrap_or(true)
+        receive.await.unwrap_or_default()
     }
 
     async fn healthy(&self) -> bool {
@@ -815,7 +903,6 @@ struct Actor {
     /// `ReleaseResponse` routes to the WebSocket gate rather than an HTTP reply.
     ws_gated: BTreeMap<u64, String>,
     published: BTreeSet<String>,
-    next_request: u64,
     fail_publish_once: bool,
     publishes: u64,
     stops: u64,
@@ -964,7 +1051,6 @@ impl Actor {
             ws_gated: BTreeMap::new(),
             eviction_stops: BTreeMap::new(),
             published: BTreeSet::new(),
-            next_request: 1,
             fail_publish_once,
             publishes: 0,
             stops: 0,
@@ -1040,6 +1126,7 @@ impl Actor {
     fn handle_message(&mut self, message: Message, in_flight: &mut FuturesUnordered<EffectFuture>) {
         match message {
             Message::Request {
+                request,
                 cell,
                 capacity_handoff,
                 reply,
@@ -1048,8 +1135,6 @@ impl Actor {
                     Some(Phase::EnsuringDurability { op, .. }) => Some(*op),
                     _ => None,
                 };
-                let request = self.next_request;
-                self.next_request += 1;
                 self.pending.insert(request, reply);
                 self.begin_route_if_cold(&cell);
                 self.request_cells.insert(request, cell.clone());
@@ -1079,15 +1164,25 @@ impl Actor {
                     }
                 }
             }
+            Message::CancelRoute { request } => {
+                self.pending.remove(&request);
+                if let Some(cell) = self.request_cells.remove(&request) {
+                    self.finish_route(&cell, "cancelled", "caller_disconnected", None);
+                }
+                self.drive(Event::Cancel { request }, in_flight);
+            }
             Message::WorkerRequest { reply } => {
-                let request = self.next_request;
-                self.next_request += 1;
+                let request = next_core_request();
                 self.pending_workers.insert(request, reply);
                 self.drive(Event::WorkerRequest { request }, in_flight);
             }
             Message::ReleaseAll => self.drive(Event::ReleaseAll, in_flight),
             Message::Drained { reply } => {
-                let _ = reply.send(self.state.occupied() == 0);
+                let _ = reply.send(DrainStatus {
+                    occupied: self.state.occupied(),
+                    activating: self.state.activating(),
+                    evicting: self.state.evicting(),
+                });
             }
             Message::SampleLoad => {
                 // Counted once: it is a walk of every cell, and the latch and
@@ -1960,10 +2055,11 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"occupied\":{},\"evicting\":{},\"shedding\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"occupied\":{},\"evicting\":{},\"restoring\":{},\"shedding\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.occupied(),
             self.state.evicting(),
+            self.state.activation_backlog(),
             self.state
                 .shed_reason()
                 .map_or_else(|| "null".to_string(), |reason| format!("{reason:?}")),
@@ -2313,6 +2409,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
     let DoCallReq {
         request_id,
         cancel,
+        deliver_abort_to_handler,
         scope,
         name,
         url,
@@ -2342,12 +2439,28 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             if let Some(timing) = websocket_timing.as_mut() {
                 timing.attempts = timing.attempts.saturating_add(1);
             }
-            // Resolve ownership even if a cancellable caller has already
-            // disconnected. Once a local route is definite, queue Fetch then
-            // AbortFetch in order so a cold actor observes an incoming Request
-            // whose signal is already aborted instead of never running at all.
             let route_started = Instant::now();
-            let routed = match app.request(scope.clone()).await {
+            // A disconnect before routing completes has executed no handler,
+            // so cancel the core request and release its activation admission.
+            // Once routing completes, the same signal moves into the local or
+            // remote dispatch below and aborts work that did start.
+            let route = app.request(scope.clone());
+            let routed = if deliver_abort_to_handler {
+                // Workerd delivers an explicit JavaScript AbortSignal to the
+                // target request. Resolve the route first, then give the
+                // already-fired receiver to fetch_cell so the handler sees
+                // request.signal and its waitUntil work can continue.
+                route.await
+            } else {
+                match cancel.as_mut() {
+                    Some(cancel) => tokio::select! {
+                        routed = route => routed,
+                        _ = cancel => break Err(anyhow::anyhow!("Durable Object call cancelled")),
+                    },
+                    None => route.await,
+                }
+            };
+            let routed = match routed {
                 Ok(routed) => routed,
                 Err(error) => {
                     if let Some(timing) = websocket_timing.as_mut() {
@@ -3162,7 +3275,11 @@ async fn internal_rpc(request: Request<Incoming>, app: AppHandle, scope: String)
 mod websocket;
 use websocket::{handle_peer_websocket, handle_websocket, outbound_websocket_task};
 
-async fn handle_ingress(request: Request<Incoming>, app: AppHandle) -> HttpReply {
+async fn handle_ingress(
+    request: Request<Incoming>,
+    app: AppHandle,
+    connection: ConnectionWorkerRequests,
+) -> HttpReply {
     if matches!(*request.method(), hyper::Method::GET | hyper::Method::HEAD) {
         if let Some(resolver) = app
             .asset_script
@@ -3197,7 +3314,10 @@ async fn handle_ingress(request: Request<Incoming>, app: AppHandle) -> HttpReply
         Ok(payload) => payload,
         Err(response) => return response,
     };
-    match app.fetch_worker(url, method, body, headers).await {
+    match app
+        .fetch_worker(url, method, body, headers, connection)
+        .await
+    {
         Ok(worker_response) => runtime_response(worker_response),
         Err(error) => match error.downcast_ref::<celld::pool::AdmitError>() {
             // Saturation is not a failure of the request. Answering it now
@@ -3315,6 +3435,7 @@ async fn handle(
     request: Request<Incoming>,
     app: AppHandle,
     shutdown: mpsc::UnboundedSender<()>,
+    connection: ConnectionWorkerRequests,
 ) -> Result<HttpReply, Infallible> {
     let path = request.uri().path().to_string();
     let draining = app.is_draining();
@@ -3421,6 +3542,7 @@ async fn handle(
                 // silently costs the cancellation rather than failing.
                 request_id: Some(celld::js::next_request_id()),
                 cancel: Some(cancel),
+                deliver_abort_to_handler: false,
                 scope: cell,
                 name: None,
                 url,
@@ -3500,7 +3622,7 @@ async fn handle(
             app.evict(path[7..].to_string()).await;
             response(StatusCode::OK, "{\"ok\":true}")
         }
-        _ if app.runtime.is_some() => handle_ingress(request, app).await,
+        _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
     // Close the connection behind any response sent while draining, so
@@ -4196,6 +4318,7 @@ async fn async_main() -> anyhow::Result<()> {
     // orchestrator's ordinary stop drains and hands off instead of killing.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let (connection_drain_tx, connection_drain) = watch::channel(false);
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut gate_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
@@ -4215,6 +4338,7 @@ async fn async_main() -> anyhow::Result<()> {
                 let (stream, _) = connection?;
                 let app = app.clone();
                 let shutdown = shutdown_tx.clone();
+                let mut connection_drain = connection_drain.clone();
                 connections.push(Box::pin(async move {
                     // Serve on the runtime, not on this task. `main` drives
                     // this loop with `block_on`, which polls it on the main
@@ -4224,10 +4348,17 @@ async fn async_main() -> anyhow::Result<()> {
                     // workers; awaiting the handle keeps this future alive for
                     // the connection's life, so shutdown tracking is unchanged.
                     let served = tokio::spawn(async move {
+                    let connection_requests = ConnectionWorkerRequests::default();
+                    let service_requests = connection_requests.clone();
                     let service = service_fn(move |request| {
-                        handle(request, app.clone(), shutdown.clone())
+                        handle(
+                            request,
+                            app.clone(),
+                            shutdown.clone(),
+                            service_requests.clone(),
+                        )
                     });
-                    if let Err(error) = http1::Builder::new()
+                    let connection = http1::Builder::new()
                         // header_read_timeout needs a timer: hyper is runtime
                         // agnostic and will not assume tokio's.
                         .timer(hyper_util::rt::TokioTimer::new())
@@ -4243,9 +4374,17 @@ async fn async_main() -> anyhow::Result<()> {
                         // request (engine/pathological-load.md).
                         .header_read_timeout(std::time::Duration::from_secs(30))
                         .serve_connection(TokioIo::new(stream), service)
-                        .with_upgrades()
-                        .await
-                    {
+                        .with_upgrades();
+                    tokio::pin!(connection);
+                    let result = tokio::select! {
+                        result = &mut connection => result,
+                        _ = connection_drain.changed() => {
+                            connection.as_mut().graceful_shutdown();
+                            connection.await
+                        }
+                    };
+                    connection_requests.abort_all();
+                    if let Err(error) = result {
                         eprintln!("celld connection failed: {error}");
                     }
                     });
@@ -4373,6 +4512,7 @@ async fn async_main() -> anyhow::Result<()> {
     // release so neither can outlast the orchestrator's stop grace.
     app.draining
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = connection_drain_tx.send(true);
     let _ = app.tx.send(Message::ReleaseAll);
     let drain_ms: u64 = positive_environment("CELLD_SHUTDOWN_DRAIN_MS")
         .ok()
@@ -4380,19 +4520,27 @@ async fn async_main() -> anyhow::Result<()> {
         .unwrap_or(25_000);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(drain_ms);
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
-    loop {
-        if connections.is_empty()
+    let drained = loop {
+        let shell_drained = connections.is_empty()
             && do_calls.is_empty()
             && gate_calls.is_empty()
             && service_calls.is_empty()
             && asset_calls.is_empty()
-            && websockets.is_empty()
-            && app.drained().await
-        {
-            break;
+            && websockets.is_empty();
+        // The actor can be busy driving an immediate-effect failure loop, so
+        // a status request is not itself allowed to bypass the drain deadline.
+        let core_drained = if shell_drained {
+            tokio::time::timeout(std::time::Duration::from_millis(50), app.drain_status())
+                .await
+                .is_ok_and(|status| status.occupied == 0)
+        } else {
+            false
+        };
+        if shell_drained && core_drained {
+            break true;
         }
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tokio::time::sleep_until(deadline) => break false,
             _ = handoff.tick() => {}
             Some(_) = connections.next(), if !connections.is_empty() => {}
             Some(_) = do_calls.next(), if !do_calls.is_empty() => {}
@@ -4400,6 +4548,22 @@ async fn async_main() -> anyhow::Result<()> {
             Some(_) = service_calls.next(), if !service_calls.is_empty() => {}
             Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
             Some(_) = websockets.next(), if !websockets.is_empty() => {}
+        }
+    };
+    if !drained {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            app.drain_status(),
+        )
+        .await
+        {
+            Ok(status) => eprintln!(
+                "celld shutdown drain reached its {drain_ms}ms deadline: occupied={} activating={} evicting={}",
+                status.occupied, status.activating, status.evicting
+            ),
+            Err(_) => eprintln!(
+                "celld shutdown drain reached its {drain_ms}ms deadline: core status unavailable"
+            ),
         }
     }
     // Exit without unwinding. Returning from here drops the tokio runtime

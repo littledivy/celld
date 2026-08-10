@@ -1,7 +1,8 @@
 # Graceful shutdown and fast, safe rollout
 
-**Status: phases 1 and 2 implemented, 2026-08-09.** Signal-triggered drain,
-node-wide lease handoff, and the draining health gate are built
+**Status: phases 1 and 2 implemented; loaded-fleet corrections await
+validation, 2026-08-10.** Signal-triggered drain, node-wide lease handoff,
+and the draining health gate are built
 (`Event::ReleaseAll` in the core, SIGTERM/SIGINT wiring and the drain loop in
 the shell, DST coverage in `tests/dst/src/timed_release.rs`). Phase 2 paces the
 roll on the cold-activation backlog rather than a warmth-gated health check
@@ -96,9 +97,9 @@ On the shutdown signal, in order:
 2. **Refuse new work, drain in-flight.** Stop `listener.accept()`, answer
    every new request with a 503 plus `Connection: close` (a request for a
    cell the node just released would otherwise re-claim it and undo the
-   handoff, and open keep-alives would otherwise pin the drain to its
-   deadline), and keep polling the `connections`, `do_calls`, `websockets`,
-   and `gate_calls` futures until they complete or a deadline passes.
+   handoff), explicitly close idle HTTP/1 keep-alives, and keep polling the
+   `connections`, `do_calls`, `websockets`, and `gate_calls` futures until
+   they complete or a deadline passes.
 3. **Release all owned cells — bounded.** `Event::ReleaseAll` marks the core
    draining, and a pump keeps at most `max_releases` handoffs in flight
    (`CELLD_RELEASES`, default 128), taking the next resident as each one
@@ -111,8 +112,9 @@ On the shutdown signal, in order:
    blanked, so peers take over immediately (no 10 s TTL wait).
 4. **Exit clean.** Exit as soon as the handoff and the in-flight work are
    both done — an idle node exits at once — bounded by the overall deadline
-   so one stuck request or release cannot wedge shutdown past the
-   orchestrator's grace window.
+   so one stuck request, release, or actor status probe cannot wedge shutdown
+   past the orchestrator's grace window. Exit without unwinding because a
+   deadline can leave live V8 tasks that cannot be destructed safely.
 
 The bounded pump, the request gate, and the active-cell pickup came out of
 the 2026-08-09 review of the first implementation, which shipped none of the
@@ -120,6 +122,12 @@ three: it fanned out an eviction per resident in one event (an instant
 `validate` panic past `max_evictions`, before any storm), released before the
 drain so active cells were skipped forever, and its DST test used one cell,
 which hid all of it.
+
+Loaded validation on 2026-08-10 exposed two shell gaps. Hyper can end a failed
+connection without dropping its service future, so the connection now aborts
+its active Worker requests explicitly. A cancelled Worker also drops its
+ordinary host ops while preserving explicit `waitUntil` work. These changes
+let a dropped Worker-to-Durable-Object route reach the core's `Event::Cancel`.
 
 ### 3. Readiness paces the roll — on the restore backlog, not a health gate
 
@@ -135,22 +143,20 @@ sheds at once, capacity goes to zero, and the outage is total.
 
 So phase 2 does not touch `/health`. A node that is cold-restoring is still
 serving and stays in the load balancer. Instead the node publishes its
-**cold-activation backlog** — cells queued behind the activation ceiling plus
-cells parked in a capacity wait (`State::activation_backlog`,
-`activation_waiters` + `capacity_waiters`; the capacity waiters were the state
-the 2026-08-09 collapse actually sat in, and a queue-only metric read zero
-through it) — into its lease load record (`NodeLoadWire.restoring`). The
-backlog is zero in steady state and positive only while a restore burst
-saturates the node, so it measures the burst directly with no timer and no
-magic number.
+**cold-activation backlog** — cells that hold an activation permit plus cells
+queued behind the activation ceiling (`State::activation_backlog`,
+`activation_permits` + `activation_waiters`) — into its lease load record
+(`NodeLoadWire.restoring`). A capacity waiter already holds a permit, so this
+counts every admitted or queued cold route exactly once. The backlog is zero
+only when the node has finished its cold work.
 
 The orchestrator reads it. The restarted node itself is empty, so its own
 backlog is ~0 at once; but the burst lands on its **peers**, and the rollout
 already waits on every peer through `celld diagnose`. `fleet.sh wait_ready` now
-requires every peer to report `restoring=0` before it restarts the next node,
-so each restart's burst drains before the next begins. This keeps the split
-clean: celld owns the mechanism (it exposes the backlog), the orchestrator owns
-the pacing (it waits on it).
+requires every peer to report `restoring=0` twice before it restarts the next
+node, so an initial zero sample cannot advance the roll before new cold work
+arrives. This keeps the split clean: celld owns the mechanism (it exposes the
+backlog), and the orchestrator owns the pacing (it waits on it).
 
 ## The honest limit: handoff is necessary, not sufficient
 
