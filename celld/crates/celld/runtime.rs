@@ -855,10 +855,10 @@ impl RuntimeManager {
     /// Make the exact started generation visible to request dispatch.
     pub fn publish_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         let mut cells = self.cells.lock().expect("cell registry poisoned");
-        if !cells
+        if cells
             .starting
             .get(cell)
-            .is_some_and(|handle| handle.epoch == epoch)
+            .is_none_or(|handle| handle.epoch != epoch)
         {
             return Err(anyhow!("no started cell runtime for {cell} epoch {epoch}"));
         }

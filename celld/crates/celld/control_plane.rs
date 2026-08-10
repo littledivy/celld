@@ -2073,7 +2073,7 @@ fn validate_managed_class_migrations(manifest: &Manifest) -> anyhow::Result<()> 
     }
     for tag in ["old_tag", "new_tag"] {
         if let Some(value) = migrations.get(tag) {
-            if !value.is_null() && !value.as_str().is_some_and(|value| !value.is_empty()) {
+            if !value.is_null() && value.as_str().is_none_or(str::is_empty) {
                 return Err(anyhow!(
                     "managed manifest migrations.{tag} must be null or a non-empty string"
                 ));

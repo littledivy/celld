@@ -1430,9 +1430,9 @@ pub fn transaction_control(
         return result;
     }
     if nested
-        && !savepoint
+        && savepoint
             .strip_prefix("cells_tx_")
-            .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
+            .is_none_or(|suffix| suffix.parse::<u64>().is_err())
     {
         return Err("invalid storage transaction savepoint".to_string());
     }

@@ -563,8 +563,10 @@ const ADD_WASM = Uint8Array.from([
   11,
 ]);
 
-async function sha16(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
-  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+async function sha16(bytes: Uint8Array): Promise<string> {
+  return [
+    ...new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes))),
+  ]
     .map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 16);
 }
 
