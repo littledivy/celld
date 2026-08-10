@@ -9,9 +9,6 @@
 // written by the first restore of a prefix fixes the TXID cut every later
 // restore shares, so the tail can never resurrect.
 
-use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use celld_ltx::object_store::memory::InMemory;
@@ -22,20 +19,16 @@ use crate::replication::ActivationOptions;
 
 const CELL: &str = "SealCell:0000000000000000000000000000000000000000";
 
-fn watch_dir() -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "celld-epoch-seal-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed),
-    ));
-    std::fs::create_dir_all(&dir).expect("watch dir");
-    dir
+fn watch_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("celld-epoch-seal-")
+        .tempdir()
+        .expect("watch dir")
 }
 
-async fn node(store: &Arc<dyn ObjectStore>) -> (PathBuf, LtxRepl) {
+async fn node(store: &Arc<dyn ObjectStore>) -> (tempfile::TempDir, LtxRepl) {
     let dir = watch_dir();
-    let repl = LtxRepl::start_with_store_for_test(&dir, store.clone());
+    let repl = LtxRepl::start_with_store_for_test(dir.path(), store.clone());
     (dir, repl)
 }
 
