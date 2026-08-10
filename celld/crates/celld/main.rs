@@ -4402,7 +4402,14 @@ async fn async_main() -> anyhow::Result<()> {
             Some(_) = websockets.next(), if !websockets.is_empty() => {}
         }
     }
-    Ok(())
+    // Exit without unwinding. Returning from here drops the tokio runtime
+    // and the V8 platform underneath tasks and isolates that are still
+    // alive -- on a deadline-cut drain that teardown segfaults (status 139
+    // observed fleet-wide, 2026-08-10). Nothing below needs a destructor:
+    // every release the drain completed proved durability first, and a
+    // cell the deadline cut off keeps its owner record exactly as a kill
+    // would have left it.
+    std::process::exit(0);
 }
 
 #[path = "main/machine.rs"]

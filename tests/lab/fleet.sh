@@ -29,6 +29,12 @@ SSH_OPTS=(
   -o ConnectTimeout=10
   -o ServerAliveInterval=5
   -o ServerAliveCountMax=3
+  # Multiplex: a rollout sshes the same hosts dozens of times, and a fresh
+  # handshake per command is a visible share of the per-node gate. %C keeps
+  # the socket path short enough for the unix limit.
+  -o ControlMaster=auto
+  -o ControlPath="$HOME/.ssh/celld-lab-%C"
+  -o ControlPersist=120
 )
 
 usage() {
@@ -2388,16 +2394,60 @@ start_nodes() {
 }
 
 restart_loaded() {
-  local node
+  local node t0 t1 t2
   for node in "${LOADED_NODES[@]}"; do
     echo "restarting $node"
-    ssh "${SSH_OPTS[@]}" "$(target "$node")" 'sudo systemctl restart celld'
-    # A staged executable does not replace the inode of an already-running
-    # process. Prove each new process has published fresh load before moving
-    # to the next node, so a rollout cannot silently measure the old binary or
-    # restart the complete fleet at once.
-    wait_ready 180 "${#LOADED_NODES[@]}" >/dev/null
+    t0=$SECONDS
+    # Restart and prove the new process serves, in one connection: the
+    # health probe flips only after the replacement acquires its node
+    # lease, so the roll stays serial without paying a full fleet
+    # diagnose per node. The old per-node wait_ready spent most of the
+    # roll re-verifying seventeen idle peers.
+    ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s" <<REMOTE
+set -euo pipefail
+sudo systemctl restart celld
+for _ in \$(seq 1 300); do
+  if curl -fsS --max-time 1 \
+    "http://127.0.0.1:${LAB_PORT}/__celld/health" >/dev/null 2>&1; then
+    exit 0
+  fi
+  sleep 0.2
+done
+echo "celld did not report healthy after restart" >&2
+exit 1
+REMOTE
+    t1=$SECONDS
+    # The handoff pacing gate: block while any peer still reports a
+    # cold-activation backlog, so one restart's restore burst is absorbed
+    # before the next begins -- the 2026-08-09 collapse mode.
+    wait_backlog_drained 180
+    t2=$SECONDS
+    echo "  restart+health=$((t1 - t0))s backlog-gate=$((t2 - t1))s"
   done
+  # The full-fleet proof once, at the end: every peer probed, fresh
+  # metrics, no backlog. A staged executable does not replace the inode of
+  # an already-running process, so this is what stops a rollout silently
+  # measuring the old binary.
+  wait_ready 180 "${#LOADED_NODES[@]}" >/dev/null
+}
+
+# Block while any peer's lease reports restoring>0: cold demand is queued
+# behind an activation ceiling somewhere, so a restore burst is still
+# draining and a rollout must not restart the next node yet.
+wait_backlog_drained() {
+  local timeout=${1:-180} deadline output
+  deadline=$((SECONDS + timeout))
+  while ((SECONDS < deadline)); do
+    output=$(diagnose 2>&1) || true
+    if grep -q '^ok peer ' <<<"$output" &&
+      ! grep -Eq 'restoring=[1-9]' <<<"$output"; then
+      return
+    fi
+    sleep 2
+  done
+  printf '%s\n' "$output" >&2
+  echo "fleet restore backlog did not drain within ${timeout}s" >&2
+  exit 1
 }
 
 kill_loaded() {
