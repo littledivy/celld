@@ -1,6 +1,12 @@
 # Graceful shutdown and fast, safe rollout
 
-**Status: design, 2026-08-10.** Motivated by the standing-fleet rollout
+**Status: phases 1 and 2 implemented, 2026-08-09.** Signal-triggered drain,
+node-wide lease handoff, and the draining health gate are built
+(`Event::ReleaseAll` in the core, SIGTERM/SIGINT wiring and the drain loop in
+the shell, DST coverage in `tests/dst/src/timed_release.rs`). Phase 2 paces the
+roll on the cold-activation backlog rather than a warmth-gated health check
+(see below). Phase 3 remains. Motivated by
+the standing-fleet rollout
 incidents of 2026-08-09 (`~/.celld-lab/episodes.jsonl`): deploying a new
 image to 18 nodes drove the fleet into a cascading collapse at 36k rps, and
 into the start of the same spiral even at 6k. A deploy today is
@@ -87,26 +93,64 @@ On the shutdown signal, in order:
    `healthy()` reads (main.rs:3304), so `/health` returns unhealthy and the
    load balancer stops sending new requests to this node. Keep serving what is
    already in flight.
-2. **Stop accepting, drain in-flight.** Stop `listener.accept()`, but keep
-   polling the `connections`, `do_calls`, `websockets`, and `gate_calls`
-   futures until they complete or a deadline passes. This is the change from
-   the bare `break` to a bounded drain.
-3. **Release all owned cells.** Walk the node's resident/owned cells and issue
-   the release — either `Message::Evict { rebalance: true }` per cell or a new
-   `Message::ReleaseAll` that pushes `Effect::ReleaseOwner` for each. Every
-   `own.json` is blanked, so peers take over immediately (no 10 s TTL wait)
-   the instant they next route to those cells.
-4. **Exit clean.** Return `Ok(())` / `exit(0)`, bounded by an overall deadline
-   so one stuck request cannot wedge shutdown past the orchestrator's grace
-   window.
+2. **Refuse new work, drain in-flight.** Stop `listener.accept()`, answer
+   every new request with a 503 plus `Connection: close` (a request for a
+   cell the node just released would otherwise re-claim it and undo the
+   handoff, and open keep-alives would otherwise pin the drain to its
+   deadline), and keep polling the `connections`, `do_calls`, `websockets`,
+   and `gate_calls` futures until they complete or a deadline passes.
+3. **Release all owned cells — bounded.** `Event::ReleaseAll` marks the core
+   draining, and a pump keeps at most `max_releases` handoffs in flight
+   (`CELLD_RELEASES`, default 128), taking the next resident as each one
+   completes. An unbounded walk here would start a durability proof per cell
+   at once — a 5,000-cell node would recreate the restore storm against the
+   bucket, and trip the eviction-ceiling invariant besides. A cell that is
+   active when the drain begins is skipped and picked up by the pump the
+   moment its activity finishes, so in-flight work completes on the node
+   serving it and the cell still leaves before exit. Every `own.json` is
+   blanked, so peers take over immediately (no 10 s TTL wait).
+4. **Exit clean.** Exit as soon as the handoff and the in-flight work are
+   both done — an idle node exits at once — bounded by the overall deadline
+   so one stuck request or release cannot wedge shutdown past the
+   orchestrator's grace window.
 
-### 3. Readiness reflects warmth (paces the roll)
+The bounded pump, the request gate, and the active-cell pickup came out of
+the 2026-08-09 review of the first implementation, which shipped none of the
+three: it fanned out an eviction per resident in one event (an instant
+`validate` panic past `max_evictions`, before any storm), released before the
+drain so active cells were skipped forever, and its DST test used one cell,
+which hid all of it.
 
-`/health` should report not-ready on a freshly started node until it has
-re-acquired ownership and warmed, then ready. Because every orchestrator waits
-for ready before restarting the next node, honest readiness makes the
-orchestrator pace the roll correctly with no pacing logic in celld. This is a
-smaller, independent change and can land after phase 1.
+### 3. Readiness paces the roll — on the restore backlog, not a health gate
+
+The first draft of this phase said `/health` should report not-ready until a
+freshly started node "re-acquired ownership and warmed." That does not survive
+contact with the architecture. Ownership is lazy: a restarted node starts empty
+and, with a round-robin ingress and no consistent hashing, its old cells
+re-home to whatever peer next routes to them, not back to it. The node warms
+only on traffic it cannot receive until it is ready — a deadlock — so "warmth"
+cannot mean "my cells are hot." Worse, a health check that fails under load is
+the classic antipattern that turns a busy fleet into a dead one: every node
+sheds at once, capacity goes to zero, and the outage is total.
+
+So phase 2 does not touch `/health`. A node that is cold-restoring is still
+serving and stays in the load balancer. Instead the node publishes its
+**cold-activation backlog** — cells queued behind the activation ceiling plus
+cells parked in a capacity wait (`State::activation_backlog`,
+`activation_waiters` + `capacity_waiters`; the capacity waiters were the state
+the 2026-08-09 collapse actually sat in, and a queue-only metric read zero
+through it) — into its lease load record (`NodeLoadWire.restoring`). The
+backlog is zero in steady state and positive only while a restore burst
+saturates the node, so it measures the burst directly with no timer and no
+magic number.
+
+The orchestrator reads it. The restarted node itself is empty, so its own
+backlog is ~0 at once; but the burst lands on its **peers**, and the rollout
+already waits on every peer through `celld diagnose`. `fleet.sh wait_ready` now
+requires every peer to report `restoring=0` before it restarts the next node,
+so each restart's burst drains before the next begins. This keeps the split
+clean: celld owns the mechanism (it exposes the backlog), the orchestrator owns
+the pacing (it waits on it).
 
 ## The honest limit: handoff is necessary, not sufficient
 
@@ -135,8 +179,9 @@ own design.
 1. **Signal + drain + release + clean exit.** The high-value, well-scoped
    change. Turns a deploy from a fleet-wide crash into a drained handoff with
    immediate takeover. This is the one to build first.
-2. **Readiness warmth gating.** `/health` not-ready-until-warm, so orchestrators
-   pace the roll without celld pacing logic.
+2. **Restore-backlog pacing.** The node publishes its cold-activation backlog
+   (`restoring`) in its lease; `wait_ready` waits for every peer's backlog to
+   drain before the next restart. Not a `/health` gate — see section 3.
 3. **Restore backpressure and/or warmth preservation.** Removes the last cost,
    the cold re-warm, so a roll is safe even under full load without easing it.
 

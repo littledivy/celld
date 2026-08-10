@@ -254,6 +254,17 @@ enum Message {
     /// A periodic resource sample. The measuring is the shell's job; every
     /// decision that follows belongs to the core.
     SampleLoad,
+    /// Graceful shutdown: release every resident cell's ownership so peers
+    /// take over immediately. Fire and forget — the release writes run as
+    /// effects while the shutdown drain window is open.
+    ReleaseAll,
+    /// Has the shutdown handoff finished? True once no cell occupies
+    /// capacity: nothing resident, restoring, or mid-eviction. The drain
+    /// loop polls this to exit as soon as the handoff completes instead of
+    /// sitting out the full drain window.
+    Drained {
+        reply: oneshot::Sender<bool>,
+    },
     Request {
         cell: String,
         capacity_handoff: bool,
@@ -529,6 +540,9 @@ struct AppHandle {
     /// Concurrent outbound WebSockets one cell may hold, for the refusal
     /// message; the core enforces it.
     max_outbound_websockets: usize,
+    /// Set the instant a graceful shutdown begins, so `/health` reports
+    /// unhealthy and a load balancer stops routing here before teardown.
+    draining: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppHandle {
@@ -731,6 +745,20 @@ impl AppHandle {
             .unwrap_or_else(|_| "{\"error\":\"actor_stopped\"}".into())
     }
 
+    fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A dead actor has nothing left to hand off, so channel failure
+    /// reports drained rather than wedging shutdown.
+    async fn drained(&self) -> bool {
+        let (reply, receive) = oneshot::channel();
+        if self.tx.send(Message::Drained { reply }).is_err() {
+            return true;
+        }
+        receive.await.unwrap_or(true)
+    }
+
     async fn healthy(&self) -> bool {
         let (reply, receive) = oneshot::channel();
         if self.tx.send(Message::Health { reply }).is_err() {
@@ -817,6 +845,7 @@ struct AdmissionLimits {
     resident: usize,
     activations: usize,
     evictions: usize,
+    releases: usize,
 }
 
 struct ActorIdentity {
@@ -893,6 +922,7 @@ impl Actor {
                     max_resident: limits.resident,
                     max_activations: limits.activations,
                     max_evictions: limits.evictions,
+                    max_releases: limits.releases,
                     alarm_resident_ms: celld::wake::resident_ms().max(0) as u64,
                     require_node_lease: true,
                     peer_protocol: celld::peer_auth::PROTOCOL_VERSION,
@@ -1055,6 +1085,10 @@ impl Actor {
                 self.pending_workers.insert(request, reply);
                 self.drive(Event::WorkerRequest { request }, in_flight);
             }
+            Message::ReleaseAll => self.drive(Event::ReleaseAll, in_flight),
+            Message::Drained { reply } => {
+                let _ = reply.send(self.state.occupied() == 0);
+            }
             Message::SampleLoad => {
                 // Counted once: it is a walk of every cell, and the latch and
                 // the number peers rank this node by must agree anyway.
@@ -1076,6 +1110,8 @@ impl Actor {
                     live.pressured
                         .store(self.state.shedding(), Ordering::Relaxed);
                     live.cpu_percent_x100.store(cpu, Ordering::Relaxed);
+                    live.restoring
+                        .store(self.state.activation_backlog() as u64, Ordering::Relaxed);
                 }
             }
             Message::GateWrite {
@@ -1924,9 +1960,10 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"occupied\":{},\"shedding\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"occupied\":{},\"evicting\":{},\"shedding\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.occupied(),
+            self.state.evicting(),
             self.state
                 .shed_reason()
                 .map_or_else(|| "null".to_string(), |reason| format!("{reason:?}")),
@@ -3280,6 +3317,33 @@ async fn handle(
     shutdown: mpsc::UnboundedSender<()>,
 ) -> Result<HttpReply, Infallible> {
     let path = request.uri().path().to_string();
+    let draining = app.is_draining();
+    // A draining node accepts no new work: a request for a cell it just
+    // released would re-claim the cell and undo the handoff, so everything
+    // but diagnostics is refused, and `Connection: close` tears the
+    // keep-alive down so the drain loop can finish instead of holding every
+    // idle connection open until the deadline.
+    if draining
+        && !matches!(
+            path.as_str(),
+            "/__celld/health" | "/__celld/probe" | "/health" | "/state"
+        )
+        && !path.starts_with("/__abort/")
+    {
+        let mut refused = response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"ok\":false,\"draining\":true}",
+        );
+        refused.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from_static("1"),
+        );
+        refused.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+        return Ok(refused);
+    }
     if path.starts_with("/__ws/") && fastwebsockets::upgrade::is_upgrade_request(&request) {
         return Ok(handle_peer_websocket(request, app, &path).await);
     }
@@ -3301,10 +3365,12 @@ async fn handle(
                 ),
             }
         }
-        "/__celld/health" if app.healthy().await => response(StatusCode::OK, "{\"ok\":true}"),
+        "/__celld/health" if !app.is_draining() && app.healthy().await => {
+            response(StatusCode::OK, "{\"ok\":true}")
+        }
         "/__celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
         "/__celld/probe" => internal_probe(request, app).await,
-        "/health" if app.runtime.is_none() && app.healthy().await => {
+        "/health" if app.runtime.is_none() && !app.is_draining() && app.healthy().await => {
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/health" if app.runtime.is_none() => {
@@ -3437,6 +3503,17 @@ async fn handle(
         _ if app.runtime.is_some() => handle_ingress(request, app).await,
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
+    // Close the connection behind any response sent while draining, so
+    // keep-alive clients reconnect to a healthy node and the drain loop
+    // can finish. A request that raced the drain flag converges on its
+    // next request, which hits the gate above.
+    let mut result = result;
+    if draining {
+        result.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
     Ok(result)
 }
 
@@ -3456,6 +3533,11 @@ const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: usize = 128;
 /// working set prove durability at once turns a walk down into a thundering
 /// herd against the bucket.
 const DEFAULT_MAX_CONCURRENT_EVICTIONS: usize = 4;
+/// The shutdown handoff bound. Wider than the eviction bound because a
+/// draining node has no live traffic left to protect and a stop grace to
+/// beat, but still bounded so a node-wide handoff cannot thundering-herd
+/// the bucket.
+const DEFAULT_MAX_CONCURRENT_RELEASES: usize = 128;
 /// Preserved SQLite snapshots make a same-node wake a rename instead of a
 /// remote restore, but must not grow with the lifetime population of a node.
 const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -3668,6 +3750,8 @@ async fn async_main() -> anyhow::Result<()> {
     let max_evictions = positive_environment::<usize>("CELLD_EVICTIONS")?
         .or(positive_environment::<usize>("CELLD_HIBERNATIONS")?)
         .unwrap_or(DEFAULT_MAX_CONCURRENT_EVICTIONS);
+    let max_releases =
+        positive_environment::<usize>("CELLD_RELEASES")?.unwrap_or(DEFAULT_MAX_CONCURRENT_RELEASES);
     let data_dir = std::env::var_os("CELLD_TEST_DATA_DIR")
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
@@ -3949,6 +4033,7 @@ async fn async_main() -> anyhow::Result<()> {
             resident: max_resident,
             activations: max_activations,
             evictions: max_evictions,
+            releases: max_releases,
         },
         fail_publish_once,
         fence_tx,
@@ -3981,6 +4066,7 @@ async fn async_main() -> anyhow::Result<()> {
         peer_auth,
         advertise: advertise.clone(),
         websockets: websocket_tx,
+        draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         // Opt-in while the write-detection signal is corrected. A fleet run
         // (2026-08-04) showed `write_position` over-reports: it is
         // `sqlite3_total_changes` on the connection, which counts celld's own
@@ -4105,6 +4191,11 @@ async fn async_main() -> anyhow::Result<()> {
         listener.local_addr()?
     );
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
+    // A SIGTERM (systemd stop, `docker stop`, a Kubernetes pod delete) or a
+    // SIGINT begins the same graceful shutdown as `POST /shutdown`, so the
+    // orchestrator's ordinary stop drains and hands off instead of killing.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut gate_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
@@ -4250,6 +4341,8 @@ async fn async_main() -> anyhow::Result<()> {
                 }));
             }
             _ = shutdown_rx.recv() => break,
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
             code = fence_rx.recv() => {
                 std::process::exit(code.unwrap_or(3));
             }
@@ -4268,6 +4361,45 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                 }
             }
+        }
+    }
+    // Graceful shutdown. Stop accepting (the loop is already exited), report
+    // unhealthy so a load balancer sheds this node, refuse new requests so
+    // nothing re-claims a released cell, then hand every resident cell to a
+    // peer while in-flight work finishes. The release writes run as effects
+    // on the still-running actor task, `max_releases` at a time, and the
+    // loop below exits the moment both the handoff and the in-flight work
+    // are done -- the deadline only bounds a stuck request or a stuck
+    // release so neither can outlast the orchestrator's stop grace.
+    app.draining
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = app.tx.send(Message::ReleaseAll);
+    let drain_ms: u64 = positive_environment("CELLD_SHUTDOWN_DRAIN_MS")
+        .ok()
+        .flatten()
+        .unwrap_or(25_000);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(drain_ms);
+    let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
+    loop {
+        if connections.is_empty()
+            && do_calls.is_empty()
+            && gate_calls.is_empty()
+            && service_calls.is_empty()
+            && asset_calls.is_empty()
+            && websockets.is_empty()
+            && app.drained().await
+        {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            _ = handoff.tick() => {}
+            Some(_) = connections.next(), if !connections.is_empty() => {}
+            Some(_) = do_calls.next(), if !do_calls.is_empty() => {}
+            Some(_) = gate_calls.next(), if !gate_calls.is_empty() => {}
+            Some(_) = service_calls.next(), if !service_calls.is_empty() => {}
+            Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
+            Some(_) = websockets.next(), if !websockets.is_empty() => {}
         }
     }
     Ok(())

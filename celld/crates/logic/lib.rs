@@ -297,6 +297,10 @@ pub struct State {
     node: NodeId,
     config: Config,
     fenced: bool,
+    /// A shutdown handoff is under way: every resident cell is to be
+    /// released, pumped at most `max_releases` at a time. Sticky -- a
+    /// draining node never goes back to serving.
+    draining: bool,
     next_op: OpId,
     next_timer_generation: u64,
     cells: BTreeMap<CellId, Cell>,
@@ -417,6 +421,7 @@ pub struct State {
 impl State {
     pub fn new(node: impl Into<NodeId>, config: Config) -> Self {
         assert!(config.max_evictions > 0, "max_evictions must be positive");
+        assert!(config.max_releases > 0, "max_releases must be positive");
         assert!(
             config.max_activations > 0,
             "max_activations must be positive"
@@ -425,6 +430,7 @@ impl State {
             node: node.into(),
             config,
             fenced: false,
+            draining: false,
             next_op: 1,
             next_timer_generation: 1,
             cells: BTreeMap::new(),
@@ -624,6 +630,21 @@ impl State {
         self.activation_permits.len()
     }
 
+    /// Evictions in flight, from the durability proof through the runtime
+    /// stop. During a drain this saturates at `max_releases`.
+    pub fn evicting(&self) -> usize {
+        self.eviction_permits.len()
+    }
+
+    /// Cold demand this node has admitted but not started: cells queued
+    /// behind the activation ceiling plus cells waiting for a residency
+    /// slot. Zero in steady state -- in-flight restores below the ceiling
+    /// are normal -- so a rollout reads any positive value as a restore
+    /// burst that has not finished draining.
+    pub fn activation_backlog(&self) -> usize {
+        self.activation_waiters.len() + self.capacity_waiters.len()
+    }
+
     /// Cheap internal consistency gate run by both executors after every event.
     pub fn validate(&self) -> Result<(), String> {
         if !self.occupied_below(self.config.max_resident.saturating_add(1)) {
@@ -633,11 +654,16 @@ impl State {
                 self.config.max_resident
             ));
         }
-        if self.eviction_permits.len() > self.config.max_evictions {
+        let eviction_ceiling = if self.draining {
+            self.config.max_releases.max(self.config.max_evictions)
+        } else {
+            self.config.max_evictions
+        };
+        if self.eviction_permits.len() > eviction_ceiling {
             return Err(format!(
                 "evicting {} exceeds ceiling {}",
                 self.eviction_permits.len(),
-                self.config.max_evictions
+                eviction_ceiling
             ));
         }
         if self.activation_permits.len() > self.config.max_activations {
@@ -3141,6 +3167,38 @@ impl State {
         self.begin_eviction(id, false, effects);
     }
 
+    /// Shutdown handoff: give every resident cell away by releasing its
+    /// owner record, so peers take over at once instead of waiting out the
+    /// node lease. `rebalance` is forced true, so this releases even when
+    /// `ownership_on_evict` keeps ownership on an ordinary evict.
+    ///
+    /// Only marks the node draining; `pump_release` does the work, at most
+    /// `max_releases` at a time. An unbounded walk here would start a
+    /// durability proof per resident cell at once -- a node holding
+    /// thousands turns its own shutdown into the restore storm the eviction
+    /// bound exists to prevent, and trips the `validate` ceiling besides.
+    fn release_all(&mut self, effects: &mut Vec<Effect>) {
+        self.draining = true;
+        self.pump_release(effects);
+    }
+
+    /// The drain pump, run after every event once draining: keep
+    /// `max_releases` handoffs in flight while any resident cell remains.
+    /// A cell that refuses eviction now -- active, or holding an uncovered
+    /// alarm -- is skipped and retried on a later pump, so an active cell
+    /// is handed off the moment its activity finishes.
+    fn pump_release(&mut self, effects: &mut Vec<Effect>) {
+        if !self.draining {
+            return;
+        }
+        for id in self.residents() {
+            if self.eviction_permits.len() >= self.config.max_releases {
+                break;
+            }
+            self.begin_eviction(&id, true, effects);
+        }
+    }
+
     /// Does an eviction made for room hand the cell away?
     fn rebalances(&self) -> bool {
         self.config.ownership_on_evict == OwnershipOnEvict::Release
@@ -3164,7 +3222,7 @@ impl State {
         // most of the node and pin it at its ceiling -- trading a real
         // admission failure for a saved activation. Under pressure the node
         // takes the wake.
-        if alarm_is_imminent && !self.shedding {
+        if alarm_is_imminent && !self.shedding && !self.draining {
             return false;
         }
         let alarm_is_safe = self.cells.get(id).is_some_and(|cell| {
@@ -3843,8 +3901,10 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             state.invalidate_remote(&cell, &node, epoch)
         }
         Event::NodeFenced => state.fence_node(&mut effects),
+        Event::ReleaseAll => state.release_all(&mut effects),
     }
     state.pump_activations(&mut effects);
+    state.pump_release(&mut effects);
     state.update_node_lease_dependencies(state.now_mono_ms);
     if cfg!(debug_assertions) {
         state.validate().expect("state invariant");

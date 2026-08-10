@@ -74,6 +74,14 @@ pub struct Config {
     /// concurrency is what makes the walk down finish in a time anyone can
     /// reason about.
     pub max_evictions: usize,
+    /// Evictions in flight at once during a shutdown handoff.
+    ///
+    /// `max_evictions` is tuned for a background walk down beside live
+    /// traffic. A drain has no live traffic to protect and a stop grace to
+    /// beat, so it runs wider -- but still bounded, because a node handing
+    /// off thousands of cells at once is the same thundering herd against
+    /// the bucket that eviction bounding exists to prevent.
+    pub max_releases: usize,
     /// Concurrent outbound WebSockets one cell may hold.
     ///
     /// Distinct from the node-wide pin budget, which counts *cells* held
@@ -510,6 +518,14 @@ pub enum Event {
         epoch: Epoch,
     },
     NodeFenced,
+    /// The node is shutting down: hand every resident cell to a peer by
+    /// releasing its owner record, so a takeover is immediate rather than
+    /// waiting out the node lease. Unlike an on-demand evict this always
+    /// releases, whatever `ownership_on_evict` is set to. Releases run at
+    /// most `max_releases` at a time, and the pump takes the next resident
+    /// as each one completes -- a cell that is active when the drain begins
+    /// is picked up once its activity finishes.
+    ReleaseAll,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

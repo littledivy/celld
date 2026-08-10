@@ -183,6 +183,32 @@ terminate TLS. Put the advertised addresses on a private network that you
 trust, or on an encrypted overlay such as WireGuard or Tailscale. Do not
 show the peer port to the public internet.
 
+## Shut down and roll out a node
+
+celld shuts a node down gracefully on SIGTERM or SIGINT, and these are the
+signals `systemctl stop`, `docker stop`, and a Kubernetes pod delete send.
+The node reports unhealthy so a load balancer stops routing to it, and it
+answers each new request with a 503 and closes the connection, so a client
+retries on a healthy node. The node then hands every resident cell to a
+peer by releasing its ownership, and it finishes the requests already in
+flight. A cell that serves a request is handed off when that request
+finishes. A peer takes over each released cell at once, so the node leaves
+without the takeover gap of an abrupt kill.
+
+The handoff runs at most `CELLD_RELEASES` releases at the same time, and
+the default is 128. This bound keeps a node with many cells from flooding
+the object store at shutdown. `CELLD_SHUTDOWN_DRAIN_MS` bounds the whole
+drain, and its default is 25000. The node exits when the handoff and the
+in-flight requests finish, or when this many milliseconds pass, whichever
+is first — an idle node exits immediately. You must set it below the stop
+grace of your orchestrator, such as systemd `TimeoutStopSec` or Kubernetes
+`terminationGracePeriod`, so the orchestrator does not send SIGKILL.
+
+To roll out a new version, use the rolling update of your orchestrator:
+stop each node with SIGTERM, wait for its replacement to report healthy,
+then move to the next node. celld has no rollout command, because the
+health signal lets the orchestrator pace the roll.
+
 ## Diagnose a fleet
 
 `celld diagnose` reads the node leases in the bucket. Then it sends a
@@ -200,6 +226,13 @@ To probe only some nodes, use `--peer NODE_ID` one or more times. The
 report identifies expired records, unsafe or incorrect advertised
 addresses, peers that it cannot reach, authentication failures, and
 protocol versions that do not agree.
+
+Each node line also shows `restoring`. This is the count of cells that
+wait to cold-restore because the node is at its activation ceiling. The
+value is zero in a steady state, and it rises only while a restore burst
+saturates the node. During a rolling update, you can wait for every node
+to report `restoring=0` before you restart the next node, so one restart's
+restore burst drains before the next begins.
 
 ## Environment variables
 

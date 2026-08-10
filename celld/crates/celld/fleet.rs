@@ -207,7 +207,7 @@ pub async fn diagnose(
         println!(
             "ok peer {} at {} (signed direct probe) protocol={} resident_cells={} \
              websockets={} rss_bytes={} cpu_percent={:.2} fds={}/{} pressured={} \
-             shed_cells={} load_age_ms={}",
+             shed_cells={} restoring={} load_age_ms={}",
             node.node,
             node.addr,
             node.peer_protocol,
@@ -219,6 +219,7 @@ pub async fn diagnose(
             node.load.fd_limit,
             node.load.pressured,
             node.load.shed_cells,
+            node.load.restoring,
             load_age_ms,
         );
     }

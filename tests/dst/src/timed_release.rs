@@ -52,12 +52,18 @@ struct Sim {
     /// How many times each release operation was attempted.
     durability_calls: u32,
     alarm_calls: u32,
+    /// Cells whose owner record the core asked to release, in order.
+    released_cells: Vec<String>,
 }
 
 impl Sim {
     fn new(stall: Stall) -> Self {
+        Self::sized(stall, 1)
+    }
+
+    fn sized(stall: Stall, max_resident: usize) -> Self {
         Sim {
-            state: State::new("release-node", deadline_config(1, DEADLINE_MS)),
+            state: State::new("release-node", deadline_config(max_resident, DEADLINE_MS)),
             now_mono_ms: 0,
             now_ms: 1_000,
             stall,
@@ -67,6 +73,7 @@ impl Sim {
             timers: BTreeMap::new(),
             durability_calls: 0,
             alarm_calls: 0,
+            released_cells: Vec::new(),
         }
     }
 
@@ -148,6 +155,7 @@ impl Sim {
                         );
                     }
                 }
+                Effect::ReleaseOwner { cell, .. } => self.released_cells.push(cell.clone()),
                 _ => {}
             }
         }
@@ -322,6 +330,105 @@ mod tests {
             "a capacity wait has no deadline today. If this now fails, one was \
              added and this test should become the assertion that a waiting \
              request always terminates."
+        );
+    }
+
+    /// Shutdown handoff. `ReleaseAll` releases every resident cell's owner
+    /// record, so a peer takes over at once rather than waiting out the node
+    /// lease. This is the mechanism graceful shutdown rests on
+    /// (`wiki/designs/graceful-shutdown-rollout.md`).
+    #[test]
+    fn release_all_hands_every_resident_cell_to_a_peer() {
+        let mut sim = Sim::new(Stall::Never);
+        sim.make_resident(1, "a");
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.settle();
+        // The handoff releases through a durability proof, so pump the sim
+        // until the release effect lands.
+        sim.deliver(Event::ReleaseAll);
+        sim.run_until(DEADLINE_MS * 4);
+        assert_eq!(
+            sim.released_cells,
+            vec!["a".to_string()],
+            "release_all must release the resident cell's owner record"
+        );
+        assert!(
+            !matches!(sim.phase("a"), Some(Phase::Resident { .. })),
+            "a released cell is no longer resident, got {:?}",
+            sim.phase("a")
+        );
+    }
+
+    /// The handoff is pumped, not fanned out. A node holding more cells
+    /// than `max_releases` must keep exactly that many proofs in flight --
+    /// never more, which is the restore storm shutdown exists to avoid, and
+    /// never fewer while residents remain, which is a stall against the
+    /// stop grace.
+    #[test]
+    fn a_drain_pumps_releases_bounded_by_the_release_ceiling() {
+        let mut sim = Sim::sized(Stall::Never, 8);
+        for request in 1..=8u64 {
+            sim.make_resident(request, &format!("c{request}"));
+            sim.deliver(Event::ActivityFinished { request });
+        }
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        let mut peak = sim.state.evicting();
+        while sim.now_mono_ms <= DEADLINE_MS * 4 && sim.step() {
+            peak = peak.max(sim.state.evicting());
+        }
+        assert_eq!(
+            peak, 4,
+            "the pump must saturate max_releases and never exceed it"
+        );
+        let mut released = sim.released_cells.clone();
+        released.sort();
+        let all: Vec<String> = (1..=8).map(|i| format!("c{i}")).collect();
+        assert_eq!(released, all, "every resident cell must be handed off");
+    }
+
+    /// An active cell is skipped, not dropped. The drain releases it the
+    /// moment its activity finishes, so in-flight requests finish on the
+    /// node that is serving them and the cell still leaves before exit.
+    #[test]
+    fn a_drain_holds_the_active_cell_until_its_activity_finishes() {
+        let mut sim = Sim::sized(Stall::Never, 2);
+        sim.make_resident(1, "a");
+        sim.make_resident(2, "b");
+        sim.deliver(Event::ActivityFinished { request: 2 });
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        sim.run_until(DEADLINE_MS);
+        assert_eq!(
+            sim.released_cells,
+            vec!["b".to_string()],
+            "only the idle cell may be handed off while a is serving"
+        );
+        assert!(
+            matches!(sim.phase("a"), Some(Phase::Resident { .. })),
+            "the active cell must keep serving through the drain, got {:?}",
+            sim.phase("a")
+        );
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.run_until(DEADLINE_MS * 2);
+        assert_eq!(
+            sim.released_cells,
+            vec!["b".to_string(), "a".to_string()],
+            "the drain must pick the cell up the moment it goes idle"
+        );
+    }
+
+    /// The rollout signal. A cell parked in a capacity wait is cold work a
+    /// rollout must wait out, even though the activation queue is empty --
+    /// the exact state the 2026-08-09 collapse sat in while a queue-only
+    /// metric read zero.
+    #[test]
+    fn the_restore_backlog_counts_cells_waiting_for_capacity() {
+        let sim = crowded(Stall::EnsureDurable);
+        assert_eq!(
+            sim.state.activation_backlog(),
+            1,
+            "a capacity waiter is part of the restore backlog"
         );
     }
 }

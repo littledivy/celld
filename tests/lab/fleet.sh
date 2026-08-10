@@ -2454,9 +2454,12 @@ wait_ready() {
       diagnose_ok=1
     fi
     peer_count=$(grep -c '^ok peer ' <<<"$output" || true)
+    # restoring>0 means a peer still has cold demand queued behind its
+    # activation ceiling: a restore burst is draining, so a rollout must not
+    # restart the next node yet.
     if [[ "$diagnose_ok" -eq 1 ]] &&
        [[ "$peer_count" -eq "$expected" ]] &&
-       ! grep -Eq 'load_age_ms=unknown|rss_bytes=(0|unknown)' <<<"$output"; then
+       ! grep -Eq 'load_age_ms=unknown|rss_bytes=(0|unknown)|restoring=[1-9]' <<<"$output"; then
       printf '%s\n' "$output"
       return
     fi

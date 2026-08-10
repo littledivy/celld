@@ -56,6 +56,11 @@ pub struct NodeLoadWire {
     pub fd_limit: u64,
     pub pressured: bool,
     pub shed_cells: u64,
+    /// Cold demand queued behind the activation ceiling. Zero in steady
+    /// state; positive only while a restore burst saturates the node, so a
+    /// rollout waits it out before it restarts the next node.
+    #[serde(default)]
+    pub restoring: u64,
 }
 
 /// A node record older than this is not worth reading. Three lease
@@ -122,6 +127,9 @@ pub struct LiveLoad {
     /// Cells shed since this process started. Monotonic, and only ever read
     /// by a human or a diagnostic -- placement uses the levels, not the rate.
     pub shed_cells: AtomicU64,
+    /// Cold demand queued behind the activation ceiling, republished on every
+    /// lease renewal for a rollout to pace on.
+    pub restoring: AtomicU64,
 }
 
 impl S3Ownership {
@@ -391,5 +399,6 @@ fn process_load(live: &LiveLoad) -> NodeLoadWire {
         host_websockets: live.host_websockets.load(Ordering::Relaxed),
         pressured: live.pressured.load(Ordering::Relaxed),
         shed_cells: live.shed_cells.load(Ordering::Relaxed),
+        restoring: live.restoring.load(Ordering::Relaxed),
     }
 }
