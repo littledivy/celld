@@ -21,6 +21,8 @@ its object metadata.
 | `CELLD_OTEL_SINK` | `bucket` | `bucket` writes Parquet to the fleet bucket. `otlp` sends OTLP/HTTP protobuf to a collector instead. |
 | `CELLD_OTEL_BUCKET` | the fleet bucket | A different bucket for the Parquet files, on the same endpoint and credentials. |
 | `CELLD_OTEL_RETENTION` | `30d` | celld deletes telemetry files older than this. `none` disables the deletion, so your own lifecycle rules can control the data. |
+| `CELLD_OTEL_FLUSH_MS` | `300000` | celld writes a Parquet file after this many milliseconds of buffered events. |
+| `CELLD_OTEL_FLUSH_BYTES` | `5242880` | celld writes a Parquet file after the buffered events reach this many bytes. celld uses the limit it reaches first. |
 | `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | A standard sampler name. `traceidratio` with `OTEL_TRACES_SAMPLER_ARG` records a fraction of the traces. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | The collector base URL, for the `otlp` sink. `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT` also apply. |
 | `OTEL_SERVICE_NAME` | `celld` | The service name in the exported resource. |
@@ -85,3 +87,34 @@ itself does not need either.
 The files are partitioned by node and by hour:
 `telemetry/traces/<node>/<yyyy>/<mm>/<dd>/<hh>/<id>.parquet`. A query
 that reads one day therefore touches only that day's files.
+
+## File size and compaction
+
+celld writes one Parquet file for each flush. A frequent flush makes
+many small files, and DuckDB opens every file a query reads, so many
+small files make a query slow. celld therefore flushes on a time
+limit and a size limit, and it uses the limit it reaches first. The
+defaults are 300 seconds and 5 MB, so a busy node writes few large
+files and an idle node writes one small file every 300 seconds.
+
+celld does not compact old files, so compaction is a separate task.
+The serving path must not do storage maintenance, and each node writes
+only its own files, therefore a node never rewrites the store while it
+serves. A maintenance job outside celld reads the many files of a past
+hour and writes one file in their place. DuckDB can do this compaction
+itself:
+
+```sql
+COPY (
+  SELECT * FROM
+    read_parquet('s3://YOUR-BUCKET/telemetry/traces/<node>/2026/08/09/22/*.parquet')
+  ORDER BY start_unix_us
+) TO 's3://YOUR-BUCKET/telemetry/traces/<node>/2026/08/09/22/compacted.parquet'
+  (FORMAT parquet, COMPRESSION zstd);
+```
+
+The compaction also shrinks the data, because zstd compresses one
+large sorted batch better than many small files. The job must delete
+the source files after it writes the compacted file. The job must
+compact only a past hour, because a node still writes to the current
+hour.
