@@ -30,8 +30,8 @@ ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes \
 defaults
   mode http
   timeout connect 1s
-  timeout client 5s
-  timeout server 5s
+  timeout client 35s
+  timeout server 30s
 
 frontend fleet
   bind *:$PORT

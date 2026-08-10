@@ -41,6 +41,8 @@ Deno.test("standing HAProxy checks each celld process without routing a cell", a
   );
   assert.match(setup, /option httpchk GET \/__celld\/health/);
   assert.doesNotMatch(setup, /^\s*option httpchk GET \/health\s*$/m);
+  assert.match(setup, /^\s*timeout client 35s\s*$/m);
+  assert.match(setup, /^\s*timeout server 30s\s*$/m);
 });
 
 Deno.test("standing mix operation IDs are unique across drivers and runs", () => {
