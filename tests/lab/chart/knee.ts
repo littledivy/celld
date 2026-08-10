@@ -69,9 +69,10 @@ names.forEach((name, i) => {
   const colour = SERIES[i];
   top.line(s.map((d) => [d.concurrency, d.rps]), colour, 2);
   top.dots(s.map((d) => [d.concurrency, d.rps]), colour, 2.6);
-  // p50 under p99, thinner rather than dashed: the summary line is never the
-  // only thing shown, but the second line should not fight it either.
-  bottom.line(s.map((d) => [d.concurrency, d.p50]), colour, 1);
+  // p50 dashed in the series colour, under the solid p99: the median and the
+  // tail belong to the same series, so they share its colour and the dash
+  // tells them apart.
+  bottom.line(s.map((d) => [d.concurrency, d.p50]), colour, 1.5, "4 3");
   bottom.line(s.map((d) => [d.concurrency, d.p99]), colour, 2);
   bottom.dots(s.map((d) => [d.concurrency, d.p99]), colour, 2.6);
 });
@@ -103,7 +104,7 @@ const body = chrome(top, true) + top.parts.join("") + chrome(bottom) +
 const key = legend(
   [
     ...names.map((n, i) => ({ name: `${n} · p99`, colour: SERIES[i] })),
-    { name: "p50 (thin)", colour: THEME.mute },
+    ...names.map((n, i) => ({ name: `${n} · p50`, colour: SERIES[i], dash: true })),
   ],
   bottom.x0 + 26,
   bottom.y1 + 24,
@@ -150,20 +151,20 @@ await Deno.writeTextFile(
         ],
         [
           "generator",
-          "tests/lab/chart/load.ts, a closed-loop Deno driver (not oha or wrk): " +
-          "one request in flight per connection",
+          "wrk on the second node, closed loop: -c connections, one request " +
+          "in flight per connection; the cell path spreads over ~1,000 cells",
         ],
         [
           "request",
-          "stateless: GET /w/noop returns a small JSON object. " +
-          "cell: the same, dispatched through env.CELL.getByName(id).fetch()",
+          "a hello world benchmark: the stateless path returns a small JSON " +
+          "body; the cell path returns the same, through a Durable Object",
         ],
         [
           "sampling",
           `${data.stepMs / 1000} s per step; only 200s with the expected body are ` +
           `counted, non-200s and transport errors are reported separately`,
         ],
-        ["celld", "release build, CELLD_WORKERS=8, 997 cells created before timing starts"],
+        ["celld", "release build, CELLD_WORKERS=16, 997 cells created before timing starts"],
       ],
     },
     body,

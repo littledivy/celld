@@ -46,7 +46,11 @@ export default {
       return Response.json({ ok: true, path: "cpu", value });
     }
     if (url.pathname.startsWith("/c/")) {
-      const seed = url.searchParams.get("seed") ?? "0";
+      // `seed=rand` picks a fresh cell per request, so a generator that can
+      // only send one fixed URL (wrk) still spreads dispatch across the
+      // cell space instead of hammering one cell's single loop.
+      const param = url.searchParams.get("seed") ?? "0";
+      const seed = param === "rand" ? Math.floor(Math.random() * 997) : param;
       return env.CELL.getByName(`k-${seed}`).fetch(request);
     }
     return new Response("not found", { status: 404 });

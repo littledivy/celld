@@ -23,6 +23,9 @@ async function warm(path: string) {
 const emit = (row: Record<string, unknown>) => console.log(JSON.stringify(row));
 
 if (sweep === "knee") {
+  // Per-step duration in ms; the orchestrator passes it so a run can dwell
+  // long enough that each point is thousands of requests, not a snapshot.
+  const stepMs = Number(arg) || 30_000;
   const steps = [1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 384, 512, 768, 1024];
   for (const path of ["/w/noop", "/c/noop"]) {
     await warm(path);
@@ -30,7 +33,7 @@ if (sweep === "knee") {
       const sample: Sample = await drive(
         (i) => `${base}${path}?seed=${i % SEEDS}`,
         concurrency,
-        5_000,
+        stepMs,
         ok,
       );
       emit({ series: path === "/w/noop" ? "stateless" : "cell", ...sample });
