@@ -230,6 +230,7 @@ async function parquetLeg(duckdbBin: string): Promise<void> {
       const logs = bytesUnder("telemetry/logs/");
       if (
         traces.includes("celld.cell_fetch") &&
+        traces.includes("export-test-boom") &&
         traces.includes(CALLER_TRACE) &&
         logs.includes("export-test-do-log")
       ) break;

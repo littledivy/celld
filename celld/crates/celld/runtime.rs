@@ -1602,7 +1602,7 @@ async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJo
             crate::telemetry::Span::new(ids, "celld.fetch", crate::telemetry::KIND_SERVER);
         span.start_unix_us = start_unix;
         span.duration_us = started.elapsed().as_micros() as i64;
-        span.ok = entry.finished();
+        span.ok = entry.finished() && entry.failure().is_none();
         span.error = entry.failure().map(str::to_string);
         span.parent_span_id = remote.map(|parent| parent.span_id);
         span.parent_remote = remote.map(|_| true);
@@ -1800,7 +1800,7 @@ pub(crate) async fn drive_cell(
         let mut span = crate::telemetry::Span::new(ids, name, kind);
         span.start_unix_us = start_unix;
         span.duration_us = started.elapsed().as_micros() as i64;
-        span.ok = entry.finished();
+        span.ok = entry.finished() && entry.failure().is_none();
         span.error = entry.failure().map(str::to_string);
         span.cell = Some(cell);
         span.parent_span_id = parent.map(|parent| parent.span_id);
