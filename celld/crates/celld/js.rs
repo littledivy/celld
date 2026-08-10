@@ -1786,6 +1786,10 @@ pub struct InFlight {
     /// is off or the trace was not sampled. Installed into the isolate's
     /// CPED slot for every turn, so promise continuations carry it.
     trace: Option<crate::telemetry::TraceIds>,
+    /// Why a handler that did not finish failed, captured for the span's
+    /// `error` so a query sees the reason, not only that it failed. Set
+    /// only when a trace is sampled.
+    failure: Option<String>,
     /// The isolate this entry's ops belong to, so `abandon` can drop their
     /// resolvers without a scope to reach the isolate through.
     runtime_state: Arc<ActorRuntimeState>,
@@ -1812,6 +1816,9 @@ impl InFlight {
         // has.
         if let Some(error) = self.scope.as_deref().and_then(storage::sql_critical_error) {
             let _ = end_event_context(tc);
+            if self.trace.is_some() {
+                self.failure = Some(crate::telemetry::cap_error(error.to_string()));
+            }
             reply.fail(anyhow!(error));
             return;
         }
@@ -1884,6 +1891,9 @@ impl InFlight {
     fn fail(&mut self, error: anyhow::Error) {
         if let Some(reply) = self.reply.take() {
             self.settle_alarm(false, false);
+            if self.trace.is_some() {
+                self.failure = Some(crate::telemetry::cap_error(error.to_string()));
+            }
             reply.fail(error);
         }
     }
@@ -1914,6 +1924,11 @@ impl InFlight {
     /// Done when the response has been sent and nothing is left running.
     pub fn finished(&self) -> bool {
         self.reply.is_none() && self.background.is_none() && self.ops.is_empty()
+    }
+
+    /// Why the handler failed, when a sampled trace captured it.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     /// How long this handler may still run, or `None` once it has answered.
@@ -2312,6 +2327,7 @@ fn begin<'s>(
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
+                failure: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -2378,6 +2394,7 @@ fn begin_entrypoint_rpc(
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
+                failure: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -2515,6 +2532,7 @@ fn start_cell_event<'s>(
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
+                failure: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))

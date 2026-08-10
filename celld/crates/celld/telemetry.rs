@@ -470,6 +470,13 @@ pub fn record_log(mut log: Log) {
     send(Event::Log(log));
 }
 
+/// Bound a captured error the way a log body is bound, so one runaway
+/// exception message cannot dominate a batch or a span row.
+pub(crate) fn cap_error(mut error: String) -> String {
+    cap_body(&mut error);
+    error
+}
+
 fn cap_body(body: &mut String) {
     if body.len() <= LOG_BODY_CAP {
         return;

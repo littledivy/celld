@@ -154,7 +154,10 @@ const CALLER_TRACE = "abadc0de".repeat(4);
 const CALLER_SPAN = "1234567890abcdef";
 
 const SCRIPT = `export class Probe {
-  async fetch() {
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/do-throw") {
+      throw new Error("export-test-boom");
+    }
     console.log("export-test-do-log");
     return new Response("from-do");
   }
@@ -162,7 +165,7 @@ const SCRIPT = `export class Probe {
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
-    if (path === "/do") {
+    if (path === "/do" || path === "/do-throw") {
       return env.PROBE.get(env.PROBE.idFromName("q")).fetch(request);
     }
     console.log("export-test-worker-log");
@@ -178,6 +181,7 @@ async function drive(origin: string): Promise<void> {
     await (await fetch(`${origin}/`)).text();
   }
   await (await fetch(`${origin}/do`)).text();
+  await fetch(`${origin}/do-throw`).then((r) => r.text()).catch(() => {});
   await (await fetch(`${origin}/`, {
     headers: { traceparent: `00-${CALLER_TRACE}-${CALLER_SPAN}-01` },
   })).text();
@@ -250,6 +254,8 @@ SELECT l.body, t.name FROM logs l
 SELECT count(*) AS adopted FROM traces WHERE trace_id = '${CALLER_TRACE}';
 SELECT count(*) AS outbound FROM traces
   WHERE name = 'fetch' AND url LIKE '%export-test-probe%' AND http_status IS NOT NULL;
+SELECT count(*) AS errored FROM traces
+  WHERE name = 'celld.cell_fetch' AND ok = false AND error LIKE '%export-test-boom%';
 `;
     const query = new Deno.Command(duckdbBin, {
       args: ["-json", "-c", sql],
@@ -270,7 +276,7 @@ SELECT count(*) AS outbound FROM traces
         fail(`unparseable duckdb output:\n${stdout}`);
       }
     });
-    const [byName, joined, adopted, outbound] = rows;
+    const [byName, joined, adopted, outbound, errored] = rows;
     const names = byName.map((row: { name: string }) => row.name);
     for (const required of ["celld.fetch", "celld.cell_fetch", "fetch"]) {
       if (!names.includes(required)) fail(`missing span name ${required}: ${names}`);
@@ -284,6 +290,9 @@ SELECT count(*) AS outbound FROM traces
     }
     if (Number(adopted[0].adopted) < 1) fail("the caller's trace id was not adopted");
     if (Number(outbound[0].outbound) < 1) fail("no outbound fetch span with url and status");
+    if (Number(errored[0].errored) < 1) {
+      fail("uncaught exception was not captured in span.error");
+    }
     console.error("telemetry-export: parquet leg passed (duckdb read both signals)");
   } finally {
     await stopCelld(child, origin);

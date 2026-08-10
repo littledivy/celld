@@ -1278,6 +1278,8 @@ struct FetchTiming {
     trace: Option<crate::telemetry::TraceIds>,
     /// The caller's span, when the request arrived with a traceparent.
     remote_parent: Option<crate::telemetry::ParentContext>,
+    /// Why the handler failed, read from the entry when it was answered.
+    failure: Option<String>,
 }
 
 impl FetchTiming {
@@ -1307,6 +1309,7 @@ impl FetchTiming {
             emitted: false,
             trace,
             remote_parent,
+            failure: None,
         }
     }
 
@@ -1317,6 +1320,7 @@ impl FetchTiming {
             return;
         }
         self.emitted = true;
+        self.failure = entry.failure().map(str::to_string);
         self.emit();
     }
 
@@ -1327,6 +1331,8 @@ impl FetchTiming {
                 crate::telemetry::Span::new(ids, "celld.fetch", crate::telemetry::KIND_SERVER);
             span.start_unix_us = crate::telemetry::now_unix_us() - total_us;
             span.duration_us = total_us;
+            span.ok = self.failure.is_none();
+            span.error = self.failure.clone();
             span.request_id = self.request_id.map(js::request_id_string);
             span.isolate = Some(self.isolate as u64);
             span.parent_span_id = self.remote_parent.map(|parent| parent.span_id);
@@ -1597,6 +1603,7 @@ async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJo
         span.start_unix_us = start_unix;
         span.duration_us = started.elapsed().as_micros() as i64;
         span.ok = entry.finished();
+        span.error = entry.failure().map(str::to_string);
         span.parent_span_id = remote.map(|parent| parent.span_id);
         span.parent_remote = remote.map(|_| true);
         crate::telemetry::record(span);
@@ -1794,6 +1801,7 @@ pub(crate) async fn drive_cell(
         span.start_unix_us = start_unix;
         span.duration_us = started.elapsed().as_micros() as i64;
         span.ok = entry.finished();
+        span.error = entry.failure().map(str::to_string);
         span.cell = Some(cell);
         span.parent_span_id = parent.map(|parent| parent.span_id);
         span.parent_remote = parent.map(|_| false);
