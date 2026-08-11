@@ -29,11 +29,17 @@ async function create(from: number, count: number): Promise<number> {
       for (;;) {
         const n = queue.pop();
         if (n === undefined) return;
-        const r = await fetch(`${base}/c/noop?seed=${n}`, {
+        // The cell name is the PATH: the fixture routes
+        // `idFromName(pathname)`, so the seed must vary the path, not a
+        // query param — a constant path is one cell addressed N times.
+        const r = await fetch(`${base}/d${n}`, {
           signal: AbortSignal.timeout(30_000),
         }).catch(() => null);
-        if (r?.status === 200 && (await r.json().catch(() => null))?.ok === true) ok++;
-        else await r?.body?.cancel();
+        // Success is a 200 whose body parses; the fixture's response shape
+        // has changed over time (`{ok:true}`, now `{heap_kb,...}`), and the
+        // slope only needs the cell to exist.
+        if (r?.status === 200 && (await r.json().catch(() => null)) !== null) ok++;
+        else await r?.body?.cancel().catch(() => {});
       }
     }),
   );

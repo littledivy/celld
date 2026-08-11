@@ -520,16 +520,22 @@ for (const e of [0, 1, 2, 3, 4, 5]) {
 // State what we've measured (or will soon); derive the rest. Flip a number here
 // and the chart, spec table, pricing and copy all move together.
 const SPEC = {
-  rssMB: 4, //          MEASURED per active cell: 3.7 MB settled, 4.2 MB at a
-  //                    replication peak, linear to 1,000 cells
-  //                    (wiki/p0/REMEASURE-2026-07-29.md, ry 2026-07-29)
+  rssMB: 0.47, //       MEASURED 2026-08-11 on the v0.2.0 candidate (807b886d),
+  //                    voc-c-4c EPYC node: 471 KB marginal per resident cell,
+  //                    linear to 2,500 cells, each cell's SQLite open. Shared
+  //                    isolates via v8::Locker (32 cells/isolate). Same-day
+  //                    same-node v0.1.0 control: 3.4 MB/cell, thread-per-cell
+  //                    (tests/lab/chart/data/density-v0{1,2}0-*.json,
+  //                    wiki/launch/charts/09-density-compare.svg)
   boxRamGB: 8, //       reference node (spec-sheet density basis)
-  residentCellsPerNode: 1000, // the largest fleet the density slope was actually
-  //                         MEASURED at (linear to 1,000; ~4 GB of 8 used).
-  //                         Same trivial-idle-cell condition the rest of the
-  //                         model assumes. ~1,620 is the extrapolated ceiling
-  //                         and is deliberately not monetized: the remainder is
-  //                         churn, activation, file cache, and CPU headroom.
+  residentCellsPerNode: 2500, // the largest count the density slope was
+  //                         MEASURED at on v0.2.0 (linear to 2,500; ~1.2 GB
+  //                         of 8 used), and the 2026-08-11 release-lab fleet
+  //                         held 2,200-2,800 residents per node under
+  //                         sustained load. The memory-extrapolated ceiling
+  //                         is far higher and is deliberately not monetized:
+  //                         the remainder is churn, activation, file cache,
+  //                         and CPU headroom.
   boxUSD: 48, //        $/mo, DigitalOcean basic 4 vCPU / 8 GB, us-east on-demand
   //                    list (2026-07; Vultr $40, Lightsail $44, GCP e2 $49 —
   //                    same ballpark). The chart adds whole nodes in steps; it
@@ -599,7 +605,7 @@ const wakerPerNodeUSD = SEC_MO / SPEC.wakerTickSecs / 1000 * SPEC.s3GetPer1k;
 // cell at $0 — stated in the caption; a log axis cannot draw zero.)
 const DOc = (n: number) =>
   SPEC.doPlanUSD + Math.max(0, n - SPEC.doFreeCellMo) * SPEC.doPerCellMo;
-// Cells self-hosted: whole 8 GB nodes (≥1, 1,000 residents each) + the S3 costs
+// Cells self-hosted: whole 8 GB nodes (≥1, 2,500 residents each) + the S3 costs
 // that scale with the fleet — bucket storage, the per-node lease, and the
 // alarm-waker coordination (fleet-flat LIST + per-node GET). This is the base
 // cost before application traffic; workload can require more compute and bucket
@@ -630,7 +636,7 @@ const sampleLine = (f: (n: number) => number): [number, number][] => {
   return pts;
 };
 // Preserve every whole-node jump. Logarithmic samples alone would round the
-// 1,000-cell boundaries into a misleading smooth diagonal.
+// whole-node boundaries into a misleading smooth diagonal.
 const sampleNodeSteps = (f: (n: number) => number): [number, number][] => {
   const pts = sampleLine(f);
   for (
@@ -693,7 +699,7 @@ function CostChart() {
         <svg
           viewBox={`0 0 ${CH.VBW} ${CH.VBH}`}
           role="img"
-          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and self-hosted celld. celld adds whole 8 GB nodes in 1,000-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that celld is far cheaper and the gap widens with scale."
+          aria-label="Log–log plot of monthly cost versus resident fleet size, one cell to 100,000, for Durable Objects and self-hosted celld. celld adds whole 8 GB nodes in 2,500-resident-cell steps. Durable Objects is cheaper for a handful of resident cells on its free tier; past that celld is far cheaper and the gap widens with scale."
         >
           <defs>
             <clipPath id="plot">
@@ -1099,8 +1105,9 @@ const perCellMoUSD = boxCost(SPEC.residentCellsPerNode) /
 // Each value carries its provenance where SPEC defines it — "MEASURED" means a
 // retired-wiki-log or p0 entry names the run (git show 1100d816:wiki/history/log.md). Durability rows: P0C-FENCING.md
 // (one-writer holds at 500-way) and the 2026-08-04 ewr fleet (SIGKILL, zero
-// acked loss). Density: RSS MEASURED 3.7–4.2 MB/cell, model capped at 1,000
-// residents per 8 GB node so the extrapolated remainder stays headroom, not
+// acked loss). Density: RSS MEASURED 471 KB/cell on v0.2.0 (was 3.4 MB
+// thread-per-cell, same node and hour), model capped at 2,500 residents per
+// 8 GB node so the extrapolated remainder stays headroom, not
 // sellable capacity. $/cell-month is MODELED from that density and list
 // prices. Hello bench: 2 vCPU / 8 GB, one cell / one JS thread, all 2xx.
 const KEYCHAR: {

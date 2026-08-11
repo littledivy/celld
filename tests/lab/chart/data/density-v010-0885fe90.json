@@ -1,0 +1,10 @@
+{
+  "collected": "2026-08-11T16:42:07.986Z",
+  "step": 500,
+  "samples": [
+    { "cells": 0, "rssBytes": 411209728, "created": 0 },
+    { "cells": 500, "rssBytes": 2144460800, "created": 500 },
+    { "cells": 1000, "rssBytes": 3869511680, "created": 500 }
+  ],
+  "perCellBytes": 3458301.952
+}

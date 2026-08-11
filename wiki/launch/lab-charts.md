@@ -1,6 +1,6 @@
 # Lab charts: one tweetable image per experiment
 
-**Status: charts 1, 2, 7, and 8 are rendered from real runs; the rest is
+**Status: charts 1, 2, 7, 8, and 9 are rendered from real runs; the rest is
 still catalog.** The renderer lives in `tests/lab/chart/`. Each chart is
 produced by a collector that runs the workload and writes JSON, and a
 renderer that turns that JSON into a themed SVG — so a chart cannot
@@ -183,6 +183,41 @@ the entire tail.
 ```sh
 deno run -A tests/lab/chart/coldstart.ts \
   tests/lab/chart/data/coldstart.json wiki/launch/charts/04-coldstart.svg
+```
+
+### A resident cell costs 471 KB in v0.2.0, down from 3.4 MB
+
+![Density before/after: thread-per-cell vs shared isolates](charts/09-density-compare.svg)
+
+The v0.2.0 release image, the catalog's "single best image" delivered:
+both engines measured the same hour on the same voc-c-4c node with the
+same fixture and collector. v0.1.0 (thread-per-cell) climbs at 3.4 MB
+per resident cell from a 411 MB empty-node baseline and the run stops
+at 1,000 cells — 2,500 threads would not fit the box. v0.2.0 (shared
+isolates via v8::Locker, 32 cells each) climbs at 471 KB from a 42 MB
+baseline, linear to 2,500.
+
+The 471 KB figure supersedes chart 03's 284 KB, and honestly: these
+cells each opened their SQLite database (today's fixture creates its
+write table), and celld now runs under jemalloc, which retains dirty
+pages more aggressively than glibc did on 2026-08-08. Real cells have
+storage, so the dearer number is the one to publish.
+
+A provenance crack found on the way: the collector/fixture pair *as
+committed* at 3bd0f28e can only ever address one cell — the fixture
+names cells from the URL path and the collector varied a query param —
+so the 08-08 data must have been taken against a differently-deployed
+fixture. The collector now varies the path and the pair reproduces
+from the repo (`collect-density.ts`).
+
+Collect and render:
+
+```sh
+deno run -A tests/lab/chart/collect-density.ts http://127.0.0.1:8091 /root/celld.pid 500 5
+deno run -A tests/lab/chart/density-compare.ts \
+  tests/lab/chart/data/density-v010-0885fe90.json \
+  tests/lab/chart/data/density-v020-807b886d.json \
+  wiki/launch/charts/09-density-compare.svg "celld 0.2.0"
 ```
 
 ### Fault injection — retracted, re-measurement preregistered

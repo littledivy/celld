@@ -186,7 +186,8 @@ Deno.test("landing page holds its mobile layout at phone widths", async () => {
           "S3 state storage",
           "S3 lease writes",
           "S3 alarm coordination",
-          "100 × 8 GB node",
+          // 100,000 cells at the SPEC's 2,500 residents per node.
+          "40 × 8 GB node",
         ]
       ) {
         assert.ok(
