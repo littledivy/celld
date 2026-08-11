@@ -115,6 +115,13 @@ pub struct Config {
     /// requests past ninety seconds. `None` restores the old behaviour, which
     /// only a test that wants to observe an indefinite wait should ask for.
     pub operation_deadline_ms: Option<u64>,
+    /// How long a replica restore may remain outstanding.
+    ///
+    /// A restore can require several sequential object-store requests, so the
+    /// ordinary one-operation deadline is too short. If that deadline retires
+    /// a restore after its local side effects complete, the late success is
+    /// stale and the next request starts the same reconstruction again.
+    pub restore_deadline_ms: Option<u64>,
     /// How close an armed alarm may be before the cell stops being worth
     /// evicting. Inside this window the wake would cost more than the
     /// residency it saves, so the cell is held.

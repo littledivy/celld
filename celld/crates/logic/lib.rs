@@ -1771,10 +1771,9 @@ impl State {
     /// operation the executor is about to start, so it is the natural place to
     /// decide which of them are worth watching.
     fn arm_operation_deadlines(&mut self, effects: &mut Vec<Effect>) {
-        let Some(deadline_ms) = self.config.operation_deadline_ms else {
-            return;
-        };
-        let watched: Vec<OpId> = effects
+        let operation_deadline_ms = self.config.operation_deadline_ms;
+        let restore_deadline_ms = self.config.restore_deadline_ms.or(operation_deadline_ms);
+        let watched: Vec<(OpId, u64)> = effects
             .iter()
             .filter_map(|effect| match effect {
                 // Every operation that holds something back. The activation
@@ -1787,26 +1786,27 @@ impl State {
                 // finish -- so abandoning one would mean declaring a runtime
                 // gone while it may still be running. That needs a decision,
                 // not a timer.
+                Effect::Restore { op, .. } => restore_deadline_ms.map(|deadline| (*op, deadline)),
                 Effect::ReadOwner { op, .. }
                 | Effect::ReadNodeLease { op, .. }
                 | Effect::ReadCapacityPeers { op, .. }
                 | Effect::CasOwner { op, .. }
-                | Effect::Restore { op, .. }
                 | Effect::StartRuntime { op, .. }
                 | Effect::Publish { op, .. }
                 | Effect::EnsureDurable { op, .. }
                 // A held write response: a swallowed durability proof must not
                 // hang a client forever.
                 | Effect::AwaitDurable { op, .. }
-                | Effect::FireAlarm { op, .. } => Some(*op),
+                | Effect::FireAlarm { op, .. } => {
+                    operation_deadline_ms.map(|deadline| (*op, deadline))
+                }
                 _ => None,
             })
             .collect();
-        let at_mono_ms = self.now_mono_ms.saturating_add(deadline_ms);
-        for op in watched {
+        for (op, deadline_ms) in watched {
             effects.push(Effect::ScheduleTimer {
                 timer: Timer::OperationDeadline { op },
-                at_mono_ms,
+                at_mono_ms: self.now_mono_ms.saturating_add(deadline_ms),
             });
         }
     }

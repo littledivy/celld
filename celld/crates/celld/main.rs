@@ -1042,6 +1042,12 @@ impl Actor {
                             .and_then(|value| value.parse().ok())
                             .unwrap_or(DEFAULT_OPERATION_DEADLINE_MS),
                     ),
+                    restore_deadline_ms: Some(
+                        std::env::var("CELLD_RESTORE_DEADLINE_MS")
+                            .ok()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(DEFAULT_RESTORE_DEADLINE_MS),
+                    ),
                     idle_evict_ms: positive_environment::<u64>("CELLD_IDLE_EVICT_S")?
                         .map(|seconds| seconds.saturating_mul(1_000)),
                     pressure: pressure_config_from_environment()?,
@@ -3778,6 +3784,10 @@ use cli::{action_from_process, print_help, worker_loader_binding, Action};
 /// request that is waiting on it. celld had no such bound and parked requests
 /// past ninety seconds.
 const DEFAULT_OPERATION_DEADLINE_MS: u64 = 15_000;
+/// A restore reads and applies several objects. It can outlive one ordinary
+/// storage operation without being stuck, but it remains bounded so one lost
+/// effect cannot hold an activation permit forever.
+const DEFAULT_RESTORE_DEADLINE_MS: u64 = 60_000;
 /// Cold routes are I/O concurrency, but must stay below the point where they
 /// can starve the node lease heartbeat or object store.
 const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: usize = 128;
