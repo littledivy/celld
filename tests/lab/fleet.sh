@@ -2482,8 +2482,8 @@ REMOTE
 # authority, so a serial update does not turn every warm cell into a fleet-wide
 # handoff and does not leave the replacement permanently empty.
 reload_loaded() {
-  local from_node="" node output line baseline_residents baseline_restoring
-  local resident_floor restore_ceiling t0 t1 t2 started=0
+  local from_node="" node output baseline_restoring
+  local restore_ceiling t0 t1 t2 started=0
   if [[ "${1:-}" == --from ]]; then
     from_node=${2:-}
     shift 2 || true
@@ -2531,16 +2531,7 @@ reload_loaded() {
       started=1
       echo "resuming reload at $node"
     fi
-    line=$(node_diagnose_line "$node" "$output")
-    if [[ -z "$line" ]]; then
-      echo "cannot establish a pre-reload baseline for $node" >&2
-      printf '%s\n' "$output" >&2
-      exit 1
-    fi
-    baseline_residents=$(load_field "$line" resident_cells)
-    resident_floor=$((baseline_residents * 9 / 10))
-
-    echo "reloading $node (resident floor $resident_floor, restore ceiling $restore_ceiling)"
+    echo "reloading $node (restore ceiling $restore_ceiling)"
     t0=$SECONDS
     ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s" <<REMOTE
 set -euo pipefail
@@ -2568,9 +2559,9 @@ echo "celld did not report healthy after reload" >&2
 exit 1
 REMOTE
     t1=$SECONDS
-    wait_reloaded_node "$node" "$resident_floor" "$restore_ceiling" 180
+    wait_reloaded_node "$node" "$restore_ceiling" 180
     t2=$SECONDS
-    echo "  reload+health=$((t1 - t0))s warm-gate=$((t2 - t1))s"
+    echo "  reload+health=$((t1 - t0))s fleet-gate=$((t2 - t1))s"
   done
 }
 
@@ -2597,15 +2588,16 @@ fleet_restoring() {
 }
 
 wait_reloaded_node() {
-  local node=$1 resident_floor=$2 restore_ceiling=$3 timeout=${4:-180}
+  local node=$1 restore_ceiling=$2 timeout=${3:-180}
   local deadline output="" state line peer_count resident restoring diagnose_ok
   local remaining attempt_timeout ready_samples=0
   deadline=$((SECONDS + timeout))
 
-  # First prove the replacement itself is stably warm. The actor's local state
-  # is current and costs one small SSH probe. Starting a separate `diagnose`
-  # process for one peer still pays storage authentication and process startup,
-  # which costs as much as the subsequent all-peer safety sample.
+  # First prove that the replacement is stable and is not adding excessive
+  # restore work. Resident count is a cache-warmth observation, not a safety
+  # condition: a replacement can serve correctly while its bounded local
+  # adoption queue is still filling the cache. Requiring 90% of the old count
+  # made healthy loaded reloads wait as long as two minutes per node.
   while ((SECONDS < deadline)); do
     diagnose_ok=0
     if state=$(node_state_load "$node" 2>&1); then
@@ -2617,7 +2609,6 @@ wait_reloaded_node() {
     if [[ "$diagnose_ok" -eq 1 ]] &&
       [[ "$resident" =~ ^[0-9]+$ ]] &&
       [[ "$restoring" =~ ^[0-9]+$ ]] &&
-      ((resident >= resident_floor)) &&
       ((restoring <= restore_ceiling)); then
       ((ready_samples += 1))
       if ((ready_samples >= 2)); then
@@ -2649,16 +2640,10 @@ wait_reloaded_node() {
     fi
     peer_count=$(grep -c '^ok peer ' <<<"$output" || true)
     line=$(node_diagnose_line "$node" "$output")
-    if [[ -n "$line" ]]; then
-      resident=$(load_field "$line" resident_cells)
-    else
-      resident=0
-    fi
     restoring=$(fleet_restoring "$output")
     if [[ "$diagnose_ok" -eq 1 ]] &&
       [[ "$peer_count" -eq "${#LOADED_NODES[@]}" ]] &&
       [[ "$line" == "ok peer $node "* ]] &&
-      ((resident >= resident_floor)) &&
       ((restoring <= restore_ceiling)) &&
       ! grep -Eq 'load_age_ms=unknown|rss_bytes=(0|unknown)|pressured=true' <<<"$output"; then
       return
