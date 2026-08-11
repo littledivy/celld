@@ -81,6 +81,19 @@ it). All validated live on 2026-08-10:
   RPO=0 write gate, all against real GCS.
 - The full private conformance corpus stayed green, pinning the S3
   path unchanged.
+- A full node on GCE (2026-08-10): a cargo-zigbuild cross-build
+  (x86_64, glibc 2.31 floor, `lab` profile) ran on an `e2-standard-2`
+  Debian 12 VM in `us-central1-a` with the `celld-dev` service account
+  attached, so the node authenticated through the **metadata server** —
+  the third credential mode exercised after user ADC and an SA key.
+  Deploy came from a laptop ADC client to `gs://celld-lab-dev/gcpvm`;
+  the node served increments 1→3, and a `systemctl stop`, a wiped
+  `CELLD_WATCH`, and a cold restart restored the counter from the
+  replica (`from=1 to=2 cap=3`) and kept counting. One observation: the
+  restarted node answered `owner unreachable` for ~40 s while the prior
+  session's ownership record (same `127.0.0.1:8080` advertise) aged
+  out, then took over at epoch 2 — expected single-node restart
+  behavior, worth remembering when a demo restarts a lone node.
 
 Deterministic coverage lives in the private corpus
 (`tests/p0/runtime/bucket_backend.rs`, included through the
