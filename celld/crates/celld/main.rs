@@ -62,6 +62,17 @@ static NEXT_CORE_REQUEST: AtomicU64 = AtomicU64::new(1);
 /// the complete shutdown grace.
 const CONNECTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The lossy stdout writer's flush handle. Every exit path uses
+/// `std::process::exit`, which skips destructors — but the last lines before
+/// an exit are the fence forensics, exactly the lines that must survive.
+static LOG_GUARD: std::sync::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
+    std::sync::Mutex::new(None);
+
+fn exit_flushed(code: i32) -> ! {
+    drop(LOG_GUARD.lock().unwrap().take());
+    std::process::exit(code);
+}
+
 fn next_core_request() -> u64 {
     NEXT_CORE_REQUEST.fetch_add(1, Ordering::Relaxed)
 }
@@ -1599,6 +1610,22 @@ impl Actor {
                     let attempt_started = Instant::now();
                     let node = record.node.clone();
                     let candidate_expires_ms = record.expires_ms;
+                    // Logged before the CAS: with only the completion line, a
+                    // renewal hung on a storage tail is indistinguishable from
+                    // a timer that never fired (the n6 fence, 2026-08-11).
+                    tracing::info!(
+                        event = "node_lease_attempt_started",
+                        %node,
+                        attempt = if authority_expires_ms.is_some() {
+                            "renew"
+                        } else {
+                            "acquire"
+                        },
+                        prior_authority_headroom_ms = authority_expires_ms
+                            .map(|expires_ms| expires_ms.saturating_sub(now_ms()))
+                            .unwrap_or(0),
+                        "node lease attempt started"
+                    );
                     let result = ownership.cas_node_lease(guard, record).await;
                     let completed_ms = now_ms();
                     let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
@@ -1651,14 +1678,17 @@ impl Actor {
                 let runtime = self.runtime.clone();
                 in_flight.push(Box::pin(async move {
                     let result = match runtime {
-                        Some(runtime) => tokio::task::spawn_blocking(move || {
-                            runtime.local_reload_cells().map_err(|error| {
-                                eprintln!("celld local reload scan failed: {error:#}");
-                                Failure::Definite
+                        // The host runtime's blocking pool, not a second
+                        // pool on the core's current-thread runtime.
+                        Some(runtime) => celld::asyncrt::op_handle()
+                            .spawn_blocking(move || {
+                                runtime.local_reload_cells().map_err(|error| {
+                                    eprintln!("celld local reload scan failed: {error:#}");
+                                    Failure::Definite
+                                })
                             })
-                        })
-                        .await
-                        .unwrap_or(Err(Failure::Definite)),
+                            .await
+                            .unwrap_or(Err(Failure::Definite)),
                         None => Err(Failure::Definite),
                     };
                     CompletedEffect::plain(Event::LocalCellsRead { result })
@@ -1776,7 +1806,10 @@ impl Actor {
                     // what keeps alarm-less cells op-quiescent: untracked
                     // with no alarm, there is nothing to delete.
                     if next_alarm_ms >= 0 || celld::js::wake_entry_tracked(&cell) {
-                        tokio::spawn(async move {
+                        // On the host runtime: this arm runs on the core
+                        // thread, and a bare spawn would schedule the S3
+                        // round trip there too.
+                        celld::asyncrt::op_handle().spawn(async move {
                             // A consume-delete only ever follows a firing, and
                             // the FireAlarm path now proves the consuming
                             // commit durable (and this node still the owner)
@@ -1804,7 +1837,11 @@ impl Actor {
                 self.route_effect_started(&cell);
                 if let Some(runtime) = self.runtime.clone() {
                     let timing_cell = cell.clone();
-                    in_flight.push(Box::pin(async move {
+                    // A restore downloads, merges, and fsyncs a whole
+                    // database. Poll it on the host runtime: this future
+                    // lives in `in_flight`, which the core thread drives,
+                    // and the core owns the node lease timer.
+                    let task = celld::asyncrt::op_handle().spawn(async move {
                         let started = Instant::now();
                         let result = runtime.restore_cell(&cell, &spec).await.map_err(|error| {
                             eprintln!("celld restore failed for {cell}: {error:#}");
@@ -1816,6 +1853,9 @@ impl Actor {
                             RouteStage::Restore,
                             started,
                         )
+                    });
+                    in_flight.push(Box::pin(async move {
+                        task.await.expect("restore task panicked")
                     }));
                 } else {
                     self.record_effect_timing(EffectTiming {
@@ -3833,12 +3873,16 @@ async fn async_main() -> anyhow::Result<()> {
     // Docker and journald can stop consuming the process pipe during a log
     // burst. Logging must lose diagnostics under that backpressure rather
     // than block the Tokio workers that route requests and renew authority.
-    let (log_writer, _log_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+    let (log_writer, log_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .buffered_lines_limit(8_192)
         .lossy(true)
         .finish(std::io::stdout());
+    *LOG_GUARD.lock().unwrap() = Some(log_guard);
     tracing_subscriber::fmt()
         .with_writer(log_writer)
+        // The custom writer defeats fmt's own TTY detection, and journald
+        // must not receive ANSI escapes.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -4502,6 +4546,15 @@ async fn async_main() -> anyhow::Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let (connection_drain_tx, connection_drain) = watch::channel(false);
+    let drain_ms: u64 = positive_environment("CELLD_SHUTDOWN_DRAIN_MS")
+        .ok()
+        .flatten()
+        .unwrap_or(25_000);
+    // A hung connection must not consume the whole preserve budget: the
+    // semantic drain and the clean-reload certificate come out of the same
+    // deadline.
+    let connection_grace =
+        CONNECTION_DRAIN_GRACE.min(std::time::Duration::from_millis(drain_ms / 4));
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut gate_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
@@ -4563,7 +4616,7 @@ async fn async_main() -> anyhow::Result<()> {
                         result = &mut connection => Some(result),
                         _ = connection_drain.changed() => {
                             connection.as_mut().graceful_shutdown();
-                            tokio::time::timeout(CONNECTION_DRAIN_GRACE, &mut connection)
+                            tokio::time::timeout(connection_grace, &mut connection)
                                 .await
                                 .ok()
                         }
@@ -4573,7 +4626,7 @@ async fn async_main() -> anyhow::Result<()> {
                         Some(Err(error)) => eprintln!("celld connection failed: {error}"),
                         None => tracing::warn!(
                             event = "connection_drain_forced",
-                            grace_ms = CONNECTION_DRAIN_GRACE.as_millis(),
+                            grace_ms = connection_grace.as_millis(),
                             "forced an HTTP connection closed after its graceful drain"
                         ),
                         Some(Ok(())) => {}
@@ -4674,7 +4727,7 @@ async fn async_main() -> anyhow::Result<()> {
             _ = sigterm.recv() => break ShutdownMode::Handoff,
             _ = sigint.recv() => break ShutdownMode::Handoff,
             code = fence_rx.recv() => {
-                std::process::exit(code.unwrap_or(3));
+                exit_flushed(code.unwrap_or(3));
             }
             actor_exit = actor_exit_rx.recv() => {
                 let error = match actor_exit {
@@ -4687,7 +4740,7 @@ async fn async_main() -> anyhow::Result<()> {
                     %error,
                     "SELF-FENCE: the core actor exited unexpectedly"
                 );
-                std::process::exit(3);
+                exit_flushed(3);
             }
             _ = replication_health.tick() => {
                 if let Some(runtime) = &app.runtime {
@@ -4695,11 +4748,11 @@ async fn async_main() -> anyhow::Result<()> {
                         Ok(None) => {}
                         Ok(Some(status)) => {
                             eprintln!("SELF-FENCE: replication process exited unexpectedly: {status}");
-                            std::process::exit(3);
+                            exit_flushed(3);
                         }
                         Err(error) => {
                             eprintln!("SELF-FENCE: replication process health check failed: {error}");
-                            std::process::exit(3);
+                            exit_flushed(3);
                         }
                     }
                 }
@@ -4719,10 +4772,6 @@ async fn async_main() -> anyhow::Result<()> {
     } else {
         let _ = app.tx.send(Message::BeginPreserve);
     }
-    let drain_ms: u64 = positive_environment("CELLD_SHUTDOWN_DRAIN_MS")
-        .ok()
-        .flatten()
-        .unwrap_or(25_000);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(drain_ms);
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
     let drained = loop {
@@ -4835,7 +4884,7 @@ async fn async_main() -> anyhow::Result<()> {
     // every release the drain completed proved durability first, and a
     // cell the deadline cut off keeps its owner record exactly as a kill
     // would have left it.
-    std::process::exit(0);
+    exit_flushed(0);
 }
 
 #[path = "main/machine.rs"]
