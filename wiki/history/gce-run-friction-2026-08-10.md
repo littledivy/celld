@@ -21,29 +21,47 @@ date.
    permits storage writes (`cloud-platform`), because the default
    scope permits only reads.
 
-2. **Single-node restart serves `owner unreachable` for ~40 s —
-   suspected routing bug.** Sequence: `systemctl stop` (graceful
-   SIGTERM drain), wipe `CELLD_WATCH`, start a fresh node on the same
-   address. The counter cell's ownership record still named the dead
-   session at `127.0.0.1:8080`. The new node forwarded to that address
-   — itself — and got back the authoritative answer `peer no longer
-   owns Counter:…`, four times in under a second, then failed the
-   request with `DurableObjectRoutingError: The Durable Object owner
-   is currently unreachable`. Takeover happened only ~40 s later, at
-   lease expiry, and then restore was instant and correct.
-   The suspicious part: `peer no longer owns` is not "unreachable" —
-   it is a live, authoritative denial from the recorded owner. That
-   answer could invalidate the cached record and trigger the
-   authoritative reread + takeover immediately, instead of being
-   retried and then surfaced as unreachability. Separately, the drain
-   docs say a stopping node "hands every resident cell to a peer by
-   releasing its ownership" — with zero peers the release either did
-   not happen or did not cover this idle cell, which is worth a look
-   on its own: a graceful single-node stop should leave nothing that
-   forces the successor to wait out a lease.
-   **Suggested change:** treat an authoritative ownership denial as
-   record invalidation on the routing path; check what the drain
-   releases when no peer takes the handoff.
+2. **Graceful shutdown can exit before its ownership releases commit
+   — root-caused 2026-08-10, the same day.** Symptom: `systemctl
+   stop`, wipe `CELLD_WATCH`, restart on the same address; the
+   successor answered `DurableObjectRoutingError: … owner is currently
+   unreachable` until the dead session's node lease expired. First
+   reading blamed the routing path and reported a ~40 s window; both
+   were wrong. The window is the 10 s lease TTL (`CELLD_TTL_MS`) —
+   the rest of the 40 s was the probe simply not sending requests —
+   and the routing path behaved correctly: cached route, denial,
+   exactly one invalidate-and-redispatch (`logic/routing.rs`), an
+   authoritative reread that returned the same stale record, fail.
+   Treating the denial as takeover evidence would be unsafe anyway:
+   it proves the process at the advertised address is not the
+   recorded session, not that the recorded session is dead, and
+   taking over early on address reuse is a split-brain invitation.
+   The real defect is in the Handoff drain. `StopCause::Evict {
+   rebalance: true }` parks the cell in `Phase::Dormant` and only
+   then pushes `Effect::ReleaseOwner`, fire-and-forget
+   (`logic/lib.rs`, `runtime_stopped`). `Dormant` does not occupy
+   capacity, the drain loop exits on `occupied == 0` polled every
+   50 ms (`main.rs`), and nothing after the loop waits for in-flight
+   effects — so the process exits mid-release. The release itself is
+   a GET plus a retry-free conditional PUT
+   (`ownership_store.rs::release_owner`): two sequential round trips
+   that win a 50 ms race against localhost minio (why the corpus and
+   lab never saw this) and lose it against any real bucket. A
+   graceful stop therefore leaves the record owned and the successor
+   waits out the lease, on every provider, single-node or not — GCS
+   only made it visible.
+   **Suggested fix:** count cells with an in-flight release
+   (`cell.releasing`) in `DrainStatus`, and let the Handoff drain
+   wait for `occupied == 0 && releasing == 0` — still bounded by
+   `CELLD_SHUTDOWN_DRAIN_MS`. Two adjacent gaps worth closing in the
+   same pass: `pump_release` walks `residents()` only, so a cell
+   already idle-evicted to `Dormant` (reachable with
+   `CELLD_IDLE_EVICT_S`) keeps its record through a Handoff drain
+   with no race needed; and a fully drained Handoff exit could
+   delete its node lease so a successor sees death immediately even
+   for anything the drain missed. Ratchet: a `tests/dst/` case that
+   delays the release completion and asserts the drain does not
+   report drained while a release is outstanding.
 
 3. **Telemetry stamps `region=us-east-1` on a GCE node.** The
    cell-startup and publication events carried `region=us-east-1` on a
