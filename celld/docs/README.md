@@ -266,7 +266,6 @@ For the full list, run `celld -h`. This table shows the primary settings:
 | `CELLD_WORKERS` | The size of the stateless Worker pool (default: the number of available cores) |
 | `CELLD_ACTIVATIONS` | The limit for concurrent cold-cell activations (default: the Worker count or 128, the smaller value) |
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |
-| `CELLD_RESTORE_DEADLINE_MS` | The deadline for a replica restore (default: 60000) |
 | `CELLD_WORKER_LOADER` | Bind a Worker Loader (Code Mode) at this `env` name. A Worker can then start isolates at runtime. Off unless set (experimental) |
 | `CELLD_MAX_LOADED_WORKERS` | The limit for concurrent loaded workers (default: 256) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |

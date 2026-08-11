@@ -230,7 +230,6 @@ ENVIRONMENT:
 TUNING:
   CELLD_TTL_MS                    Node lease lifetime (default: 10000)
   CELLD_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
-  CELLD_RESTORE_DEADLINE_MS       Replica restore deadline (default: 60000)
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
   CELLD_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission

@@ -1771,9 +1771,10 @@ impl State {
     /// operation the executor is about to start, so it is the natural place to
     /// decide which of them are worth watching.
     fn arm_operation_deadlines(&mut self, effects: &mut Vec<Effect>) {
-        let operation_deadline_ms = self.config.operation_deadline_ms;
-        let restore_deadline_ms = self.config.restore_deadline_ms.or(operation_deadline_ms);
-        let watched: Vec<(OpId, u64)> = effects
+        let Some(deadline_ms) = self.config.operation_deadline_ms else {
+            return;
+        };
+        let watched: Vec<OpId> = effects
             .iter()
             .filter_map(|effect| match effect {
                 // Every operation that holds something back. The activation
@@ -1786,7 +1787,11 @@ impl State {
                 // finish -- so abandoning one would mean declaring a runtime
                 // gone while it may still be running. That needs a decision,
                 // not a timer.
-                Effect::Restore { op, .. } => restore_deadline_ms.map(|deadline| (*op, deadline)),
+                // A restore is a sequence of individually bounded object-store
+                // requests. Its total duration scales with the replica. The
+                // shell cannot cancel the task, so retiring the core op would
+                // discard late success and let another request duplicate it.
+                Effect::Restore { .. } => None,
                 Effect::ReadOwner { op, .. }
                 | Effect::ReadNodeLease { op, .. }
                 | Effect::ReadCapacityPeers { op, .. }
@@ -1797,16 +1802,15 @@ impl State {
                 // A held write response: a swallowed durability proof must not
                 // hang a client forever.
                 | Effect::AwaitDurable { op, .. }
-                | Effect::FireAlarm { op, .. } => {
-                    operation_deadline_ms.map(|deadline| (*op, deadline))
-                }
+                | Effect::FireAlarm { op, .. } => Some(*op),
                 _ => None,
             })
             .collect();
-        for (op, deadline_ms) in watched {
+        let at_mono_ms = self.now_mono_ms.saturating_add(deadline_ms);
+        for op in watched {
             effects.push(Effect::ScheduleTimer {
                 timer: Timer::OperationDeadline { op },
-                at_mono_ms: self.now_mono_ms.saturating_add(deadline_ms),
+                at_mono_ms,
             });
         }
     }
@@ -1868,9 +1872,10 @@ impl State {
             Some(Phase::Acquiring { .. }) | Some(Phase::ReconcilingAcquire { .. }) => {
                 self.owner_cas_completed(op, Err(Failure::Ambiguous), effects)
             }
-            Some(Phase::Restoring { .. }) => {
-                self.restore_completed(op, Err(Failure::Ambiguous), effects)
-            }
+            // A restore has no aggregate deadline. Each object-store request
+            // is bounded in the shell, and the complete task must retain its
+            // op so a late success cannot be discarded and duplicated.
+            Some(Phase::Restoring { .. }) => {}
             Some(Phase::Starting { .. }) => {
                 self.runtime_started(op, Err(Failure::Ambiguous), effects)
             }

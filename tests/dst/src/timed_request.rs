@@ -14,17 +14,15 @@
 //! reason anyone found out was a fleet run that stopped making progress. The
 //! state was never wrong. It simply never advanced.
 //!
-//! So this module walks a request through activation and, at each stage in
-//! turn, stops the store answering. The property is deliberately weak and
+//! So this module walks a request through each single operation in activation
+//! and stops the store answering. The property is deliberately weak and
 //! entirely honest: **a request must reach a terminal outcome**. Succeed or
-//! fail, but do not sit there. Anything stronger would be inventing a policy
-//! the core has not chosen yet.
+//! fail, but do not sit there.
 //!
-//! What it finds is recorded rather than asserted away: the core has no
-//! operation deadline, so a request whose effect is swallowed never completes.
-//! That is not a bug the core is hiding — it is a decision it has not made,
-//! and the test below states exactly which stages are affected so that adding
-//! deadlines later has a place to prove itself.
+//! A restore is the deliberate exception. It contains many individually
+//! bounded object-store operations, so its total duration scales with the
+//! replica. The core must keep one restore alive after callers disconnect;
+//! abandoning it cannot cancel the shell task and would duplicate the work.
 
 use celld_logic::{CasOutcome, Effect, Event, RequestError, RestoreOutcome, Route, State};
 use std::collections::BTreeMap;
@@ -52,10 +50,9 @@ enum Stall {
     StopRuntime,
 }
 
-const STAGES: [Stall; 5] = [
+const STAGES: [Stall; 4] = [
     Stall::ReadOwner,
     Stall::CasOwner,
-    Stall::Restore,
     Stall::StartRuntime,
     Stall::Publish,
 ];
@@ -257,8 +254,8 @@ mod tests {
         assert!(outcome.is_ok(), "and it must succeed, got {outcome:?}");
     }
 
-    /// INV-REQUEST-TERMINATES. A request whose effect is never answered still
-    /// reaches an outcome, at every stage of activation.
+    /// INV-REQUEST-TERMINATES. A request whose single-operation effect is never
+    /// answered still reaches an outcome at every bounded activation stage.
     ///
     /// This is the property celld could not state. It had no storage timeouts,
     /// so a black-holed object store parked requests past ninety seconds with
@@ -299,11 +296,11 @@ mod tests {
         }
     }
 
-    /// A second request for the same cell coalesces onto the stalled
-    /// activation, so it must be released by the same deadline rather than
-    /// inheriting an unbounded wait from the request it joined.
+    /// A restore belongs to the cell, not to the request that first demanded
+    /// it. Later callers coalesce onto the same operation, and no aggregate
+    /// timer retires it while its bounded object operations continue.
     #[test]
-    fn a_request_coalesced_onto_a_stalled_activation_is_released_too() {
+    fn requests_coalesce_onto_one_restore_without_an_aggregate_timeout() {
         let mut sim = Sim::new(Stall::Restore);
         let effects = celld_logic::on_event(
             &mut sim.state,
@@ -324,14 +321,12 @@ mod tests {
         sim.absorb(effects);
         while sim.step() {}
 
-        assert!(
-            sim.completed.contains_key(&1),
-            "the first request must terminate"
-        );
-        assert!(
-            sim.completed.contains_key(&2),
-            "and so must the one that coalesced onto it"
-        );
+        assert!(sim.completed.is_empty());
+        assert_eq!(sim.state.activating(), 1);
+        assert!(matches!(
+            sim.state.phase("cell-a"),
+            Some(celld_logic::Phase::Restoring { .. })
+        ));
     }
 
     /// The damage stays inside the cell. Without this, a stall could be a

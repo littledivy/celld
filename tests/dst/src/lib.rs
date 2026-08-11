@@ -111,7 +111,6 @@ fn config(max_resident: usize) -> Config {
         // Untimed slices drive completions by hand, so a deadline would only
         // add timers they never fire. The timed modules opt in.
         operation_deadline_ms: None,
-        restore_deadline_ms: None,
         // A cell stays until something needs the room.
         idle_evict_ms: None,
         // Sticky: these slices assert on phases, and a release would add a
@@ -129,7 +128,6 @@ fn config(max_resident: usize) -> Config {
 fn deadline_config(max_resident: usize, operation_deadline_ms: u64) -> Config {
     Config {
         operation_deadline_ms: Some(operation_deadline_ms),
-        restore_deadline_ms: Some(operation_deadline_ms),
         ..config(max_resident)
     }
 }
@@ -146,7 +144,6 @@ fn node_config(max_resident: usize) -> Config {
         require_node_lease: true,
         peer_protocol: 2,
         operation_deadline_ms: None,
-        restore_deadline_ms: None,
         idle_evict_ms: None,
         pressure: celld_logic::pressure::PressureConfig::default(),
         ownership_on_evict: celld_logic::OwnershipOnEvict::Sticky,
@@ -2193,60 +2190,62 @@ fn only_effect(effects: Vec<Effect>) -> Effect {
 }
 
 #[test]
-fn restore_uses_its_own_deadline_and_remains_bounded() {
-    let restore_effect = |state: &mut State, request: u64, cell: &str| {
-        let resolve = only_effect(on_event(
-            state,
-            Event::Request {
-                request,
-                cell: cell.into(),
-            },
-        ));
-        let acquire = only_effect(on_event(
-            state,
-            Event::OwnerRead {
-                op: op(&resolve),
-                now_ms: 0,
-                result: Ok(None),
-            },
-        ));
-        let effects = on_event(
-            state,
-            Event::OwnerCasCompleted {
-                op: op(&acquire),
-                result: Ok(CasOutcome::Applied),
-            },
-        );
-        let restore = effects
-            .iter()
-            .find(|effect| matches!(effect, Effect::Restore { .. }))
-            .cloned()
-            .expect("claim starts a restore");
-        let (timer, at_mono_ms) = effects
-            .iter()
-            .find_map(|effect| match effect {
-                Effect::ScheduleTimer {
-                    timer: Timer::OperationDeadline { op: timer_op },
-                    at_mono_ms,
-                } if *timer_op == op(&restore) => {
-                    Some((Timer::OperationDeadline { op: *timer_op }, *at_mono_ms))
-                }
-                _ => None,
-            })
-            .expect("restore has a deadline");
-        (restore, timer, at_mono_ms)
-    };
+fn restore_outlives_the_aggregate_operation_deadline() {
+    let mut state = State::new(
+        "n1",
+        Config {
+            operation_deadline_ms: Some(100),
+            ..config(1)
+        },
+    );
+    let resolve = only_effect(on_event(
+        &mut state,
+        Event::Request {
+            request: 7,
+            cell: "a".into(),
+        },
+    ));
+    let acquire = only_effect(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolve),
+            now_ms: 0,
+            result: Ok(None),
+        },
+    ));
+    let effects = on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&acquire),
+            result: Ok(CasOutcome::Applied),
+        },
+    );
+    let restore = only_effect(effects.clone());
+    assert!(matches!(restore, Effect::Restore { .. }));
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ScheduleTimer {
+                timer: Timer::OperationDeadline { op: timer_op },
+                ..
+            } if *timer_op == op(&restore)
+        )),
+        "a multi-object restore must not get one aggregate deadline"
+    );
 
-    let cfg = Config {
-        operation_deadline_ms: Some(100),
-        restore_deadline_ms: Some(400),
-        ..config(1)
-    };
-    let mut completes_late = State::new("n1", cfg);
-    let (restore, _, at_mono_ms) = restore_effect(&mut completes_late, 7, "a");
-    assert_eq!(at_mono_ms, 400, "restore must not use the 100 ms deadline");
+    assert!(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: Timer::OperationDeadline { op: op(&restore) },
+            now_ms: 100,
+            now_mono_ms: 100,
+        },
+    )
+    .is_empty());
+    assert!(matches!(state.phase("a"), Some(Phase::Restoring { .. })));
+
     let start = only_effect(on_event(
-        &mut completes_late,
+        &mut state,
         Event::RestoreCompleted {
             op: op(&restore),
             result: Ok(RestoreOutcome {
@@ -2256,32 +2255,7 @@ fn restore_uses_its_own_deadline_and_remains_bounded() {
         },
     ));
     assert!(matches!(start, Effect::StartRuntime { .. }));
-    assert!(matches!(
-        completes_late.phase("a"),
-        Some(Phase::Starting { .. })
-    ));
-
-    let mut never_completes = State::new("n1", cfg);
-    let (_, timer, at_mono_ms) = restore_effect(&mut never_completes, 8, "b");
-    let failure = one(on_event(
-        &mut never_completes,
-        Event::TimerFired {
-            timer,
-            now_ms: at_mono_ms,
-            now_mono_ms: at_mono_ms,
-        },
-    ));
-    assert_eq!(
-        failure,
-        Effect::Complete {
-            request: 8,
-            result: Err(RequestError::RestoreFailed),
-        }
-    );
-    assert_eq!(
-        never_completes.phase("b"),
-        Some(&Phase::Dormant { epoch: 1 })
-    );
+    assert!(matches!(state.phase("a"), Some(Phase::Starting { .. })));
 }
 
 /// Drive a fresh cell to `Resident` with `request` completed locally, so the

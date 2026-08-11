@@ -91,7 +91,7 @@ if (
     "waker-gc",
     "wake-entries",
     "stall-fence",
-    "restore-deadline",
+    "restore-lifetime",
     "local-reuse",
     "lazy",
     "dispatch",
@@ -105,7 +105,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-deadline|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 async function publicHelpListsConfigurationSurface(): Promise<void> {
@@ -2190,10 +2190,10 @@ async function sameNodeWakeReusesLocalReplica(): Promise<void> {
 }
 
 // A replica restore is a sequence of object-store operations, not one object
-// read. Its result is still useful after the shorter metadata-operation
-// deadline. Retiring it early discards the completed local replica, and the
-// next request starts the same reconstruction again.
-async function slowRestoreUsesItsOwnDeadline(): Promise<void> {
+// read. It belongs to the cell after its first caller disconnects. Retiring it
+// early discards the completed local replica, and the next request starts the
+// same reconstruction again.
+async function slowRestoreOutlivesOperationDeadline(): Promise<void> {
   const bucket = managedBucket(
     `export class Agent {
        constructor(state) { this.state = state; }
@@ -2224,7 +2224,8 @@ async function slowRestoreUsesItsOwnDeadline(): Promise<void> {
         }],
       },
       // One delayed replica listing is enough to exceed the ordinary 1 s
-      // deadline below. The complete restore remains inside 15 seconds.
+      // deadline below. Each object request remains bounded by the bucket
+      // client, but the complete reconstruction is not one object request.
       replicaListDelayMs: 250,
     },
   );
@@ -2255,7 +2256,6 @@ async function slowRestoreUsesItsOwnDeadline(): Promise<void> {
         CELLD_TTL_MS: "1000",
         CELLD_SHUTDOWN_DRAIN_MS: "1000",
         CELLD_OPERATION_DEADLINE_MS: String(operationDeadlineMs),
-        CELLD_RESTORE_DEADLINE_MS: "15000",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
         AWS_REGION: "auto",
@@ -2287,6 +2287,11 @@ async function slowRestoreUsesItsOwnDeadline(): Promise<void> {
     spawn("restore-target", targetPort, targetDirectory, 1_000);
     await waitForBody(targetPort, "slow-restore-ready");
     const started = Date.now();
+    const disconnected = await fetch(`http://127.0.0.1:${targetPort}/cell`, {
+      signal: AbortSignal.timeout(2_000),
+    }).then(() => false, () => true);
+    assert.equal(disconnected, true, "the first caller must leave during restore");
+
     const response = await fetch(`http://127.0.0.1:${targetPort}/cell`, {
       signal: AbortSignal.timeout(20_000),
     });
@@ -2295,7 +2300,7 @@ async function slowRestoreUsesItsOwnDeadline(): Promise<void> {
     assert.equal(body, "durable-value");
     const elapsed = Date.now() - started;
     assert.ok(elapsed >= 200, `the replica delay did not take effect: ${elapsed} ms`);
-    assert.ok(elapsed < 15_000, `the restore exceeded its own deadline: ${elapsed} ms`);
+    assert.ok(elapsed < 20_000, `the restore exceeded the test bound: ${elapsed} ms`);
   } finally {
     await stop(children, [bucket.server], [sourceDirectory, targetDirectory]);
   }
@@ -2905,8 +2910,8 @@ if (selectedSuite === "pressure-sticky") {
   await stalledLeaseRenewalStillSelfFences();
   await watchdogAloneFencesWithinTheModelledBound();
   await stalledStorageFailsRequestsInBoundedTime();
-} else if (selectedSuite === "restore-deadline") {
-  await slowRestoreUsesItsOwnDeadline();
+} else if (selectedSuite === "restore-lifetime") {
+  await slowRestoreOutlivesOperationDeadline();
 } else if (selectedSuite === "all") {
   await publicHelpListsConfigurationSurface();
   await standaloneNeverContactsControlPlane();
@@ -2938,7 +2943,7 @@ if (
   selectedSuite !== "capacity-admission" &&
   selectedSuite !== "pressure-sticky" &&
   selectedSuite !== "waker-gc" &&
-  selectedSuite !== "restore-deadline" &&
+  selectedSuite !== "restore-lifetime" &&
   selectedSuite !== "local-reuse" &&
   selectedSuite !== "lazy"
 ) {
@@ -2981,7 +2986,7 @@ if (selectedSuite === "all") {
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
   await wakeEntriesMirrorCommittedAlarms();
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
-  await slowRestoreUsesItsOwnDeadline();
+  await slowRestoreOutlivesOperationDeadline();
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
 }
