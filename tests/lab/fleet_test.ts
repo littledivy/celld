@@ -148,16 +148,22 @@ Deno.test("release lab reloads stable logical nodes without ownership handoff", 
   assert.match(fleet, /"CELLD_NODE=\$node"/);
   assert.match(
     fleet,
-    /reload-loaded\s+reload the same logical nodes without ownership handoff/,
+    /reload-loaded \[--from NODE\]\s+reload logical nodes without ownership handoff/,
   );
   assert.match(
     fleet,
-    /reload_loaded\(\) \{[\s\S]*shutdown\?handoff=preserve[\s\S]*wait_reloaded_node/,
+    /reload_loaded\(\) \{[\s\S]*output=\$\(diagnose 2>&1\)[\s\S]*shutdown\?handoff=preserve[\s\S]*wait_reloaded_node/,
   );
   assert.match(
     fleet,
-    /wait_reloaded_node\(\)[\s\S]*resident >= resident_floor[\s\S]*restoring <= restore_ceiling[\s\S]*ready_samples >= 2/,
+    /wait_reloaded_node\(\)[\s\S]*node_state_load "\$node"[\s\S]*resident >= resident_floor[\s\S]*ready_samples >= 2[\s\S]*diagnose 2>&1[\s\S]*restoring <= restore_ceiling/,
   );
+  assert.match(
+    fleet,
+    /node_state_load\(\)[\s\S]*\.shedding == null[\s\S]*\.occupied, \.restoring/,
+  );
+  assert.match(fleet, /usage: \.\/fleet\.sh reload-loaded \[--from NODE\]/);
+  assert.match(fleet, /resuming reload at \$node/);
   assert.match(fleet, /reload-loaded\) reload_loaded ;;/);
 });
 

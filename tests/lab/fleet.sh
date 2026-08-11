@@ -75,7 +75,7 @@ Commands:
   deploy-example NAME          deploy an exact public celld example to R2
   start-loaded                 start the configured loaded nodes
   restart-loaded               restart loaded nodes serially and wait ready
-  reload-loaded                reload the same logical nodes without ownership handoff
+  reload-loaded [--from NODE]  reload logical nodes without ownership handoff
   kill-loaded                  SIGKILL loaded nodes serially and wait ready
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
@@ -84,7 +84,7 @@ Commands:
   stop-all                     stop celld on all nodes
   fresh-local-state LABEL      preserve and replace stopped fleet state
   status                       show service and load state on every node
-  diagnose                     enumerate and probe the fleet from n1
+  diagnose [NODE]              enumerate the fleet or probe one logical node
   collect [LABEL] [TRACE RESULTS]
                                collect a timestamped, non-secret snapshot
   destroy --confirm PREFIX     permanently delete only this tagged fleet
@@ -2482,10 +2482,55 @@ REMOTE
 # authority, so a serial update does not turn every warm cell into a fleet-wide
 # handoff and does not leave the replacement permanently empty.
 reload_loaded() {
-  local node output line baseline_residents baseline_restoring resident_floor restore_ceiling
-  local t0 t1 t2
+  local from_node="" node output line baseline_residents baseline_restoring
+  local resident_floor restore_ceiling t0 t1 t2 started=0
+  if [[ "${1:-}" == --from ]]; then
+    from_node=${2:-}
+    shift 2 || true
+  fi
+  if (($# != 0)); then
+    echo "usage: ./fleet.sh reload-loaded [--from NODE]" >&2
+    exit 2
+  fi
+  if [[ -n "$from_node" ]]; then
+    for node in "${LOADED_NODES[@]}"; do
+      if [[ "$node" == "$from_node" ]]; then
+        started=1
+        break
+      fi
+    done
+    if ((started == 0)); then
+      echo "reload resume node is not a loaded node: $from_node" >&2
+      exit 2
+    fi
+    started=0
+  fi
+
+  # Establish one authoritative fleet baseline. The old loop repeated this
+  # eighteen times before changing anything, although a preserve reload keeps
+  # the logical placement stable. A resumed run takes a fresh baseline, so it
+  # never trusts state captured before an interrupted rollout.
+  output=$(diagnose 2>&1)
+  if [[ "$(grep -c '^ok peer ' <<<"$output" || true)" -ne "${#LOADED_NODES[@]}" ]] ||
+    grep -Eq 'load_age_ms=unknown|rss_bytes=(0|unknown)|pressured=true' <<<"$output"; then
+    echo "cannot establish a healthy pre-reload fleet baseline" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+  baseline_restoring=$(fleet_restoring "$output")
+  # Continuous demand keeps a small healthy restore population. Compare each
+  # replacement with the measured fleet baseline instead of waiting for an
+  # exact zero that a busy fleet may never publish.
+  restore_ceiling=$((baseline_restoring + 32))
+
   for node in "${LOADED_NODES[@]}"; do
-    output=$(diagnose 2>&1)
+    if [[ -n "$from_node" && "$started" -eq 0 ]]; then
+      if [[ "$node" != "$from_node" ]]; then
+        continue
+      fi
+      started=1
+      echo "resuming reload at $node"
+    fi
     line=$(node_diagnose_line "$node" "$output")
     if [[ -z "$line" ]]; then
       echo "cannot establish a pre-reload baseline for $node" >&2
@@ -2493,12 +2538,7 @@ reload_loaded() {
       exit 1
     fi
     baseline_residents=$(load_field "$line" resident_cells)
-    baseline_restoring=$(fleet_restoring "$output")
     resident_floor=$((baseline_residents * 9 / 10))
-    # Continuous demand keeps a small healthy restore population. Compare the
-    # replacement with its measured baseline instead of waiting for an exact
-    # zero that a busy fleet may never publish.
-    restore_ceiling=$((baseline_restoring + 32))
 
     echo "reloading $node (resident floor $resident_floor, restore ceiling $restore_ceiling)"
     t0=$SECONDS
@@ -2558,11 +2598,53 @@ fleet_restoring() {
 
 wait_reloaded_node() {
   local node=$1 resident_floor=$2 restore_ceiling=$3 timeout=${4:-180}
-  local deadline output line peer_count resident restoring diagnose_ok ready_samples=0
+  local deadline output="" state line peer_count resident restoring diagnose_ok
+  local remaining attempt_timeout ready_samples=0
   deadline=$((SECONDS + timeout))
+
+  # First prove the replacement itself is stably warm. The actor's local state
+  # is current and costs one small SSH probe. Starting a separate `diagnose`
+  # process for one peer still pays storage authentication and process startup,
+  # which costs as much as the subsequent all-peer safety sample.
   while ((SECONDS < deadline)); do
     diagnose_ok=0
-    if output=$(diagnose 2>&1); then
+    if state=$(node_state_load "$node" 2>&1); then
+      diagnose_ok=1
+    fi
+    read -r resident restoring <<<"$state"
+    resident=${resident:-0}
+    restoring=${restoring:-0}
+    if [[ "$diagnose_ok" -eq 1 ]] &&
+      [[ "$resident" =~ ^[0-9]+$ ]] &&
+      [[ "$restoring" =~ ^[0-9]+$ ]] &&
+      ((resident >= resident_floor)) &&
+      ((restoring <= restore_ceiling)); then
+      ((ready_samples += 1))
+      if ((ready_samples >= 2)); then
+        break
+      fi
+    else
+      ready_samples=0
+    fi
+    sleep 1
+  done
+  if ((ready_samples < 2)); then
+    printf '%s\n' "$state" >&2
+    echo "$node did not recover resident warmth within ${timeout}s" >&2
+    exit 1
+  fi
+
+  # Then take one full-fleet sample before advancing. This catches a restore
+  # burst, an unhealthy peer, or pressure elsewhere without requiring two or
+  # more expensive all-peer diagnoses for every replacement.
+  while ((SECONDS < deadline)); do
+    remaining=$((deadline - SECONDS))
+    attempt_timeout=$LAB_DIAGNOSE_TIMEOUT_S
+    if ((attempt_timeout > remaining)); then
+      attempt_timeout=$remaining
+    fi
+    diagnose_ok=0
+    if output=$(CELLD_DIAGNOSE_TIMEOUT_S=$attempt_timeout diagnose 2>&1); then
       diagnose_ok=1
     fi
     peer_count=$(grep -c '^ok peer ' <<<"$output" || true)
@@ -2579,18 +2661,24 @@ wait_reloaded_node() {
       ((resident >= resident_floor)) &&
       ((restoring <= restore_ceiling)) &&
       ! grep -Eq 'load_age_ms=unknown|rss_bytes=(0|unknown)|pressured=true' <<<"$output"; then
-      ((ready_samples += 1))
-      if ((ready_samples >= 2)); then
-        return
-      fi
-    else
-      ready_samples=0
+      return
     fi
     sleep 2
   done
   printf '%s\n' "$output" >&2
-  echo "$node did not recover resident warmth within ${timeout}s" >&2
+  echo "fleet health did not settle after reloading $node within ${timeout}s" >&2
   exit 1
+}
+
+node_state_load() {
+  local node=$1
+  ssh "${SSH_OPTS[@]}" "$(target "$node")" \
+    "curl -fsS --max-time 2 'http://127.0.0.1:${LAB_PORT}/state' | \
+     jq -er 'if ((.occupied | type) == \"number\" and \
+                    (.restoring | type) == \"number\" and \
+                    .shedding == null) \
+               then [.occupied, .restoring] | @tsv \
+               else error(\"invalid or pressured celld state\") end'"
 }
 
 # Block while any peer's lease reports restoring>0: cold demand is queued
@@ -2756,13 +2844,21 @@ status() {
 
 diagnose() {
   local timeout_s=${CELLD_DIAGNOSE_TIMEOUT_S:-$LAB_DIAGNOSE_TIMEOUT_S}
+  local -a peer_args=()
+  if (($# == 1)); then
+    peer_args=(--peer "$1")
+  elif (($# != 0)); then
+    echo "usage: ./fleet.sh diagnose [NODE]" >&2
+    return 2
+  fi
   run_as_celld "${LOADED_NODES[0]}" \
     /usr/bin/timeout --signal=TERM --kill-after=5s "${timeout_s}s" \
     /usr/local/bin/celld diagnose \
     --listen 127.0.0.1:0 \
     --bucket "s3://$LAB_BUCKET" \
     --endpoint "$LAB_ENDPOINT" \
-    --region "$LAB_R2_REGION"
+    --region "$LAB_R2_REGION" \
+    "${peer_args[@]}"
 }
 
 listener_backlog() {
@@ -3278,7 +3374,7 @@ case "$command" in
       stop-all) stop_all ;;
       fresh-local-state) fresh_local_state "$@" ;;
       status) status ;;
-      diagnose) diagnose ;;
+      diagnose) diagnose "$@" ;;
       collect) collect "$@" ;;
       destroy) destroy "$@" ;;
       *)
