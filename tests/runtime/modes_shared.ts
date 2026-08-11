@@ -79,6 +79,7 @@ export function managedBucket(
       milliseconds: number;
     };
     replicaListDelayMs?: number;
+    replicaGetDelayMs?: number;
   } = {},
 ): {
   server: Deno.HttpServer;
@@ -90,6 +91,7 @@ export function managedBucket(
   accessKeys(): string[];
   maxConcurrentCellOwnershipRequests(): number;
   maxConcurrentReplicaLists(): number;
+  maxConcurrentReplicaGets(): number;
   setNodeLeaseWritesAvailable(available: boolean): void;
   setNodeLeaseWritesStalled(stalled: boolean): void;
   setAllRequestsStalled(stalled: boolean): void;
@@ -119,6 +121,8 @@ export function managedBucket(
   let maxConcurrentCellOwnershipRequests = 0;
   let concurrentReplicaLists = 0;
   let maxConcurrentReplicaLists = 0;
+  let concurrentReplicaGets = 0;
+  let maxConcurrentReplicaGets = 0;
   async function withCellOwnershipTracking<T>(
     key: string,
     operation: () => T | Promise<T>,
@@ -289,6 +293,18 @@ export function managedBucket(
       return new Response(null, { status: 503 });
     }
     if (request.method === "GET") {
+      const replicaGet = key.includes("/ltx/") && key.endsWith(".ltx");
+      if (replicaGet) {
+        concurrentReplicaGets++;
+        maxConcurrentReplicaGets = Math.max(
+          maxConcurrentReplicaGets,
+          concurrentReplicaGets,
+        );
+        if (options.replicaGetDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, options.replicaGetDelayMs));
+        }
+        concurrentReplicaGets--;
+      }
       return await withCellOwnershipTracking(key, () => {
         const object = objects.get(key);
         if (!object) {
@@ -452,6 +468,9 @@ export function managedBucket(
     },
     maxConcurrentReplicaLists(): number {
       return maxConcurrentReplicaLists;
+    },
+    maxConcurrentReplicaGets(): number {
+      return maxConcurrentReplicaGets;
     },
     setNodeLeaseWritesAvailable(available: boolean): void {
       nodeLeaseWritesAvailable = available;

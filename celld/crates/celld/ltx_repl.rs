@@ -49,6 +49,12 @@ use crate::replication::SyncWait;
 /// and in-flight object-store requests under high write fan-out.
 const SYNC_CONCURRENCY: usize = 64;
 
+/// Max LTX object downloads across every restore on this node. A hot cell can
+/// contain thousands of L0 files, so serial reads turn a takeover into minutes
+/// of terminal failures. This shared ceiling hides round-trip latency without
+/// multiplying the bound by the activation count.
+const RESTORE_DOWNLOAD_CONCURRENCY: usize = 64;
+
 /// One resident cell's replication state: the `celld_ltx::Db` shadowing its WAL
 /// (behind a `std::sync::Mutex` because the `rusqlite` handle is `!Sync` and
 /// must never cross an `.await`, so every capture+upload runs inside a
@@ -85,6 +91,9 @@ pub struct LtxRepl {
     /// Woken when a cell's `committed` advances, so the background loop syncs
     /// without polling; a slow tick backstops any missed notification.
     dirty: Arc<Notify>,
+    /// Shared by every activation, so the restore bound is per node, not per
+    /// cell. The generic LTX restore keeps its sequential compatibility path.
+    restore_slots: Arc<Semaphore>,
 }
 
 impl LtxRepl {
@@ -106,6 +115,7 @@ impl LtxRepl {
             store,
             cells,
             dirty,
+            restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
         }
     }
 
@@ -144,6 +154,7 @@ impl LtxRepl {
             store,
             cells,
             dirty,
+            restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
         })
     }
 
@@ -354,9 +365,14 @@ impl LtxRepl {
                 let client = self.client_for(cell, from);
                 let cap = self.read_or_seal(cell, from, epoch, &client).await?;
                 let _ = std::fs::remove_file(&dst);
-                replica::restore(&client, &dst, TXID(cap))
-                    .await
-                    .map_err(|error| anyhow!("restore {cell} e{from}@{cap}: {error}"))?;
+                replica::restore_with_download_slots(
+                    &client,
+                    &dst,
+                    TXID(cap),
+                    self.restore_slots.clone(),
+                )
+                .await
+                .map_err(|error| anyhow!("restore {cell} e{from}@{cap}: {error}"))?;
                 info!(cell, from, to = epoch, cap, "restored remote replica");
                 restored = true;
             }
@@ -514,9 +530,14 @@ impl LtxRepl {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory)?;
         let path = directory.join("db.sqlite");
-        replica::restore(&self.client_for(cell, epoch), &path, TXID(0))
-            .await
-            .map_err(|error| anyhow!("restore snapshot {cell} e{epoch}: {error}"))?;
+        replica::restore_with_download_slots(
+            &self.client_for(cell, epoch),
+            &path,
+            TXID(0),
+            self.restore_slots.clone(),
+        )
+        .await
+        .map_err(|error| anyhow!("restore snapshot {cell} e{epoch}: {error}"))?;
         Ok(Some(RestoredSnapshot::new(epoch, path, directory)))
     }
 

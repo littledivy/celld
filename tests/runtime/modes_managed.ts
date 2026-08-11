@@ -463,6 +463,9 @@ export async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
   const bucket = managedBucket(source, {
     doClasses: ["Counter"],
     sqliteClasses: ["Counter"],
+    // A takeover must overlap independent LTX reads. The fleet needed about
+    // eleven minutes to replay 5,394 files serially after a node fence.
+    replicaGetDelayMs: 100,
     rawMetadata: {
       bindings: [{
         type: "durable_object_namespace",
@@ -571,6 +574,10 @@ export async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
     const proxied = await fetch(`http://127.0.0.1:${portB}/cell`);
     assert.equal(proxied.status, 200);
     assert.equal(await proxied.text(), "2");
+    assert.ok(
+      bucket.keys().filter((key) => key.endsWith(".ltx")).length >= 2,
+      "two acknowledged writes must leave multiple restore inputs",
+    );
     assert.equal(
       bucket.readText(ownershipKey),
       ownershipBefore,
@@ -605,6 +612,10 @@ export async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
     }
     assert.ok(recovered, "node B must take over after node A's lease expires");
     assert.equal(await recovered.text(), "3");
+    assert.ok(
+      bucket.maxConcurrentReplicaGets() > 1,
+      "a takeover must download independent LTX files concurrently",
+    );
     const ownershipAfter = bucket.readText(ownershipKey);
     assert.ok(ownershipAfter);
     const beforeRecord = JSON.parse(ownershipBefore);

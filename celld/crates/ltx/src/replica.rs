@@ -43,8 +43,17 @@ use crate::db::Db;
 use crate::error::{new_ltx_error, Error, Result};
 use crate::ltx::{self, FileInfo};
 use crate::{Pos, TXID};
+use futures_util::stream;
+use futures_util::StreamExt;
+use futures_util::TryStreamExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+/// Keep enough reads in flight to hide an object store's round-trip latency,
+/// while the caller's semaphore bounds aggregate restore traffic.
+const RESTORE_DOWNLOAD_CONCURRENCY: usize = 64;
 
 /// The compaction level which full snapshots are held at.
 ///
@@ -386,6 +395,18 @@ pub async fn restore<C: ReplicaClient>(
     output_path: impl AsRef<Path>,
     txid: TXID,
 ) -> Result<()> {
+    restore_with_download_slots(client, output_path, txid, Arc::new(Semaphore::new(1))).await
+}
+
+/// Restores a database like [`restore`], but downloads independent LTX files
+/// concurrently. All restores that share `download_slots` share one hard I/O
+/// ceiling, so a cold cohort cannot multiply the limit per cell.
+pub async fn restore_with_download_slots<C: ReplicaClient>(
+    client: &C,
+    output_path: impl AsRef<Path>,
+    txid: TXID,
+    download_slots: Arc<Semaphore>,
+) -> Result<()> {
     let output_path = output_path.as_ref();
 
     // Ensure output path does not already exist (replica.go:591-595).
@@ -406,9 +427,8 @@ pub async fn restore<C: ReplicaClient>(
     // Build the restore plan (replica.go:611).
     let infos = calc_restore_plan(client, txid).await?;
 
-    // Download every planned file's bytes, in plan order (replica.go:627-642).
-    // Validate each is at least header-sized first (replica.go:628-632).
-    let mut files: Vec<Vec<u8>> = Vec::with_capacity(infos.len());
+    // Validate the whole plan before starting I/O. An invalid later entry must
+    // not cause a partial download burst before the restore fails.
     for info in &infos {
         if info.size < ltx::HEADER_SIZE as i64 {
             return Err(Error::Other(
@@ -423,12 +443,28 @@ pub async fn restore<C: ReplicaClient>(
                 .into(),
             ));
         }
-        let data = client
-            .open_ltx_file(info.level, info.min_txid, info.max_txid)
-            .await
-            .map_err(|e| Error::Other(format!("open ltx file: {e}").into()))?;
-        files.push(data);
     }
+
+    // Files are independent reads. `buffered` overlaps them but yields them in
+    // plan order, which preserves the compactor input contract. The shared
+    // semaphore is the node-level ceiling across every concurrent restore.
+    let files: Vec<Vec<u8>> = stream::iter(infos)
+        .map(|info| {
+            let download_slots = download_slots.clone();
+            async move {
+                let _permit = download_slots
+                    .acquire_owned()
+                    .await
+                    .expect("restore download semaphore closed");
+                client
+                    .open_ltx_file(info.level, info.min_txid, info.max_txid)
+                    .await
+                    .map_err(|e| Error::Other(format!("open ltx file: {e}").into()))
+            }
+        })
+        .buffered(RESTORE_DOWNLOAD_CONCURRENCY)
+        .try_collect()
+        .await?;
 
     if files.is_empty() {
         return Err(Error::Other("no matching backup files available".into()));

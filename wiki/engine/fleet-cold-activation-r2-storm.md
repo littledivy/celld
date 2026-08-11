@@ -105,6 +105,40 @@ recorded 807 terminal logical timeouts and 1,728 failed attempts. The terminal
 tail remained active after 11 minutes even though the fleet again reported all
 18 authoritative peers, no pressure, and no shedding.
 
+Recovery then caused two more fences. At 12:29:17Z, n3 completed a renewal in
+154 ms with 9.845 seconds on its new lease. It did not start another recorded
+renewal, and its watchdog fenced it 9.877 seconds later. At 12:40:00Z, n17
+started a renewal after the n3 recovery wave. R2 closed the TLS connection
+without a close notification after 5.018 seconds. The ambiguous attempt left
+1.632 seconds of prior authority, and n17 fenced at 12:40:07Z. The n3 fence has
+no corresponding storage attempt, so the dedicated actor still has an
+unexplained scheduling gap under recovery load. The n17 fence is a second
+correct response to a genuine ambiguous store operation.
+
+At 12:55:35Z, n11 then started another renewal. R2 returned HTTP 503 after
+4.137 seconds. The attempt left 2.514 seconds of prior authority, and n11
+fenced at 12:55:42Z. Its restart moved another five write-hot cells to peers,
+where two new serial restores selected 8,064- and 8,460-transaction chains.
+This was the fourth fence in the recovery and the third with a recorded
+ambiguous R2 operation. It extended the same fixed-cell timeout tail.
+
+The n17 fence exposed a different recovery bound. Eight write-hot cells shared
+n17 as their previous owner. Each restore selected an L0 chain with 5,394 to
+8,138 transactions. The restore code downloaded every LTX object serially.
+One 5,394-file cell took 654 seconds from `sealed restore source` to
+`restored remote replica`; two 7,601- and 8,118-file cells took 962 and 1,002
+seconds. Requests for those cells timed out while the ownership records already
+named the new nodes. The drivers therefore recorded terminal write failures
+for a small fixed cell set while reads and writes to other cells stayed healthy.
+
+The correction downloads independent LTX objects concurrently and preserves
+their plan order for the merge. A semaphore shared by every activation limits
+the complete node to 64 object reads, so the change does not multiply the bound
+by the 96-cell activation budget. The public sequential restore entry point and
+the LTX object format do not change. A black-box two-node takeover test delays
+each replica GET and requires overlapping reads from multiple acknowledged LTX
+files.
+
 The scheduler correction therefore fixed the earlier local-starvation fence,
 but it did not make a genuine storage ambiguity cheap. The next correction
 must preserve the fence and address two separate liveness boundaries:
