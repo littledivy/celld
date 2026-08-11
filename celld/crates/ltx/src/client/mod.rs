@@ -27,6 +27,22 @@ pub trait ReplicaClient: Send + Sync {
     /// start at or after `seek`.
     async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>>;
 
+    /// Returns at most `limit` LTX files at or after `seek`.
+    ///
+    /// Remote clients can stop their object listing after they collect the
+    /// requested prefix. The default keeps compatibility with local and test
+    /// clients.
+    async fn ltx_files_bounded(
+        &self,
+        level: i32,
+        seek: TXID,
+        limit: usize,
+    ) -> Result<Vec<FileInfo>> {
+        let mut files = self.ltx_files(level, seek).await?;
+        files.truncate(limit);
+        Ok(files)
+    }
+
     /// Reads an LTX file. Returns an `io::ErrorKind::NotFound` error (wrapped)
     /// if the file does not exist.
     async fn open_ltx_file(&self, level: i32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>>;
@@ -112,6 +128,13 @@ pub async fn run_client_suite<C: ReplicaClient>(client: &C) {
     let seeked = client.ltx_files(0, TXID(3)).await.expect("seek list");
     let order: Vec<u64> = seeked.iter().map(|f| f.min_txid.0).collect();
     assert_eq!(order, vec![3, 4, 5], "seek=3 yields txids >= 3");
+
+    let bounded = client
+        .ltx_files_bounded(0, TXID(2), 2)
+        .await
+        .expect("bounded list");
+    let order: Vec<u64> = bounded.iter().map(|f| f.min_txid.0).collect();
+    assert_eq!(order, vec![2, 3], "bounded listing stops at its limit");
 
     // 5. Full read returns the exact written bytes, which still decode + verify.
     for (info, data) in &written {

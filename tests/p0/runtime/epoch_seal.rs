@@ -11,8 +11,10 @@
 
 use std::sync::Arc;
 
+use celld_ltx::object_store::path::Path as ObjectPath;
 use celld_ltx::object_store::memory::InMemory;
 use celld_ltx::object_store::ObjectStore;
+use futures_util::TryStreamExt;
 
 use crate::ltx_repl::LtxRepl;
 use crate::replication::ActivationOptions;
@@ -132,4 +134,69 @@ async fn a_takeover_restores_everything_acknowledged_before_it() {
     let (_c_dir, c) = node(&store).await;
     let c_active = activate(&c, 3, false, true).await;
     assert_eq!(values(&c_active.path), vec![1, 2, 3]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn additive_l1_compaction_bounds_restore_without_deleting_l0() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let directory = watch_dir();
+    let repl = LtxRepl::start_with_compaction_for_test(directory.path(), store.clone(), 3, 1);
+    let active = activate(&repl, 1, true, false).await;
+
+    write(&active.path, "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1);");
+    repl.await_durable(CELL, 1, 1).await.expect("first upload");
+    write(&active.path, "INSERT INTO t VALUES (2);");
+    repl.await_durable(CELL, 1, 2).await.expect("second upload");
+    write(&active.path, "INSERT INTO t VALUES (3);");
+    repl.await_durable(CELL, 1, 3).await.expect("third upload");
+
+    let l1_prefix = ObjectPath::from(format!("cells/{CELL}/ltx/e1/0001"));
+    let l1 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let files = store
+                .list(Some(&l1_prefix))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list L1");
+            if !files.is_empty() {
+                break files;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("L1 compaction deadline");
+    assert_eq!(l1.len(), 1, "one bounded L1 object must cover the prefix");
+
+    let l0_prefix = ObjectPath::from(format!("cells/{CELL}/ltx/e1/0000"));
+    let l0 = store
+        .list(Some(&l0_prefix))
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list L0");
+    assert_eq!(l0.len(), 3, "additive compaction must retain every L0 object");
+
+    let compacted = store
+        .get(&l1[0].location)
+        .await
+        .expect("get L1")
+        .bytes()
+        .await
+        .expect("read L1");
+    assert_eq!(
+        u16::from_be_bytes([compacted[104], compacted[105]]),
+        celld_ltx::ltx::PAGE_HEADER_FLAG_SIZE,
+        "the published L1 object must use the v0.5.2 block representation",
+    );
+
+    // Remove the redundant inputs only inside the test. The takeover must now
+    // use the compacted object, so the assertion below cannot pass through the
+    // unchanged L0 restore path.
+    for object in l0 {
+        store.delete(&object.location).await.expect("remove test L0");
+    }
+
+    let (_takeover_dir, takeover) = node(&store).await;
+    let restored = activate(&takeover, 2, false, true).await;
+    assert_eq!(values(&restored.path), vec![1, 2, 3]);
 }

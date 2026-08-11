@@ -22,16 +22,20 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::anyhow;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
+use celld_ltx::replica_compactor::ReplicaCompactor;
 use celld_ltx::Db;
 use celld_ltx::ObjectStoreClient;
 use celld_ltx::ObjectStoreConfig;
 use celld_ltx::Replica;
 use celld_ltx::TXID;
+use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tracing::info;
@@ -55,6 +59,39 @@ const SYNC_CONCURRENCY: usize = 64;
 /// multiplying the bound by the activation count.
 const RESTORE_DOWNLOAD_CONCURRENCY: usize = 64;
 
+/// One attempt consumes at most this many source objects. This bound keeps a
+/// first compaction of an old, write-hot cell from reading its complete L0
+/// history into memory.
+const COMPACTION_MAX_FILES: usize = 256;
+
+/// The current `ReplicaClient` interface buffers objects, so bound the complete
+/// input set until the client gains a streaming read and write surface.
+const COMPACTION_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct CompactionConfig {
+    min_txids: u64,
+    concurrency: usize,
+}
+
+struct CellCompaction {
+    cell: String,
+    epoch: u64,
+    client: ObjectStoreClient,
+    local_path: PathBuf,
+    queue: mpsc::UnboundedSender<CompactionWork>,
+    min_txids: u64,
+    compacted_txid: AtomicU64,
+    queued: AtomicBool,
+    cancelled: AtomicBool,
+    cancel: Notify,
+}
+
+struct CompactionWork {
+    cell: Weak<Cell>,
+    queued_at: Instant,
+}
+
 /// One resident cell's replication state: the `celld_ltx::Db` shadowing its WAL
 /// (behind a `std::sync::Mutex` because the `rusqlite` handle is `!Sync` and
 /// must never cross an `.await`, so every capture+upload runs inside a
@@ -68,11 +105,13 @@ struct Cell {
     replica: Mutex<Replica<ObjectStoreClient>>,
     req_seq: AtomicU64,
     synced_seq: AtomicU64,
+    durable_txid: AtomicU64,
     /// Set while a sync for this cell is in flight, so the loop never runs two
     /// at once for one cell (they would serialize on the mutex and waste work).
     syncing: AtomicBool,
     /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
     ready: Notify,
+    compaction: Option<CellCompaction>,
 }
 type CellHandle = Arc<Cell>;
 
@@ -94,6 +133,8 @@ pub struct LtxRepl {
     /// Shared by every activation, so the restore bound is per node, not per
     /// cell. The generic LTX restore keeps its sequential compatibility path.
     restore_slots: Arc<Semaphore>,
+    compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
+    compaction_min_txids: u64,
 }
 
 impl LtxRepl {
@@ -116,6 +157,41 @@ impl LtxRepl {
             cells,
             dirty,
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
+            compaction_queue: None,
+            compaction_min_txids: 0,
+        }
+    }
+
+    /// Private-corpus constructor with additive L1 compaction enabled.
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn start_with_compaction_for_test(
+        watch: &Path,
+        store: Arc<dyn ObjectStore>,
+        min_txids: u64,
+        concurrency: usize,
+    ) -> Self {
+        let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
+        let dirty = Arc::new(Notify::new());
+        let sync_slots = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
+        tokio::spawn(sync_loop(cells.clone(), dirty.clone(), sync_slots));
+        let config = CompactionConfig {
+            min_txids,
+            concurrency,
+        };
+        let queue = start_compaction_loop(config);
+        Self {
+            watch: watch.to_path_buf(),
+            bucket: "test".into(),
+            prefix: String::new(),
+            endpoint: None,
+            region: "auto".into(),
+            credentials: None,
+            store,
+            cells,
+            dirty,
+            restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
+            compaction_queue: Some(queue),
+            compaction_min_txids: min_txids,
         }
     }
 
@@ -128,6 +204,7 @@ impl LtxRepl {
         region: String,
         credentials: Option<StorageCredentials>,
     ) -> anyhow::Result<Self> {
+        let compaction = compaction_config_from_env()?;
         // Everything downstream of the store is backend-agnostic already,
         // so the dialect decides construction and nothing else.
         let store = match backend {
@@ -144,6 +221,7 @@ impl LtxRepl {
         // others and a thousand hot cells cannot open a thousand uploads.
         let slots = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
         tokio::spawn(sync_loop(cells.clone(), dirty.clone(), slots));
+        let compaction_queue = compaction.map(start_compaction_loop);
         Ok(Self {
             watch: watch.to_path_buf(),
             bucket,
@@ -155,6 +233,8 @@ impl LtxRepl {
             cells,
             dirty,
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
+            compaction_queue,
+            compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
         })
     }
 
@@ -398,16 +478,33 @@ impl LtxRepl {
         if let Some(pos) = seed {
             replica.seed_pos(pos);
         }
-        self.cells.lock().unwrap().insert(
-            (cell.to_string(), epoch),
-            Arc::new(Cell {
-                replica: Mutex::new(replica),
-                req_seq: AtomicU64::new(0),
-                synced_seq: AtomicU64::new(0),
-                syncing: AtomicBool::new(false),
-                ready: Notify::new(),
+        let handle = Arc::new(Cell {
+            replica: Mutex::new(replica),
+            req_seq: AtomicU64::new(0),
+            synced_seq: AtomicU64::new(0),
+            durable_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
+            syncing: AtomicBool::new(false),
+            ready: Notify::new(),
+            compaction: self.compaction_queue.as_ref().map(|queue| CellCompaction {
+                cell: cell.to_string(),
+                epoch,
+                client: self.client_for(cell, epoch),
+                local_path: Db::meta_path_for_path(&dst),
+                queue: queue.clone(),
+                min_txids: self.compaction_min_txids,
+                compacted_txid: AtomicU64::new(0),
+                queued: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                cancel: Notify::new(),
             }),
-        );
+        });
+        self.cells
+            .lock()
+            .unwrap()
+            .insert((cell.to_string(), epoch), handle.clone());
+        if let Some(pos) = seed {
+            maybe_queue_compaction(&handle, pos.txid.0);
+        }
 
         Ok(ActivationResult {
             path: dst,
@@ -478,10 +575,14 @@ impl LtxRepl {
         // A final durability pass so no acknowledged write is stranded, then
         // drop the managed Db (releasing the WAL) before touching the file.
         let _ = self.sync_wait(cell, epoch, Duration::from_secs(10)).await;
-        self.cells
+        let removed = self
+            .cells
             .lock()
             .unwrap()
             .remove(&(cell.to_string(), epoch));
+        if let Some(handle) = removed {
+            cancel_compaction(&handle);
+        }
         let db = self.db_path(cell, epoch);
         if preserve_local {
             let preserved = db.with_extension("evicted");
@@ -548,10 +649,14 @@ impl LtxRepl {
     /// Close the replicator handle while retaining the live database and WAL
     /// exactly where the local path encodes them.
     pub fn close_for_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
-        self.cells
+        let removed = self
+            .cells
             .lock()
             .unwrap()
             .remove(&(cell.to_string(), epoch));
+        if let Some(handle) = removed {
+            cancel_compaction(&handle);
+        }
         let path = self.db_path(cell, epoch);
         anyhow::ensure!(
             path.is_file(),
@@ -644,8 +749,8 @@ impl LtxRepl {
 /// wake its waiters. Everything committed before the capture is durable once
 /// uploaded, so the target is read before `db.sync`. The `rusqlite` handle is
 /// `!Sync`, so the whole pass runs on a blocking thread with `block_on` for the
-/// async upload. `Some(true)` on success, `Some(false)` on failure, `None` if
-/// the replica lost its db.
+/// async upload. `Some(true)` means success, `Some(false)` means failure, and
+/// `None` means that the replica lost its database.
 async fn sync_cell(handle: CellHandle) -> Option<bool> {
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -660,22 +765,218 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             handle.ready.notify_waiters();
             return Some(false);
         }
-        let ok = match runtime.block_on(replica.sync()) {
-            Ok(()) => true,
+        let durable_txid = match runtime.block_on(replica.sync()) {
+            Ok(()) => Some(replica.pos().txid.0),
             Err(error) => {
                 warn!(%error, "ltx upload failed");
-                false
+                None
             }
         };
         drop(replica);
-        if ok {
+        if let Some(durable_txid) = durable_txid {
             handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
+            handle.durable_txid.store(durable_txid, Ordering::SeqCst);
+            maybe_queue_compaction(&handle, durable_txid);
         }
         handle.ready.notify_waiters();
-        Some(ok)
+        Some(durable_txid.is_some())
     })
     .await
     .unwrap_or(Some(false))
+}
+
+fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
+    let Some(compaction) = &handle.compaction else {
+        return;
+    };
+    if compaction.cancelled.load(Ordering::SeqCst)
+        || durable_txid.saturating_sub(compaction.compacted_txid.load(Ordering::SeqCst))
+            < compaction.min_txids
+        || compaction
+            .queued
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    if compaction
+        .queue
+        .send(CompactionWork {
+            cell: Arc::downgrade(handle),
+            queued_at: Instant::now(),
+        })
+        .is_err()
+    {
+        compaction.queued.store(false, Ordering::SeqCst);
+    }
+}
+
+fn cancel_compaction(handle: &CellHandle) {
+    let Some(compaction) = &handle.compaction else {
+        return;
+    };
+    compaction.cancelled.store(true, Ordering::SeqCst);
+    compaction.cancel.notify_waiters();
+}
+
+fn start_compaction_loop(config: CompactionConfig) -> mpsc::UnboundedSender<CompactionWork> {
+    let (queue, mut work) = mpsc::unbounded_channel::<CompactionWork>();
+    let slots = Arc::new(Semaphore::new(config.concurrency));
+    tokio::spawn(async move {
+        while let Some(work) = work.recv().await {
+            let Ok(permit) = slots.clone().acquire_owned().await else {
+                break;
+            };
+            let Some(cell) = work.cell.upgrade() else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                compact_cell(cell, work.queued_at).await;
+            });
+        }
+    });
+    queue
+}
+
+async fn compact_cell(handle: CellHandle, queued_at: Instant) {
+    let Some(compaction) = &handle.compaction else {
+        return;
+    };
+    let cancelled = compaction.cancel.notified();
+    tokio::pin!(cancelled);
+    if compaction.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let queue_ms = queued_at.elapsed().as_millis() as u64;
+    let started = Instant::now();
+    let compactor = ReplicaCompactor::new(&compaction.client)
+        .with_verification(true)
+        .with_local_path(&compaction.local_path)
+        .with_limits(COMPACTION_MAX_FILES, COMPACTION_MAX_INPUT_BYTES);
+    let worker = compactor.compact(1);
+    tokio::pin!(worker);
+    let result = tokio::select! {
+        biased;
+        _ = &mut cancelled => None,
+        result = &mut worker => Some(result),
+    };
+
+    let mut completed = false;
+    match result {
+        Some(Ok(Some(output))) => {
+            let info = output.info;
+            compaction
+                .compacted_txid
+                .store(info.max_txid.0, Ordering::SeqCst);
+            completed = true;
+            info!(
+                event = "ltx_compaction",
+                cell = %compaction.cell,
+                epoch = compaction.epoch,
+                source_level = 0,
+                destination_level = info.level,
+                min_txid = info.min_txid.0,
+                max_txid = info.max_txid.0,
+                input_objects = output.input_files,
+                input_bytes = output.input_bytes,
+                local_input_objects = output.local_input_files,
+                remote_input_objects = output.input_files - output.local_input_files,
+                output_bytes = info.size,
+                queue_ms,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                result = "ok",
+                "compacted an additive LTX level"
+            );
+        }
+        Some(Ok(None)) => {
+            compaction
+                .compacted_txid
+                .store(handle.durable_txid.load(Ordering::SeqCst), Ordering::SeqCst);
+            completed = true;
+            info!(
+                event = "ltx_compaction",
+                cell = %compaction.cell,
+                epoch = compaction.epoch,
+                source_level = 0,
+                destination_level = 1,
+                queue_ms,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                result = "no_work",
+                "the additive LTX level is current"
+            );
+        }
+        Some(Err(error)) => {
+            warn!(
+                event = "ltx_compaction",
+                cell = %compaction.cell,
+                epoch = compaction.epoch,
+                source_level = 0,
+                destination_level = 1,
+                queue_ms,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                result = "error",
+                %error,
+                "additive LTX compaction failed"
+            );
+        }
+        None => {
+            info!(
+                event = "ltx_compaction",
+                cell = %compaction.cell,
+                epoch = compaction.epoch,
+                source_level = 0,
+                destination_level = 1,
+                queue_ms,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                result = "cancelled",
+                "cancelled an additive LTX compaction"
+            );
+        }
+    }
+    compaction.queued.store(false, Ordering::SeqCst);
+
+    if completed && !compaction.cancelled.load(Ordering::SeqCst) {
+        let durable_txid = handle.durable_txid.load(Ordering::SeqCst);
+        maybe_queue_compaction(&handle, durable_txid);
+    }
+}
+
+fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
+    let enabled = match std::env::var("CELLD_LTX_COMPACTION") {
+        Err(std::env::VarError::NotPresent) => false,
+        Err(error) => return Err(error.into()),
+        Ok(value) => match value.as_str() {
+            "" | "0" | "off" | "false" => false,
+            "1" | "on" | "true" => true,
+            _ => anyhow::bail!("invalid CELLD_LTX_COMPACTION value: {value}"),
+        },
+    };
+    if !enabled {
+        return Ok(None);
+    }
+
+    let parse = |name: &str, default: usize| -> anyhow::Result<usize> {
+        match std::env::var(name) {
+            Ok(value) => value
+                .parse::<usize>()
+                .map_err(|error| anyhow!("invalid {name} value {value:?}: {error}")),
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let min_txids = parse("CELLD_LTX_COMPACTION_MIN_TXIDS", 256)?;
+    let concurrency = parse("CELLD_LTX_COMPACTIONS", 2)?;
+    anyhow::ensure!(
+        min_txids >= 2,
+        "CELLD_LTX_COMPACTION_MIN_TXIDS must be at least 2"
+    );
+    anyhow::ensure!(concurrency > 0, "CELLD_LTX_COMPACTIONS must be positive");
+    Ok(Some(CompactionConfig {
+        min_txids: min_txids as u64,
+        concurrency,
+    }))
 }
 
 /// The node's background sync loop: wake on a dirty cell (or a slow tick) and

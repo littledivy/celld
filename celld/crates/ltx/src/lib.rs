@@ -16,12 +16,14 @@
 
 pub mod client;
 mod codec;
+pub mod compaction_level;
 pub mod compactor;
 pub mod db;
 pub mod error;
 pub mod ltx;
 mod lz4_block;
 pub mod replica;
+pub mod replica_compactor;
 pub mod replica_url;
 pub mod wal;
 

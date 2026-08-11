@@ -513,26 +513,30 @@ fn map_os_error(e: object_store::Error) -> Error {
 #[async_trait::async_trait]
 impl ReplicaClient for ObjectStoreClient {
     async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>> {
+        self.ltx_files_bounded(level, seek, usize::MAX).await
+    }
+
+    async fn ltx_files_bounded(
+        &self,
+        level: i32,
+        seek: TXID,
+        limit: usize,
+    ) -> Result<Vec<FileInfo>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let store = self.store().await?;
         let prefix = ObjPath::from(self.level_prefix(level));
-
-        // List everything under the level prefix. object_store yields keys in
-        // lexicographic order; since TXID hex is zero-padded to 16 digits,
-        // lexicographic == numeric ascending (brief §5.10). We still sort
-        // defensively after collecting, because the listing of an L0 level is
-        // bounded and small.
-        let metas: Vec<object_store::ObjectMeta> = store
-            .list(Some(&prefix))
-            .map_err(map_os_error)
-            .try_collect()
-            .await?;
-
-        // Parse filenames, applying the seek-skip filter (min_txid < seek).
-        // Done as a post-parse filter, NOT via a list prefix, because S3 prefix
-        // listing is lexicographic on the full key (brief §5.4).
-        let mut entries: Vec<(object_store::ObjectMeta, TXID, TXID)> =
-            Vec::with_capacity(metas.len());
-        for meta in metas {
+        // The offset ends immediately before every filename with this minimum
+        // TXID. S3 and GCS can push it into the listing request, so an additive
+        // compaction does not scan the complete retained L0 history. The
+        // supported production stores return each page in lexical order. The
+        // compactor validates continuity and fails closed for an unordered
+        // custom store.
+        let offset = ObjPath::from(format!("{}{:016x}", self.level_prefix(level), seek.0));
+        let mut listed = store.list_with_offset(Some(&prefix), &offset);
+        let mut infos = Vec::with_capacity(limit.min(256));
+        while let Some(meta) = listed.try_next().await.map_err(map_os_error)? {
             let name = meta.location.filename().unwrap_or("");
             let (min_txid, max_txid) = match ltx::parse_filename(name) {
                 Ok(t) => t,
@@ -541,20 +545,18 @@ impl ReplicaClient for ObjectStoreClient {
             if min_txid < seek {
                 continue;
             }
-            entries.push((meta, min_txid, max_txid));
-        }
-
-        let mut infos: Vec<FileInfo> = entries
-            .into_iter()
-            .map(|(meta, min_txid, max_txid)| FileInfo {
+            infos.push(FileInfo {
                 level,
                 min_txid,
                 max_txid,
                 size: meta.size as i64,
                 created_at: Some(std::time::SystemTime::from(meta.last_modified)),
                 ..Default::default()
-            })
-            .collect();
+            });
+            if infos.len() == limit {
+                break;
+            }
+        }
 
         // Iterator contract: ascending by (level, min_txid, max_txid).
         infos.sort_by(|a, b| {

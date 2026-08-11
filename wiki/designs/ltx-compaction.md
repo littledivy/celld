@@ -1,9 +1,10 @@
 # Litestream-aligned LTX compaction
 
-**Status: proposed, 2026-08-11.** celld currently writes only L0 LTX files.
-Restore understands compacted levels, and `celld-ltx` can produce a live
-database snapshot, but the Rust port does not contain Litestream's general
-LTX-to-LTX compactor, level scheduler, or active retention machinery.
+**Status: additive L1 implemented but disabled, 2026-08-11.** celld still
+writes ordinary changes at L0. The Rust port now contains the v0.5.2 codec and
+streaming compactor, Litestream's level model, replica-level additive
+compaction, and a bounded node-wide L1 scheduler. It does not contain L2/L3
+scheduling, periodic level-9 snapshots, restore replanning, or retention.
 
 This page defines the implementation order. The project will port Litestream's
 proven compaction mechanics before it adds celld-specific scheduling. It will
@@ -28,9 +29,9 @@ Port the compaction substrate in faithful layers:
 4. Require exact compacted-file bytes for the same ordered inputs. A file that
    only restores to equivalent SQLite state does not satisfy the port.
 
-Only after those layers pass cross-implementation tests will celld schedule
-compaction for resident cells. The scheduler will be node-wide and bounded. It
-will not copy Litestream's one-monitor-per-database operating shape.
+Those layers now pass the cross-implementation tests. The first celld
+integration schedules L1 compaction for resident cells through one bounded
+node-wide queue. It does not copy Litestream's one-monitor-per-database shape.
 
 Retention and deletion are a later stage. The first production stage writes
 additive compacted objects and leaves L0 intact. An uncertain compaction can
@@ -55,7 +56,7 @@ only a storage-cost optimization.
 
 ## Current Rust state
 
-The Rust port deliberately shipped an L0-only scope:
+The original Rust port deliberately shipped an L0-only scope:
 
 - `Db::sync` writes an initial full snapshot and subsequent L0 increments.
 - `Db::snapshot_to_writer` emits a valid full LTX snapshot covering
@@ -68,8 +69,19 @@ The Rust port deliberately shipped an L0-only scope:
 - The object-store client preserves the standard `litestream-timestamp`
   metadata.
 
-The missing operation is LTX input to LTX output. Restore merges inputs into a
-SQLite image; it does not emit another LTX stream.
+Commit `2595a71f` added exact LTX input-to-output compaction. The current
+integration can publish additive L1 objects after a durable TXID threshold.
+It limits each attempt to 256 source objects and 64 MiB of buffered input, and
+it limits the node to two concurrent attempts by default. Source listing uses
+the last compacted TXID as an object-store offset and stops at the object
+limit, so a backlog does not require one unbounded L0 listing per attempt.
+The compactor reads a matching local LTX file first and falls back to the
+replica, which preserves Litestream's `LocalFileOpener` behavior.
+
+The runtime gate remains off by default. `CELLD_LTX_COMPACTION=on` enables it,
+`CELLD_LTX_COMPACTION_MIN_TXIDS` controls the queue threshold, and
+`CELLD_LTX_COMPACTIONS` controls node-wide concurrency. This gate protects a
+reader-first rollout because older celld binaries cannot read v0.5.2 blocks.
 
 Two removed Rust modules do not alter that conclusion:
 
@@ -166,9 +178,9 @@ Use a reader-first migration:
 3. Enable v0.5.2 L0 writes in a separate change.
 4. Keep the dual decoder indefinitely and define the minimum rollback version.
 
-The library compactor can emit v0.5.2 blocks in the first stage because no
-runtime scheduler publishes its output. Runtime integration must obey the same
-reader floor before it publishes a compacted object that restore can select.
+The library compactor and the disabled runtime scheduler emit v0.5.2 blocks.
+Operators must establish the reader floor before they enable the scheduler,
+because restore can select its compacted output during a takeover.
 
 ## Layer 1: the LTX stream compactor
 
@@ -285,17 +297,20 @@ retention deletes it. Before deletion is enabled, restore must be able to
 discard a plan containing a newly missing object and calculate a fresh plan.
 The retry is bounded and applies only before SQLite materialization begins.
 
-The initial production stages are therefore:
+The production stages are therefore:
 
-1. **Library only:** port and cross-test the compactor without runtime use.
-2. **Additive levels:** schedule L1/L2/L3 and level-9 snapshots, but delete
-   nothing.
-3. **Restore replan:** tolerate an input disappearing after plan selection.
-4. **L0 retention:** delete only old L0 objects covered by a published L1
+1. **Library only, complete:** port and cross-test the compactor without
+   runtime use.
+2. **Additive L1, implemented but disabled:** compact bounded L0 prefixes and
+   delete nothing. This bounds the L0 tail but not the number of L1 objects.
+3. **Additive hierarchy:** schedule L2/L3 and periodic level-9 snapshots. This
+   stage establishes a long-term bound on the complete restore plan.
+4. **Restore replan:** tolerate an input disappearing after plan selection.
+5. **L0 retention:** delete only old L0 objects covered by a published L1
    range, preserving Litestream's contiguous-tail and keep-newest rules.
-5. **Cascading retention:** retain snapshots and lower levels according to an
+6. **Cascading retention:** retain snapshots and lower levels according to an
    explicit product retention policy.
-6. **Epoch GC:** remove superseded epoch prefixes only after a newer epoch is
+7. **Epoch GC:** remove superseded epoch prefixes only after a newer epoch is
    independently restorable.
 
 Every ambiguous delete or eligibility observation fails toward retention.
@@ -371,14 +386,15 @@ contract; the private corpus establishes how the engine uses that contract.
 
 Each attempt emits one wide event with:
 
-- cell, epoch, source level, destination level, and TXID range;
-- input object count and bytes;
-- output bytes;
-- local and remote input counts;
-- queue time, merge time, upload time, and total time;
-- peak temporary memory and disk where available;
-- result, error class, and whether deletion followed;
-- ownership and seal observations used by a destructive decision.
+- cell, epoch, source level, destination level, and the TXID range;
+- input object count and bytes on success;
+- local and remote input object counts on success;
+- output bytes on success;
+- queue time and total work time; and
+- the result and error on failure.
+
+Later stages can add phase timings, resource peaks, and destructive-decision
+evidence when those operations exist. The additive stage performs no deletion.
 
 The first fleet acceptance criteria are:
 

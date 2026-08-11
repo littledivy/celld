@@ -61,7 +61,7 @@ const RESTORE_DOWNLOAD_CONCURRENCY: usize = 64;
 /// scope no files land here (snapshots are written at L0), but
 /// [`calc_restore_plan`] still probes it first so the algorithm stays a faithful
 /// port that works the moment compaction is added.
-pub const SNAPSHOT_LEVEL: i32 = 9;
+pub use crate::compaction_level::SNAPSHOT_LEVEL;
 
 /// Whether a sync error means the cached replica position can no longer be
 /// trusted and must be re-derived from the store on the next sync.
