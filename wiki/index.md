@@ -97,6 +97,8 @@ Shipped and recorded: [`celld.md`](designs/celld.md) (the deterministic core),
 
 Open: [`coordination-hardening.md`](designs/coordination-hardening.md) (the
 tracker for the Cellarium and TLA+ review findings),
+[`zero-downtime-upgrades.md`](designs/zero-downtime-upgrades.md) (portable
+binary replacement and live application-version transition),
 [`wake-entry-consume.md`](designs/wake-entry-consume.md),
 [`github-pr-previews.md`](designs/github-pr-previews.md).
 

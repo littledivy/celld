@@ -164,6 +164,10 @@ runs stale code indefinitely.
 
 ## Two version axes: app code and the runtime itself
 
+[[zero-downtime-upgrades]] separates their forward transition protocols. In
+particular, application deployment must become an in-process runtime-generation
+change rather than reusing the complete celld process restart described below.
+
 ry, 2026-07-22: fail-safe defaults, an installer that refuses dangerous
 configurations, **and auto-updates**.
 
@@ -389,4 +393,3 @@ and advisory ([[alarms]]), so no wake flows through the control plane.
   wrangler unverified)
 - Rollout model, bucket-artifact design and schema discussion are inference over
   [[design-a-runtime]], [[cost]], [[durable-execution-fibers]].
-

@@ -1,18 +1,21 @@
 # Graceful shutdown and fast, safe rollout
 
-**Status: phase 1 implemented; phase 2 telemetry implemented, but loaded-roll
-pacing remains unresolved, 2026-08-10.** Signal-triggered drain, node-wide
-lease handoff, and the draining health gate are built
-(`Event::ReleaseAll` in the core, SIGTERM/SIGINT wiring and the drain loop in
-the shell, DST coverage in `tests/dst/src/timed_release.rs`). Phase 2 paces the
-roll on the cold-activation backlog rather than a warmth-gated health check
-(see below). Phase 3 remains. Motivated by
-the standing-fleet rollout
-incidents of 2026-08-09 (`~/.celld-lab/episodes.jsonl`): deploying a new
-image to 18 nodes drove the fleet into a cascading collapse at 36k rps, and
-into the start of the same spiral even at 6k. A deploy today is
-indistinguishable from a fleet-wide crash. This is a real gap for a system
-whose pitch is fleet resilience.
+**Status: phases 1-3 implemented and a loaded serial rollout validated,
+2026-08-10; transport continuity remains open.** Signal-triggered bounded
+handoff, restore-backlog telemetry, and certified same-node local adoption are
+built. The clean path keeps ownership and reopens the exact local resident set
+without per-cell R2 recovery. An 18-node rollout at 3,000 logical requests per
+second retained balanced ownership and produced no terminal logical failures,
+but clients observed 36,193 failed HTTP attempts and recovered 17,354 logical
+operations by retry. The sections below retain the failure sequence that shaped
+the implementation, including the 2026-08-09 cascading collapse and the first
+cold-rematerializing preserve attempt.
+
+This page records the implemented shutdown mechanism and the incidents that
+shaped it. [[zero-downtime-upgrades]] defines the forward binary- and
+application-upgrade contract. In particular, it does not require same-host
+listener transfer and it does not treat application deployment as a binary
+restart.
 
 ## What a deploy costs today, and why
 

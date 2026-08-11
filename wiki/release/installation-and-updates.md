@@ -94,6 +94,11 @@ reserve keeps that work from competing with a full-capacity fleet.
 
 ## Deployment versus daemon update
 
+[[zero-downtime-upgrades]] defines the target availability contract for both
+operations. The current implementation still loads standalone application
+deployments at process startup, so the separation below describes authority and
+rollback before it describes a completed hot-application path.
+
 Application deployment changes `deploy/current.json` after immutable content
 is uploaded. A daemon update replaces the celld/Litestream/esbuild runtime
 pair. They are separate operations and need separate rollback:
