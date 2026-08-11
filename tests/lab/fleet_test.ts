@@ -148,7 +148,7 @@ Deno.test("release lab reloads stable logical nodes without ownership handoff", 
   assert.match(fleet, /"CELLD_NODE=\$node"/);
   assert.match(
     fleet,
-    /reload-loaded \[--from NODE\]\s+reload logical nodes without ownership handoff/,
+    /reload-loaded \[--from NODE \| --only NODE\][\s\S]*reload logical nodes without ownership handoff/,
   );
   assert.match(
     fleet,
@@ -163,8 +163,12 @@ Deno.test("release lab reloads stable logical nodes without ownership handoff", 
     fleet,
     /node_state_load\(\)[\s\S]*\.shedding == null[\s\S]*\.occupied, \.restoring/,
   );
-  assert.match(fleet, /usage: \.\/fleet\.sh reload-loaded \[--from NODE\]/);
+  assert.match(
+    fleet,
+    /usage: \.\/fleet\.sh reload-loaded \[--from NODE \| --only NODE\]/,
+  );
   assert.match(fleet, /resuming reload at \$node/);
+  assert.match(fleet, /\[\[ -n "\$only_node" && "\$node" != "\$only_node" \]\]/);
   assert.match(fleet, /reload-loaded\) reload_loaded "\$@" ;;/);
 });
 

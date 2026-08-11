@@ -75,7 +75,8 @@ Commands:
   deploy-example NAME          deploy an exact public celld example to R2
   start-loaded                 start the configured loaded nodes
   restart-loaded               restart loaded nodes serially and wait ready
-  reload-loaded [--from NODE]  reload logical nodes without ownership handoff
+  reload-loaded [--from NODE | --only NODE]
+                               reload logical nodes without ownership handoff
   kill-loaded                  SIGKILL loaded nodes serially and wait ready
   start-spare                  start any configured spare nodes
   start-all                    start all nodes
@@ -2482,25 +2483,28 @@ REMOTE
 # authority, so a serial update does not turn every warm cell into a fleet-wide
 # handoff and does not leave the replacement permanently empty.
 reload_loaded() {
-  local from_node="" node output baseline_restoring
+  local from_node="" only_node="" node output baseline_restoring
   local restore_ceiling t0 t1 t2 started=0
   if [[ "${1:-}" == --from ]]; then
     from_node=${2:-}
     shift 2 || true
+  elif [[ "${1:-}" == --only ]]; then
+    only_node=${2:-}
+    shift 2 || true
   fi
   if (($# != 0)); then
-    echo "usage: ./fleet.sh reload-loaded [--from NODE]" >&2
+    echo "usage: ./fleet.sh reload-loaded [--from NODE | --only NODE]" >&2
     exit 2
   fi
-  if [[ -n "$from_node" ]]; then
+  if [[ -n "$from_node$only_node" ]]; then
     for node in "${LOADED_NODES[@]}"; do
-      if [[ "$node" == "$from_node" ]]; then
+      if [[ "$node" == "${from_node:-$only_node}" ]]; then
         started=1
         break
       fi
     done
     if ((started == 0)); then
-      echo "reload resume node is not a loaded node: $from_node" >&2
+      echo "reload target is not a loaded node: ${from_node:-$only_node}" >&2
       exit 2
     fi
     started=0
@@ -2524,6 +2528,9 @@ reload_loaded() {
   restore_ceiling=$((baseline_restoring + 32))
 
   for node in "${LOADED_NODES[@]}"; do
+    if [[ -n "$only_node" && "$node" != "$only_node" ]]; then
+      continue
+    fi
     if [[ -n "$from_node" && "$started" -eq 0 ]]; then
       if [[ "$node" != "$from_node" ]]; then
         continue
@@ -2537,6 +2544,14 @@ reload_loaded() {
 set -euo pipefail
 curl -fsS --max-time 2 -X POST \
   "http://127.0.0.1:${LAB_PORT}/shutdown?handoff=preserve" >/dev/null
+# A predecessor can predate celld's bounded transport drain. Close any
+# connections that survived its two-second grace, so one idle or streaming
+# HTTP connection cannot consume the complete preserve deadline and discard
+# the local-reload certificate. The core still drains durability separately.
+sleep 2
+if systemctl is-active --quiet celld; then
+  sudo ss -K state established "( sport = :${LAB_PORT} )" >/dev/null 2>&1 || true
+fi
 for _ in \$(seq 1 150); do
   if ! systemctl is-active --quiet celld; then
     break
@@ -2547,10 +2562,20 @@ if systemctl is-active --quiet celld; then
   echo "celld did not exit after the preserve drain" >&2
   exit 1
 fi
+source /etc/cells-release-lab.env
+clean_reload_marker=0
+data_dir=\${CELLD_TEST_DATA_DIR:-\${CELLD_WATCH:-}}
+if [[ -n "\$data_dir" && -f "\$data_dir/.clean-reload.json" ]]; then
+  clean_reload_marker=1
+fi
 sudo systemctl start celld
 for _ in \$(seq 1 300); do
   if curl -fsS --max-time 1 \
     "http://127.0.0.1:${LAB_PORT}/__celld/health" >/dev/null 2>&1; then
+    if ((clean_reload_marker == 0)); then
+      echo "celld replacement is healthy but the predecessor did not prepare a clean reload" >&2
+      exit 1
+    fi
     exit 0
   fi
   sleep 0.2
@@ -2562,6 +2587,9 @@ REMOTE
     wait_reloaded_node "$node" "$restore_ceiling" 180
     t2=$SECONDS
     echo "  reload+health=$((t1 - t0))s fleet-gate=$((t2 - t1))s"
+    if [[ -n "$only_node" ]]; then
+      break
+    fi
   done
 }
 
