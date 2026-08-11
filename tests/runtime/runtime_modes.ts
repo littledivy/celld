@@ -1676,6 +1676,172 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
   }
 }
 
+// A cold replica can take minutes to reconstruct, but it has no published
+// runtime that a same-node replacement can preserve. It must not consume the
+// shutdown grace and invalidate the local-reload certificate for warm cells.
+async function plannedReloadRetiresColdRestore(): Promise<void> {
+  const source = `
+    export class TestObject {
+      constructor(state) { this.storage = state.storage; }
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.searchParams.has("put")) {
+          await this.storage.put("value", url.searchParams.get("put"));
+        }
+        return new Response(String(await this.storage.get("value")));
+      }
+    }
+    export default {
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        const id = env.OBJECT.idFromName(url.searchParams.get("name") ?? "warm");
+        if (url.pathname === "/scope") {
+          return new Response("TestObject:" + id.toString());
+        }
+        return env.OBJECT.get(id).fetch(request);
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["TestObject"],
+    sqliteClasses: ["TestObject"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "OBJECT",
+        class_name: "TestObject",
+      }],
+    },
+    replicaListDelayMs: 5_000,
+  });
+  const sourceDirectory = await Deno.makeTempDir({
+    prefix: "celld-preserve-source-",
+  });
+  const targetDirectory = await Deno.makeTempDir({
+    prefix: "celld-preserve-target-",
+  });
+  const sourcePort = availableLoopbackPort();
+  const targetPort = availableLoopbackPort();
+  const children: Deno.ChildProcess[] = [];
+  const spawn = (node: string, port: number, directory: string) => {
+    const child = new Deno.Command(binary, {
+      args: [
+        "--bucket",
+        "s3://managed-test",
+        "--endpoint",
+        origin(bucket.server),
+        "--listen",
+        `127.0.0.1:${port}`,
+      ],
+      env: {
+        TMPDIR: directory,
+        CELLD_WATCH: directory,
+        CELLD_NODE: node,
+        CELLD_TTL_MS: "1000",
+        CELLD_SHUTDOWN_DRAIN_MS: "2000",
+        AWS_ACCESS_KEY_ID: "standalone-access",
+        AWS_SECRET_ACCESS_KEY: "standalone-secret",
+        AWS_REGION: "auto",
+        AWS_EC2_METADATA_DISABLED: "true",
+        RUST_LOG: "error",
+      },
+      stdout: "null",
+      stderr: "inherit",
+    }).spawn();
+    children.push(child);
+    return child;
+  };
+
+  try {
+    const predecessor = spawn("preserve-source", sourcePort, sourceDirectory);
+    await waitForBody(sourcePort, '{"ok":true}', "/__celld/health");
+    const sourcePut = await fetch(
+      `http://127.0.0.1:${sourcePort}/?name=cold&put=durable`,
+      { signal: AbortSignal.timeout(30_000) },
+    );
+    assert.equal(await sourcePut.text(), "durable");
+    const coldScope = await (
+      await fetch(`http://127.0.0.1:${sourcePort}/scope?name=cold`)
+    ).text();
+    predecessor.kill("SIGKILL");
+    const predecessorStatus = await waitForExit(predecessor, 5_000);
+    assert.equal(predecessorStatus.success, false);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+
+    let target = spawn("preserve-target", targetPort, targetDirectory);
+    await waitForBody(targetPort, '{"ok":true}', "/__celld/health");
+    const targetPut = await fetch(
+      `http://127.0.0.1:${targetPort}/?name=warm&put=preserved`,
+      { signal: AbortSignal.timeout(30_000) },
+    );
+    assert.equal(await targetPut.text(), "preserved");
+    const warmScope = await (
+      await fetch(`http://127.0.0.1:${targetPort}/scope?name=warm`)
+    ).text();
+    const coldRequest = fetch(`http://127.0.0.1:${targetPort}/?name=cold`, {
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => null);
+    const coldPrefix = `cells/${coldScope}/ltx/e`;
+    const restoreObservedBy = Date.now() + 5_000;
+    while (
+      !bucket.requests.some((request) =>
+        request.method === "GET" &&
+        decodeURIComponent(`${request.pathname}${request.search}`).includes(coldPrefix)
+      )
+    ) {
+      assert.ok(Date.now() < restoreObservedBy, "the cold restore did not start");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const shutdownStarted = Date.now();
+    const response = await fetch(
+      `http://127.0.0.1:${targetPort}/shutdown?handoff=preserve`,
+      { method: "POST" },
+    );
+    assert.equal(response.status, 200);
+    const targetStatus = await waitForExit(target, 3_000);
+    assert.equal(targetStatus.success, true);
+    assert.ok(
+      Date.now() - shutdownStarted < 2_000,
+      "a cold restore consumed the preserve shutdown grace",
+    );
+    await coldRequest;
+
+    const restartRequestsAt = bucket.requests.length;
+    target = spawn("preserve-target", targetPort, targetDirectory);
+    await waitForBody(targetPort, '{"ok":true}', "/__celld/health");
+    assert.equal(
+      await (await fetch(`http://127.0.0.1:${targetPort}/?name=warm`)).text(),
+      "preserved",
+      "the replacement must resume the warm resident",
+    );
+    const reloadRequests = bucket.requests.slice(restartRequestsAt);
+    const requestTarget = (request: (typeof reloadRequests)[number]) =>
+      decodeURIComponent(`${request.pathname}${request.search ?? ""}`);
+    assert.equal(
+      reloadRequests.filter((request) =>
+        requestTarget(request).includes(`cells/${warmScope}/own.json`)
+      ).length,
+      0,
+      "a concurrent cold restore must not disable warm ownership reuse",
+    );
+    assert.equal(
+      reloadRequests.filter((request) => requestTarget(request).includes(`cells/${warmScope}/ltx/`))
+        .length,
+      0,
+      "a concurrent cold restore must not force warm replica reconstruction",
+    );
+    await fetch(
+      `http://127.0.0.1:${targetPort}/shutdown?handoff=preserve`,
+      { method: "POST" },
+    );
+    const replacementStatus = await waitForExit(target, 3_000);
+    assert.equal(replacementStatus.success, true);
+  } finally {
+    bucket.releaseStalledRequests();
+    await stop(children, [bucket.server], [sourceDirectory, targetDirectory]);
+  }
+}
+
 async function activationWaitsForIsolateStartup(): Promise<void> {
   if (!requiresDebugBuild("activationWaitsForIsolateStartup")) return;
   const source = `
@@ -2899,6 +3065,7 @@ if (selectedSuite === "pressure-sticky") {
   await replicationGateHoldsConsumeDelete("ok");
 } else if (selectedSuite === "local-reuse") {
   await plannedReloadPreservesCellOwnership();
+  await plannedReloadRetiresColdRestore();
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
 } else if (selectedSuite === "lazy") {
@@ -2962,6 +3129,7 @@ if (selectedSuite === "all") {
   await cancelledColdRoutesReleaseActivationAdmission();
   await idleKeepAliveDoesNotPinShutdown();
   await plannedReloadPreservesCellOwnership();
+  await plannedReloadRetiresColdRestore();
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();

@@ -2488,6 +2488,71 @@ impl State {
         }
     }
 
+    /// Retire cold work that cannot contribute to a clean local reload.
+    ///
+    /// Published runtimes remain untouched. The shell drains their active
+    /// turns before it snapshots the resident inventory. A restore has no
+    /// runtime to preserve, and it can legitimately outlive every caller, so
+    /// waiting for it would make one cold cell disable local reuse for the
+    /// complete node. Retire those phases and fail their callers. A later
+    /// completion is ignored because its operation is no longer current.
+    fn begin_preserve(&mut self, effects: &mut Vec<Effect>) {
+        self.activation_waiters.clear();
+        self.capacity_waiters.clear();
+        for (request, _) in std::mem::take(&mut self.node_lease_waiters) {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeFenced),
+            });
+        }
+        self.node_wake_waiters.clear();
+
+        let ids: Vec<CellId> = self.cells.keys().cloned().collect();
+        for id in ids {
+            let mut cell = self.cells.remove(&id).expect("id came from map");
+            let fallback = match &cell.phase {
+                Phase::WaitingActivation => match cell.waiting_activation.as_ref() {
+                    Some(ColdStart::Restore(spec)) => Some(Phase::Dormant { epoch: spec.epoch }),
+                    _ => Some(Phase::Inactive),
+                },
+                Phase::ReadingOwner { .. }
+                | Phase::ReadingNodeLease { .. }
+                | Phase::ReadingCapacity { .. }
+                | Phase::Acquiring { .. }
+                | Phase::ReconcilingAcquire { .. } => Some(Phase::Inactive),
+                Phase::WaitingCapacity => match cell.waiting_for.as_ref() {
+                    Some(Activation::Restore(spec)) => Some(Phase::Dormant { epoch: spec.epoch }),
+                    _ => Some(Phase::Inactive),
+                },
+                Phase::Restoring { spec, .. } => Some(Phase::Dormant { epoch: spec.epoch }),
+                _ => None,
+            };
+            if let Some(fallback) = fallback {
+                if let Some(stale) = phase_op(&cell.phase) {
+                    self.cell_ops.remove(&stale);
+                }
+                self.finish_requests(&id, &mut cell, Err(RequestError::NodeFenced), effects);
+                set_phase(&mut self.occupied, &mut cell, fallback);
+                cell.waiting_for = None;
+                cell.waiting_activation = None;
+                cell.alarm_wake = false;
+                cell.resume_demand = false;
+                self.resuming_cells.remove(&id);
+            }
+            self.cells.insert(id, cell);
+        }
+        if self.resuming_cells.is_empty() {
+            self.resuming = false;
+        }
+        self.activation_permits.retain(|id| {
+            self.cells
+                .get(id)
+                .is_some_and(|cell| phase_holds_activation(&cell.phase))
+        });
+        self.capacity_requests
+            .retain(|request| self.request_cells.contains_key(request));
+    }
+
     fn begin_capacity_lookup(
         &mut self,
         id: &str,
@@ -3962,6 +4027,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             ..
         } => state.request(request, cell, now_ms, true, &mut effects),
         Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
+        Event::BeginPreserve => state.begin_preserve(&mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
         Event::Wrote { request, position } => state.wrote(request, position, &mut effects),

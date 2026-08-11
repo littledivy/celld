@@ -1159,7 +1159,10 @@ impl Actor {
 
     fn handle_message(&mut self, message: Message, in_flight: &mut FuturesUnordered<EffectFuture>) {
         match message {
-            Message::BeginPreserve => self.preserving = true,
+            Message::BeginPreserve => {
+                self.preserving = true;
+                self.drive(Event::BeginPreserve, in_flight);
+            }
             Message::Request { reply, .. } if self.preserving => {
                 let _ = reply.send(Err(RequestError::NodeFenced));
             }
@@ -1398,6 +1401,9 @@ impl Actor {
                     },
                     in_flight,
                 );
+            }
+            Message::Evict { reply, .. } if self.preserving => {
+                let _ = reply.send(());
             }
             Message::Evict { cell, reply } if self.state.is_active(&cell) => {
                 let _ = reply.send(());

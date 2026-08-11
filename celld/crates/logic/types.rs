@@ -403,6 +403,11 @@ pub enum Event {
     WorkerRequest {
         request: RequestId,
     },
+    /// Stop cold activation work for a planned same-node replacement while
+    /// leaving published runtimes and ownership intact. Late shell completions
+    /// are stale, so a long restore cannot consume the complete shutdown grace
+    /// and disable the certified local-reload path for every resident cell.
+    BeginPreserve,
     Cancel {
         request: RequestId,
     },

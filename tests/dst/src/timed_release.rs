@@ -24,7 +24,7 @@
 //! a runtime gone while it may still be running. The gap is stated as a test
 //! at the end rather than papered over.
 
-use celld_logic::{CasOutcome, Effect, Event, Phase, RestoreOutcome, State};
+use celld_logic::{CasOutcome, Effect, Event, Phase, RequestError, RestoreOutcome, State};
 use std::collections::BTreeMap;
 
 use crate::deadline_config;
@@ -36,6 +36,7 @@ const DEADLINE_MS: u64 = 15_000;
 enum Stall {
     /// Everything answers.
     Never,
+    Restore,
     EnsureDurable,
     FireAlarm,
 }
@@ -54,6 +55,8 @@ struct Sim {
     alarm_calls: u32,
     /// Cells whose owner record the core asked to release, in order.
     released_cells: Vec<String>,
+    stalled_restore: Option<u64>,
+    fenced_requests: Vec<u64>,
 }
 
 impl Sim {
@@ -74,6 +77,8 @@ impl Sim {
             durability_calls: 0,
             alarm_calls: 0,
             released_cells: Vec::new(),
+            stalled_restore: None,
+            fenced_requests: Vec::new(),
         }
     }
 
@@ -120,13 +125,19 @@ impl Sim {
                     op,
                     result: Ok(CasOutcome::Applied),
                 }),
-                Effect::Restore { op, .. } => self.answer(Event::RestoreCompleted {
-                    op,
-                    result: Ok(RestoreOutcome {
-                        restored: false,
-                        alarm: None,
-                    }),
-                }),
+                Effect::Restore { op, .. } => {
+                    if self.stall == Stall::Restore {
+                        self.stalled_restore = Some(op);
+                    } else {
+                        self.answer(Event::RestoreCompleted {
+                            op,
+                            result: Ok(RestoreOutcome {
+                                restored: false,
+                                alarm: None,
+                            }),
+                        });
+                    }
+                }
                 Effect::StartRuntime { op, .. } => {
                     self.answer(Event::RuntimeStarted { op, result: Ok(()) })
                 }
@@ -156,6 +167,10 @@ impl Sim {
                     }
                 }
                 Effect::ReleaseOwner { cell, .. } => self.released_cells.push(cell.clone()),
+                Effect::Complete {
+                    request,
+                    result: Err(RequestError::NodeFenced),
+                } => self.fenced_requests.push(request),
                 _ => {}
             }
         }
@@ -357,6 +372,53 @@ mod tests {
             "a released cell is no longer resident, got {:?}",
             sim.phase("a")
         );
+    }
+
+    /// A preserve restart keeps the warm resident inventory even when a cold
+    /// request is rebuilding a long replica. The restore has no published
+    /// runtime to save, so it must not consume the whole shutdown grace and
+    /// force every warm cell through remote reconstruction on the replacement.
+    #[test]
+    fn preserve_retires_a_restore_without_discarding_residents() {
+        let mut sim = Sim::sized(Stall::Never, 2);
+        sim.make_resident(1, "warm");
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.settle();
+
+        sim.stall = Stall::Restore;
+        sim.deliver(Event::Request {
+            request: 2,
+            cell: "cold".into(),
+        });
+        while !matches!(sim.phase("cold"), Some(Phase::Restoring { .. })) {
+            assert!(sim.step(), "cold request must reach the stalled restore");
+        }
+        let restore = sim.stalled_restore.expect("restore effect observed");
+        assert_eq!(sim.state.activating(), 1);
+
+        sim.deliver(Event::BeginPreserve);
+        assert!(matches!(sim.phase("warm"), Some(Phase::Resident { .. })));
+        assert!(matches!(
+            sim.phase("cold"),
+            Some(Phase::Dormant { epoch: 1 })
+        ));
+        assert_eq!(sim.state.activating(), 0);
+        assert_eq!(sim.fenced_requests, vec![2]);
+
+        // The shell cannot cancel an object-store future. Its late success is
+        // stale and cannot recreate activity after reload preparation began.
+        sim.deliver(Event::RestoreCompleted {
+            op: restore,
+            result: Ok(RestoreOutcome {
+                restored: true,
+                alarm: None,
+            }),
+        });
+        assert!(matches!(
+            sim.phase("cold"),
+            Some(Phase::Dormant { epoch: 1 })
+        ));
+        assert_eq!(sim.state.activating(), 0);
     }
 
     /// The handoff is pumped, not fanned out. A node holding more cells
