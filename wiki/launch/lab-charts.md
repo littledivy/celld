@@ -1,6 +1,6 @@
 # Lab charts: one tweetable image per experiment
 
-**Status: charts 1, 2, 7, 8, and 9 are rendered from real runs; the rest is
+**Status: charts 1, 2, 5, 7, 8, and 9 are rendered from real runs; the rest is
 still catalog.** The renderer lives in `tests/lab/chart/`. Each chart is
 produced by a collector that runs the workload and writes JSON, and a
 renderer that turns that JSON into a themed SVG — so a chart cannot
@@ -220,26 +220,48 @@ deno run -A tests/lab/chart/density-compare.ts \
   wiki/launch/charts/09-density-compare.svg "celld 0.2.0"
 ```
 
-### Fault injection — retracted, re-measurement preregistered
+### Three forced reboots cost 57 error-seconds out of 420, and no data
 
-The first fault chart is retracted (it lived at `charts/05-fault.svg`;
-see git history). Its collector addressed cells as `GET /?name=…`,
-which no deployed fixture read: every request landed on one default
-cell owned by one node, so the run measured a dead ingress port, not
-ownership moving, and the published subtitle claimed movement the
-data disproves — during the outage seconds the nine survivors held
-throughput without a wobble while the failures exactly replaced the
-victim's own dial share. The two "harness lesson" fixes recorded in
-the first version were themselves incomplete for the same reason: the
-5,000-cell spread they added never took effect.
+![Fault timeline: three reboots under 10k rps](charts/05-fault.svg)
 
-Its replacement is a stronger experiment with its instruments ruled
-out in advance — health-checked haproxy front door, full node reboot
-with the off-window measured by direct probes, load paced at a fixed
-fraction of measured capacity by sharded drivers, a control run, and
-a fail-stop body verifier. The procedure is frozen in
-`wiki/designs/fault-chart-protocol.md`; it needs the re-provisioned
-fleet, and the chart returns here with that run's data.
+The preregistered replacement for the retracted first fault chart,
+run 2026-08-11 on the v0.2.0 candidate per
+`wiki/designs/fault-chart-protocol.md`: 10 loaded nodes behind a
+health-checked haproxy, 10,000 rps paced across 5,000 cells, `reboot
+-f` on n3 at t=60 and n6+n7 nearly together at t=300/305. Off-windows
+are measured by per-second direct probes, not assumed.
+
+The published run is the median of three (10,315 failed of 4.2M
+offered, 0.25%). The shape is the story: ~1,200 fails/s for the two
+seconds haproxy's 500 ms × 2 health check needs to eject a dead
+backend, then ~300/s — requests to the victim's own cells while their
+ownership moves — for the remainder of each ~45 s reboot, then zero.
+Every body check passed; the same candidate's controlled SIGKILL on
+the 18-node fleet earlier the same day lost zero acknowledged writes
+at 20 durable writes/s. The control run: 300 s, 2,999,995 verified,
+zero failures.
+
+All three reps are committed (`data/fault-rep{1,2,3}-807b886d.json`);
+rep 1, on the freshly loaded fleet, is the worst case at 42,708 —
+later reps kill victims already drained of residents by the earlier
+ones. Two instrument lessons are baked into the tooling: the run
+aborts loudly if a fault's ssh fails to land (a first attempt
+"passed" with zero down-seconds because the faulter double-prefixed
+`root@` and never rebooted anything), and cells are spread by path
+because the fixture routes `idFromName(pathname)`.
+
+Collect and render:
+
+```sh
+# from a driver with VPC access and root ssh to the nodes
+deno run -A chart/collect-fault.ts "$NODES_JSON" \
+  --reboot n3@60 --reboot n6@300 --reboot n7@305 \
+  --lb http://LB:8080 --lb-ssh LB --duration 420 --threads 4 \
+  --rate 10000 --cells 5000 > fault.json
+deno run -A tests/lab/chart/fault.ts \
+  tests/lab/chart/data/fault-rep2-807b886d.json \
+  wiki/launch/charts/05-fault.svg "celld 0.2.0"
+```
 
 ### Fan-out is nearly free; durability is what costs
 

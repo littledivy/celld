@@ -16,7 +16,7 @@ const stepMs = Number(stepSecondsRaw ?? "20") * 1000;
 // every step exercises ownership routing rather than one hot default cell —
 // the exact confound that sank the first fault chart.
 const template = pathTemplate ?? "/";
-const url = (index: number) => base + template.replaceAll("{i}", String(index % 5000));
+const url = (index: number) => base + template.replaceAll("{i}", String(index % 2000));
 const samples = [];
 for (const concurrency of steps) {
   samples.push(

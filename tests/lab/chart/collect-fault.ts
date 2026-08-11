@@ -363,9 +363,19 @@ const faulter = async (f: Fault) => {
   const cmd = f.kind === "pkill"
     ? "pkill -9 -x celld"
     : `nohup sh -c 'sleep 0.2; reboot -f' >/dev/null 2>&1 &`;
-  await new Deno.Command("ssh", {
+  const out = await new Deno.Command("ssh", {
     args: [...SSH, `root@${node.ssh}`, cmd],
   }).output();
+  // A fault that silently fails to land produces a clean-looking run that
+  // measured nothing — the retracted first chart's exact failure class.
+  // Abort loudly instead; the run is already invalid.
+  if (out.code !== 0) {
+    console.error(
+      `${f.kind} ${f.victim} DID NOT LAND (ssh exit ${out.code}): ` +
+        new TextDecoder().decode(out.stderr).trim(),
+    );
+    Deno.exit(4);
+  }
   console.error(`${f.kind} ${f.victim} at t=${nowSecond()}s`);
   return { ...f, atSecond: nowSecond() };
 };
