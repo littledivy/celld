@@ -44,9 +44,15 @@ by status.
   bucket-root addressing without a trailing slash; celld.ts had no DELETE
   handler at all. All fixed in the fixtures — real S3/R2 always behaved this
   way.
-- Timeouts moved to `ClientOptions`: connect 3 s, per-request 15 s, retry
-  budget 30 s — the correctness condition the node self-fence leans on, with
-  fewer knobs.
+- Timeouts moved to `ClientOptions`: connect 3 s, per-request 15 s, and retry
+  budget 30 s. The monotonic node self-fence preserves safety when these
+  budgets exceed the lease, but liveness does not survive that mismatch. On
+  2026-08-11, one R2 500 consumed 4.071 seconds of a 10-second lease renewal.
+  The ambiguous-write read-back did not complete in the remaining 2.581
+  seconds, so the process correctly fenced and triggered a long cold-recovery
+  tail. The isolated lease client needs an I/O and reconciliation budget that
+  fits inside its remaining proven authority; see
+  [[fleet-cold-activation-r2-storm]].
 
 Why not a third-party "minimal client": celld already compiles object_store
 for ltx replication; any new client adds a dependency instead of deleting

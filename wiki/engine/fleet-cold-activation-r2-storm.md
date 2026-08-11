@@ -1,11 +1,12 @@
 # Fleet cold-activation overload spiral
 
-**Status: cancellation correction validated on the fleet; a loaded serial
-rollout remains unsafe; observed 2026-08-09 and refined 2026-08-10.** A rolling
-restart under load can leave cold-route work alive after every caller has
-disconnected. A resident ceiling then turns that work into a long activation
-queue and eviction churn. Object-store latency can trigger the overload, but
-it did not sustain the 2026-08-10 recurrence.
+**Status: cancellation and warm-reload corrections validated on the fleet; an
+unplanned self-fence still creates a long cold-recovery tail; observed
+2026-08-09 through 2026-08-11.** A process restart under load can leave
+cold-route work alive after every caller has disconnected. A resident ceiling
+then turns that work into a long activation queue and eviction churn.
+Object-store latency can trigger the overload, and a single node-lease failure
+reproduced its availability tail on 2026-08-11.
 
 This is an availability failure. The incident found no acknowledged write
 loss and did not test RPO=0. A correction must preserve the existing rules for
@@ -67,6 +68,61 @@ node then held only 122 residents while peers held 2,283-2,425, so the rollout
 stopped before node 2. The cancellation correction prevents the unbounded
 orphan-work spiral. It does not preserve warmth or balanced ownership across a
 loaded process restart.
+
+## One R2 500 reproduced the cold tail after 75 clean minutes
+
+The 2026-08-11 candidate isolated the node-lease actor from request work and
+made planned reloads resume certified local replicas. A serial rollout resumed
+14,131 cells across its last seven nodes, restored no remote replica, and
+completed 1.65 million logical requests with no terminal failure. A client gate
+waited for three clean ten-second windows after each process gap, so retry waves
+could not overlap.
+
+The complete fleet then ran at 3,000 logical requests per second with 20
+durable writes per second. It completed approximately 13.56 million requests
+over 74 clean minutes. No raw attempt failed, the restore count reached zero,
+and all 18 processes kept renewing their leases.
+
+At 12:12:29Z, n16 started a normal node-lease renewal with approximately 6.67
+seconds of proven authority. R2 returned HTTP 500 after 4.071 seconds. The
+conditional write was therefore ambiguous. It left 2.581 seconds on the prior
+lease. The decision core started its required read-back, but the read did not
+complete before that proven authority expired. The monotonic watchdog fenced
+the process at 12:12:35.859Z with exit code 3. The other 17 nodes did not fence
+or restart.
+
+This fence was correct. The candidate lease's additional 5.914 seconds were
+not authority because the failed PUT could not prove that the candidate record
+landed. Continuing to serve would have violated the node-lease exclusion rule
+and the RPO=0 contract.
+
+The availability result was still poor. Systemd restarted n16 in approximately
+three seconds, but the unplanned exit had no clean-reload certificate. The new
+process resumed zero local cells and restored 2,054 replicas from the bucket.
+The node then held 4,566 `db.sqlite` files: the prior 2,512-cell population and
+the new reconstructed population. Six minutes after the fence, the drivers had
+recorded 807 terminal logical timeouts and 1,728 failed attempts. The terminal
+tail remained active after 11 minutes even though the fleet again reported all
+18 authoritative peers, no pressure, and no shedding.
+
+The scheduler correction therefore fixed the earlier local-starvation fence,
+but it did not make a genuine storage ambiguity cheap. The next correction
+must preserve the fence and address two separate liveness boundaries:
+
+1. Give the node-lease write and its read-back a budget derived from the
+   remaining proven lease time. The isolated lease client must not inherit a
+   generic retry budget longer than the lease it protects.
+2. Make a safe process fence recover warm local state without trusting stale
+   paths. A directory can contain multiple dead epochs, so scanning
+   `db.sqlite` paths alone does not prove which replicas were resident or still
+   owned when the process stopped.
+
+The current model already reconciles an ambiguous node-lease write by reading
+the exact generation. The missing evidence is adapter timing: the runtime logs
+the conditional write but not the start, outcome, or remaining-authority budget
+of the read-back. Add that telemetry and a black-box delayed-PUT plus delayed-GET
+test before changing the retry policy. Do not weaken the monotonic fence to
+make this experiment green.
 
 ## The 2026-08-10 incident was not a clean capacity test
 
