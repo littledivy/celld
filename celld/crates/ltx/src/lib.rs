@@ -12,12 +12,15 @@
 //! # Core position/identity helpers  (T4)
 //!
 //! Ported from litestream@v0.5.11 litestream.go:18-203 and
-//! ltx@v0.5.1 ltx.go:66-145.
+//! ltx@v0.5.2 ltx.go:66-145.
 
 pub mod client;
+mod codec;
+pub mod compactor;
 pub mod db;
 pub mod error;
 pub mod ltx;
+mod lz4_block;
 pub mod replica;
 pub mod replica_url;
 pub mod wal;

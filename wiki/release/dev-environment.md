@@ -52,12 +52,14 @@ cargo test --locked
 
 `test:private` builds the in-tree engine and runs the private corpus. Set
 `CELLD_REPO` only when intentionally testing an out-of-tree engine checkout.
-The only tests that touch Litestream are the `celld-ltx` differential tests in
-`celld/crates/ltx/tests`, which use a real `litestream` binary (pinned tag
-v0.5.11) as their oracle. They self-skip when the binary is absent or the
-wrong era; `LITESTREAM_BIN` points those tests at a specific binary. The
-engine itself has no Litestream backend and reads neither `LITESTREAM_BIN`
-nor `CELLD_REPLICATOR`.
+The tests that touch Litestream are the `celld-ltx` format, compactor, and
+differential tests in `celld/crates/ltx`. By explicit human decision, these
+public upstream-port tests live with the public LTX implementation; the celld
+runtime corpus remains under `tests/`. The differential tests use a real
+`litestream` binary (pinned tag v0.5.16) as their oracle. They self-skip when
+the binary is absent or the wrong era; `LITESTREAM_BIN` points those tests at a
+specific binary. The engine itself has no Litestream backend and reads neither
+`LITESTREAM_BIN` nor `CELLD_REPLICATOR`.
 
 Avoid repository-wide formatting with a different local Rust formatter. It can
 produce thousands of unrelated lines. Format touched Rust narrowly, inspect

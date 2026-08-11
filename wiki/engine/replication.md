@@ -66,11 +66,18 @@ The resident/evicted split is the density lever, and per-cell isolates
 roughly doubled the active cost (~1.4 MB db-only → ~2.9 MB with
 isolate) — the price of real DO isolation and cross-cell concurrency.
 
-## Open item: superseded epoch prefixes have no GC
+## Open item: LTX compaction and epoch GC
 
 Every activation leaves the previous `e<n>` prefix behind in the bucket.
 Nothing collects them; a long-lived, frequently-woken cell accumulates
-dead prefixes indefinitely. Needs periodic GC of superseded epochs.
+dead prefixes indefinitely. A write-hot epoch also accumulates an unbounded L0
+chain, which the fleet has measured above 8,000 objects for one cell. Parallel
+restore bounds concurrent GETs, but it does not bound total recovery work.
+
+[`../designs/ltx-compaction.md`](../designs/ltx-compaction.md) defines the
+Litestream-aligned plan: port the streaming LTX compactor and level mechanics
+first, add a node-wide bounded scheduler, prove additive compacted objects, and
+only then enable retention and superseded-epoch GC.
 
 ## Sources
 

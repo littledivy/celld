@@ -27,8 +27,9 @@ calls, and preserved exact workload ledgers. The lab has also found limits:
 - A consumed alarm's wake entry can outlive its alarm, because the deletion
   proof is a probe that refuses for never-registered databases
   ([`designs/wake-entry-consume.md`](designs/wake-entry-consume.md)).
-- Superseded epoch prefixes accumulate in the bucket with no GC
-  ([`engine/replication.md`](engine/replication.md)).
+- L0 chains and superseded epoch prefixes accumulate in the bucket with no
+  compaction or GC
+  ([`designs/ltx-compaction.md`](designs/ltx-compaction.md)).
 - `celld diagnose` does too much sequential work when a bucket contains
   hundreds of expired node sessions.
 - R2 tail latency and replication upload cost are meaningful parts of the
@@ -98,6 +99,8 @@ Shipped and recorded: [`celld.md`](designs/celld.md) (the deterministic core),
 
 Open: [`coordination-hardening.md`](designs/coordination-hardening.md) (the
 tracker for the Cellarium and TLA+ review findings),
+[`ltx-compaction.md`](designs/ltx-compaction.md) (the Litestream-aligned
+compactor, retention, and epoch-GC plan),
 [`zero-downtime-upgrades.md`](designs/zero-downtime-upgrades.md) (portable
 binary replacement and live application-version transition),
 [`wake-entry-consume.md`](designs/wake-entry-consume.md),

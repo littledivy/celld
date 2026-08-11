@@ -21,6 +21,11 @@ This repo is the single working repo (raw/cells-monorepo-design.md):
 a human decision. Thin public test coverage is intentional, not a defect** — the private corpus is
 the moat, and every test moved into `celld/` ships it.
 
+Exception by human decision (2026-08-11): upstream-port and file-format tests for `celld/crates/ltx`
+live with that public crate. This includes the codec, compactor, property, fuzz, fixture, and
+Litestream differential-oracle tests. Celld runtime, Worker, ownership, fleet, and
+failure-integration coverage remains in `tests/`.
+
 Commands: `deno task check`, `deno task test`, and `deno task test:private` after runtime changes
 (builds and tests `celld/` via `tests/run.ts`; set `CELLD_REPO` only to test an out-of-tree engine
 checkout). Engine-only: `cargo test --locked` inside `celld/`.
