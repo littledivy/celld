@@ -165,7 +165,7 @@ Deno.test("release lab reloads stable logical nodes without ownership handoff", 
   );
   assert.match(fleet, /usage: \.\/fleet\.sh reload-loaded \[--from NODE\]/);
   assert.match(fleet, /resuming reload at \$node/);
-  assert.match(fleet, /reload-loaded\) reload_loaded ;;/);
+  assert.match(fleet, /reload-loaded\) reload_loaded "\$@" ;;/);
 });
 
 Deno.test("release lab faults loaded processes serially and waits for new authority", async () => {

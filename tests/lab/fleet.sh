@@ -3344,7 +3344,7 @@ case "$command" in
         ;;
       start-loaded) start_nodes "${LOADED_NODES[@]}" ;;
       restart-loaded) restart_loaded ;;
-      reload-loaded) reload_loaded ;;
+      reload-loaded) reload_loaded "$@" ;;
       kill-loaded) kill_loaded ;;
       start-spare)
         if [[ "${#SPARE_NODES[@]}" -eq 0 ]]; then
