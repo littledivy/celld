@@ -510,6 +510,7 @@ impl Drop for ActivityGuard {
 enum RouteStage {
     OwnershipRead,
     NodeLeaseLookup,
+    CapacityLookup,
     OwnershipAcquire,
     Restore,
     IsolateStartup,
@@ -604,6 +605,7 @@ impl CellRouteTiming {
         let field = match stage {
             RouteStage::OwnershipRead => &mut self.ownership_read_us,
             RouteStage::NodeLeaseLookup => &mut self.node_lease_lookup_us,
+            RouteStage::CapacityLookup => &mut self.capacity_lookup_us,
             RouteStage::OwnershipAcquire => &mut self.ownership_acquire_us,
             RouteStage::Restore => &mut self.restore_us,
             RouteStage::IsolateStartup => &mut self.isolate_startup_us,
@@ -1106,10 +1108,17 @@ impl Actor {
                     self.handle_message(message, &mut in_flight);
                 }
                 Some(completed) = in_flight.next(), if !in_flight.is_empty() => {
+                    let route_cell = completed
+                        .timing
+                        .as_ref()
+                        .map(|timing| timing.cell.clone());
                     if let Some(timing) = completed.timing {
                         self.record_effect_timing(timing);
                     }
                     self.drive(completed.event, &mut in_flight);
+                    if let Some(cell) = route_cell {
+                        self.observe_capacity_wait(&cell);
+                    }
                 }
                 Some(expired) = self.timers.next(), if !self.timers.is_empty() => {
                     let timer = expired.into_inner();
@@ -1171,20 +1180,21 @@ impl Actor {
                     if capacity_handoff {
                         Event::CapacityRequestAt {
                             request,
-                            cell,
+                            cell: cell.clone(),
                             now_ms: now_ms(),
                             now_mono_ms: self.started_at.elapsed().as_millis() as u64,
                         }
                     } else {
                         Event::RequestAt {
                             request,
-                            cell,
+                            cell: cell.clone(),
                             now_ms: now_ms(),
                             now_mono_ms: self.started_at.elapsed().as_millis() as u64,
                         }
                     },
                     in_flight,
                 );
+                self.observe_capacity_wait(&cell);
                 if let Some(op) = retired_durability {
                     if let Some((_, waiters)) = self.durability_waiters.remove(&op) {
                         for waiter in waiters {
@@ -1528,13 +1538,6 @@ impl Actor {
             for effect in effects {
                 self.execute(effect, &mut events, in_flight);
             }
-            for (cell, timing) in &mut self.route_timings {
-                if matches!(self.state.phase(cell), Some(Phase::WaitingCapacity)) {
-                    timing
-                        .capacity_wait_started
-                        .get_or_insert_with(Instant::now);
-                }
-            }
             if let Some(op) = stopped {
                 if let Some(waiters) = self.eviction_stops.remove(&op) {
                     for waiter in waiters {
@@ -1572,11 +1575,59 @@ impl Actor {
                     })
                 }));
             }
-            Effect::CasNodeLease { op, guard, record } => {
+            Effect::CasNodeLease {
+                op,
+                guard,
+                record,
+                authority_expires_ms,
+            } => {
                 let ownership = self.ownership.clone();
                 let started_at = self.started_at;
                 in_flight.push(Box::pin(async move {
+                    let attempt_started = Instant::now();
+                    let node = record.node.clone();
+                    let candidate_expires_ms = record.expires_ms;
                     let result = ownership.cas_node_lease(guard, record).await;
+                    let completed_ms = now_ms();
+                    let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+                    let prior_authority_headroom_ms = authority_expires_ms
+                        .map(|expires_ms| expires_ms.saturating_sub(completed_ms))
+                        .unwrap_or(0);
+                    let candidate_headroom_ms = candidate_expires_ms.saturating_sub(completed_ms);
+                    let attempt = if authority_expires_ms.is_some() {
+                        "renew"
+                    } else {
+                        "acquire"
+                    };
+                    let outcome = match &result {
+                        Ok(LeaseCasOutcome::Applied { .. }) => "applied",
+                        Ok(LeaseCasOutcome::Rejected) => "rejected",
+                        Err(Failure::Ambiguous) => "ambiguous",
+                        Err(Failure::Definite) => "definite_failure",
+                    };
+                    if matches!(&result, Ok(LeaseCasOutcome::Applied { .. })) {
+                        tracing::info!(
+                            event = "node_lease_attempt",
+                            %node,
+                            attempt,
+                            outcome,
+                            elapsed_ms,
+                            prior_authority_headroom_ms,
+                            candidate_headroom_ms,
+                            "node lease attempt completed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            event = "node_lease_attempt",
+                            %node,
+                            attempt,
+                            outcome,
+                            elapsed_ms,
+                            prior_authority_headroom_ms,
+                            candidate_headroom_ms,
+                            "node lease attempt did not apply"
+                        );
+                    }
                     CompletedEffect::plain(Event::NodeLeaseCasCompleted {
                         op,
                         now_mono_ms: started_at.elapsed().as_millis() as u64,
@@ -1657,13 +1708,20 @@ impl Actor {
             Effect::ReadCapacityPeers { op, cell } => {
                 self.route_effect_started(&cell);
                 let ownership = self.ownership.clone();
+                let timing_cell = cell;
                 in_flight.push(Box::pin(async move {
+                    let started = Instant::now();
                     let result = ownership.read_capacity_peers().await;
-                    CompletedEffect::plain(Event::CapacityPeersRead {
-                        op,
-                        now_ms: now_ms(),
-                        result,
-                    })
+                    CompletedEffect::timed(
+                        Event::CapacityPeersRead {
+                            op,
+                            now_ms: now_ms(),
+                            result,
+                        },
+                        timing_cell,
+                        RouteStage::CapacityLookup,
+                        started,
+                    )
                 }));
             }
             Effect::CasOwner {
@@ -2138,6 +2196,16 @@ impl Actor {
     fn route_effect_started(&mut self, cell: &str) {
         if let Some(timing) = self.route_timings.get_mut(cell) {
             timing.effect_started();
+        }
+    }
+
+    fn observe_capacity_wait(&mut self, cell: &str) {
+        if matches!(self.state.phase(cell), Some(Phase::WaitingCapacity)) {
+            if let Some(timing) = self.route_timings.get_mut(cell) {
+                timing
+                    .capacity_wait_started
+                    .get_or_insert_with(Instant::now);
+            }
         }
     }
 

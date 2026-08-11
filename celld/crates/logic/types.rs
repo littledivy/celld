@@ -591,6 +591,10 @@ pub enum Effect {
         op: OpId,
         guard: CasGuard,
         record: NodeLeaseRecord,
+        /// The prior record's peer-visible expiry for a renewal. The shell
+        /// uses it to report how much authority remained when the attempt
+        /// completed. An initial acquisition has no prior authority.
+        authority_expires_ms: Option<u64>,
     },
     /// Read the local cell inventory. This is emitted only after the initial
     /// node lease CAS replaced the exact certified predecessor generation.

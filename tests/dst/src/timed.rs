@@ -204,9 +204,9 @@ impl Sim {
                     self.timers.insert((at_mono_ms, ticket), timer);
                 }
                 Effect::ReadSelfNodeLease { op } => self.issue(Pending::Read { op }),
-                Effect::CasNodeLease { op, guard, record } => {
-                    self.issue(Pending::Cas { op, guard, record })
-                }
+                Effect::CasNodeLease {
+                    op, guard, record, ..
+                } => self.issue(Pending::Cas { op, guard, record }),
                 other => self.observed.push(other),
             }
         }

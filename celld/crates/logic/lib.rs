@@ -1625,8 +1625,14 @@ impl State {
     ) {
         let op = self.op();
         let record = pending.desired.clone();
+        let authority_expires_ms = pending.prior.as_ref().map(|prior| prior.record.expires_ms);
         self.node_authority = NodeAuthority::Writing { op, pending };
-        effects.push(Effect::CasNodeLease { op, guard, record });
+        effects.push(Effect::CasNodeLease {
+            op,
+            guard,
+            record,
+            authority_expires_ms,
+        });
     }
 
     fn read_self_node_lease(

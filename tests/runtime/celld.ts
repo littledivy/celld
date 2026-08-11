@@ -7,6 +7,7 @@ if (!binary) {
 }
 
 const childStderr = new WeakMap<Deno.ChildProcess, Promise<string>>();
+const childStdout = new WeakMap<Deno.ChildProcess, Promise<string>>();
 
 function freePort(): number {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
@@ -32,13 +33,15 @@ async function start(
       // so select Litestream explicitly.
       ...extraEnv,
     },
-    stdout: "null",
+    stdout: "piped",
     stderr: "piped",
   }).spawn();
   // Drain immediately. A child that repeatedly reports an injected storage
   // failure can fill the OS pipe before stop() waits for its exit.
   const stderr = new Response(child.stderr).text();
+  const stdout = new Response(child.stdout).text();
   childStderr.set(child, stderr);
+  childStdout.set(child, stdout);
   const origin = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -4388,16 +4391,31 @@ Deno.test("celld processes another request while an ownership effect is in fligh
 
 Deno.test("celld self-fences while an S3 lease renewal remains hung", async () => {
   const s3 = new S3Fixture();
-  const started = Date.now();
   const { child, origin } = await start({
     ...s3Environment(s3, "node-a"),
     CELLD_TTL_MS: "300",
+    RUST_LOG: "celld=info",
   });
   let exited = false;
   try {
     const activated = await json(origin, "/cell/fenced-cell");
     assertEquals(activated.response.status, 200);
+    const renewalDeadline = Date.now() + 1_000;
+    while (
+      s3.requests.filter((request) =>
+          request.method === "PUT" && request.key === "nodes/node-a.json"
+        ).length < 2 && Date.now() < renewalDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert(
+      s3.requests.filter((request) =>
+        request.method === "PUT" && request.key === "nodes/node-a.json"
+      ).length >= 2,
+      "one renewal must land before the stalled attempt",
+    );
     s3.stallNodeLeaseWrites = true;
+    const stalledAt = Date.now();
 
     const status = await Promise.race([
       child.status,
@@ -4407,12 +4425,31 @@ Deno.test("celld self-fences while an S3 lease renewal remains hung", async () =
     ]);
     exited = true;
     assertEquals(status.code, 3);
-    assert(Date.now() - started < 1_500);
+    assert(Date.now() - stalledAt < 1_500);
     assert(
       s3.requests.filter((request) =>
         request.method === "PUT" && request.key === "nodes/node-a.json"
       ).length >= 2,
     );
+    const logs = await childStdout.get(child) ?? "";
+    const renewal = logs.split("\n").find((line) =>
+      line.includes('event="node_lease_attempt"') &&
+      line.includes('attempt="renew"') &&
+      line.includes('outcome="applied"')
+    );
+    assert(renewal, `a successful renewal must report its headroom:\n${logs}`);
+    for (
+      const field of [
+        "elapsed_ms",
+        "prior_authority_headroom_ms",
+        "candidate_headroom_ms",
+      ]
+    ) {
+      assert(
+        new RegExp(`\\b${field}=\\d+`).test(renewal),
+        `the renewal event must include ${field}: ${renewal}`,
+      );
+    }
   } finally {
     if (!exited) child.kill("SIGKILL");
     s3.releaseStalledNodeLeaseWrites();

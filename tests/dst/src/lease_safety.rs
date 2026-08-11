@@ -149,7 +149,13 @@ fn a_renewal_landing_after_the_expiry_fences_instead_of_resurrecting() {
             now_mono_ms: TTL_MS / 3,
         },
     ));
-    assert!(matches!(renew, Effect::CasNodeLease { .. }));
+    assert!(matches!(
+        renew,
+        Effect::CasNodeLease {
+            authority_expires_ms: Some(1_090),
+            ..
+        }
+    ));
     // The write succeeds -- but lands 5ms after the prior lease expired,
     // when every peer was already entitled to seize this node's cells.
     let effects = on_event(
