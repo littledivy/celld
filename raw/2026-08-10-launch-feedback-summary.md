@@ -8,7 +8,7 @@ Sources, collected 2026-08-10:
 - **X**: [@rough__sea announcement](https://x.com/rough__sea/status/2085001943693549887) — 2,786
   likes, 118 replies, 74 quote tweets (fetched via twitterapi.io)
 
-Raw exports: `feedback/hn_comments.md`, `feedback/replies.md`, `feedback/quotes.md`.
+Raw exports: `2026-08-05-hn-celld-launch-thread.md`, `2026-08-05-x-celld-launch-replies.md`, `2026-08-05-x-celld-launch-quotes.md` (this directory).
 
 Overall sentiment is strongly positive on both channels — "finally, Durable Objects outside
 Cloudflare" is the dominant reaction, and Cloudflare's own Kenton Varda showed up on HN to say "I
