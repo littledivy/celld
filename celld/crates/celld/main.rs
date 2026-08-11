@@ -3830,7 +3830,15 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main() -> anyhow::Result<()> {
     celld::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+    // Docker and journald can stop consuming the process pipe during a log
+    // burst. Logging must lose diagnostics under that backpressure rather
+    // than block the Tokio workers that route requests and renew authority.
+    let (log_writer, _log_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(8_192)
+        .lossy(true)
+        .finish(std::io::stdout());
     tracing_subscriber::fmt()
+        .with_writer(log_writer)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -4376,7 +4384,21 @@ async fn async_main() -> anyhow::Result<()> {
     celld::js::set_asset_call_tx(asset_call_tx);
     let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
     celld::js::set_outbound_ws_tx(outbound_ws_tx);
-    tokio::spawn(actor.run(rx));
+    // The core owns the node lease timer, so ingress, proxy retries, and
+    // restore completions must not consume every scheduler turn it needs.
+    // A separate single-thread runtime also keeps all state transitions
+    // serialized exactly as the deterministic executor models them.
+    let (actor_exit_tx, mut actor_exit_rx) = mpsc::unbounded_channel();
+    std::thread::Builder::new()
+        .name("celld-core".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+                .map(|runtime| runtime.block_on(actor.run(rx)));
+            let _ = actor_exit_tx.send(result);
+        })?;
 
     // The sampler is a plain ticker: it measures and posts, and decides
     // nothing. Everything downstream of the numbers -- the latch, the target,
@@ -4653,6 +4675,19 @@ async fn async_main() -> anyhow::Result<()> {
             _ = sigint.recv() => break ShutdownMode::Handoff,
             code = fence_rx.recv() => {
                 std::process::exit(code.unwrap_or(3));
+            }
+            actor_exit = actor_exit_rx.recv() => {
+                let error = match actor_exit {
+                    Some(Err(error)) => error,
+                    Some(Ok(())) => "the core actor stopped unexpectedly".to_string(),
+                    None => "the core actor thread panicked".to_string(),
+                };
+                tracing::error!(
+                    event = "core_actor_exit",
+                    %error,
+                    "SELF-FENCE: the core actor exited unexpectedly"
+                );
+                std::process::exit(3);
             }
             _ = replication_health.tick() => {
                 if let Some(runtime) = &app.runtime {

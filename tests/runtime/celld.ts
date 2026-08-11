@@ -1502,6 +1502,130 @@ Deno.test("celld redispatches around a dead owner without running a request twic
   );
 });
 
+Deno.test("celld renews its node lease while the diagnostic sink is blocked", async () => {
+  // The release fleet reproduced this with Docker attached to journald: a
+  // peer outage emitted enough synchronous warnings to stop every Tokio
+  // worker, including the actor that polls the node-lease timer. Leave this
+  // child's stdout pipe unread so the kernel supplies the same backpressure.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const ownerData = await Deno.makeTempDir({ prefix: "celld-log-owner-" });
+  const routerData = await Deno.makeTempDir({ prefix: "celld-log-router-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  const owner = await start({
+    ...credentials,
+    CELLD_NODE: "log-owner",
+    CELLD_TEST_DATA_DIR: ownerData,
+    CELLD_TTL_MS: "10000",
+  }, args);
+  const routerPort = freePort();
+  let router: Deno.ChildProcess | undefined;
+  let flood: Promise<unknown>[] = [];
+  let routerLogs = "";
+  try {
+    await fetch(`${owner.origin}/counter?name=log-backpressure`);
+    const ownerKey = [...s3.objects.keys()].find((key) =>
+      key.startsWith("cells/") && key.endsWith("/own.json")
+    );
+    assert(ownerKey, "the owner must publish the exercised cell");
+    owner.child.kill("SIGKILL");
+    await owner.child.status;
+
+    // Keep the dead route authoritative for the complete test while the
+    // router renews its own shorter lease several times.
+    const ownerLease = s3.read("nodes/log-owner.json");
+    s3.seed("nodes/log-owner.json", {
+      ...ownerLease,
+      expires_ms: Date.now() + 60_000,
+    });
+    router = new Deno.Command(binary, {
+      env: {
+        ...Deno.env.toObject(),
+        ...credentials,
+        CELLD_NODE: "log-router",
+        CELLD_ADDR: `127.0.0.1:${routerPort}`,
+        CELLD_MAX_RESIDENT_CELLS: "1",
+        CELLD_TEST_DATA_DIR: routerData,
+        CELLD_TTL_MS: "1000",
+        CELLD_TOKIO_THREADS: "1",
+        RUST_LOG: "info",
+      },
+      args,
+      // Deliberately do not construct a reader until after the process exits.
+      stdout: "piped",
+      stderr: "null",
+    }).spawn();
+    const routerOrigin = `http://127.0.0.1:${routerPort}`;
+    const readyDeadline = Date.now() + 10_000;
+    while (Date.now() < readyDeadline) {
+      try {
+        if ((await fetch(`${routerOrigin}/__celld/health`)).ok) break;
+      } catch {
+        // Still starting.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(
+      (await fetch(`${routerOrigin}/__celld/health`)).ok,
+      "the backpressure router must become ready",
+    );
+
+    flood = Array.from(
+      { length: 2_000 },
+      () =>
+        fetch(`${routerOrigin}/counter?name=log-backpressure`, {
+          signal: AbortSignal.timeout(8_000),
+        }).catch(() => undefined),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    const renewals = s3.requests.filter((request) =>
+      request.method === "PUT" && request.key === "nodes/log-router.json"
+    ).length;
+    assert(
+      renewals >= 4,
+      `the router must keep renewing through log backpressure; observed ${renewals} node-lease writes`,
+    );
+  } finally {
+    if (router) {
+      try {
+        router.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      await router.status;
+      // Drain only after exit so this test does not retain the pipe contents.
+      routerLogs = await new Response(router.stdout).text();
+    }
+    await Promise.allSettled(flood);
+    try {
+      owner.child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    await s3.server.shutdown();
+    await Deno.remove(ownerData, { recursive: true });
+    await Deno.remove(routerData, { recursive: true });
+  }
+  assert(
+    routerLogs.length >= 60 * 1024,
+    `the fault must fill a normal pipe; captured only ${routerLogs.length} log bytes`,
+  );
+});
+
 Deno.test("celld streams a forwarded response instead of buffering it", async () => {
   // The Workerd corpus covers this for celld through its own proxy internals,
   // which celld does not have: it forwards through the dispatcher instead. The
