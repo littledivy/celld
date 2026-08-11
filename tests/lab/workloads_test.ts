@@ -52,6 +52,25 @@ Deno.test("standing telemetry export cannot let SSH consume the driver inventory
   assert.match(exporter, /--no-pager -o cat >"\$raw" <\/dev\/null/);
 });
 
+Deno.test("standing mix terminal failures identify the affected cell", async () => {
+  const worker = await Deno.readTextFile(
+    fileURLToPath(new URL("./mix-worker.ts", import.meta.url)),
+  );
+  assert.match(worker, /event: "mix_logical_failure"/);
+  for (
+    const field of [
+      "cell",
+      "operation",
+      "attempts",
+      "attempt_kinds",
+      "final_kind",
+      "elapsed_ms",
+    ]
+  ) {
+    assert.match(worker, new RegExp(`\\b${field}[:,]`));
+  }
+});
+
 Deno.test("standing mix operation IDs are unique across drivers and runs", () => {
   const id = operationId("driver-1", "run-a", 2, 3);
   assert.equal(id, "driver-1:run-a:2:3");

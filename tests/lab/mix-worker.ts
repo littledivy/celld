@@ -77,13 +77,16 @@ let writeSeq = 0;
 const request = async () => {
   summary().logicalOffered++;
   const write = Math.random() < cfg.writeRate / cfg.rate;
+  const cellIndex = Math.floor(Math.random() * (write ? cfg.hotCells : cfg.cells));
+  const cell = write ? `${cfg.hotPrefix}-${cellIndex}` : `mix-${cellIndex}`;
   const path = write
     ? writePath(
       cfg.hotPrefix,
-      Math.floor(Math.random() * cfg.hotCells),
+      cellIndex,
       operationId(cfg.driverId, cfg.runId, cfg.shard, writeSeq++),
     )
-    : `/w/mix-${Math.floor(Math.random() * cfg.cells)}`;
+    : `/w/${cell}`;
+  const attemptKinds: Record<string, number> = {};
 
   const result = await executeWithRetry({
     deadlineMs: cfg.logicalDeadlineMs,
@@ -110,7 +113,9 @@ const request = async () => {
       value.attempts++;
       if (!attempt.ok) {
         value.attemptsFailed++;
-        increment(value.attemptKinds, attempt.kind ?? "unknown");
+        const kind = attempt.kind ?? "unknown";
+        increment(value.attemptKinds, kind);
+        increment(attemptKinds, kind);
       }
     },
   });
@@ -126,6 +131,20 @@ const request = async () => {
   } else {
     value.logicalFailed++;
     increment(value.logicalFailureKinds, result.finalKind ?? "deadline");
+    console.error(JSON.stringify({
+      event: "mix_logical_failure",
+      schema: 1,
+      time_unix_us: Date.now() * 1_000,
+      driver_id: cfg.driverId,
+      run_id: cfg.runId,
+      shard: cfg.shard,
+      cell,
+      operation: write ? "write" : "read",
+      attempts: result.attempts,
+      attempt_kinds: attemptKinds,
+      final_kind: result.finalKind ?? "deadline",
+      elapsed_ms: result.elapsedMs,
+    }));
   }
 };
 
