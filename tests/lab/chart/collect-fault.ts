@@ -33,6 +33,7 @@
 // usage: collect-fault.ts <nodes-json> [flags]
 //   --kill n1@150      pkill -9 celld on that node at that second (repeatable)
 //   --reboot n1@150    reboot -f that node at that second (repeatable)
+//   --restart n1@150   systemctl restart celld — the controlled comparison
 //   --lb URL           drive all load through this address (e.g. haproxy on
 //                      the spare; see lb-setup.sh) instead of per-node pools
 //   --duration 600     seconds of load
@@ -54,7 +55,7 @@ interface Node {
 interface Fault {
   victim: string;
   atSecond: number;
-  kind: "pkill" | "reboot";
+  kind: "pkill" | "reboot" | "restart";
 }
 
 interface Bucket {
@@ -83,7 +84,7 @@ while (rest.length) {
     console.error(`bad flag: ${flag}`);
     Deno.exit(2);
   }
-  if (flag === "--kill" || flag === "--reboot") {
+  if (flag === "--kill" || flag === "--reboot" || flag === "--restart") {
     const m = /^(\S+)@(\d+)$/.exec(value);
     if (!m) {
       console.error(`${flag} wants name@second, got ${value}`);
@@ -92,7 +93,7 @@ while (rest.length) {
     faults.push({
       victim: m[1],
       atSecond: Number(m[2]),
-      kind: flag === "--kill" ? "pkill" : "reboot",
+      kind: flag === "--kill" ? "pkill" : flag === "--reboot" ? "reboot" : "restart",
     });
   } else flags[flag.slice(2)] = value;
 }
@@ -360,8 +361,10 @@ const faulter = async (f: Fault) => {
   // A reboot drops the connection out from under ssh, so it is detached and
   // ssh returns at once; the health band is the precise record, not this
   // timestamp.
-  const cmd = f.kind === "pkill"
-    ? "pkill -9 -x celld"
+  const cmd = f.kind === "pkill" ? "pkill -9 -x celld" : f.kind === "restart"
+    // The controlled comparison: SIGTERM begins the graceful Handoff
+    // drain, and systemd starts the replacement when it exits.
+    ? "systemctl restart celld"
     : `nohup sh -c 'sleep 0.2; reboot -f' >/dev/null 2>&1 &`;
   const out = await new Deno.Command("ssh", {
     args: [...SSH, `root@${node.ssh}`, cmd],

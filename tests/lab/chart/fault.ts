@@ -22,7 +22,7 @@ interface Fault {
   bodyChecks?: number;
   driverBusyMax?: number | null;
   lbBusyMax?: number | null;
-  faults: { victim: string; atSecond: number; kind: "pkill" | "reboot" }[];
+  faults: { victim: string; atSecond: number; kind: "pkill" | "reboot" | "restart" }[];
   nodes: string[];
   buckets: {
     second: number;
@@ -70,19 +70,29 @@ const plot = new Plot(
   },
 );
 
-const body: string[] = [chrome(plot)];
+const body: string[] = [];
 
-// Off-bands first, under everything: for each node, consecutive seconds of
-// failed health probes become one shaded window with its measured width.
+// Off-bands truly under everything, axes included, so the chrome reads over
+// them. A band closes only after two consecutive healthy probes — haproxy's
+// own `rise 2` — because one isolated 200 while the node boots is not "up"
+// in any operational sense, and rendering it as one splits a reboot window
+// into two phantom bands.
 const offBands: { node: string; from: number; to: number }[] = [];
 for (const node of d.nodes) {
   let from = -1;
+  let up = 0;
   for (const x of b) {
     const down = x.down?.includes(node);
-    if (down && from < 0) from = x.second;
-    if (!down && from >= 0) {
-      offBands.push({ node, from, to: x.second });
-      from = -1;
+    if (down) {
+      if (from < 0) from = x.second;
+      up = 0;
+    } else if (from >= 0) {
+      up++;
+      if (up >= 2) {
+        offBands.push({ node, from, to: x.second - (up - 1) });
+        from = -1;
+        up = 0;
+      }
     }
   }
   if (from >= 0) offBands.push({ node, from, to: span + 1 });
@@ -98,6 +108,7 @@ for (const band of offBands) {
       `height="${plot.y0 - plot.y1}" fill="${THEME.band}"/>`,
   );
 }
+body.push(chrome(plot));
 /** The victim's off duration after its fault, read from the health bands. */
 const offAfter = (victim: string, at: number): number | null => {
   const band = offBands.find((x) => x.node === victim && x.from >= at - 2);
