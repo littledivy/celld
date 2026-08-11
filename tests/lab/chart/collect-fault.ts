@@ -55,7 +55,7 @@ interface Node {
 interface Fault {
   victim: string;
   atSecond: number;
-  kind: "pkill" | "reboot" | "restart";
+  kind: "pkill" | "reboot" | "restart" | "preserve";
 }
 
 interface Bucket {
@@ -84,7 +84,7 @@ while (rest.length) {
     console.error(`bad flag: ${flag}`);
     Deno.exit(2);
   }
-  if (flag === "--kill" || flag === "--reboot" || flag === "--restart") {
+  if (flag === "--kill" || flag === "--reboot" || flag === "--restart" || flag === "--preserve") {
     const m = /^(\S+)@(\d+)$/.exec(value);
     if (!m) {
       console.error(`${flag} wants name@second, got ${value}`);
@@ -93,7 +93,13 @@ while (rest.length) {
     faults.push({
       victim: m[1],
       atSecond: Number(m[2]),
-      kind: flag === "--kill" ? "pkill" : flag === "--reboot" ? "reboot" : "restart",
+      kind: flag === "--kill"
+        ? "pkill"
+        : flag === "--reboot"
+        ? "reboot"
+        : flag === "--restart"
+        ? "restart"
+        : "preserve",
     });
   } else flags[flag.slice(2)] = value;
 }
@@ -365,6 +371,14 @@ const faulter = async (f: Fault) => {
     // The controlled comparison: SIGTERM begins the graceful Handoff
     // drain, and systemd starts the replacement when it exits.
     ? "systemctl restart celld"
+    : f.kind === "preserve"
+    // The upgrade path: the node keeps its cells, writes the clean-reload
+    // certificate, and the replacement resumes them locally. The unit does
+    // not restart on a clean exit, so start it once the drain finishes —
+    // the first attempt left the victim down for the rest of the run.
+    ? "curl -fsS --max-time 2 -X POST 'http://127.0.0.1:8080/shutdown?handoff=preserve' && " +
+      "for i in $(seq 1 150); do systemctl is-active --quiet celld || break; sleep 0.2; done; " +
+      "systemctl start celld"
     : `nohup sh -c 'sleep 0.2; reboot -f' >/dev/null 2>&1 &`;
   const out = await new Deno.Command("ssh", {
     args: [...SSH, `root@${node.ssh}`, cmd],

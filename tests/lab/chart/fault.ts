@@ -22,7 +22,7 @@ interface Fault {
   bodyChecks?: number;
   driverBusyMax?: number | null;
   lbBusyMax?: number | null;
-  faults: { victim: string; atSecond: number; kind: "pkill" | "reboot" | "restart" }[];
+  faults: { victim: string; atSecond: number; kind: "pkill" | "reboot" | "restart" | "preserve" }[];
   nodes: string[];
   buckets: {
     second: number;
@@ -130,7 +130,14 @@ plot.line(b.map((x) => [x.second, x.ok]), SERIES[0], 2);
 // One vertical line per fault; faults close together share a label, because
 // two labels a few pixels apart are one smudge.
 const faults = [...d.faults].sort((a, x) => a.atSecond - x.atSecond);
-const word = (k: string) => k === "pkill" ? "SIGKILL" : "REBOOT";
+const word = (k: string) =>
+  k === "pkill"
+    ? "SIGKILL"
+    : k === "restart"
+    ? "RESTART"
+    : k === "preserve"
+    ? "PRESERVE"
+    : "REBOOT";
 const clusters: { label: string; victims: string[]; at: number[] }[] = [];
 for (const f of faults) {
   const last = clusters[clusters.length - 1];
@@ -195,7 +202,15 @@ const title = faults.length === 0
     `${pct}% of requests lost, ${degraded}s degraded`;
 const schedule = faults
   .map((f) =>
-    `${f.kind === "pkill" ? "pkill -9 celld" : "reboot -f"} on ` +
+    `${
+      f.kind === "pkill"
+        ? "pkill -9 celld"
+        : f.kind === "restart"
+        ? "systemctl restart (handoff)"
+        : f.kind === "preserve"
+        ? "preserve reload"
+        : "reboot -f"
+    } on ` +
     `${f.victim} at t=${f.atSecond}s`
   )
   .join("; ");
