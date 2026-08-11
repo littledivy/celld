@@ -1534,8 +1534,16 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
     }
     export default {
       async fetch(request, env) {
+        const url = new URL(request.url);
+        if (url.pathname === "/hang") {
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("open"));
+            }
+          }));
+        }
         const id = env.OBJECT.idFromName("planned-reload");
-        if (new URL(request.url).pathname === "/scope") {
+        if (url.pathname === "/scope") {
           return new Response("TestObject:" + id.toString());
         }
         return env.OBJECT.get(id).fetch(request);
@@ -1599,8 +1607,16 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
       recursive: true,
     });
     await Deno.writeTextFile(stale, "stale");
+    const hanging = await fetch(`http://127.0.0.1:${port}/hang`);
+    const hangingReader = hanging.body?.getReader();
+    assert.equal(
+      new TextDecoder().decode((await hangingReader?.read())?.value),
+      "open",
+      "the response stream must be active before preserve starts",
+    );
     const restartRequestsAt = bucket.requests.length;
 
+    const preserveStarted = Date.now();
     const response = await fetch(
       `http://127.0.0.1:${port}/shutdown?handoff=preserve`,
       { method: "POST" },
@@ -1614,6 +1630,11 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
     ]);
     exited = true;
     assert.equal(status.success, true);
+    assert.ok(
+      Date.now() - preserveStarted < 4_000,
+      "a completed Worker response stream must not consume the full preserve deadline",
+    );
+    await hangingReader?.cancel().catch(() => {});
     assert.equal(
       bucket.readText(ownershipKey),
       before,

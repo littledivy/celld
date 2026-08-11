@@ -56,6 +56,12 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// finish first.
 static NEXT_CORE_REQUEST: AtomicU64 = AtomicU64::new(1);
 
+/// Let an admitted HTTP request finish, then close the transport even when a
+/// response stream or a client keep-alive does not settle. The semantic drain
+/// continues after this bound, so durability and resident activity still use
+/// the complete shutdown grace.
+const CONNECTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn next_core_request() -> u64 {
     NEXT_CORE_REQUEST.fetch_add(1, Ordering::Relaxed)
 }
@@ -4532,15 +4538,23 @@ async fn async_main() -> anyhow::Result<()> {
                         .with_upgrades();
                     tokio::pin!(connection);
                     let result = tokio::select! {
-                        result = &mut connection => result,
+                        result = &mut connection => Some(result),
                         _ = connection_drain.changed() => {
                             connection.as_mut().graceful_shutdown();
-                            connection.await
+                            tokio::time::timeout(CONNECTION_DRAIN_GRACE, &mut connection)
+                                .await
+                                .ok()
                         }
                     };
                     connection_requests.abort_all();
-                    if let Err(error) = result {
-                        eprintln!("celld connection failed: {error}");
+                    match result {
+                        Some(Err(error)) => eprintln!("celld connection failed: {error}"),
+                        None => tracing::warn!(
+                            event = "connection_drain_forced",
+                            grace_ms = CONNECTION_DRAIN_GRACE.as_millis(),
+                            "forced an HTTP connection closed after its graceful drain"
+                        ),
+                        Some(Ok(())) => {}
                     }
                     });
                     let _ = served.await;
