@@ -112,12 +112,19 @@ On the shutdown signal, in order:
    active when the drain begins is skipped and picked up by the pump the
    moment its activity finishes, so in-flight work completes on the node
    serving it and the cell still leaves before exit. Every `own.json` is
-   blanked, so peers take over immediately (no 10 s TTL wait).
-4. **Exit clean.** Exit as soon as the handoff and the in-flight work are
-   both done — an idle node exits at once — bounded by the overall deadline
-   so one stuck request, release, or actor status probe cannot wedge shutdown
-   past the orchestrator's grace window. Exit without unwinding because a
-   deadline can leave live V8 tasks that cannot be destructed safely.
+   blanked, so peers take over immediately (no 10 s TTL wait). The pump also
+   walks cells already evicted to `Dormant` with their record kept — a
+   sticky or idle eviction, or a release whose earlier write failed — and
+   blanks those records directly; releases in flight count against the same
+   `max_releases` ceiling as the proofs.
+4. **Exit clean.** Exit as soon as the handoff, its release writes, and the
+   in-flight work are all done — an idle node exits at once — bounded by the
+   overall deadline so one stuck request, release, or actor status probe
+   cannot wedge shutdown past the orchestrator's grace window. The drain
+   waits on `occupied == 0 && releasing == 0`: a released cell leaves
+   occupancy before its record write commits, so an exit gated on occupancy
+   alone aborts its own releases mid-flight. Exit without unwinding because
+   a deadline can leave live V8 tasks that cannot be destructed safely.
 
 The bounded pump, the request gate, and the active-cell pickup came out of
 the 2026-08-09 review of the first implementation, which shipped none of the
@@ -131,6 +138,23 @@ connection without dropping its service future, so the connection now aborts
 its active Worker requests explicitly. A cancelled Worker also drops its
 ordinary host ops while preserving explicit `waitUntil` work. These changes
 let a dropped Worker-to-Durable-Object route reach the core's `Event::Cancel`.
+
+The first GCE node run (2026-08-10,
+[gce-run-friction-2026-08-10](../history/gce-run-friction-2026-08-10.md))
+found the release race the fixture latency had been hiding: the drain exited
+on `occupied == 0` while the release write — a GET plus a retry-free
+conditional PUT — was still in flight, so a graceful stop left `own.json`
+owned and the successor waited out the node lease. Localhost minio answers
+inside one 50 ms drain poll; a real bucket does not. Fixed 2026-08-11: the
+core exposes `releasing()`, the drain waits for it to reach zero, the pump
+releases `Dormant`-kept records, an indefinitely failed release is retried
+while the drain window is open, and a rejected release settles instead of
+re-reading a record this node can never blank. The DST ratchets in
+`tests/dst/src/timed_release.rs` fail if any of it is removed. A
+node-lease delete on exit was considered and left out: the released
+records already make the lease irrelevant to takeover, and a lease
+write on the exit path is new failure surface for a 10 s payoff that
+only materializes when everything else already failed.
 
 ### Loaded-fleet result
 

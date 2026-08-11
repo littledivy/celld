@@ -289,9 +289,11 @@ enum Message {
     /// request shell has already stopped admission; this closes wake and
     /// service paths that do not pass through the HTTP gate.
     BeginPreserve,
-    /// Graceful shutdown: release every resident cell's ownership so peers
-    /// take over immediately. Fire and forget — the release writes run as
-    /// effects while the shutdown drain window is open.
+    /// Graceful shutdown: release every owned cell's record so peers take
+    /// over immediately. The release writes run as effects inside the
+    /// shutdown drain window, and the drain waits for them to complete —
+    /// bounded by the drain deadline, so a wedged store still cannot hold
+    /// the exit hostage.
     ReleaseAll,
     /// Has the shutdown handoff finished? True once no cell occupies
     /// capacity: nothing resident, restoring, or mid-eviction. The drain
@@ -401,6 +403,11 @@ struct DrainStatus {
     occupied: usize,
     activating: usize,
     evicting: usize,
+    /// Ownership releases still in flight. A handoff drain waits for zero:
+    /// a released cell leaves `occupied` before its record write commits,
+    /// so exiting on occupancy alone can abort the write mid-flight and
+    /// leave a record the successor waits out the node lease for.
+    releasing: usize,
 }
 
 // Read only by the orphaned `worker_route`; removed with the landing-cell
@@ -1247,6 +1254,7 @@ impl Actor {
                     occupied: self.state.occupied(),
                     activating: self.state.activating(),
                     evicting: self.state.evicting(),
+                    releasing: self.state.releasing(),
                 });
             }
             Message::SampleLoad if self.preserving => {}
@@ -4787,7 +4795,7 @@ async fn async_main() -> anyhow::Result<()> {
             tokio::time::timeout(std::time::Duration::from_millis(50), app.drain_status())
                 .await
                 .is_ok_and(|status| match shutdown_mode {
-                    ShutdownMode::Handoff => status.occupied == 0,
+                    ShutdownMode::Handoff => status.occupied == 0 && status.releasing == 0,
                     ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
                 })
         } else {
@@ -4815,8 +4823,8 @@ async fn async_main() -> anyhow::Result<()> {
         .await
         {
             Ok(status) => eprintln!(
-                "celld shutdown drain reached its {drain_ms}ms deadline: occupied={} activating={} evicting={}",
-                status.occupied, status.activating, status.evicting
+                "celld shutdown drain reached its {drain_ms}ms deadline: occupied={} activating={} evicting={} releasing={}",
+                status.occupied, status.activating, status.evicting, status.releasing
             ),
             Err(_) => eprintln!(
                 "celld shutdown drain reached its {drain_ms}ms deadline: core status unavailable"

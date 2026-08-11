@@ -24,7 +24,10 @@
 //! a runtime gone while it may still be running. The gap is stated as a test
 //! at the end rather than papered over.
 
-use celld_logic::{CasOutcome, Effect, Event, Phase, RequestError, RestoreOutcome, State};
+use celld_logic::{
+    CasOutcome, Config, Effect, Event, Failure, OpId, OwnershipOnEvict, Phase, RequestError,
+    RestoreOutcome, State,
+};
 use std::collections::BTreeMap;
 
 use crate::deadline_config;
@@ -39,6 +42,8 @@ enum Stall {
     Restore,
     EnsureDurable,
     FireAlarm,
+    /// The ownership release write never answers.
+    ReleaseOwner,
 }
 
 struct Sim {
@@ -53,8 +58,12 @@ struct Sim {
     /// How many times each release operation was attempted.
     durability_calls: u32,
     alarm_calls: u32,
+    /// Answer this many release writes with an indefinite failure first.
+    release_failures: u32,
     /// Cells whose owner record the core asked to release, in order.
     released_cells: Vec<String>,
+    /// The operation ids of those releases, for hand-delivered completions.
+    released_ops: Vec<OpId>,
     stalled_restore: Option<u64>,
     fenced_requests: Vec<u64>,
 }
@@ -65,8 +74,25 @@ impl Sim {
     }
 
     fn sized(stall: Stall, max_resident: usize) -> Self {
+        Self::with_config(stall, deadline_config(max_resident, DEADLINE_MS))
+    }
+
+    /// Sticky evictions: the record survives the eviction. Idle eviction
+    /// behaves the same way regardless of configuration, so this stands in
+    /// for both states the drain's dormant walk exists for.
+    fn sticky(stall: Stall) -> Self {
+        Self::with_config(
+            stall,
+            Config {
+                ownership_on_evict: OwnershipOnEvict::Sticky,
+                ..deadline_config(1, DEADLINE_MS)
+            },
+        )
+    }
+
+    fn with_config(stall: Stall, config: Config) -> Self {
         Sim {
-            state: State::new("release-node", deadline_config(max_resident, DEADLINE_MS)),
+            state: State::new("release-node", config),
             now_mono_ms: 0,
             now_ms: 1_000,
             stall,
@@ -76,7 +102,9 @@ impl Sim {
             timers: BTreeMap::new(),
             durability_calls: 0,
             alarm_calls: 0,
+            release_failures: 0,
             released_cells: Vec::new(),
+            released_ops: Vec::new(),
             stalled_restore: None,
             fenced_requests: Vec::new(),
         }
@@ -166,7 +194,19 @@ impl Sim {
                         );
                     }
                 }
-                Effect::ReleaseOwner { cell, .. } => self.released_cells.push(cell.clone()),
+                Effect::ReleaseOwner { op, cell, .. } => {
+                    self.released_cells.push(cell.clone());
+                    self.released_ops.push(op);
+                    if self.stall != Stall::ReleaseOwner {
+                        let result = if self.release_failures > 0 {
+                            self.release_failures -= 1;
+                            Err(Failure::Definite)
+                        } else {
+                            Ok(CasOutcome::Applied)
+                        };
+                        self.answer(Event::OwnerReleased { op, result });
+                    }
+                }
                 Effect::Complete {
                     request,
                     result: Err(RequestError::NodeFenced),
@@ -477,6 +517,146 @@ mod tests {
             sim.released_cells,
             vec!["b".to_string(), "a".to_string()],
             "the drain must pick the cell up the moment it goes idle"
+        );
+    }
+
+    /// The drain must not report done while a release write is in flight.
+    ///
+    /// A released cell leaves `occupied` the moment its runtime stops, before
+    /// the record write commits — so a shell that exits on occupancy alone
+    /// aborts its own release mid-flight, and the successor waits out the
+    /// node lease for a record the drain meant to blank. The GCE run caught
+    /// exactly this (wiki/history/gce-run-friction-2026-08-10.md): a local
+    /// fixture answers inside the 50ms drain poll and hides the race, a real
+    /// bucket does not.
+    #[test]
+    fn a_drain_reports_the_release_until_its_write_commits() {
+        let mut sim = Sim::new(Stall::ReleaseOwner);
+        sim.make_resident(1, "a");
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        sim.settle();
+        assert_eq!(sim.released_cells, vec!["a".to_string()]);
+        assert_eq!(sim.state.occupied(), 0, "the evicted cell left occupancy");
+        assert_eq!(
+            sim.state.releasing(),
+            1,
+            "the unanswered release must stay visible: the shell exits on \
+             occupied == 0 && releasing == 0, and without this count it \
+             exits with the write in flight"
+        );
+        let op = *sim.released_ops.last().expect("release op recorded");
+        sim.deliver(Event::OwnerReleased {
+            op,
+            result: Ok(CasOutcome::Applied),
+        });
+        assert_eq!(sim.state.releasing(), 0, "a committed release is done");
+        assert!(
+            matches!(sim.phase("a"), Some(Phase::Inactive)),
+            "the released cell is forgotten, got {:?}",
+            sim.phase("a")
+        );
+    }
+
+    /// The drain also blanks the record an earlier eviction kept.
+    ///
+    /// A sticky or idle eviction leaves the cell `Dormant` with the record
+    /// still naming this node, so a later request can resume locally. On a
+    /// leaving node that record only makes a successor wait out the node
+    /// lease — the drain has to release it even though the cell was never
+    /// resident during the drain.
+    #[test]
+    fn a_drain_releases_the_record_an_earlier_eviction_kept() {
+        let mut sim = Sim::sticky(Stall::Never);
+        sim.make_resident(1, "a");
+        sim.deliver(Event::Request {
+            request: 2,
+            cell: "b".into(),
+        });
+        sim.settle();
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.run_until(DEADLINE_MS);
+        assert!(
+            matches!(sim.phase("a"), Some(Phase::Dormant { .. })),
+            "a sticky eviction keeps the record, got {:?}",
+            sim.phase("a")
+        );
+        assert!(
+            sim.released_cells.is_empty(),
+            "a sticky eviction writes no release"
+        );
+        sim.deliver(Event::ActivityFinished { request: 2 });
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        sim.run_until(DEADLINE_MS * 2);
+        let mut released = sim.released_cells.clone();
+        released.sort();
+        assert_eq!(
+            released,
+            vec!["a".to_string(), "b".to_string()],
+            "the drain must release the dormant record alongside the resident one"
+        );
+        assert!(
+            matches!(sim.phase("a"), Some(Phase::Inactive)),
+            "the dormant cell is forgotten once its record is blanked, got {:?}",
+            sim.phase("a")
+        );
+    }
+
+    /// A release that fails indefinitely is retried while the drain is open.
+    /// Fire-and-forget was the old contract, and it is exactly what left
+    /// records behind: the drain window exists to spend on these writes.
+    #[test]
+    fn a_failed_release_is_retried_while_the_drain_is_open() {
+        let mut sim = Sim::new(Stall::Never);
+        sim.release_failures = 1;
+        sim.make_resident(1, "a");
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        sim.run_until(DEADLINE_MS);
+        assert_eq!(
+            sim.released_cells,
+            vec!["a".to_string(), "a".to_string()],
+            "an indefinite failure must be retried while the drain is open"
+        );
+        assert_eq!(sim.state.releasing(), 0, "the retry committed");
+        assert!(
+            matches!(sim.phase("a"), Some(Phase::Inactive)),
+            "the retried release settles the cell, got {:?}",
+            sim.phase("a")
+        );
+    }
+
+    /// A rejection settles a draining cell rather than looping. Rejected
+    /// means the record no longer names this node at this epoch — nothing
+    /// here blocks a successor, and re-reading a record this node can never
+    /// blank would spin until the drain deadline.
+    #[test]
+    fn a_rejected_release_settles_the_drain() {
+        let mut sim = Sim::new(Stall::ReleaseOwner);
+        sim.make_resident(1, "a");
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        sim.settle();
+        let op = *sim.released_ops.last().expect("release op recorded");
+        sim.deliver(Event::OwnerReleased {
+            op,
+            result: Ok(CasOutcome::Rejected),
+        });
+        sim.settle();
+        assert_eq!(sim.state.releasing(), 0, "a rejection is final on a drain");
+        assert_eq!(
+            sim.released_cells.len(),
+            1,
+            "the record is someone else's; the pump must not re-read it"
+        );
+        assert!(
+            matches!(sim.phase("a"), Some(Phase::Inactive)),
+            "the rejected cell is forgotten, got {:?}",
+            sim.phase("a")
         );
     }
 

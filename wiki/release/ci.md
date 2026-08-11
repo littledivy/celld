@@ -62,6 +62,13 @@ should rely on both:
 Before cutting a public release, always dispatch the full tier on the
 release commit and wait for green — do not rely on the last nightly.
 
+Known local one-offs worth recognizing if the nightly ever shows them
+(2026-08-11, neither reproduced): `celld enrolls and serves with managed
+storage credentials` once failed its `diagnose` probe assertion under
+load, and one engine lib-test run died with SIGTRAP mid-panic with the
+message lost to a truncated log — capture full corpus output when
+chasing it.
+
 The teeth meta-test deserves its place in the *quick* tier despite being
 a simulation of a simulation: it is what stands between the project and
 a corpus that certifies everything because it can no longer fail

@@ -62,6 +62,8 @@ date.
    for anything the drain missed. Ratchet: a `tests/dst/` case that
    delays the release completion and asserts the drain does not
    report drained while a release is outstanding.
+   The fix is recorded in
+   [graceful-shutdown-rollout](../designs/graceful-shutdown-rollout.md).
 
 3. **Telemetry stamps `region=us-east-1` on a GCE node.** The
    cell-startup and publication events carried `region=us-east-1` on a
@@ -70,16 +72,6 @@ date.
    telemetry from a mixed or non-AWS fleet.
    **Suggested change:** derive the label from something
    provider-neutral, or omit it when no region is configured.
-
-4. **`celld deploy` vs a Deno-managed esbuild.** The laptop's only
-   `esbuild` on PATH was a dangling Deno-install symlink
-   (`~/.deno/bin/esbuild` → a moved `.deno` store path), so deploy
-   refused. The error message was good — it names `CELLD_ESBUILD`,
-   which fixed it, pointed at the native binary inside Deno's npm
-   cache (`~/Library/Caches/deno/npm/…/@esbuild/darwin-arm64/…`).
-   No celld change suggested; logged because the failure mode
-   (symlink exists, target does not) is likely to recur on
-   Deno-centric machines.
 
 ## What worked better than expected
 

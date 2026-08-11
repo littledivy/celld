@@ -660,6 +660,20 @@ impl State {
         self.activation_permits.len() + self.activation_waiters.len()
     }
 
+    /// Ownership releases still in flight. The shutdown drain waits for
+    /// zero: a released cell stops occupying capacity before its record
+    /// write commits, so an exit gated on occupancy alone can outrun its
+    /// own releases and leave records a successor must wait out the node
+    /// lease for -- the takeover-at-once promise broken on every real
+    /// store, where the write loses a race against a 50ms drain poll that
+    /// a local fixture always wins.
+    pub fn releasing(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| cell.releasing.is_some())
+            .count()
+    }
+
     /// Cheap internal consistency gate run by both executors after every event.
     pub fn validate(&self) -> Result<(), String> {
         if !self.occupied_below(self.config.max_resident.saturating_add(1)) {
@@ -3212,8 +3226,14 @@ impl State {
         // Only a cell still sitting where the eviction left it may be
         // forgotten. Anything else means it was wanted again while the write
         // was in flight, and that claim outranks a release decided earlier.
-        if matches!(result, Ok(CasOutcome::Applied)) && matches!(cell.phase, Phase::Dormant { .. })
-        {
+        // On a draining node a rejection settles the cell too: the record no
+        // longer names this node at this epoch, so nothing here blocks a
+        // successor, and the pump must not re-read a record it can never
+        // blank. An indefinite failure stays `Dormant`, which is what makes
+        // the pump retry it while the drain window is open.
+        let settled = matches!(result, Ok(CasOutcome::Applied))
+            || (self.draining && matches!(result, Ok(CasOutcome::Rejected)));
+        if settled && matches!(cell.phase, Phase::Dormant { .. }) {
             set_phase(&mut self.occupied, cell, Phase::Inactive);
         }
     }
@@ -3363,19 +3383,57 @@ impl State {
     }
 
     /// The drain pump, run after every event once draining: keep
-    /// `max_releases` handoffs in flight while any resident cell remains.
+    /// `max_releases` handoffs in flight while any owned cell remains.
     /// A cell that refuses eviction now -- active, or holding an uncovered
     /// alarm -- is skipped and retried on a later pump, so an active cell
-    /// is handed off the moment its activity finishes.
+    /// is handed off the moment its activity finishes. Releases in flight
+    /// count against the same ceiling as the proofs: the bound exists to
+    /// keep shutdown from flooding the store, and a release is one more
+    /// write in that flood.
     fn pump_release(&mut self, effects: &mut Vec<Effect>) {
         if !self.draining {
             return;
         }
+        let mut in_flight = self.eviction_permits.len() + self.releasing();
         for id in self.residents() {
-            if self.eviction_permits.len() >= self.config.max_releases {
-                break;
+            if in_flight >= self.config.max_releases {
+                return;
             }
-            self.begin_eviction(&id, true, effects);
+            if self.begin_eviction(&id, true, effects) {
+                in_flight += 1;
+            }
+        }
+        // A cell evicted before the drain kept its record on this node --
+        // a sticky eviction, hibernation, or a release whose write failed
+        // -- so a later request could resume locally. On a leaving node
+        // that record only makes a successor wait out the node lease. The
+        // runtime is already stopped, so the drain releases the record
+        // directly.
+        let dormant: Vec<(CellId, Epoch)> = self
+            .cells
+            .iter()
+            .filter_map(|(id, cell)| match cell.phase {
+                Phase::Dormant { epoch }
+                    if cell.releasing.is_none() && cell.requests.is_empty() =>
+                {
+                    Some((id.clone(), epoch))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, epoch) in dormant {
+            if in_flight >= self.config.max_releases {
+                return;
+            }
+            let op = self.cell_op(&id);
+            let cell = self.cells.get_mut(&id).expect("dormant cell listed above");
+            cell.releasing = Some(op);
+            effects.push(Effect::ReleaseOwner {
+                op,
+                cell: id,
+                epoch,
+            });
+            in_flight += 1;
         }
     }
 
