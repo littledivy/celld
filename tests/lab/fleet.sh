@@ -2482,9 +2482,73 @@ REMOTE
 # local replica cache. A stable CELLD_NODE lets the replacement resume that
 # authority, so a serial update does not turn every warm cell into a fleet-wide
 # handoff and does not leave the replacement permanently empty.
+mix_driver_inventory() {
+  local config=${LAB_FLEETDRV_ENV:-"$STATE/config-fleetdrv.env"} prefix inventory
+  [[ -f "$config" ]] || return 1
+  prefix=$(
+    # shellcheck disable=SC1090
+    source "$config"
+    printf '%s' "$LAB_PREFIX"
+  )
+  inventory=${LAB_FLEETDRV_INVENTORY:-"$STATE/fleet-vms-$prefix.json"}
+  [[ -f "$inventory" ]] || return 1
+  jq -e 'length > 0' "$inventory" >/dev/null || return 1
+  printf '%s' "$inventory"
+}
+
+# A process can be ready while requests admitted during its gap are still
+# failing. Require three fresh, exact ten-second client windows from every
+# standing driver. This covers one complete 30-second logical deadline and
+# prevents the next process gap from overlapping the prior retry wave.
+wait_mix_healthy() {
+  local since_us=$1 timeout=$2 inventory deadline now_us name ip raw verdict healthy
+  inventory=$(mix_driver_inventory) || {
+    echo "  workload gate skipped (no standing driver inventory)"
+    return 0
+  }
+  deadline=$((SECONDS + timeout))
+  while ((SECONDS < deadline)); do
+    now_us=$(( $(date +%s) * 1000000 ))
+    healthy=1
+    while IFS=$'\t' read -r name ip; do
+      raw=$(ssh "${SSH_OPTS[@]}" "root@$ip" \
+        'journalctl -u mix-driver --no-pager -o cat -n 64' 2>/dev/null || true)
+      verdict=$(jq -Rsrc --argjson since "$since_us" \
+        --argjson fresh "$((now_us - 20000000))" '
+        [split("\n")[] | fromjson?
+          | select(.event == "mix_window" and .time_unix_us >= $since)]
+        | sort_by(.time_unix_us)
+        | .[-3:] as $windows
+        | {
+            count: ($windows | length),
+            last_us: ($windows[-1].time_unix_us // 0),
+            logical_failed: ([$windows[].logical_failed] | add // 0),
+            attempts_failed: ([$windows[].attempts_failed] | add // 0),
+            healthy: (($windows | length) >= 3
+              and ($windows[-1].time_unix_us // 0) >= $fresh
+              and all($windows[]; .logical_failed == 0 and .attempts_failed == 0))
+          }
+      ' <<<"$raw")
+      if [[ "$(jq -r '.healthy' <<<"$verdict")" != true ]]; then
+        healthy=0
+        printf '  workload waiting: %s windows=%s logical-failed=%s attempts-failed=%s\n' \
+          "$name" "$(jq -r '.count' <<<"$verdict")" \
+          "$(jq -r '.logical_failed' <<<"$verdict")" \
+          "$(jq -r '.attempts_failed' <<<"$verdict")"
+      fi
+    done < <(jq -r '.[] | [.vm_name, .ipv4] | @tsv' "$inventory")
+    if ((healthy == 1)); then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "client workload did not produce three fresh zero-failure windows within ${timeout}s" >&2
+  return 1
+}
+
 reload_loaded() {
   local from_node="" only_node="" node output baseline_restoring
-  local restore_ceiling t0 t1 t2 started=0
+  local restore_ceiling step_started_us t0 t1 t2 t3 started=0
   if [[ "${1:-}" == --from ]]; then
     from_node=${2:-}
     shift 2 || true
@@ -2539,6 +2603,7 @@ reload_loaded() {
       echo "resuming reload at $node"
     fi
     echo "reloading $node (restore ceiling $restore_ceiling)"
+    step_started_us=$(( $(date +%s) * 1000000 ))
     t0=$SECONDS
     ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s" <<REMOTE
 set -euo pipefail
@@ -2586,7 +2651,9 @@ REMOTE
     t1=$SECONDS
     wait_reloaded_node "$node" "$restore_ceiling" 180
     t2=$SECONDS
-    echo "  reload+health=$((t1 - t0))s fleet-gate=$((t2 - t1))s"
+    wait_mix_healthy "$step_started_us" 120
+    t3=$SECONDS
+    echo "  reload+health=$((t1 - t0))s fleet-gate=$((t2 - t1))s workload-gate=$((t3 - t2))s"
     if [[ -n "$only_node" ]]; then
       break
     fi

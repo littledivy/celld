@@ -158,6 +158,14 @@ Deno.test("release lab reloads stable logical nodes without ownership handoff", 
     fleet,
     /wait_reloaded_node\(\)[\s\S]*node_state_load "\$node"[\s\S]*ready_samples >= 2[\s\S]*diagnose 2>&1[\s\S]*restoring <= restore_ceiling/,
   );
+  assert.match(
+    fleet,
+    /wait_mix_healthy\(\)[\s\S]*jq -Rsrc[\s\S]*\.\[-3:\][\s\S]*logical_failed == 0[\s\S]*attempts_failed == 0/,
+  );
+  assert.match(
+    fleet,
+    /wait_reloaded_node "\$node" "\$restore_ceiling" 180[\s\S]*wait_mix_healthy "\$step_started_us" 120/,
+  );
   assert.doesNotMatch(fleet, /resident >= resident_floor/);
   assert.match(
     fleet,
