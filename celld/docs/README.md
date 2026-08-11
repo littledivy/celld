@@ -121,6 +121,12 @@ export CELLD_BUCKET=gs://YOUR-BUCKET
 A `gs://` bucket takes no `S3_ENDPOINT` and no `AWS_*` credentials, and
 celld ignores the storage region.
 
+On a Compute Engine instance, celld can use the attached service
+account. The access scopes of the instance cap this credential, and the
+default scope permits only storage reads. Create the instance with the
+`cloud-platform` scope, so the IAM role of the service account controls
+the access.
+
 The bucket credentials give full control of the fleet. Keep them safe. The
 bucket contains the deployments, the SQLite replicas, the ownership
 records, the node leases, and the peer-authentication secret.
