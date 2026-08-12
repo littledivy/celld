@@ -970,7 +970,10 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
 
 fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
     let enabled = match std::env::var("CELLD_LTX_COMPACTION") {
-        Err(std::env::VarError::NotPresent) => false,
+        // On by default. A mixed fleet must set `off` until every node can
+        // read v0.5.2 block objects: an old reader cannot take over a cell
+        // after its first L1 publication.
+        Err(std::env::VarError::NotPresent) => true,
         Err(error) => return Err(error.into()),
         Ok(value) => match value.as_str() {
             "" | "0" | "off" | "false" => false,

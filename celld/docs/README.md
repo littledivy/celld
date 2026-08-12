@@ -300,7 +300,7 @@ For the full list, run `celld -h`. This table shows the primary settings:
 | `CELLD_MAX_LOADED_WORKERS` | The limit for concurrent loaded workers (default: 256) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding (default: 80% of the available memory; 0 disables it) |
-| `CELLD_LTX_COMPACTION` | Set to `on` to create additive L1 objects. The default is `off` during the reader-first rollout |
+| `CELLD_LTX_COMPACTION` | The default is `on`: celld creates additive L1 objects, and a takeover reads tens of objects instead of thousands. Set `off` on every node of a mixed fleet until all nodes can read v0.5.2 block objects, because an old reader cannot take over a cell after its first L1 publication |
 | `CELLD_LTX_COMPACTION_MIN_TXIDS` | The durable TXID distance that queues an L1 attempt (default: 256) |
 | `CELLD_LTX_COMPACTIONS` | The node-wide limit for concurrent L1 attempts (default: 2) |
 | `CELLD_VAR_*`, `CELLD_VARS_FILE` | Worker variable overrides |
