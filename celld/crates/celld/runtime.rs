@@ -88,10 +88,8 @@ fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
 /// caller learns the truth before it matters.
 pub fn admission_wait() -> std::time::Duration {
     // Not `env_usize`, which filters zero out — zero is meaningful here.
-    let ms = std::env::var("CELLD_ADMISSION_WAIT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(1000u64);
+    let ms = crate::env_vars::with_default("CELLD_ADMISSION_WAIT_MS", 1000u64)
+        .expect("validated CELLD_ADMISSION_WAIT_MS");
     std::time::Duration::from_millis(ms)
 }
 
@@ -113,12 +111,7 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
 }
 
 fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|v| *v > 0)
+    crate::env_vars::positive(name).expect("validated positive runtime limit")
 }
 
 #[derive(Clone)]

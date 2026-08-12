@@ -115,7 +115,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const commonEnvironment = {
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "10000",
-    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_ACCESS_KEY_ID: "standalone-access",
     AWS_SECRET_ACCESS_KEY: "standalone-secret",
     AWS_REGION: "auto",
@@ -807,7 +807,7 @@ export async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
       TMPDIR: runtime,
       CELLD_WORKERS: "32",
       CELLD_TTL_MS: "10000",
-      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
       AWS_REGION: "auto",

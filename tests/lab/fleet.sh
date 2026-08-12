@@ -2299,7 +2299,7 @@ configure() {
         done
       ); fi
       printf '%s\n' \
-        "CELLD_CLOUD=off" \
+        "CELLD_CLOUD=0" \
         "CELLD_NODE=$node" \
         "CELLD_WATCH=/var/lib/celld/sessions/celld-1" \
         "TMPDIR=/var/lib/celld/sessions" \
@@ -2316,9 +2316,9 @@ configure() {
       fi
       # Telemetry: wide events as Parquet into the fleet bucket, sampled
       # so the instrument never becomes the workload.
-      if [[ "${LAB_OTEL:-off}" == on ]]; then
+      if [[ "${LAB_OTEL:-0}" == 1 ]]; then
         printf '%s\n' \
-          "CELLD_OTEL=on" \
+          "CELLD_OTEL=1" \
           "OTEL_TRACES_SAMPLER=traceidratio" \
           "OTEL_TRACES_SAMPLER_ARG=${LAB_OTEL_SAMPLE:-0.01}"
       fi
@@ -2327,14 +2327,15 @@ configure() {
       if [[ -n "${LAB_MAX_RSS_MB:-}" ]]; then
         printf '%s\n' "CELLD_MAX_RSS_MB=$LAB_MAX_RSS_MB"
       fi
-      # LTX compaction is a one-way reader-version door: once a node
-      # publishes an L1 block object, that cell's takeover targets must all
-      # read v0.5.2 blocks. Default off. LAB_LTX_COMPACTION_CANARY names the
-      # one node that compacts; everyone else gets the reader only.
-      if [[ "${LAB_LTX_COMPACTION:-off}" == on &&
-        ( -z "${LAB_LTX_COMPACTION_CANARY:-}" ||
-        "$node" == "${LAB_LTX_COMPACTION_CANARY:-}" ) ]]; then
-        printf '%s\n' "CELLD_LTX_COMPACTION=on"
+      # LTX compaction is on by default. A canary setting disables it on every
+      # other node, so an experiment still has one writer and many readers.
+      compact=${LAB_LTX_COMPACTION:-1}
+      if [[ -n "${LAB_LTX_COMPACTION_CANARY:-}" &&
+        "$node" != "$LAB_LTX_COMPACTION_CANARY" ]]; then
+        compact=0
+      fi
+      printf '%s\n' "CELLD_LTX_COMPACTION=$compact"
+      if [[ "$compact" == 1 ]]; then
         if [[ -n "${LAB_LTX_COMPACTION_MIN_TXIDS:-}" ]]; then
           printf '%s\n' \
             "CELLD_LTX_COMPACTION_MIN_TXIDS=$LAB_LTX_COMPACTION_MIN_TXIDS"

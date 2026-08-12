@@ -78,7 +78,7 @@ limit, so a backlog does not require one unbounded L0 listing per attempt.
 The compactor reads a matching local LTX file first and falls back to the
 replica, which preserves Litestream's `LocalFileOpener` behavior.
 
-The runtime gate remains off by default. `CELLD_LTX_COMPACTION=on` enables it,
+The runtime gate is on by default. `CELLD_LTX_COMPACTION=0` disables it,
 `CELLD_LTX_COMPACTION_MIN_TXIDS` controls the queue threshold, and
 `CELLD_LTX_COMPACTIONS` controls node-wide concurrency. This gate protects a
 reader-first rollout because older celld binaries cannot read v0.5.2 blocks.

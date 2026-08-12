@@ -968,11 +968,8 @@ pub fn handler_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         Duration::from_secs(
-            std::env::var("CELLD_HANDLER_BUDGET_S")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .filter(|seconds| *seconds > 0)
-                .unwrap_or(300),
+            crate::env_vars::positive_or("CELLD_HANDLER_BUDGET_S", 300)
+                .expect("validated CELLD_HANDLER_BUDGET_S"),
         )
     })
 }
@@ -1717,11 +1714,13 @@ extern "C" fn near_heap_limit(
 }
 
 fn v8_heap_limit_bytes() -> usize {
-    std::env::var("CELLD_V8_HEAP_LIMIT_MB")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .and_then(|megabytes| megabytes.checked_mul(1024 * 1024))
-        .filter(|bytes| *bytes > 0)
+    crate::env_vars::positive::<usize>("CELLD_V8_HEAP_LIMIT_MB")
+        .expect("validated CELLD_V8_HEAP_LIMIT_MB")
+        .map(|megabytes| {
+            megabytes
+                .checked_mul(1024 * 1024)
+                .expect("validated CELLD_V8_HEAP_LIMIT_MB range")
+        })
         .unwrap_or(DEFAULT_V8_HEAP_LIMIT_BYTES)
 }
 
@@ -3905,10 +3904,8 @@ fn op_loader_load(
     };
     // Bound live loaded workers so a runaway agent loop cannot exhaust
     // threads and isolates. Evicted workers (dropped stubs) free their slot.
-    let max = std::env::var("CELLD_MAX_LOADED_WORKERS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256);
+    let max = crate::env_vars::positive_or("CELLD_MAX_LOADED_WORKERS", 256)
+        .expect("validated CELLD_MAX_LOADED_WORKERS");
     if loader_registry().lock().unwrap().len() >= max {
         return loader_throw(
             scope,
@@ -4361,11 +4358,8 @@ fn op_fetch(
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
-        let fetch_timeout = std::env::var("CELLD_FETCH_TIMEOUT_S")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .filter(|seconds| *seconds > 0)
-            .unwrap_or(120);
+        let fetch_timeout = crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
+            .expect("validated CELLD_FETCH_TIMEOUT_S");
         let mut rb = client
             .request(m, &url)
             .timeout(std::time::Duration::from_secs(fetch_timeout));

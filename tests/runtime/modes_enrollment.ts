@@ -414,7 +414,7 @@ export async function byoEnrollmentColdStartsWithoutControlPlane(): Promise<void
     CELLD_CONTROL_URL: origin(control),
     CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
-    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_ACCESS_KEY_ID: "byo-access-key",
     AWS_SECRET_ACCESS_KEY: "byo-storage-secret",
     AWS_EC2_METADATA_DISABLED: "true",

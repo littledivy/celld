@@ -33,8 +33,8 @@ const MAX_MANAGED_MODULES: usize = 64;
 const MAX_MANAGED_MODULE_BYTES: usize = 25 * 1024 * 1024;
 
 fn restart_on_deployment_enabled() -> bool {
-    !std::env::var("CELLD_CLOUD_RESTART_ON_DEPLOY")
-        .is_ok_and(|value| value.eq_ignore_ascii_case("off"))
+    crate::env_vars::flag("CELLD_CLOUD_RESTART_ON_DEPLOY", true)
+        .expect("validated CELLD_CLOUD_RESTART_ON_DEPLOY")
 }
 
 #[cfg(unix)]
@@ -917,15 +917,14 @@ async fn presence_session(
         advertise = %runtime.advertise,
         "node session connected to the Managed Control Plane"
     );
-    let heartbeat_period = std::env::var("CELLD_PRESENCE_HEARTBEAT_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| (50..=30_000).contains(value))
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::from_secs(30));
+    let heartbeat_period = Duration::from_millis(
+        crate::env_vars::with_default("CELLD_PRESENCE_HEARTBEAT_MS", 30_000)
+            .expect("validated CELLD_PRESENCE_HEARTBEAT_MS"),
+    );
     let mut heartbeat = tokio::time::interval(heartbeat_period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let shadow_presence = std::env::var("CELLD_PRESENCE_SHADOW").as_deref() == Ok("on");
+    let shadow_presence = crate::env_vars::flag("CELLD_PRESENCE_SHADOW", false)
+        .expect("validated CELLD_PRESENCE_SHADOW");
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {

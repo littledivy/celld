@@ -1027,19 +1027,20 @@ impl Actor {
                 .unwrap_or_else(random_process_generation),
             Ownership::Memory(_) => random_process_generation(),
         };
-        let ttl_ms = std::env::var("CELLD_TTL_MS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(10_000);
-        let lease_mode = match std::env::var("CELLD_LAZY_NODE_LEASE").as_deref() {
-            Ok("on") => NodeLeaseMode::Lazy,
-            Ok("shadow") => NodeLeaseMode::Shadow,
-            _ => NodeLeaseMode::Continuous,
+        let ttl_ms = celld::env_vars::positive_or("CELLD_TTL_MS", 10_000)?;
+        let lease_mode_value = celld::env_vars::value("CELLD_LAZY_NODE_LEASE")?;
+        let lease_mode = match lease_mode_value.as_deref() {
+            Some("lazy") => NodeLeaseMode::Lazy,
+            Some("shadow") => NodeLeaseMode::Shadow,
+            Some("continuous") | None => NodeLeaseMode::Continuous,
+            Some(value) => anyhow::bail!(
+                "CELLD_LAZY_NODE_LEASE must be continuous, lazy, or shadow, not {value:?}"
+            ),
         };
-        let lease_linger_ms = std::env::var("CELLD_LEASE_LINGER_MS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(if managed { 0 } else { ttl_ms });
+        let lease_linger_ms = celld::env_vars::with_default(
+            "CELLD_LEASE_LINGER_MS",
+            if managed { 0 } else { ttl_ms },
+        )?;
         let lease_spec = NodeLeaseSpec {
             // Startup has already resolved the environment and CLI settings
             // into this validated internal address. Reading the environment
@@ -1064,19 +1065,17 @@ impl Actor {
                     alarm_resident_ms: celld::wake::resident_ms().max(0) as u64,
                     require_node_lease: true,
                     peer_protocol: celld::peer_auth::PROTOCOL_VERSION,
-                    operation_deadline_ms: Some(
-                        std::env::var("CELLD_OPERATION_DEADLINE_MS")
-                            .ok()
-                            .and_then(|value| value.parse().ok())
-                            .unwrap_or(DEFAULT_OPERATION_DEADLINE_MS),
-                    ),
-                    idle_evict_ms: positive_environment::<u64>("CELLD_IDLE_EVICT_S")?
+                    operation_deadline_ms: Some(celld::env_vars::positive_or(
+                        "CELLD_OPERATION_DEADLINE_MS",
+                        DEFAULT_OPERATION_DEADLINE_MS,
+                    )?),
+                    idle_evict_ms: celld::env_vars::positive::<u64>("CELLD_IDLE_EVICT_S")?
                         .map(|seconds| seconds.saturating_mul(1_000)),
                     pressure: pressure_config_from_environment()?,
-                    max_outbound_websockets: std::env::var("CELLD_MAX_OUTBOUND_WEBSOCKETS")
-                        .ok()
-                        .and_then(|value| value.parse().ok())
-                        .unwrap_or(DEFAULT_MAX_OUTBOUND_WEBSOCKETS),
+                    max_outbound_websockets: celld::env_vars::positive_or(
+                        "CELLD_MAX_OUTBOUND_WEBSOCKETS",
+                        DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
+                    )?,
                     ownership_on_evict: match &ownership {
                         // Releasing a cell says "any node may take this
                         // one", which is only true if some other node could
@@ -1109,7 +1108,7 @@ impl Actor {
             live_load,
             load_sampler: ProcessLoadSampler::default(),
             validate_invariants: cfg!(debug_assertions)
-                || std::env::var("CELLD_VALIDATE").is_ok_and(|value| value != "0"),
+                || celld::env_vars::flag("CELLD_VALIDATE", false)?,
             started_at: Instant::now(),
             fence,
             timers: DelayQueue::new(),
@@ -3965,6 +3964,7 @@ const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn main() -> anyhow::Result<()> {
+    celld::env_vars::validate()?;
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -3973,11 +3973,7 @@ fn main() -> anyhow::Result<()> {
     celld::runtime::init_v8();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
-    if let Some(workers) = std::env::var("CELLD_TOKIO_THREADS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|workers| *workers > 0)
-    {
+    if let Some(workers) = celld::env_vars::positive::<usize>("CELLD_TOKIO_THREADS")? {
         builder.worker_threads(workers);
     }
     builder.build()?.block_on(async_main())
@@ -4090,9 +4086,7 @@ async fn async_main() -> anyhow::Result<()> {
         Action::Run(settings) => settings,
     };
     celld::startup::raise_file_limit();
-    let max_resident = std::env::var("CELLD_MAX_RESIDENT_CELLS")
-        .ok()
-        .and_then(|value| value.parse().ok())
+    let max_resident = celld::env_vars::optional("CELLD_MAX_RESIDENT_CELLS")?
         // celld has no resident ceiling unless the operator configures one.
         // The clean-sheet prototype originally defaulted to eight, which
         // introduced eviction churn in otherwise unconstrained workloads and
@@ -4186,26 +4180,22 @@ async fn async_main() -> anyhow::Result<()> {
     let clean_reload_node = node.clone();
     celld::control_plane::install_reexec_node_session_id(&node)?;
     let probe_public_key = celld::peer_probe::install_signer()?;
-    let workers = std::env::var("CELLD_WORKERS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|workers| *workers > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-        });
-    let max_activations = positive_environment::<usize>("CELLD_ACTIVATIONS")?
+    let workers = celld::env_vars::positive("CELLD_WORKERS")?.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+    });
+    let max_activations = celld::env_vars::positive::<usize>("CELLD_ACTIVATIONS")?
         .unwrap_or_else(|| workers.min(DEFAULT_MAX_CONCURRENT_ACTIVATIONS));
     // CELLD_HIBERNATIONS is the old name. It bounded every eviction, not
     // only the ones that land in the hibernated state, so the variable was
     // named for the rarer outcome. Read it as a fallback so a running
     // deployment keeps its setting.
-    let max_evictions = positive_environment::<usize>("CELLD_EVICTIONS")?
-        .or(positive_environment::<usize>("CELLD_HIBERNATIONS")?)
+    let max_evictions = celld::env_vars::positive::<usize>("CELLD_EVICTIONS")?
+        .or(celld::env_vars::positive::<usize>("CELLD_HIBERNATIONS")?)
         .unwrap_or(DEFAULT_MAX_CONCURRENT_EVICTIONS);
-    let max_releases =
-        positive_environment::<usize>("CELLD_RELEASES")?.unwrap_or(DEFAULT_MAX_CONCURRENT_RELEASES);
+    let max_releases = celld::env_vars::positive::<usize>("CELLD_RELEASES")?
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_RELEASES);
     let data_dir = std::env::var_os("CELLD_TEST_DATA_DIR")
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
@@ -4244,10 +4234,8 @@ async fn async_main() -> anyhow::Result<()> {
             if let Some(resolver) = deployment.assets.take() {
                 asset_resolvers.insert(primary_script.clone(), resolver);
             }
-            let max_cohosted = std::env::var("CELLD_MAX_COHOSTED")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(8);
+            let max_cohosted = celld::env_vars::with_default("CELLD_MAX_COHOSTED", 8usize)
+                .expect("validated CELLD_MAX_COHOSTED");
             let mut visited = BTreeSet::from([primary_script.clone()]);
             let mut queue = deployment
                 .services
@@ -4461,7 +4449,7 @@ async fn async_main() -> anyhow::Result<()> {
             celld::telemetry::SinkChoice::Bucket => {
                 let Some(bucket) = settings.bucket.clone() else {
                     anyhow::bail!(
-                        "CELLD_OTEL is on but this node has no bucket; the \
+                        "CELLD_OTEL=1 but this node has no bucket; the \
                          bucket sink needs one (CELLD_BUCKET), or choose \
                          CELLD_OTEL_SINK=otlp"
                     );
@@ -4532,11 +4520,11 @@ async fn async_main() -> anyhow::Result<()> {
         // activation, so the first request after a takeover trips the gate and
         // fails on the not-yet-replicated fresh epoch. The signal must become
         // the per-request delta of committed app writes before default-on.
-        output_gate: std::env::var("CELLD_OUTPUT_GATE").as_deref() != Ok("0"),
-        max_outbound_websockets: std::env::var("CELLD_MAX_OUTBOUND_WEBSOCKETS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(DEFAULT_MAX_OUTBOUND_WEBSOCKETS),
+        output_gate: celld::env_vars::flag("CELLD_OUTPUT_GATE", true)?,
+        max_outbound_websockets: celld::env_vars::positive_or(
+            "CELLD_MAX_OUTBOUND_WEBSOCKETS",
+            DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
+        )?,
     };
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);
@@ -4572,12 +4560,10 @@ async fn async_main() -> anyhow::Result<()> {
     // nothing. Everything downstream of the numbers -- the latch, the target,
     // which cell goes -- is in the core, so a sample sequence replays.
     {
-        let period = std::time::Duration::from_millis(
-            std::env::var("CELLD_LOAD_SAMPLE_MS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1_000),
-        );
+        let period = std::time::Duration::from_millis(celld::env_vars::positive_or(
+            "CELLD_LOAD_SAMPLE_MS",
+            1_000,
+        )?);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4619,7 +4605,7 @@ async fn async_main() -> anyhow::Result<()> {
         // it. The scan only reports what the bucket says is due.
         let scan_app = app.clone();
         let waker_node = node.clone();
-        let tick_ms = positive_environment::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
+        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
         let period = std::time::Duration::from_millis(tick_ms);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(period);
@@ -4675,10 +4661,7 @@ async fn async_main() -> anyhow::Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let (connection_drain_tx, connection_drain) = watch::channel(false);
-    let drain_ms: u64 = positive_environment("CELLD_SHUTDOWN_DRAIN_MS")
-        .ok()
-        .flatten()
-        .unwrap_or(25_000);
+    let drain_ms: u64 = celld::env_vars::positive("CELLD_SHUTDOWN_DRAIN_MS")?.unwrap_or(25_000);
     // A hung connection must not consume the whole preserve budget: the
     // semantic drain and the clean-reload certificate come out of the same
     // deadline.
@@ -5009,9 +4992,9 @@ async fn async_main() -> anyhow::Result<()> {
 mod machine;
 use machine::{
     lease_ttl_ms_from_environment, local_cache_max_bytes_from_environment,
-    ownership_on_evict_from_environment, positive_environment, pressure_config_from_environment,
-    random_node_session_id, random_peer_key, random_process_generation, resident_memory_bytes,
-    ProcessLoadSampler, DEFAULT_MAX_OUTBOUND_WEBSOCKETS, PEER_CONNECT_TIMEOUT,
+    ownership_on_evict_from_environment, pressure_config_from_environment, random_node_session_id,
+    random_peer_key, random_process_generation, resident_memory_bytes, ProcessLoadSampler,
+    DEFAULT_MAX_OUTBOUND_WEBSOCKETS, PEER_CONNECT_TIMEOUT,
 };
 
 /// Signals cancellation when the connection handling this request goes away.

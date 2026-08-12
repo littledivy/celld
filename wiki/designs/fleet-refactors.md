@@ -16,7 +16,7 @@ during the compaction A/B nights.
   `LAB_PREFIX` or make every command derive state from its config
   rather than a shared file.
 - **`configure` cannot express explicit-off.** The compaction plumbing
-  writes env only when `LAB_LTX_COMPACTION=on`, so when the engine
+  writes env only when `LAB_LTX_COMPACTION=1`, so when the engine
   default flipped to on there was no way to configure a node off
   without hand-editing env files. Config vars should write through
   as-given, with absence alone meaning engine default.

@@ -17,7 +17,7 @@ its object metadata.
 
 | variable | default | effect |
 | --- | --- | --- |
-| `CELLD_OTEL` | off | Turns telemetry on. |
+| `CELLD_OTEL` | `0` | Set this value to `1` to enable telemetry. |
 | `CELLD_OTEL_SINK` | `bucket` | `bucket` writes Parquet to the fleet bucket. `otlp` sends OTLP/HTTP protobuf to a collector instead. |
 | `CELLD_OTEL_BUCKET` | the fleet bucket | A different bucket for the Parquet files, on the same endpoint and credentials. |
 | `CELLD_OTEL_RETENTION` | `30d` | celld deletes telemetry files older than this. `none` disables the deletion, so your own lifecycle rules can control the data. |

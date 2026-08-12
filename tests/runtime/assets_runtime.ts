@@ -290,7 +290,7 @@ function startCelld(
       CELLD_NODE: `assets-e2e-${crypto.randomUUID()}`,
       CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
-      CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+      CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       AWS_EC2_METADATA_DISABLED: "true",
       RUST_LOG: "celld=info",
     },

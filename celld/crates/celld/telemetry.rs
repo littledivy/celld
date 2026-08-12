@@ -97,7 +97,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// `None` when `CELLD_OTEL` is unset or off — the default, and the
+    /// `None` when `CELLD_OTEL` is unset or `0` — the default, and the
     /// only zero-cost state.
     pub fn from_env() -> anyhow::Result<Option<Config>> {
         Self::from_lookup(|name| {
@@ -109,9 +109,9 @@ impl Config {
 
     fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Config>> {
         match get("CELLD_OTEL").as_deref() {
-            Some("1") | Some("on") | Some("true") => {}
-            Some("0") | Some("off") | Some("false") | None => return Ok(None),
-            Some(other) => bail!("CELLD_OTEL must be on or off, not {other:?}"),
+            Some("1") => {}
+            Some("0") | None => return Ok(None),
+            Some(other) => bail!("CELLD_OTEL must be 0 or 1, not {other:?}"),
         }
         let sink = match get("CELLD_OTEL_SINK").as_deref() {
             None | Some("bucket") => SinkChoice::Bucket,
@@ -1027,9 +1027,9 @@ mod tests {
     }
 
     #[test]
-    fn off_by_default_and_off_is_none() {
+    fn off_by_default_and_zero_is_none() {
         assert!(config(&[]).unwrap().is_none());
-        assert!(config(&[("CELLD_OTEL", "off")]).unwrap().is_none());
+        assert!(config(&[("CELLD_OTEL", "0")]).unwrap().is_none());
     }
 
     #[test]

@@ -969,33 +969,16 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
 }
 
 fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
-    let enabled = match std::env::var("CELLD_LTX_COMPACTION") {
-        // On by default. A mixed fleet must set `off` until every node can
-        // read v0.5.2 block objects: an old reader cannot take over a cell
-        // after its first L1 publication.
-        Err(std::env::VarError::NotPresent) => true,
-        Err(error) => return Err(error.into()),
-        Ok(value) => match value.as_str() {
-            "" | "0" | "off" | "false" => false,
-            "1" | "on" | "true" => true,
-            _ => anyhow::bail!("invalid CELLD_LTX_COMPACTION value: {value}"),
-        },
-    };
+    // On by default. A mixed fleet must set `0` until every node can read
+    // v0.5.2 block objects. An old reader cannot take over a cell after its
+    // first L1 publication.
+    let enabled = crate::env_vars::flag("CELLD_LTX_COMPACTION", true)?;
     if !enabled {
         return Ok(None);
     }
 
-    let parse = |name: &str, default: usize| -> anyhow::Result<usize> {
-        match std::env::var(name) {
-            Ok(value) => value
-                .parse::<usize>()
-                .map_err(|error| anyhow!("invalid {name} value {value:?}: {error}")),
-            Err(std::env::VarError::NotPresent) => Ok(default),
-            Err(error) => Err(error.into()),
-        }
-    };
-    let min_txids = parse("CELLD_LTX_COMPACTION_MIN_TXIDS", 256)?;
-    let concurrency = parse("CELLD_LTX_COMPACTIONS", 2)?;
+    let min_txids = crate::env_vars::with_default("CELLD_LTX_COMPACTION_MIN_TXIDS", 256)?;
+    let concurrency = crate::env_vars::with_default("CELLD_LTX_COMPACTIONS", 2)?;
     anyhow::ensure!(
         min_txids >= 2,
         "CELLD_LTX_COMPACTION_MIN_TXIDS must be at least 2"

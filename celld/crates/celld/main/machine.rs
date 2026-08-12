@@ -154,10 +154,7 @@ pub(crate) const DEFAULT_MAX_OUTBOUND_WEBSOCKETS: usize = 32;
 pub(crate) const PEER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub(crate) fn lease_ttl_ms_from_environment() -> u64 {
-    std::env::var("CELLD_TTL_MS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(10_000)
+    celld::env_vars::positive_or("CELLD_TTL_MS", 10_000).expect("validated CELLD_TTL_MS")
 }
 
 pub(crate) fn ownership_on_evict_from_environment() -> anyhow::Result<OwnershipOnEvict> {
@@ -231,45 +228,18 @@ pub(crate) fn pressure_config_from_environment(
     // must give cells back, not OOM. The default ceiling is 80% of what the
     // process may use; an explicit CELLD_MAX_RSS_MB overrides it, and 0
     // disables shedding entirely.
-    let rss_high_bytes = match std::env::var("CELLD_MAX_RSS_MB") {
-        Err(_) => total_memory_bytes().map(|total| total / 5 * 4),
-        Ok(value) => match value.trim().parse::<u64>() {
-            Ok(0) => None,
-            Ok(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "CELLD_MAX_RSS_MB must be a number: {error}"
-                ));
-            }
-        },
+    let rss_high_bytes = match celld::env_vars::optional::<u64>("CELLD_MAX_RSS_MB")? {
+        None => total_memory_bytes().map(|total| total / 5 * 4),
+        Some(0) => None,
+        Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
     };
     Ok(celld_logic::pressure::PressureConfig { rss_high_bytes })
 }
 
-pub(crate) fn positive_environment<T>(name: &str) -> anyhow::Result<Option<T>>
-where
-    T: std::str::FromStr + Default + PartialOrd + std::fmt::Display,
-    T::Err: std::fmt::Display,
-{
-    let Ok(value) = std::env::var(name) else {
-        return Ok(None);
-    };
-    let parsed = value
-        .trim()
-        .parse::<T>()
-        .map_err(|error| anyhow::anyhow!("{name} must be a positive number: {error}"))?;
-    if parsed <= T::default() {
-        anyhow::bail!("{name} must be greater than zero, not {parsed}");
-    }
-    Ok(Some(parsed))
-}
-
 pub(crate) fn local_cache_max_bytes_from_environment() -> anyhow::Result<Option<u64>> {
-    let Ok(value) = std::env::var("CELLD_LOCAL_CACHE_MAX_BYTES") else {
-        return Ok(Some(DEFAULT_LOCAL_CACHE_MAX_BYTES));
-    };
-    let bytes = value.trim().parse::<u64>().map_err(|error| {
-        anyhow::anyhow!("CELLD_LOCAL_CACHE_MAX_BYTES must be a byte count: {error}")
-    })?;
+    let bytes = celld::env_vars::with_default(
+        "CELLD_LOCAL_CACHE_MAX_BYTES",
+        DEFAULT_LOCAL_CACHE_MAX_BYTES,
+    )?;
     Ok((bytes > 0).then_some(bytes))
 }

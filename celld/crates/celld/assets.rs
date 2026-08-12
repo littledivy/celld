@@ -109,10 +109,8 @@ impl AssetResolver {
             .unwrap_or_else(|| std::env::temp_dir().join("celld").join("asset-cache"));
         std::fs::create_dir_all(&cache_root)
             .with_context(|| format!("create asset cache directory {}", cache_root.display()))?;
-        let cache_max_bytes = std::env::var("CELLD_ASSET_CACHE_BYTES")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_ASSET_CACHE_BYTES);
+        let cache_max_bytes =
+            crate::env_vars::with_default("CELLD_ASSET_CACHE_BYTES", DEFAULT_ASSET_CACHE_BYTES)?;
         Ok(Self {
             inner: Arc::new(AssetResolverInner {
                 bucket: bucket.clone(),

@@ -389,6 +389,23 @@ Deno.test("celld reserves and validates the production listener boundary", async
   }
 });
 
+Deno.test("celld rejects malformed environment values before startup", async () => {
+  for (
+    const [name, value, message] of [
+      ["CELLD_CLOUD", "on", "must be 0 or 1"],
+      ["CELLD_OTEL", "true", "must be 0 or 1"],
+      ["CELLD_TTL_MS", "ten", "invalid value"],
+      ["CELLD_WORKERS", "0", "greater than zero"],
+      ["CELLD_LAZY_NODE_LEASE", "on", "continuous, lazy, or shadow"],
+    ] as const
+  ) {
+    const result = await runCli(["--help"], { [name]: value });
+    assertEquals(result.success, false, `${name} accepted ${value}`);
+    assert(result.stderr.includes(name), result.stderr);
+    assert(result.stderr.includes(message), result.stderr);
+  }
+});
+
 class ControlPlaneFixture {
   readonly requests: Array<{
     path: string;
@@ -1173,7 +1190,7 @@ Deno.test("celld accepts a supported managed SQLite migration", async () => {
     CELLD_CONFIG_DIR: configDir,
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_NODE: "node-managed-accept",
-    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_ACCESS_KEY_ID: "poisoned-ambient-access",
     AWS_SECRET_ACCESS_KEY: "poisoned-ambient-secret",
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
@@ -2572,7 +2589,7 @@ Deno.test("celld refuses telemetry without a bucket to sink it", async () => {
   const stderr = await new Response(child.stderr).text();
   assert(!status.success, "telemetry with no bucket must fail startup");
   assert(
-    stderr.includes("CELLD_OTEL is on but this node has no bucket"),
+    stderr.includes("CELLD_OTEL=1 but this node has no bucket"),
     stderr,
   );
 });

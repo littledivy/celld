@@ -860,7 +860,7 @@ export async function workerdCompatibilityRunsAcrossRuntimeModes(
     CELLD_WORKERS: "4",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
-    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
   };

@@ -29,10 +29,8 @@ use tracing::warn;
 pub fn resident_ms() -> i64 {
     static MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        std::env::var("CELLD_ALARM_RESIDENT_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3_600_000)
+        crate::env_vars::with_default("CELLD_ALARM_RESIDENT_MS", 3_600_000)
+            .expect("validated CELLD_ALARM_RESIDENT_MS")
     })
 }
 

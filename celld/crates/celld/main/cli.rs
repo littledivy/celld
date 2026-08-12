@@ -69,12 +69,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
     };
     let celld_bucket = env("CELLD_BUCKET");
     let fixture_bucket = env("CELLD_TEST_BUCKET");
-    let control_plane = match env("CELLD_CLOUD").as_deref() {
-        Some(value) if value.eq_ignore_ascii_case("on") => true,
-        Some(value) if value.eq_ignore_ascii_case("off") => false,
-        Some(value) => anyhow::bail!("CELLD_CLOUD must be `on` or `off`, not {value:?}"),
-        None => false,
-    };
+    let control_plane = celld::env_vars::flag("CELLD_CLOUD", false)?;
     let configured_listen = env("CELLD_ADDR");
     let configured_internal_listen = env("CELLD_INTERNAL_ADDR");
     let configured_advertise = env("CELLD_ADVERTISE");
@@ -113,14 +108,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             .map(celld::startup::Listen::Explicit)
             .unwrap_or(celld::startup::Listen::LoopbackEphemeral),
         advertise: configured_advertise,
-        unsafe_public_advertise: match env("CELLD_UNSAFE_PUBLIC_ADVERTISE").as_deref() {
-            Some(value) if value.eq_ignore_ascii_case("on") => true,
-            Some(value) if value.eq_ignore_ascii_case("off") => false,
-            Some(value) => {
-                anyhow::bail!("CELLD_UNSAFE_PUBLIC_ADVERTISE must be `on` or `off`, not {value:?}")
-            }
-            None => false,
-        },
+        unsafe_public_advertise: celld::env_vars::flag("CELLD_UNSAFE_PUBLIC_ADVERTISE", false)?,
     };
     let mut args = arguments.into_iter();
     while let Some(argument) = args.next() {
@@ -250,6 +238,7 @@ OPTIONS:
   -V, --version          Show the celld version
 
 ENVIRONMENT:
+  Boolean variables accept only `0` or `1`; invalid values stop startup.
   CELLD_BUCKET                    Fleet bucket and prefix; same as --bucket
   S3_ENDPOINT                     S3-compatible endpoint; same as --endpoint
   AWS_REGION, AWS_DEFAULT_REGION  Storage region (default: us-east-1)
@@ -258,7 +247,7 @@ ENVIRONMENT:
   CELLD_ADDR                      Public Worker listener; same as --listen
   CELLD_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
-  CELLD_UNSAFE_PUBLIC_ADVERTISE   `on` permits a literal public IP in
+  CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
                                   CELLD_ADVERTISE; it does not resolve hostnames
                                   or restrict CELLD_INTERNAL_ADDR
   CELLD_NODE                      Node-session ID (default: generated)
