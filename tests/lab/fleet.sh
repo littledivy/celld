@@ -2626,8 +2626,14 @@ reload_loaded() {
     t0=$SECONDS
     ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s" <<REMOTE
 set -euo pipefail
+# A predecessor from before the internal-listener split serves /shutdown
+# on the public port only; one that postdates it serves it on the internal
+# port only. Try internal first, fall back for the one upgrade that
+# crosses the split.
 curl -fsS --max-time 2 -X POST \
-  "http://${advertise}:${LAB_INTERNAL_PORT}/shutdown?handoff=preserve" >/dev/null
+  "http://${advertise}:${LAB_INTERNAL_PORT}/shutdown?handoff=preserve" >/dev/null ||
+  curl -fsS --max-time 2 -X POST \
+    "http://127.0.0.1:${LAB_PORT}/shutdown?handoff=preserve" >/dev/null
 # A predecessor can predate celld's bounded transport drain. Close any
 # connections that survived its two-second grace, so one idle or streaming
 # HTTP connection cannot consume the complete preserve deadline and discard
