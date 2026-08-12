@@ -2631,10 +2631,12 @@ struct EnrollmentLock {
 
 async fn try_acquire_enrollment_lock(config: &Path) -> anyhow::Result<Option<EnrollmentLock>> {
     let (file, lock_path) = open_enrollment_lock(config).await?;
-    tokio::task::spawn_blocking(move || match fs2::FileExt::try_lock_exclusive(&file) {
+    tokio::task::spawn_blocking(move || match file.try_lock() {
         Ok(()) => Ok(Some(EnrollmentLock { _file: file })),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("lock {}", lock_path.display())),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("lock {}", lock_path.display()))
+        }
     })
     .await
     .context("join enrollment try-lock task")?
@@ -2643,7 +2645,7 @@ async fn try_acquire_enrollment_lock(config: &Path) -> anyhow::Result<Option<Enr
 async fn acquire_enrollment_lock(config: &Path) -> anyhow::Result<EnrollmentLock> {
     let (file, lock_path) = open_enrollment_lock(config).await?;
     tokio::task::spawn_blocking(move || {
-        fs2::FileExt::lock_exclusive(&file)
+        file.lock()
             .with_context(|| format!("lock {}", lock_path.display()))?;
         Ok(EnrollmentLock { _file: file })
     })

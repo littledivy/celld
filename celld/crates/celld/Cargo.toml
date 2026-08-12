@@ -32,7 +32,6 @@ encoding_rs.workspace = true
 ed25519-dalek.workspace = true
 fastwebsockets.workspace = true
 flate2.workspace = true
-fs2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
