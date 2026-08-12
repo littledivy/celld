@@ -1,4 +1,4 @@
-# The replicated log tier: fixing write cost and write latency with one design
+# Optimizing writes: from per-PUT acks to a replicated log tier
 
 Status: design sketch, 2026-08-12. Nothing here is committed work; this
 records the argument that led to the shape, the economics that motivate
@@ -100,8 +100,9 @@ than etcd" answer.
 | rung | acked write lives | RPO vs one machine | write latency | Class A cost | new ops burden |
 | --- | --- | --- | --- | --- | --- |
 | today | your bucket | 0 | ~90 ms | high, per-PUT | none |
-| node write-behind (gate flag) | node disk | ≤ flush window | ~1 ms | ~zero | none |
-| replicated log tier | quorum disks | 0 | ~5 ms | ~zero | a distributed system — unless it is celld |
+| node write-behind | node disk | ≤ flush window | ~1 ms | ~zero | none |
+| EBS write-behind (below) | network-replicated volume | 0 (≤ flush window vs AZ loss) | ~1–2 ms | ~zero | volume choreography |
+| replicated log tier | quorum disks | 0 incl. AZ loss | ~2–5 ms | ~zero | a distributed system — unless it is celld |
 
 ## The synthesis: build the log tier into celld
 
@@ -221,15 +222,95 @@ retires a specific risk rather than being generic inspiration.
   existence proof that a simulation-tested log tier of exactly this
   kind reaches industrial strength — validating the DST-first plan.
 
+## The EBS write-behind rung, designed
+
+`CELLD_OUTPUT_GATE=0` already exists: it removes the durability wait
+from writes, so an ack means "committed locally" instead of "proven in
+the bucket." That flag is the latency knob. It is **not** yet
+write-behind, because three gaps remain, one of which is a trap:
+
+1. **The seal eats the acked tail on a plain crash restart.** A
+   restart without a clean-reload certificate takes the cold path:
+   seal the bucket epoch at its max TXID, delete the local database,
+   restore from the bucket. That anti-resurrection machinery exists so
+   a fenced owner's late writes can never reappear — but with the gate
+   off, the local WAL above the bucket's seal *is the acked data*.
+   Today, gate-off plus a segfault means systemd restarts the node two
+   seconds later and deliberately discards acked writes sitting intact
+   on its own disk. Any write-behind mode must first fix this.
+2. **Ack must provably mean fsync.** With the gate on, bucket
+   durability made local sync semantics irrelevant. With it off, the
+   ack must mean the WAL is fsync'd through to the volume
+   (group-commit per few milliseconds); the managed Db's `PRAGMA
+   synchronous` posture must be verified and probably pinned.
+3. **The cost win needs an upload-cadence knob.** The gate changes
+   when we ack, not when we upload: the sync loop is
+   dirty-notification-driven, so per-cell PUTs continue at nearly the
+   gate-on rate. Bundle economics require a flush interval / debounce
+   on the upload side.
+
+The feature that closes gap 1 is **same-epoch local-tail adoption**: on
+restart, a properly fenced successor replays the local WAL above the
+bucket seal into its epoch instead of discarding it. On AWS the fence
+has hardware help — EBS volumes attach exclusively, so holding the WAL
+volume is a kernel-enforced single-writer arbiter — and the same
+choreography extends to machine loss: detach the dead node's volume,
+attach it to an in-AZ peer, replay, seal. Tail adoption is proof
+obligation #1 of the log tier in single-replica miniature, which is
+the strategic reason to build this rung first: it forces the small,
+hardware-fenced version of the epic's hardest problem, and the
+in-fleet tier then generalizes "replay from the volume" to "gather
+from followers."
+
+### Worked example: Discord on celld, AWS + S3
+
+Workload: ~4B messages/day (46k/s average, ~150k/s peak), ~10M
+concurrent users, long-tail rooms (even huge channels rarely exceed
+~50 msg/s), every message durable before ack.
+
+Fleet shape: WebSocket termination, not state, drives node count — at
+a tuned ~25k connections per node, 10M concurrent is ~400 nodes
+(~$100k/mo, the same order as any chat platform's gateway fleet). The
+state rides along free: ~2M message-active rooms at ~0.5 MB resident
+is 1 TB across the fleet, 2.5 GB per node. Archive at ~300 B/message
+is ~1.2 TB/day to S3; with IA tiering, storage stays in the low
+thousands monthly.
+
+The write path across the rungs:
+
+| | acks | S3 PUTs | write path $/mo | RPO budget |
+| --- | --- | --- | --- | --- |
+| today (sync S3) | ~50 ms | 46k/s (long-tail rooms defeat per-cell batching) | ~$600k | 0, to bucket |
+| EBS write-behind | ~1–2 ms | 400 nodes ÷ 2 s flush ≈ 200/s | ~$6k (PUTs + volumes) | 0 vs machine; ≤ flush window vs AZ |
+| in-fleet log tier | ~2–5 ms | same bundling | ~$3k | 0 incl. AZ loss |
+
+Per-volume load is trivial and nothing is shared: 400 independent gp3
+volumes, ~115 appends/s each against a 3,000-IOPS free baseline, ~1 ms
+fsync. What *is* shared is the AZ failure domain: an EBS
+control-plane event stalls (not loses) every WAL in that AZ at once,
+and an AZ loss orphans its volumes' un-tiered tails — up to one flush
+window of messages from that AZ. Many products sign that budget;
+Discord's actual bar (quorum across three AZs) is what the in-fleet
+tier matches. Edge cases: a 1k msg/s mega-channel is the *best* case
+for WAL bundling but stresses single-cell fan-out (cross-node relay;
+Discord shards announcement channels for the same reason); cold room
+wake reads a post-compaction plan, tens of GETs, ~$1–2k/mo at
+millions of wakes/day. The same population on duration-priced Durable
+Objects is ~$8M/mo before request fees.
+
 ## Sequencing and sizing
 
-Ship the write-behind knob first (default off; the flagship claim
-stays RPO=0-to-bucket). Design and DST the log tier as the next
-ownership-scale epic: no upstream to port this time, safety-core
-surgery, months not weeks — but one coherent product at the end, and
-the cost fix and the latency fix are the same code. The migration
-story is the compaction level system: bundles are just another level,
-and a mixed fleet reads both.
+The ack knob (`CELLD_OUTPUT_GATE=0`) exists today; what ships next, in
+order: the upload-cadence knob (days — delivers the bundle economics),
+the fsync-posture verification (days), then same-epoch local-tail
+adoption (weeks plus DST — closes the crash-restart trap and makes
+"EBS write-behind" an honest mode rather than a footgun). The flagship
+claim stays RPO=0-to-bucket by default. Design and DST the log tier as
+the next ownership-scale epic: no upstream to port this time,
+safety-core surgery, months not weeks — but one coherent product at
+the end, and the cost fix and the latency fix are the same code. The
+migration story is the compaction level system: bundles are just
+another level, and a mixed fleet reads both.
 
 Open questions for the full design: follower placement policy and
 anti-affinity; flush/tiering lag defaults and their RPO-budget
