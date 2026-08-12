@@ -1345,7 +1345,10 @@ Deno.test("release lab stages runtime candidates without stopping live services"
       await Deno.readTextFile(loadedUnit),
       new RegExp(`celld-release-lab:${"a".repeat(40)}`),
     );
-    assert.match(await Deno.readTextFile(loadedUnit), /--advertise 100\.64\.0\.1:8080/);
+    assert.match(
+      await Deno.readTextFile(loadedUnit),
+      /--internal-listen 100\.64\.0\.1:8081 --advertise 100\.64\.0\.1:8081/,
+    );
     assert.doesNotMatch(await Deno.readTextFile(loadedUnit), /example\.test/);
     assert.match(await Deno.readTextFile(spareUnit), /celld-release-lab:/);
     assert.match(await Deno.readTextFile(loadedEnv), /AWS_ACCESS_KEY_ID=test-access/);
@@ -1353,6 +1356,10 @@ Deno.test("release lab stages runtime candidates without stopping live services"
     assert.doesNotMatch(await Deno.readTextFile(spareEnv), /AWS_ACCESS_KEY_ID/);
 
     const source = await Deno.readTextFile(fleet);
+    assert.match(
+      source,
+      /ufw allow proto tcp from \$LAB_VPC_CIDR to any port \$LAB_PORT >\/dev\/null && sudo ufw allow proto tcp from \$LAB_VPC_CIDR to any port \$LAB_INTERNAL_PORT/,
+    );
     const functionBody = (name: string) => {
       const start = source.indexOf(`\n${name}() {`);
       assert.notEqual(start, -1, `missing ${name}`);

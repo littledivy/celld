@@ -13,6 +13,7 @@ pub(crate) struct Settings {
     pub(crate) endpoint: Option<String>,
     pub(crate) region: String,
     pub(crate) listen: celld::startup::Listen,
+    pub(crate) internal_listen: celld::startup::Listen,
     pub(crate) advertise: Option<String>,
     pub(crate) unsafe_public_advertise: bool,
 }
@@ -75,16 +76,21 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         None => false,
     };
     let configured_listen = env("CELLD_ADDR");
+    let configured_internal_listen = env("CELLD_INTERNAL_ADDR");
+    let configured_advertise = env("CELLD_ADVERTISE");
     if !diagnose
         && arguments.is_empty()
         && !control_plane
         && celld_bucket.is_none()
         && fixture_bucket.is_none()
         && configured_listen.is_none()
+        && configured_internal_listen.is_none()
+        && configured_advertise.is_none()
     {
         return Ok(Action::Help);
     }
     let mut listen_configured = configured_listen.is_some();
+    let mut internal_listen_configured = configured_internal_listen.is_some();
     let mut peers = Vec::new();
     let mut settings = Settings {
         control_plane,
@@ -103,7 +109,10 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         listen: configured_listen
             .map(celld::startup::Listen::Explicit)
             .unwrap_or(celld::startup::Listen::AutoLoopback),
-        advertise: env("CELLD_ADVERTISE"),
+        internal_listen: configured_internal_listen
+            .map(celld::startup::Listen::Explicit)
+            .unwrap_or(celld::startup::Listen::LoopbackEphemeral),
+        advertise: configured_advertise,
         unsafe_public_advertise: match env("CELLD_UNSAFE_PUBLIC_ADVERTISE").as_deref() {
             Some(value) if value.eq_ignore_ascii_case("on") => true,
             Some(value) if value.eq_ignore_ascii_case("off") => false,
@@ -142,6 +151,13 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 );
                 listen_configured = true;
             }
+            "--internal-listen" => {
+                settings.internal_listen = celld::startup::Listen::Explicit(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--internal-listen requires a value"))?,
+                );
+                internal_listen_configured = true;
+            }
             "--advertise" => {
                 settings.advertise = Some(
                     args.next()
@@ -168,6 +184,24 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         } else {
             celld::startup::Listen::Explicit("127.0.0.1:8080".to_string())
         };
+    }
+    let public_listener_is_non_loopback = match &settings.listen {
+        celld::startup::Listen::Explicit(address) => address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| !address.ip().is_loopback()),
+        _ => false,
+    };
+    if listen_configured && public_listener_is_non_loopback && !internal_listen_configured {
+        anyhow::bail!(
+            "a non-loopback --listen or CELLD_ADDR requires an explicit --internal-listen or \
+             CELLD_INTERNAL_ADDR; celld does not reuse the public Worker listener for peers"
+        );
+    }
+    if settings.advertise.is_some() && !internal_listen_configured {
+        anyhow::bail!(
+            "--advertise or CELLD_ADVERTISE requires an explicit --internal-listen or \
+             CELLD_INTERNAL_ADDR; the default internal listener uses a random loopback port"
+        );
     }
     Ok(if diagnose {
         Action::Diagnose { settings, peers }
@@ -198,12 +232,20 @@ OPTIONS:
                          can share one bucket
   --endpoint URL         Optional S3-compatible endpoint
   --region REGION        Storage region (default: AWS_REGION or us-east-1)
-  --listen IP:PORT       Listener; explicit conflicts fail (default: 127.0.0.1:8080)
+  --listen IP:PORT       Public Worker listener (default: 127.0.0.1:8080;
+                         a non-loopback address requires --internal-listen)
+  --internal-listen IP:PORT
+                         Peer and unauthenticated operator listener
+                         (default: 127.0.0.1:0)
   --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT
-                         (required when --listen is 0.0.0.0 or ::)
+                         (requires --internal-listen or CELLD_INTERNAL_ADDR)
   --peer NODE_ID         Diagnose one node with a signed direct probe; repeatable
   --unsafe-public-advertise
-                         Permit a public peer IP without built-in TLS
+                         Permit a literal public IP in --advertise. The flag does
+                         not resolve hostnames or restrict --internal-listen.
+                         Peer traffic has no built-in TLS, and operator routes
+                         permit unauthenticated work, eviction, state inspection,
+                         and shutdown
   -h, --help             Show this help
   -V, --version          Show the celld version
 
@@ -213,9 +255,12 @@ ENVIRONMENT:
   AWS_REGION, AWS_DEFAULT_REGION  Storage region (default: us-east-1)
   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
                                   Explicit credentials in the standard AWS chain
-  CELLD_ADDR                      Listener; same as --listen
+  CELLD_ADDR                      Public Worker listener; same as --listen
+  CELLD_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
-  CELLD_UNSAFE_PUBLIC_ADVERTISE   `on` permits a literal public peer IP
+  CELLD_UNSAFE_PUBLIC_ADVERTISE   `on` permits a literal public IP in
+                                  CELLD_ADVERTISE; it does not resolve hostnames
+                                  or restrict CELLD_INTERNAL_ADDR
   CELLD_NODE                      Node-session ID (default: generated)
   CELLD_WATCH                     Local SQLite/replication working directory
   CELLD_ESBUILD                   Override esbuild executable path

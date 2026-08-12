@@ -11,11 +11,9 @@ async fn listener_queues_more_than_the_legacy_128_reconnects() {
     use tokio::task::JoinSet;
     use tokio::time::timeout;
 
-    let bound = super::bind_listener(&super::RuntimeSettings {
-        listen: super::Listen::Explicit("127.0.0.1:0".to_string()),
-        advertise: None,
-        unsafe_public_advertise: false,
-    })
+    let bound = super::bind_ingress_listener(&super::Listen::Explicit(
+        "127.0.0.1:0".to_string(),
+    ))
     .await
     .unwrap();
     let address = bound.listen;

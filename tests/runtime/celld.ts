@@ -8,6 +8,53 @@ if (!binary) {
 
 const childStderr = new WeakMap<Deno.ChildProcess, Promise<string>>();
 const childStdout = new WeakMap<Deno.ChildProcess, Promise<string>>();
+const childInternalOrigin = new WeakMap<Deno.ChildProcess, string>();
+const internalOrigins = new Map<string, string>();
+
+function watchInternalOrigin(
+  stream: ReadableStream<Uint8Array>,
+  update: (origin: string) => void,
+): Promise<string> {
+  let resolveFirst = (_origin: string) => {};
+  let rejectFirst = (_error: Error) => {};
+  let found = false;
+  const first = new Promise<string>((resolve, reject) => {
+    resolveFirst = resolve;
+    rejectFirst = reject;
+  });
+  void (async () => {
+    const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      pending += value ?? "";
+      for (;;) {
+        const newline = pending.indexOf("\n");
+        if (newline < 0) break;
+        const line = pending.slice(0, newline);
+        pending = pending.slice(newline + 1);
+        const match = /^celld internal listening on (\S+) /.exec(line);
+        if (match) {
+          const origin = `http://${match[1]}`;
+          update(origin);
+          if (!found) {
+            found = true;
+            resolveFirst(origin);
+          }
+        }
+      }
+      if (done) {
+        if (!found) rejectFirst(new Error("celld did not report its internal listener"));
+        return;
+      }
+    }
+  })().catch((error) => {
+    if (!found) {
+      rejectFirst(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+  return first;
+}
 
 function freePort(): number {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
@@ -39,14 +86,26 @@ async function start(
   // Drain immediately. A child that repeatedly reports an injected storage
   // failure can fill the OS pipe before stop() waits for its exit.
   const stderr = new Response(child.stderr).text();
-  const stdout = new Response(child.stdout).text();
+  const [capturedStdout, startupStdout] = child.stdout.tee();
+  const stdout = new Response(capturedStdout).text();
+  const origin = `http://127.0.0.1:${port}`;
+  const discoveredInternalOrigin = watchInternalOrigin(startupStdout, (internalOrigin) => {
+    childInternalOrigin.set(child, internalOrigin);
+    internalOrigins.set(origin, internalOrigin);
+  });
+  // Expected startup failures can close stdout before the listen line. Mark
+  // that rejection as observed now; the ready path still awaits the original
+  // promise and reports a missing line as its own startup failure.
+  void discoveredInternalOrigin.catch(() => {});
   childStderr.set(child, stderr);
   childStdout.set(child, stdout);
-  const origin = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     try {
-      if ((await fetch(`${origin}/__celld/health`)).ok) return { child, origin };
+      if ((await fetch(`${origin}/__celld/health`)).ok) {
+        const internalOrigin = await discoveredInternalOrigin;
+        return { child, origin, internalOrigin };
+      }
     } catch {
       // Still starting.
     }
@@ -62,8 +121,12 @@ async function start(
 }
 
 async function stop(child: Deno.ChildProcess, origin: string) {
-  await fetch(`${origin}/shutdown`).catch(() => {});
+  const internalOrigin = childInternalOrigin.get(child);
+  if (internalOrigin) {
+    await fetch(`${internalOrigin}/shutdown`, { method: "POST" }).catch(() => {});
+  }
   const status = await child.status;
+  internalOrigins.delete(origin);
   if (!status.success) {
     const stderr = await childStderr.get(child) ?? "stderr unavailable";
     throw new Error(`celld exited ${status.code}: ${stderr}`);
@@ -76,7 +139,11 @@ async function runCli(
 ): Promise<{ success: boolean; stdout: string; stderr: string }> {
   const output = await new Deno.Command(binary, {
     args,
-    env: { ...Deno.env.toObject(), ...env },
+    env: {
+      ...Deno.env.toObject(),
+      CELLD_ADDR: "127.0.0.1:0",
+      ...env,
+    },
     stdout: "piped",
     stderr: "piped",
   }).output();
@@ -96,17 +163,77 @@ async function json(origin: string, path: string) {
   return { response, body: await response.json() as Json };
 }
 
+function internal(origin: string): string {
+  const internalOrigin = internalOrigins.get(origin);
+  if (!internalOrigin) throw new Error(`no internal listener for ${origin}`);
+  return internalOrigin;
+}
+
+async function internalJson(origin: string, path: string) {
+  return await json(internal(origin), path);
+}
+
+async function freshHttp(
+  origin: string,
+  path: string,
+  method: "GET" | "POST" = "GET",
+): Promise<{ status: number; headers: Map<string, string>; body: string }> {
+  const url = new URL(path, `${origin}/`);
+  const connection = await Deno.connect({
+    hostname: url.hostname,
+    port: Number(url.port || "80"),
+  });
+  const timeout = setTimeout(() => {
+    try {
+      connection.close();
+    } catch {
+      // The response already closed the connection.
+    }
+  }, 2_000);
+  try {
+    const request = new TextEncoder().encode(
+      `${method} ${url.pathname}${url.search} HTTP/1.1\r\n` +
+        `Host: ${url.host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    );
+    let written = 0;
+    while (written < request.length) {
+      written += await connection.write(request.subarray(written));
+    }
+    const raw = await new Response(connection.readable).text();
+    const separator = raw.indexOf("\r\n\r\n");
+    assert(separator >= 0, `invalid HTTP response: ${raw}`);
+    const head = raw.slice(0, separator);
+    const lines = head.split("\r\n");
+    const status = Number(lines.shift()?.split(" ")[1]);
+    const headers = new Map<string, string>();
+    for (const line of lines) {
+      const colon = line.indexOf(":");
+      if (colon >= 0) {
+        headers.set(line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim());
+      }
+    }
+    return { status, headers, body: raw.slice(separator + 4) };
+  } finally {
+    clearTimeout(timeout);
+    try {
+      connection.close();
+    } catch {
+      // The response already closed the connection.
+    }
+  }
+}
+
 /// /state once transient resident-cell shedding has cleared. The harness
 /// caps residents at 1, so any activation latches the shed indicator until
 /// the async pressure sampler ticks; strict snapshots must not race it.
 async function settledState(origin: string): Promise<Json> {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
-    const { body } = await json(origin, "/state");
+    const { body } = await internalJson(origin, "/state");
     if ((body as { shedding: unknown }).shedding === null) return body;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  return (await json(origin, "/state")).body;
+  return (await internalJson(origin, "/state")).body;
 }
 
 function socketEvent(
@@ -136,12 +263,56 @@ function socketEvent(
 }
 
 Deno.test("celld reserves and validates the production listener boundary", async () => {
-  const unspecified = await runCli(["--listen", "0.0.0.0:0"]);
+  const help = await runCli(["--help"]);
+  assertEquals(help.success, true);
+  assert(help.stdout.includes("Permit a literal public IP in --advertise"));
+  assert(help.stdout.includes("not resolve hostnames or restrict --internal-listen"));
+  assert(help.stdout.includes("permit unauthenticated work"));
+  assert(help.stdout.includes("eviction, state inspection"));
+  assert(help.stdout.includes("and shutdown"));
+
+  const internalEnvironmentOnly = await runCli([], {
+    CELLD_ADDR: "",
+    CELLD_INTERNAL_ADDR: "not-an-address",
+  });
+  assertEquals(internalEnvironmentOnly.success, false);
+  assert(!internalEnvironmentOnly.stdout.includes("USAGE:"));
+  assert(internalEnvironmentOnly.stderr.includes("--internal-listen"));
+
+  const advertiseEnvironmentOnly = await runCli([], {
+    CELLD_ADDR: "",
+    CELLD_ADVERTISE: "100.64.0.1:8081",
+  });
+  assertEquals(advertiseEnvironmentOnly.success, false);
+  assert(advertiseEnvironmentOnly.stderr.includes("requires an explicit --internal-listen"));
+
+  const advertisedDefault = await runCli([
+    "--advertise",
+    "100.64.0.1:8081",
+  ]);
+  assertEquals(advertisedDefault.success, false);
+  assert(advertisedDefault.stderr.includes("requires an explicit --internal-listen"));
+
+  const legacyConcreteListener = await runCli([
+    "--listen",
+    "10.0.0.12:8080",
+  ]);
+  assertEquals(legacyConcreteListener.success, false);
+  assert(legacyConcreteListener.stderr.includes("non-loopback --listen"));
+  assert(legacyConcreteListener.stderr.includes("explicit --internal-listen"));
+
+  const legacyConcreteEnvironment = await runCli([], {
+    CELLD_ADDR: "10.0.0.12:8080",
+  });
+  assertEquals(legacyConcreteEnvironment.success, false);
+  assert(legacyConcreteEnvironment.stderr.includes("non-loopback --listen"));
+
+  const unspecified = await runCli(["--internal-listen", "0.0.0.0:0"]);
   assertEquals(unspecified.success, false);
   assert(unspecified.stderr.includes("--advertise is required"));
 
   const invalidAdvertise = await runCli([
-    "--listen",
+    "--internal-listen",
     "127.0.0.1:0",
     "--advertise",
     "bad_name:8080",
@@ -150,7 +321,7 @@ Deno.test("celld reserves and validates the production listener boundary", async
   assert(invalidAdvertise.stderr.includes("not a valid hostname"));
 
   const unsafePublic = await runCli([
-    "--listen",
+    "--internal-listen",
     "127.0.0.1:0",
     "--advertise",
     "203.0.113.1:8080",
@@ -159,13 +330,15 @@ Deno.test("celld reserves and validates the production listener boundary", async
   assert(unsafePublic.stderr.includes("--unsafe-public-advertise"));
 
   const tailscaleOverlay = await start({}, [
+    "--internal-listen",
+    "127.0.0.1:0",
     "--advertise",
     "100.127.255.255:8080",
   ]);
   await stop(tailscaleOverlay.child, tailscaleOverlay.origin);
 
   const outsideSharedSpace = await runCli([
-    "--listen",
+    "--internal-listen",
     "127.0.0.1:0",
     "--advertise",
     "100.128.0.1:8080",
@@ -177,16 +350,21 @@ Deno.test("celld reserves and validates the production listener boundary", async
   try {
     const address = occupied.addr as Deno.NetAddr;
     const conflict = await runCli([
-      "--listen",
+      "--internal-listen",
       `${address.hostname}:${address.port}`,
     ]);
     assertEquals(conflict.success, false);
-    assert(conflict.stderr.includes("bind --listen"));
+    assert(conflict.stderr.includes("bind --internal-listen"));
   } finally {
     occupied.close();
   }
 
-  const hostname = await start({}, ["--advertise", "node1.example.com:8080"]);
+  const hostname = await start({}, [
+    "--internal-listen",
+    "127.0.0.1:0",
+    "--advertise",
+    "node1.example.com:8080",
+  ]);
   await stop(hostname.child, hostname.origin);
 
   if (Deno.build.os === "linux") {
@@ -820,7 +998,7 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
     const presence = control.presenceRequests[0];
     assertEquals(presence.authorization, "Bearer managed-installation-token");
     assertEquals(presence.url.searchParams.get("node_session_id"), "node-managed");
-    assertEquals(presence.url.searchParams.get("advertise"), managed.origin.slice(7));
+    assertEquals(presence.url.searchParams.get("advertise"), managed.internalOrigin.slice(7));
     assertEquals(presence.url.searchParams.get("listen"), managed.origin.slice(7));
     // The deployment features come from the shared list beside the gate that
     // enforces them, so this string moves whenever a feature lands.
@@ -859,7 +1037,7 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
 
     await waitForReplica(s3);
     const presenceBeforeEviction = control.presenceMessages.length;
-    assert((await fetch(`${managed.origin}/evict/${resident.id}`)).ok);
+    assert((await fetch(`${internal(managed.origin)}/evict/${resident.id}`)).ok);
     const hibernationDeadline = Date.now() + 5_000;
     while (
       !control.presenceMessages.slice(presenceBeforeEviction).some((message) =>
@@ -2041,7 +2219,7 @@ Deno.test("celld co-hosts deployed service fetch, RPC, vars, and Durable Objects
     assertEquals(await (await fetch(`${origin}/rpc`)).json(), { sum: 42 });
     assertEquals(await (await fetch(`${origin}/do`)).json(), { count: 1 });
     assertEquals(await (await fetch(`${origin}/do`)).json(), { count: 2 });
-    const state = (await json(origin, "/state")).body;
+    const state = (await internalJson(origin, "/state")).body;
     assertEquals(state.occupied, 1);
     assertEquals(state.residents.length, 1);
     assert(String(state.residents[0]).startsWith("TargetCell:"));
@@ -2066,6 +2244,43 @@ Deno.test("celld serves a response from the production V8 adapter", async () => 
     assertEquals(response.status, 200);
     assertEquals(response.headers.get("content-type"), "text/plain");
     assertEquals(await response.text(), "hello world");
+  } finally {
+    await stop(child, origin);
+  }
+});
+
+Deno.test("celld exposes only Worker ingress and reserved health publicly", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/hello.js", import.meta.url).pathname,
+  );
+  const { child, origin, internalOrigin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+  });
+  try {
+    for (
+      const path of [
+        "/health",
+        "/state",
+        "/cell/example",
+        "/evict/example",
+        "/do/example",
+        "/__celld/probe",
+        "/__abort/example/request",
+        "/__do/example",
+        "/__rpc/example",
+      ]
+    ) {
+      assertEquals(await (await fetch(`${origin}${path}`)).text(), "hello world");
+    }
+    assertEquals(
+      await (await fetch(`${origin}/shutdown`, { method: "POST" })).text(),
+      "hello world",
+    );
+    assertEquals(await (await fetch(`${origin}/__celld/health`)).json(), { ok: true });
+    assertEquals((await fetch(`${internalOrigin}/shutdown`)).status, 405);
+    assertEquals((await fetch(`${internalOrigin}/state`)).status, 200);
+    assertEquals((await fetch(`${internalOrigin}/health`)).status, 404);
+    assertEquals((await fetch(`${internalOrigin}/js`)).status, 404);
   } finally {
     await stop(child, origin);
   }
@@ -2564,9 +2779,9 @@ Deno.test("celld streams the existing lab Worker response", async () => {
 Deno.test("celld sheds an idle resident when capacity is exhausted", async () => {
   const { child, origin } = await start();
   try {
-    assertEquals((await json(origin, "/cell/a")).response.status, 200);
-    assertEquals((await json(origin, "/cell/b")).response.status, 200);
-    assertEquals((await json(origin, "/state")).body, {
+    assertEquals((await internalJson(origin, "/cell/a")).response.status, 200);
+    assertEquals((await internalJson(origin, "/cell/b")).response.status, 200);
+    assertEquals((await internalJson(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
       evicting: 0,
@@ -2691,10 +2906,10 @@ Deno.test("celld reactivates a hibernated chatroom from a WebSocket frame", asyn
     const readyEvent = await ready as MessageEvent;
     assertEquals(JSON.parse(String(readyEvent.data)).type, "ready");
 
-    const resident = (await json(origin, "/state")).body.residents[0];
+    const resident = (await internalJson(origin, "/state")).body.residents[0];
     assert(String(resident).startsWith("ChatRoom:"));
-    assert((await fetch(`${origin}/evict/${resident}`)).ok);
-    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    assert((await fetch(`${internal(origin)}/evict/${resident}`)).ok);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
 
     const broadcast = socketEvent(socket, "message");
     socket.send(JSON.stringify({
@@ -2707,7 +2922,7 @@ Deno.test("celld reactivates a hibernated chatroom from a WebSocket frame", asyn
     assertEquals(message.type, "message");
     assertEquals(message.message_id, "after-hibernation");
     assertEquals(message.client_id, "client-1");
-    assertEquals((await json(origin, "/state")).body.occupied, 1);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 1);
 
     const closed = socketEvent(socket, "close");
     socket.close(1000, "test complete");
@@ -2812,20 +3027,20 @@ Deno.test("celld answers an auto-response match without waking the cell", async 
 
     // The killer property: evict the cell, match again, and the cell stays
     // out. The pong comes from the shell while occupied remains zero.
-    const resident = (await json(origin, "/state")).body.residents[0];
+    const resident = (await internalJson(origin, "/state")).body.residents[0];
     assert(String(resident).startsWith("Probe:"));
-    assert((await fetch(`${origin}/evict/${resident}`)).ok);
-    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    assert((await fetch(`${internal(origin)}/evict/${resident}`)).ok);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
     reply = socketEvent(socket, "message");
     socket.send("ping");
     assertEquals(String(((await reply) as MessageEvent).data), "pong");
-    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
 
     // A non-match still wakes it, exactly as before.
     reply = socketEvent(socket, "message");
     socket.send("hello");
     assertEquals(String(((await reply) as MessageEvent).data), "echo:hello");
-    assertEquals((await json(origin, "/state")).body.occupied, 1);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 1);
 
     // Unset: the former request now reaches webSocketMessage.
     assertEquals(await (await fetch(`${origin}/unset`)).text(), "unset");
@@ -2902,11 +3117,11 @@ Deno.test("celld keeps a regular WebSocket resident until it closes", async () =
   const socket = new WebSocket(`${origin.replace("http://", "ws://")}/regular`);
   try {
     await socketEvent(socket, "open");
-    const resident = (await json(origin, "/state")).body.residents[0];
+    const resident = (await internalJson(origin, "/state")).body.residents[0];
     assert(String(resident).startsWith("RegularSocket:"));
 
-    assert((await fetch(`${origin}/evict/${resident}`)).ok);
-    assertEquals((await json(origin, "/state")).body.occupied, 1);
+    assert((await fetch(`${internal(origin)}/evict/${resident}`)).ok);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 1);
     const echoed = socketEvent(socket, "message");
     socket.send("still-resident");
     assertEquals(String((await echoed as MessageEvent).data), "echo:still-resident");
@@ -2914,8 +3129,57 @@ Deno.test("celld keeps a regular WebSocket resident until it closes", async () =
     const closed = socketEvent(socket, "close");
     socket.close(1000, "test complete");
     await closed;
-    assert((await fetch(`${origin}/evict/${resident}`)).ok);
-    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    assert((await fetch(`${internal(origin)}/evict/${resident}`)).ok);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
+  } finally {
+    if (socket.readyState < WebSocket.CLOSING) socket.close();
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld accepts fresh diagnostic connections while draining", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/regular_websocket.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-drain-diagnostics-" });
+  const { child, origin, internalOrigin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "RegularSocket",
+    CELLD_TEST_DO_BINDINGS: "REGULAR=RegularSocket",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  const socket = new WebSocket(`${origin.replace("http://", "ws://")}/regular`);
+  try {
+    await socketEvent(socket, "open");
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 1);
+
+    const shutdown = await freshHttp(internalOrigin, "/shutdown", "POST");
+    assertEquals(shutdown.status, 200);
+
+    const healthDeadline = Date.now() + 2_000;
+    let health = await freshHttp(origin, "/__celld/health");
+    while (health.status !== 503 && Date.now() < healthDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      health = await freshHttp(origin, "/__celld/health");
+    }
+    assertEquals(health.status, 503);
+    const state = await freshHttp(internalOrigin, "/state");
+    assertEquals(state.status, 200);
+    assertEquals(state.headers.get("connection"), "close");
+    assert(state.body.includes('"occupied":1'));
+
+    const abort = await freshHttp(
+      internalOrigin,
+      "/__abort/example/00000000000000000000000000000000",
+      "POST",
+    );
+    assertEquals(abort.status, 503);
+    assertEquals(abort.headers.get("connection"), "close");
+
+    const closed = socketEvent(socket, "close");
+    socket.close(1000, "test complete");
+    await closed;
   } finally {
     if (socket.readyState < WebSocket.CLOSING) socket.close();
     await stop(child, origin);
@@ -2958,9 +3222,9 @@ Deno.test("celld tunnels a chatroom WebSocket to its authenticated peer owner", 
     await opened;
     assertEquals(JSON.parse(String((await ready as MessageEvent).data)).type, "ready");
 
-    const ownerResident = (await json(owner.origin, "/state")).body.residents[0];
-    assert((await fetch(`${owner.origin}/evict/${ownerResident}`)).ok);
-    assertEquals((await json(owner.origin, "/state")).body.occupied, 0);
+    const ownerResident = (await internalJson(owner.origin, "/state")).body.residents[0];
+    assert((await fetch(`${internal(owner.origin)}/evict/${ownerResident}`)).ok);
+    assertEquals((await internalJson(owner.origin, "/state")).body.occupied, 0);
 
     const broadcast = socketEvent(socket, "message");
     socket.send(JSON.stringify({
@@ -2971,8 +3235,8 @@ Deno.test("celld tunnels a chatroom WebSocket to its authenticated peer owner", 
     const message = JSON.parse(String((await broadcast as MessageEvent).data));
     assertEquals(message.message_id, "through-peer-tunnel");
     assertEquals(message.client_id, "peer-client");
-    assertEquals((await json(ingress.origin, "/state")).body.occupied, 0);
-    assertEquals((await json(owner.origin, "/state")).body.occupied, 1);
+    assertEquals((await internalJson(ingress.origin, "/state")).body.occupied, 0);
+    assertEquals((await internalJson(owner.origin, "/state")).body.occupied, 1);
 
     const closed = socketEvent(socket, "close");
     socket.close(1000, "test complete");
@@ -3066,9 +3330,9 @@ Deno.test("celld drives the existing chatroom alarm through a core timer", async
     }
     assert(messages.some((message) => message.message_id === "core-timer"));
 
-    const resident = (await json(origin, "/state")).body.residents[0];
-    assert((await fetch(`${origin}/evict/${resident}`)).ok);
-    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    const resident = (await internalJson(origin, "/state")).body.residents[0];
+    assert((await fetch(`${internal(origin)}/evict/${resident}`)).ok);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
   } finally {
     await stop(child, origin);
     await Deno.remove(dataDir, { recursive: true });
@@ -3127,18 +3391,18 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
     assertEquals(armed.status, 202);
     assert([...s3.objects.keys()].some((key) => key.startsWith("wake/")));
 
-    const resident = (await json(origin, "/state")).body.residents[0];
+    const resident = (await internalJson(origin, "/state")).body.residents[0];
     // Hibernation is refused until the bucket actually holds this epoch, and
     // the fake replicator uploads on its own schedule rather than inside the
     // sync it acknowledges.
     await waitForReplica(s3);
-    assert((await fetch(`${origin}/evict/${resident}`)).ok);
-    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    assert((await fetch(`${internal(origin)}/evict/${resident}`)).ok);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
 
     const deadline = Date.now() + 4_000;
     let state: Record<string, unknown> = {};
     while (Date.now() < deadline) {
-      state = (await json(origin, "/state")).body;
+      state = (await internalJson(origin, "/state")).body;
       if ((state.publishes as number) >= 2) break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
@@ -3183,15 +3447,15 @@ async function evictionUnderSync(sync: string): Promise<{ before: number; after:
     // resets the cell before any eviction is asked for -- see the reset test
     // below.)
     await fetch(`${origin}/counter?name=gated`).then((response) => response.text());
-    const before = (await json(origin, "/state")).body.occupied as number;
+    const before = (await internalJson(origin, "/state")).body.occupied as number;
     assertEquals(before, 1, "the cell must be resident before the eviction");
-    const resident = (await json(origin, "/state")).body.residents[0];
-    await fetch(`${origin}/evict/${resident}`);
+    const resident = (await internalJson(origin, "/state")).body.residents[0];
+    await fetch(`${internal(origin)}/evict/${resident}`);
     // The proof has ten seconds to fail; give the verdict room to land.
     const deadline = Date.now() + 15_000;
     let after = before;
     while (Date.now() < deadline) {
-      after = (await json(origin, "/state")).body.occupied as number;
+      after = (await internalJson(origin, "/state")).body.occupied as number;
       if (after !== before) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -3234,16 +3498,16 @@ Deno.test("celld refuses to hibernate a cell with no replica objects", async () 
     // frames are pending -- so only the fail-closed epoch-prefix LIST can
     // notice the bucket holds nothing to restore from.
     assertEquals(await (await fetch(`${origin}/counter?name=orphan`)).text(), "1");
-    const resident = (await json(origin, "/state")).body.residents[0];
+    const resident = (await internalJson(origin, "/state")).body.residents[0];
     for (const key of [...s3.objects.keys()]) {
       if (key.includes("/ltx/")) s3.objects.delete(key);
     }
     s3.failReplicaWrites = true;
-    await fetch(`${origin}/evict/${resident}`);
+    await fetch(`${internal(origin)}/evict/${resident}`);
     const deadline = Date.now() + 15_000;
     let occupied = 1;
     while (Date.now() < deadline) {
-      occupied = (await json(origin, "/state")).body.occupied as number;
+      occupied = (await internalJson(origin, "/state")).body.occupied as number;
       if (occupied === 0) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -3319,7 +3583,7 @@ Deno.test("celld resets a cell rather than keep state it cannot prove durable", 
     const deadline = Date.now() + 15_000;
     let occupied = 1;
     while (Date.now() < deadline) {
-      occupied = (await json(origin, "/state")).body.occupied as number;
+      occupied = (await internalJson(origin, "/state")).body.occupied as number;
       if (occupied === 0) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -3494,7 +3758,7 @@ Deno.test("celld fires an alarm the caller was promised even if the node is kill
     const deadline = Date.now() + 8_000;
     let woke = false;
     while (Date.now() < deadline) {
-      const state = (await json(second.origin, "/state")).body;
+      const state = (await internalJson(second.origin, "/state")).body;
       if ((state.publishes as number) > 0) {
         woke = true;
         break;
@@ -3793,8 +4057,8 @@ Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
     }),
   });
   assertEquals(armed.status, 202);
-  const resident = (await json(first.origin, "/state")).body.residents[0];
-  assert((await fetch(`${first.origin}/evict/${resident}`)).ok);
+  const resident = (await internalJson(first.origin, "/state")).body.residents[0];
+  assert((await fetch(`${internal(first.origin)}/evict/${resident}`)).ok);
   await waitForReplica(s3);
   await stop(first.child, first.origin);
   const lease = s3.read("nodes/node-a.json");
@@ -3810,7 +4074,7 @@ Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
     const deadline = Date.now() + 5_000;
     let fired = false;
     while (Date.now() < deadline) {
-      const state = (await json(second.origin, "/state")).body;
+      const state = (await internalJson(second.origin, "/state")).body;
       if (state.publishes > 0) {
         const history: Json = await (await fetch(`${second.origin}/rooms/restart/messages`)).json();
         fired = history.messages.some((message: { message_id: string }) =>
@@ -3842,7 +4106,7 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
     CELLD_TEST_FAIL_PUBLISH_ONCE: "1",
   });
   try {
-    const denied = await json(origin, "/do/counter-a");
+    const denied = await internalJson(origin, "/do/counter-a");
     assertEquals(denied.response.status, 503);
     assertEquals(denied.body, { error: "PublishFailed" });
     assertEquals(await settledState(origin), {
@@ -3857,9 +4121,9 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
       stops: 1,
     });
 
-    assertEquals(await (await fetch(`${origin}/do/counter-a`)).text(), "1");
-    assertEquals(await (await fetch(`${origin}/do/counter-a`)).text(), "2");
-    assertEquals((await json(origin, "/state")).body, {
+    assertEquals(await (await fetch(`${internal(origin)}/do/counter-a`)).text(), "1");
+    assertEquals(await (await fetch(`${internal(origin)}/do/counter-a`)).text(), "2");
+    assertEquals((await internalJson(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
       evicting: 0,
@@ -3871,11 +4135,11 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
       stops: 1,
     });
 
-    assert((await fetch(`${origin}/evict/Counter:counter-a`)).ok);
-    assertEquals((await json(origin, "/state")).body.occupied, 0);
-    assertEquals(await (await fetch(`${origin}/do/counter-a`)).text(), "3");
-    assertEquals((await json(origin, "/state")).body.publishes, 3);
-    assertEquals((await json(origin, "/state")).body.stops, 2);
+    assert((await fetch(`${internal(origin)}/evict/Counter:counter-a`)).ok);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
+    assertEquals(await (await fetch(`${internal(origin)}/do/counter-a`)).text(), "3");
+    assertEquals((await internalJson(origin, "/state")).body.publishes, 3);
+    assertEquals((await internalJson(origin, "/state")).body.stops, 2);
   } finally {
     await stop(child, origin);
     await Deno.remove(dataDir, { recursive: true });
@@ -3897,7 +4161,7 @@ Deno.test("celld routes a production Durable Object namespace binding through th
   try {
     assertEquals(await (await fetch(`${origin}/counter?name=bound`)).text(), "1");
     assertEquals(await (await fetch(`${origin}/counter?name=bound`)).text(), "2");
-    assertEquals((await json(origin, "/state")).body.occupied, 1);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 1);
   } finally {
     await stop(child, origin);
     await Deno.remove(dataDir, { recursive: true });
@@ -3965,8 +4229,8 @@ Deno.test("celld preserves structured-clone RPC across peer routing", async () =
       bytes: [1, 2, 3, 255],
       answer: 42,
     });
-    assertEquals((await json(ingress.origin, "/state")).body.occupied, 0);
-    assertEquals((await json(owner.origin, "/state")).body.occupied, 1);
+    assertEquals((await internalJson(ingress.origin, "/state")).body.occupied, 0);
+    assertEquals((await internalJson(owner.origin, "/state")).body.occupied, 1);
   } finally {
     if (ingress) await stop(ingress.child, ingress.origin);
     await stop(owner.child, owner.origin);
@@ -3988,13 +4252,13 @@ Deno.test("celld rejects unsigned internal Durable Object calls", async () => {
     CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
-    const denied = await fetch(`${origin}/__do/Counter:unsigned`, {
+    const denied = await fetch(`${internal(origin)}/__do/Counter:unsigned`, {
       method: "POST",
       body: JSON.stringify({ url: "http://cell/", method: "GET" }),
     });
     assertEquals(denied.status, 401);
     assertEquals(denied.headers.get("x-cells-peer-version"), "2");
-    assertEquals((await json(origin, "/state")).body.occupied, 0);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
   } finally {
     await stop(child, origin);
     await Deno.remove(dataDir, { recursive: true });
@@ -4256,10 +4520,10 @@ Deno.test("celld releases residency when cell storage cannot open", async () => 
     CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
-    const failed = await json(origin, "/do/broken");
+    const failed = await internalJson(origin, "/do/broken");
     assertEquals(failed.response.status, 503);
     assertEquals(failed.body, { error: "RuntimeFailed" });
-    assertEquals((await json(origin, "/state")).body, {
+    assertEquals((await internalJson(origin, "/state")).body, {
       ownership: "memory",
       occupied: 0,
       evicting: 0,
@@ -4279,7 +4543,7 @@ Deno.test("celld releases residency when cell storage cannot open", async () => 
 Deno.test("celld publishes before routing and cleanup releases residency", async () => {
   const { child, origin } = await start();
   try {
-    const first = await json(origin, "/cell/a");
+    const first = await internalJson(origin, "/cell/a");
     assert(first.response.ok);
     assertEquals(first.body, { route: "local", cell: "a" });
 
@@ -4295,11 +4559,11 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
       stops: 0,
     });
 
-    const warm = await json(origin, "/cell/a");
+    const warm = await internalJson(origin, "/cell/a");
     assert(warm.response.ok);
-    assertEquals((await json(origin, "/state")).body.publishes, 1);
+    assertEquals((await internalJson(origin, "/state")).body.publishes, 1);
 
-    assert((await fetch(`${origin}/evict/a`)).ok);
+    assert((await fetch(`${internal(origin)}/evict/a`)).ok);
     assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 0,
@@ -4312,7 +4576,7 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
       stops: 1,
     });
 
-    const second = await json(origin, "/cell/b");
+    const second = await internalJson(origin, "/cell/b");
     assert(second.response.ok);
     assertEquals(second.body, { route: "local", cell: "b" });
   } finally {
@@ -4323,10 +4587,10 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
 Deno.test("celld publish failure never leaks a resident route and retries cleanly", async () => {
   const { child, origin } = await start({ CELLD_TEST_FAIL_PUBLISH_ONCE: "1" });
   try {
-    const failed = await json(origin, "/cell/x");
+    const failed = await internalJson(origin, "/cell/x");
     assertEquals(failed.response.status, 503);
     assertEquals(failed.body, { error: "PublishFailed" });
-    assertEquals((await json(origin, "/state")).body, {
+    assertEquals((await internalJson(origin, "/state")).body, {
       ownership: "memory",
       occupied: 0,
       evicting: 0,
@@ -4338,10 +4602,10 @@ Deno.test("celld publish failure never leaks a resident route and retries cleanl
       stops: 1,
     });
 
-    const retried = await json(origin, "/cell/x");
+    const retried = await internalJson(origin, "/cell/x");
     assert(retried.response.ok);
     assertEquals(retried.body, { route: "local", cell: "x" });
-    assertEquals((await json(origin, "/state")).body, {
+    assertEquals((await internalJson(origin, "/state")).body, {
       ownership: "memory",
       occupied: 1,
       evicting: 0,
@@ -4361,7 +4625,7 @@ Deno.test("celld drives conditional ownership through the real S3 adapter", asyn
   const s3 = new S3Fixture();
   const { child, origin } = await start(s3Environment(s3, "node-a"));
   try {
-    const activated = await json(origin, "/cell/new-cell");
+    const activated = await internalJson(origin, "/cell/new-cell");
     assertEquals(activated.response.status, 200);
     assertEquals(s3.read("cells/new-cell/own.json"), { node: "node-a", epoch: 1 });
     assertEquals(
@@ -4372,7 +4636,7 @@ Deno.test("celld drives conditional ownership through the real S3 adapter", asyn
         ifNoneMatch: "*",
       }],
     );
-    assertEquals((await json(origin, "/state")).body.ownership, "s3");
+    assertEquals((await internalJson(origin, "/state")).body.ownership, "s3");
   } finally {
     await stop(child, origin);
     await s3.server.shutdown();
@@ -4384,7 +4648,7 @@ Deno.test("celld reconciles a self-node lease create that committed before error
   s3.failAfterCommitKey = "nodes/node-a.json";
   const { child, origin } = await start(s3Environment(s3, "node-a"));
   try {
-    assertEquals((await json(origin, "/state")).body.ownership, "s3");
+    assertEquals((await internalJson(origin, "/state")).body.ownership, "s3");
     const lease = s3.read("nodes/node-a.json");
     const { load, probe_public_key: probePublicKey, ...leaseFields } = lease;
     assertEquals(leaseFields, {
@@ -4425,7 +4689,7 @@ Deno.test("celld routes a live S3 owner and conditionally takes over an expired 
   const staleEtag = s3.objects.get("cells/stale-cell/own.json")!.etag;
   const { child, origin } = await start(s3Environment(s3, "node-a"));
   try {
-    const live = await json(origin, "/cell/live-cell");
+    const live = await internalJson(origin, "/cell/live-cell");
     assertEquals(live.response.status, 307);
     assertEquals(live.body, {
       route: "remote",
@@ -4448,7 +4712,7 @@ Deno.test("celld routes a live S3 owner and conditionally takes over an expired 
     await new Promise((resolve) =>
       setTimeout(resolve, Math.max(0, liveLeaseExpiresMs - Date.now() + 25))
     );
-    const stale = await json(origin, "/cell/stale-cell");
+    const stale = await internalJson(origin, "/cell/stale-cell");
     assertEquals(stale.response.status, 200);
     assertEquals(s3.read("cells/stale-cell/own.json"), { node: "node-a", epoch: 12 });
     assertEquals(
@@ -4466,7 +4730,7 @@ Deno.test("celld reconciles an S3 CAS whose error arrives after commit", async (
   s3.failAfterCommitKey = "cells/ambiguous/own.json";
   const { child, origin } = await start(s3Environment(s3, "node-a"));
   try {
-    const activated = await json(origin, "/cell/ambiguous");
+    const activated = await internalJson(origin, "/cell/ambiguous");
     assertEquals(activated.response.status, 200);
     assertEquals(activated.body, { route: "local", cell: "ambiguous" });
     assertEquals(s3.read("cells/ambiguous/own.json"), { node: "node-a", epoch: 1 });
@@ -4490,7 +4754,7 @@ Deno.test("celld processes another request while an ownership effect is in fligh
     CELLD_MAX_RESIDENT_CELLS: "2",
   });
   try {
-    const slow = json(origin, "/cell/slow");
+    const slow = internalJson(origin, "/cell/slow");
     while (
       !s3.requests.some((request) =>
         request.method === "GET" && request.key === "cells/slow/own.json"
@@ -4499,7 +4763,7 @@ Deno.test("celld processes another request while an ownership effect is in fligh
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     const fast = await Promise.race([
-      json(origin, "/cell/fast"),
+      internalJson(origin, "/cell/fast"),
       new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error("fast request blocked behind slow S3 GET")), 400)
       ),
@@ -4522,7 +4786,7 @@ Deno.test("celld self-fences while an S3 lease renewal remains hung", async () =
   });
   let exited = false;
   try {
-    const activated = await json(origin, "/cell/fenced-cell");
+    const activated = await internalJson(origin, "/cell/fenced-cell");
     assertEquals(activated.response.status, 200);
     const renewalDeadline = Date.now() + 1_000;
     while (

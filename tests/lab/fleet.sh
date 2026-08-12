@@ -120,6 +120,7 @@ need_config() {
   : "${LAB_VM_DISK:?LAB_VM_DISK is required}"
   : "${LAB_VM_IMAGE:?LAB_VM_IMAGE is required}"
   : "${LAB_PORT:=8080}"
+  : "${LAB_INTERNAL_PORT:=8081}"
   : "${LAB_HEAP_KB:=100}"
   : "${LAB_IDLE_EVICT_S:=86400}"
   : "${LAB_ALARM_RESIDENT_MS:=3600000}"
@@ -2341,12 +2342,12 @@ configure() {
       container_gid=$(ssh "${SSH_OPTS[@]}" "$(target "$node")" 'id -g celld')
       service_user=root
       exec_start_pre="ExecStartPre=-/usr/bin/docker rm -f celld"
-      exec_start="ExecStart=/usr/bin/docker run --rm --name celld --network host --user $container_uid:$container_gid --env-file /etc/cells-release-lab.env --volume /var/lib/celld:/var/lib/celld $runtime_image --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $advertise:$LAB_PORT"
+      exec_start="ExecStart=/usr/bin/docker run --rm --name celld --network host --user $container_uid:$container_gid --env-file /etc/cells-release-lab.env --volume /var/lib/celld:/var/lib/celld $runtime_image --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --internal-listen $advertise:$LAB_INTERNAL_PORT --advertise $advertise:$LAB_INTERNAL_PORT"
       exec_stop="ExecStop=-/usr/bin/docker stop --time 30 celld"
     else
       service_user=celld
       exec_start_pre=
-      exec_start="ExecStart=/usr/local/bin/celld --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --advertise $advertise:$LAB_PORT"
+      exec_start="ExecStart=/usr/local/bin/celld --bucket s3://$LAB_BUCKET --endpoint $LAB_ENDPOINT --region $LAB_R2_REGION --listen 0.0.0.0:$LAB_PORT --internal-listen $advertise:$LAB_INTERNAL_PORT --advertise $advertise:$LAB_INTERNAL_PORT"
       exec_stop=
     fi
 
@@ -2379,12 +2380,12 @@ ReadWritePaths=/var/lib/celld
 WantedBy=multi-user.target
 UNIT
     install_egress_deny "$node"
-    # The image ships ufw default-deny with only ssh open; tailscale used
-    # to add its own allowance, so only vpc mode must open the peer port,
+    # The image ships ufw default-deny with only ssh open; Tailscale adds
+    # its own allowance, so only VPC mode must open both service ports,
     # and only to the private subnet — the public interface stays shut.
     if [[ "$LAB_OVERLAY" == vpc ]]; then
       ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-        "sudo ufw allow proto tcp from $LAB_VPC_CIDR to any port $LAB_PORT >/dev/null"
+        "sudo ufw allow proto tcp from $LAB_VPC_CIDR to any port $LAB_PORT >/dev/null && sudo ufw allow proto tcp from $LAB_VPC_CIDR to any port $LAB_INTERNAL_PORT >/dev/null"
     fi
     if ((loaded)); then
       ssh "${SSH_OPTS[@]}" "$(target "$node")" \
@@ -2547,7 +2548,7 @@ wait_mix_healthy() {
 }
 
 reload_loaded() {
-  local from_node="" only_node="" node output baseline_restoring
+  local from_node="" only_node="" node advertise output baseline_restoring
   local restore_ceiling step_started_us t0 t1 t2 t3 started=0
   if [[ "${1:-}" == --from ]]; then
     from_node=${2:-}
@@ -2603,12 +2604,14 @@ reload_loaded() {
       echo "resuming reload at $node"
     fi
     echo "reloading $node (restore ceiling $restore_ceiling)"
+    advertise=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .ip' \
+      "$STATE/overlay.json")
     step_started_us=$(( $(date +%s) * 1000000 ))
     t0=$SECONDS
     ssh "${SSH_OPTS[@]}" "$(target "$node")" "bash -s" <<REMOTE
 set -euo pipefail
 curl -fsS --max-time 2 -X POST \
-  "http://127.0.0.1:${LAB_PORT}/shutdown?handoff=preserve" >/dev/null
+  "http://${advertise}:${LAB_INTERNAL_PORT}/shutdown?handoff=preserve" >/dev/null
 # A predecessor can predate celld's bounded transport drain. Close any
 # connections that survived its two-second grace, so one idle or streaming
 # HTTP connection cannot consume the complete preserve deadline and discard
@@ -2664,7 +2667,7 @@ node_diagnose_line() {
   local node=$1 output=$2 advertise
   advertise=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .ip' \
     "$STATE/overlay.json")
-  grep -F " at $advertise:$LAB_PORT " <<<"$output" | head -n 1 || true
+  grep -F " at $advertise:$LAB_INTERNAL_PORT " <<<"$output" | head -n 1 || true
 }
 
 load_field() {
@@ -2751,9 +2754,11 @@ wait_reloaded_node() {
 }
 
 node_state_load() {
-  local node=$1
+  local node=$1 advertise
+  advertise=$(jq -er --arg node "$node" '.[] | select(.node == $node) | .ip' \
+    "$STATE/overlay.json")
   ssh "${SSH_OPTS[@]}" "$(target "$node")" \
-    "curl -fsS --max-time 2 'http://127.0.0.1:${LAB_PORT}/state' | \
+    "curl -fsS --max-time 2 'http://${advertise}:${LAB_INTERNAL_PORT}/state' | \
      jq -er 'if ((.occupied | type) == \"number\" and \
                     (.restoring | type) == \"number\" and \
                     .shedding == null) \

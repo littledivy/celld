@@ -124,8 +124,10 @@ async function publicHelpListsConfigurationSurface(): Promise<void> {
       "CELLD_BUCKET",
       "S3_ENDPOINT",
       "AWS_ACCESS_KEY_ID",
+      "CELLD_ADDR",
       "CELLD_ADVERTISE",
       "CELLD_ESBUILD",
+      "CELLD_INTERNAL_ADDR",
       "CELLD_MAX_RESIDENT_CELLS",
       "CELLD_PRESSURE_OWNERSHIP",
       "CELLD_VARS_FILE",
@@ -189,8 +191,6 @@ async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
         "--endpoint",
         origin(bucket.server),
         "--listen",
-        `127.0.0.1:${port}`,
-        "--advertise",
         `127.0.0.1:${port}`,
       ],
       env: {
@@ -657,8 +657,6 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
       origin(bucket.server),
       "--listen",
       `127.0.0.1:${port}`,
-      "--advertise",
-      `127.0.0.1:${port}`,
     ],
     env: {
       TMPDIR: runtime,
@@ -844,8 +842,6 @@ async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
       origin(bucket.server),
       "--listen",
       `127.0.0.1:${port}`,
-      "--advertise",
-      `127.0.0.1:${port}`,
     ],
     env: {
       TMPDIR: runtime,
@@ -952,8 +948,6 @@ async function concurrentBlockConcurrencyWhileStaysAtomic(): Promise<void> {
       "--endpoint",
       origin(bucket.server),
       "--listen",
-      `127.0.0.1:${port}`,
-      "--advertise",
       `127.0.0.1:${port}`,
     ],
     env: {
@@ -1074,8 +1068,6 @@ async function socketFramesStayOrderedPerSocket(): Promise<void> {
       "--endpoint",
       origin(bucket.server),
       "--listen",
-      `127.0.0.1:${port}`,
-      "--advertise",
       `127.0.0.1:${port}`,
     ],
     env: {
@@ -1201,8 +1193,6 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
       "--endpoint",
       origin(bucket.server),
       "--listen",
-      `127.0.0.1:${port}`,
-      "--advertise",
       `127.0.0.1:${port}`,
     ],
     env: {
@@ -1378,6 +1368,8 @@ async function cancelledColdRoutesReleaseActivationAdmission(): Promise<void> {
     prefix: "celld-activation-cancel-",
   });
   const port = availableLoopbackPort();
+  let internalPort = availableLoopbackPort();
+  while (internalPort === port) internalPort = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
       "--bucket",
@@ -1390,6 +1382,7 @@ async function cancelledColdRoutesReleaseActivationAdmission(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "activation-cancel",
+      CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}`,
       CELLD_WORKERS: "32",
       CELLD_ACTIVATIONS: "1",
       CELLD_TTL_MS: "10000",
@@ -1414,7 +1407,7 @@ async function cancelledColdRoutesReleaseActivationAdmission(): Promise<void> {
     const admissionDeadline = Date.now() + 10_000;
     let restoring = 0;
     while (restoring < controllers.length && Date.now() < admissionDeadline) {
-      const state = await fetch(`http://127.0.0.1:${port}/state`, {
+      const state = await fetch(`http://127.0.0.1:${internalPort}/state`, {
         signal: AbortSignal.timeout(1_000),
       });
       restoring = Number(
@@ -1439,7 +1432,7 @@ async function cancelledColdRoutesReleaseActivationAdmission(): Promise<void> {
 
     const cancellationDeadline = Date.now() + 5_000;
     while (restoring > 1 && Date.now() < cancellationDeadline) {
-      const state = await fetch(`http://127.0.0.1:${port}/state`, {
+      const state = await fetch(`http://127.0.0.1:${internalPort}/state`, {
         signal: AbortSignal.timeout(1_000),
       });
       restoring = Number(
@@ -1564,6 +1557,8 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
     prefix: "celld-planned-reload-",
   });
   const port = availableLoopbackPort();
+  let internalPort = availableLoopbackPort();
+  while (internalPort === port) internalPort = availableLoopbackPort();
   const spawn = () =>
     new Deno.Command(binary, {
       args: [
@@ -1578,6 +1573,7 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
         TMPDIR: runtimeDirectory,
         CELLD_WATCH: runtimeDirectory,
         CELLD_NODE: node,
+        CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}`,
         CELLD_SHUTDOWN_DRAIN_MS: "5000",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -1618,7 +1614,7 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
 
     const preserveStarted = Date.now();
     const response = await fetch(
-      `http://127.0.0.1:${port}/shutdown?handoff=preserve`,
+      `http://127.0.0.1:${internalPort}/shutdown?handoff=preserve`,
       { method: "POST" },
     );
     assert.equal(response.status, 200);
@@ -1677,7 +1673,7 @@ async function plannedReloadPreservesCellOwnership(): Promise<void> {
       "a clean reload must not discover or restore the cell through R2",
     );
     await fetch(
-      `http://127.0.0.1:${port}/shutdown?handoff=preserve`,
+      `http://127.0.0.1:${internalPort}/shutdown?handoff=preserve`,
       { method: "POST" },
     );
     const replacementStatus = await child.status;
@@ -1742,8 +1738,17 @@ async function plannedReloadRetiresColdRestore(): Promise<void> {
   });
   const sourcePort = availableLoopbackPort();
   const targetPort = availableLoopbackPort();
+  let targetInternalPort = availableLoopbackPort();
+  while ([sourcePort, targetPort].includes(targetInternalPort)) {
+    targetInternalPort = availableLoopbackPort();
+  }
   const children: Deno.ChildProcess[] = [];
-  const spawn = (node: string, port: number, directory: string) => {
+  const spawn = (
+    node: string,
+    port: number,
+    directory: string,
+    internalPort?: number,
+  ) => {
     const child = new Deno.Command(binary, {
       args: [
         "--bucket",
@@ -1757,6 +1762,7 @@ async function plannedReloadRetiresColdRestore(): Promise<void> {
         TMPDIR: directory,
         CELLD_WATCH: directory,
         CELLD_NODE: node,
+        ...(internalPort === undefined ? {} : { CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}` }),
         CELLD_TTL_MS: "1000",
         CELLD_SHUTDOWN_DRAIN_MS: "2000",
         AWS_ACCESS_KEY_ID: "standalone-access",
@@ -1788,7 +1794,12 @@ async function plannedReloadRetiresColdRestore(): Promise<void> {
     assert.equal(predecessorStatus.success, false);
     await new Promise((resolve) => setTimeout(resolve, 1_500));
 
-    let target = spawn("preserve-target", targetPort, targetDirectory);
+    let target = spawn(
+      "preserve-target",
+      targetPort,
+      targetDirectory,
+      targetInternalPort,
+    );
     await waitForBody(targetPort, '{"ok":true}', "/__celld/health");
     const targetPut = await fetch(
       `http://127.0.0.1:${targetPort}/?name=warm&put=preserved`,
@@ -1815,7 +1826,7 @@ async function plannedReloadRetiresColdRestore(): Promise<void> {
 
     const shutdownStarted = Date.now();
     const response = await fetch(
-      `http://127.0.0.1:${targetPort}/shutdown?handoff=preserve`,
+      `http://127.0.0.1:${targetInternalPort}/shutdown?handoff=preserve`,
       { method: "POST" },
     );
     assert.equal(response.status, 200);
@@ -1828,7 +1839,12 @@ async function plannedReloadRetiresColdRestore(): Promise<void> {
     await coldRequest;
 
     const restartRequestsAt = bucket.requests.length;
-    target = spawn("preserve-target", targetPort, targetDirectory);
+    target = spawn(
+      "preserve-target",
+      targetPort,
+      targetDirectory,
+      targetInternalPort,
+    );
     await waitForBody(targetPort, '{"ok":true}', "/__celld/health");
     assert.equal(
       await (await fetch(`http://127.0.0.1:${targetPort}/?name=warm`)).text(),
@@ -1852,7 +1868,7 @@ async function plannedReloadRetiresColdRestore(): Promise<void> {
       "a concurrent cold restore must not force warm replica reconstruction",
     );
     await fetch(
-      `http://127.0.0.1:${targetPort}/shutdown?handoff=preserve`,
+      `http://127.0.0.1:${targetInternalPort}/shutdown?handoff=preserve`,
       { method: "POST" },
     );
     const replacementStatus = await waitForExit(target, 3_000);

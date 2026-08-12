@@ -74,11 +74,12 @@ docker run --rm --network host \
   --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
   --region auto \
   --listen 0.0.0.0:8080 \
-  --advertise node-a.internal:8080
+  --internal-listen 10.0.0.12:8081 \
+  --advertise node-a.internal:8081
 ```
 
-Drop `--endpoint`/`--region` for real AWS S3. Behind a load balancer,
-give each node a distinct `--advertise` its peers can reach.
+Drop `--endpoint` and `--region` for AWS S3. Expose port 8080 through the load
+balancer, and keep port 8081 on the private network.
 
 ## Run it
 
@@ -92,7 +93,8 @@ celld deploy . \
 celld \
   --bucket s3://my-cells-bucket \
   --listen 0.0.0.0:8080 \
-  --advertise 10.0.0.12:8080
+  --internal-listen 10.0.0.12:8081 \
+  --advertise 10.0.0.12:8081
 ```
 
 Use `--endpoint` for another S3-compatible service and `--region` when it
@@ -104,7 +106,7 @@ uses Application Default Credentials. celld rejects an S3 `--endpoint` for a
 ```sh
 celld deploy . --bucket gs://my-cells-bucket
 celld --bucket gs://my-cells-bucket --listen 0.0.0.0:8080 \
-  --advertise 10.0.0.12:8080
+  --internal-listen 10.0.0.12:8081 --advertise 10.0.0.12:8081
 ```
 
 A fleet runs one application, and every node loads its
@@ -116,14 +118,17 @@ Wrangler config subset—including co-deployed or asset-only static
 assets—and writes those objects directly. Every node discovers owners and
 peers from bucket leases; there is no account or join service.
 
-Peer HTTP does not terminate TLS. Put every advertised address on a trusted
-private network or an encrypted overlay such as WireGuard or Tailscale; do not
-publish the peer port directly. A literal public IP is rejected unless
-`--unsafe-public-advertise` is supplied explicitly. The first current node creates
-`fleet/peer-auth.json` in the bucket. All peer requests are protocol-versioned,
-body-bound, HMAC-authenticated, clock-bounded, and replay-protected with that
-fleet secret. Treat access to the bucket and its credentials as fleet
-administrator access.
+Peer HTTP and the operator API use the internal listener. Put every advertised
+address on a trusted private network or an encrypted overlay such as WireGuard
+or Tailscale. Do not publish the internal port. celld rejects a literal public
+IP unless you supply `--unsafe-public-advertise`. An explicit advertised
+address requires an explicit internal-listener address. celld cannot verify a
+hostname or a translated port, so you must route the advertised address to the
+internal listener. The first current node creates `fleet/peer-auth.json` in the
+bucket. All peer requests are
+protocol-versioned, body-bound, HMAC-authenticated, clock-bounded, and
+replay-protected with that fleet secret. Treat access to the bucket and its
+credentials as fleet administrator access.
 
 ## Operate a fleet
 
@@ -145,7 +150,7 @@ Set a hard resident-cell limit on each loaded node:
 ```sh
 CELLD_MAX_RESIDENT_CELLS=1000 \
 celld --bucket s3://my-cells-bucket --listen 0.0.0.0:8080 \
-  --advertise node-a.internal:8080
+  --internal-listen 10.0.0.12:8081 --advertise node-a.internal:8081
 ```
 
 celld enables an RSS threshold at 80% of the available memory by default. Set

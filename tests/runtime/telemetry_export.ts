@@ -118,22 +118,28 @@ function freePort(): number {
 
 async function startCelld(
   env: Record<string, string>,
-): Promise<{ child: Deno.ChildProcess; origin: string }> {
+): Promise<{ child: Deno.ChildProcess; origin: string; internalOrigin: string }> {
   const port = freePort();
+  let internalPort = freePort();
+  while (internalPort === port) internalPort = freePort();
   const child = new Deno.Command(binary, {
     env: {
       ...Deno.env.toObject(),
       CELLD_ADDR: `127.0.0.1:${port}`,
+      CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}`,
       ...env,
     },
     stdout: "null",
     stderr: "piped",
   }).spawn();
   const origin = `http://127.0.0.1:${port}`;
+  const internalOrigin = `http://127.0.0.1:${internalPort}`;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     try {
-      if ((await fetch(`${origin}/__celld/health`)).ok) return { child, origin };
+      if ((await fetch(`${origin}/__celld/health`)).ok) {
+        return { child, origin, internalOrigin };
+      }
     } catch { /* still starting */ }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
@@ -144,8 +150,8 @@ async function startCelld(
   fail(`celld did not become ready: ${stderr}`);
 }
 
-async function stopCelld(child: Deno.ChildProcess, origin: string): Promise<void> {
-  await fetch(`${origin}/shutdown`).catch(() => {});
+async function stopCelld(child: Deno.ChildProcess, internalOrigin: string): Promise<void> {
+  await fetch(`${internalOrigin}/shutdown`, { method: "POST" }).catch(() => {});
   await child.status;
   await child.stderr.cancel();
 }
@@ -194,7 +200,7 @@ async function parquetLeg(duckdbBin: string): Promise<void> {
     `${work}/app.js`,
     SCRIPT.replace("OUTBOUND_URL", `${s3.origin()}/export-test-probe`),
   );
-  const { child, origin } = await startCelld({
+  const { child, origin, internalOrigin } = await startCelld({
     // The fixture serves exactly one bucket, by this name.
     CELLD_TEST_BUCKET: "managed-test",
     CELLD_NODE: "export-node",
@@ -296,7 +302,7 @@ SELECT count(*) AS errored FROM traces
     }
     console.error("telemetry-export: parquet leg passed (duckdb read both signals)");
   } finally {
-    await stopCelld(child, origin);
+    await stopCelld(child, internalOrigin);
     await s3.server.shutdown();
     await Deno.remove(work, { recursive: true });
   }
@@ -340,7 +346,7 @@ service:
     collect(collector.stderr),
   ]);
   await Deno.writeTextFile(`${work}/app.js`, SCRIPT.replace("OUTBOUND_URL", "http://127.0.0.1:9/"));
-  const { child, origin } = await startCelld({
+  const { child, origin, internalOrigin } = await startCelld({
     CELLD_TEST_SCRIPT_PATH: `${work}/app.js`,
     CELLD_TEST_DO_CLASSES: "Probe",
     CELLD_TEST_DO_BINDINGS: "PROBE=Probe",
@@ -397,7 +403,7 @@ service:
     }
     console.error("telemetry-export: collector leg passed (otelcol decoded both signals)");
   } finally {
-    await stopCelld(child, origin);
+    await stopCelld(child, internalOrigin);
     collector.kill("SIGTERM");
     await collector.status;
     await logPump;

@@ -6,6 +6,7 @@ const INITIAL_CHECKSUM = "cbf29ce484222325";
 
 interface Manifest {
   ingresses: string[];
+  internals: string[];
 }
 
 interface RuntimeState {
@@ -24,7 +25,7 @@ interface ResidencySnapshot {
   resident_scopes: string[];
   failures: string[];
   nodes: Array<{
-    ingress: string;
+    internal: string;
     occupied: number;
     shedding: string | null;
     residents: string[];
@@ -290,7 +291,14 @@ async function run(options: WorkingSetOptions) {
   if (!Array.isArray(manifest.ingresses) || manifest.ingresses.length === 0) {
     throw new Error("manifest must contain at least one ingress");
   }
+  if (
+    !Array.isArray(manifest.internals) ||
+    manifest.internals.length !== manifest.ingresses.length
+  ) {
+    throw new Error("manifest must contain one internal address for each ingress");
+  }
   for (const ingress of manifest.ingresses) new URL(ingress);
+  for (const internal of manifest.internals) new URL(internal);
   await Deno.mkdir(dirname(options.results), { recursive: true });
   await Deno.mkdir(dirname(options.corpus), { recursive: true });
   const output = await Deno.open(options.results, {
@@ -356,7 +364,7 @@ async function run(options: WorkingSetOptions) {
   }
   let residencyFailures = 0;
   const seededResidency = await captureResidency(
-    manifest.ingresses,
+    manifest.internals,
     "seed_complete",
     options.requestTimeoutMs,
     emit,
@@ -388,7 +396,13 @@ async function run(options: WorkingSetOptions) {
   let phaseFailures = 0;
   const phaseSummaries: Record<string, unknown>[] = [];
   for (const phase of phasePlan(options)) {
-    const summary = await runPhase(manifest.ingresses, options, phase, emit);
+    const summary = await runPhase(
+      manifest.ingresses,
+      manifest.internals,
+      options,
+      phase,
+      emit,
+    );
     phaseSummaries.push(summary);
     phaseFailures += Number(summary.failures);
     residencyFailures += Number(summary.residency_snapshot_failures);
@@ -414,7 +428,7 @@ async function run(options: WorkingSetOptions) {
     }
   });
   const finalResidency = await captureResidency(
-    manifest.ingresses,
+    manifest.internals,
     "final_sample",
     options.requestTimeoutMs,
     emit,
@@ -523,6 +537,7 @@ async function seedCell(
 
 async function runPhase(
   ingresses: string[],
+  internals: string[],
   options: WorkingSetOptions,
   phase: PhasePlan,
   emit: (value: Record<string, unknown>) => void,
@@ -586,7 +601,7 @@ async function runPhase(
   emit({ type: "phase_settle_start", phase: phase.name, duration_ms: options.settleDurationMs });
   await delay(options.settleDurationMs);
   const residency = await captureResidency(
-    ingresses,
+    internals,
     phase.name,
     options.requestTimeoutMs,
     emit,
@@ -619,15 +634,15 @@ async function runPhase(
 }
 
 async function captureResidency(
-  ingresses: string[],
+  internals: string[],
   phase: string,
   timeoutMs: number,
   emit: (value: Record<string, unknown>) => void,
 ): Promise<ResidencySnapshot> {
   const failures: string[] = [];
-  const nodes = await Promise.all(ingresses.map(async (ingress) => {
+  const nodes = await Promise.all(internals.map(async (internal) => {
     try {
-      const response = await fetch(new URL("/state", trailingSlash(ingress)), {
+      const response = await fetch(new URL("/state", trailingSlash(internal)), {
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -640,15 +655,15 @@ async function captureResidency(
         throw new Error("invalid /state payload");
       }
       return {
-        ingress,
+        internal,
         occupied: state.occupied as number,
         shedding: typeof state.shedding === "string" ? state.shedding : null,
         residents: state.residents as string[],
         published: state.published.length,
       };
     } catch (error) {
-      failures.push(`${ingress}: ${error instanceof Error ? error.message : String(error)}`);
-      return { ingress, occupied: 0, shedding: null, residents: [], published: 0 };
+      failures.push(`${internal}: ${error instanceof Error ? error.message : String(error)}`);
+      return { internal, occupied: 0, shedding: null, residents: [], published: 0 };
     }
   }));
   const counts = new Map<string, number>();

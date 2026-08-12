@@ -86,8 +86,6 @@ export async function concurrentCapacityHandoffsReserveBeforeActivation(): Promi
         origin(bucket.server),
         "--listen",
         `127.0.0.1:${port}`,
-        "--advertise",
-        `127.0.0.1:${port}`,
       ],
       env: {
         TMPDIR: runtimes[index],
@@ -275,8 +273,6 @@ export async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<voi
       origin(bucket.server),
       "--listen",
       `127.0.0.1:${port}`,
-      "--advertise",
-      `127.0.0.1:${port}`,
     ],
     env: environment,
     stdout: "null",
@@ -385,8 +381,6 @@ export async function idleEvictionRechecksAfterSlowReplicaVerification(): Promis
       "--endpoint",
       origin(bucket.server),
       "--listen",
-      `127.0.0.1:${port}`,
-      "--advertise",
       `127.0.0.1:${port}`,
     ],
     env: {
@@ -524,8 +518,6 @@ export async function fullNodeDeclinesPlacementsToSpare(): Promise<void> {
         "--endpoint",
         origin(bucket.server),
         "--listen",
-        `127.0.0.1:${port}`,
-        "--advertise",
         `127.0.0.1:${port}`,
       ],
       env: {
@@ -688,6 +680,8 @@ export async function fullNodeDeclinesPlacementsToSpare(): Promise<void> {
         origin(bucket.server),
         "--listen",
         "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
         "--advertise",
         "8.8.8.8:80",
       ],
@@ -711,6 +705,8 @@ export async function fullNodeDeclinesPlacementsToSpare(): Promise<void> {
         origin(bucket.server),
         "--listen",
         "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
         "--advertise",
         "8.8.8.8:80",
         "--unsafe-public-advertise",
@@ -733,6 +729,8 @@ export async function fullNodeDeclinesPlacementsToSpare(): Promise<void> {
         "--endpoint",
         origin(bucket.server),
         "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
         "127.0.0.1:0",
         "--advertise",
         "100.64.0.1:80",
@@ -895,6 +893,10 @@ export async function rssLatchedNodeRefusesAdmissionToSpare(): Promise<void> {
   const portLatched = availableLoopbackPort();
   let portSpare = availableLoopbackPort();
   while (portSpare === portLatched) portSpare = availableLoopbackPort();
+  let internalPortLatched = availableLoopbackPort();
+  while ([portLatched, portSpare].includes(internalPortLatched)) {
+    internalPortLatched = availableLoopbackPort();
+  }
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
     CELLD_WORKERS: "1",
@@ -912,6 +914,7 @@ export async function rssLatchedNodeRefusesAdmissionToSpare(): Promise<void> {
     runtime: string,
     node: string,
     rssCapMb?: number,
+    internalPort?: number,
   ) =>
     new Deno.Command(binary, {
       args: [
@@ -921,14 +924,13 @@ export async function rssLatchedNodeRefusesAdmissionToSpare(): Promise<void> {
         origin(bucket.server),
         "--listen",
         `127.0.0.1:${port}`,
-        "--advertise",
-        `127.0.0.1:${port}`,
       ],
       env: {
         ...commonEnvironment,
         TMPDIR: runtime,
         CELLD_NODE: node,
         ...(rssCapMb === undefined ? {} : { CELLD_MAX_RSS_MB: String(rssCapMb) }),
+        ...(internalPort === undefined ? {} : { CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}` }),
       },
       stdout: "null",
       stderr: "inherit",
@@ -948,7 +950,13 @@ export async function rssLatchedNodeRefusesAdmissionToSpare(): Promise<void> {
   try {
     // A 16 MB ceiling is far below any real celld footprint, so the first
     // load sample latches the node.
-    const latched = startNode(portLatched, latchedRuntime, "rss-latched", 16);
+    const latched = startNode(
+      portLatched,
+      latchedRuntime,
+      "rss-latched",
+      16,
+      internalPortLatched,
+    );
     const spare = startNode(portSpare, spareRuntime, "rss-spare");
     children.push(latched, spare);
 
@@ -956,7 +964,7 @@ export async function rssLatchedNodeRefusesAdmissionToSpare(): Promise<void> {
     for (;;) {
       try {
         const state = await (await fetch(
-          `http://127.0.0.1:${portLatched}/state`,
+          `http://127.0.0.1:${internalPortLatched}/state`,
           { signal: AbortSignal.timeout(2_000) },
         )).json() as { shedding: unknown };
         if (state.shedding !== null) break;
@@ -1091,8 +1099,6 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
       origin(bucket.server),
       "--listen",
       `127.0.0.1:${port}`,
-      "--advertise",
-      `127.0.0.1:${port}`,
     ],
     env: {
       TMPDIR: runtime,
@@ -1198,8 +1204,6 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
         "--endpoint",
         origin(bucket.server),
         "--listen",
-        `127.0.0.1:${ingressPort}`,
-        "--advertise",
         `127.0.0.1:${ingressPort}`,
       ],
       env: {
@@ -1314,8 +1318,6 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       "--endpoint",
       origin(bucket.server),
       "--listen",
-      `127.0.0.1:${port}`,
-      "--advertise",
       `127.0.0.1:${port}`,
     ],
     env: {
@@ -1555,6 +1557,8 @@ export async function abandonedCapacityWaitIsCancelledNotRetained(): Promise<voi
   });
   const runtime = await Deno.makeTempDir({ prefix: "cap-cancel-runtime-" });
   const port = availableLoopbackPort();
+  let internalPort = availableLoopbackPort();
+  while (internalPort === port) internalPort = availableLoopbackPort();
   const child = new Deno.Command(binary, {
     args: [
       "--bucket",
@@ -1563,12 +1567,11 @@ export async function abandonedCapacityWaitIsCancelledNotRetained(): Promise<voi
       origin(bucket.server),
       "--listen",
       `127.0.0.1:${port}`,
-      "--advertise",
-      `127.0.0.1:${port}`,
     ],
     env: {
       TMPDIR: runtime,
       CELLD_NODE: "cap-cancel-node",
+      CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}`,
       CELLD_WORKERS: "4",
       CELLD_TTL_MS: "10000",
       CELLD_IDLE_EVICT_S: "3600",
@@ -1598,7 +1601,7 @@ export async function abandonedCapacityWaitIsCancelledNotRetained(): Promise<voi
     // disconnects while the route is still resolving.
     const controller = new AbortController();
     const abandoned = fetch(
-      `http://127.0.0.1:${port}/do/cap-cancel-abandoned`,
+      `http://127.0.0.1:${internalPort}/do/cap-cancel-abandoned`,
       { signal: controller.signal },
     ).then((response) => response.text(), () => "aborted");
     await settle(400);
@@ -1624,7 +1627,7 @@ export async function abandonedCapacityWaitIsCancelledNotRetained(): Promise<voi
       "freed capacity must not activate a request whose caller is gone",
     );
     const state = JSON.parse(
-      await (await fetch(`http://127.0.0.1:${port}/state`)).text(),
+      await (await fetch(`http://127.0.0.1:${internalPort}/state`)).text(),
     );
     assert.equal(
       state.residents.includes(abandonedScope),
@@ -1634,7 +1637,7 @@ export async function abandonedCapacityWaitIsCancelledNotRetained(): Promise<voi
 
     // A live request afterwards still activates the cell normally.
     const revived = await fetch(
-      `http://127.0.0.1:${port}/do/cap-cancel-abandoned`,
+      `http://127.0.0.1:${internalPort}/do/cap-cancel-abandoned`,
     );
     assert.equal(revived.status, 200);
     assert.equal(await revived.text(), "served");

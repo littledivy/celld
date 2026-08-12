@@ -2,28 +2,33 @@
 
 **Summary.** Adding the second and third box is the easiest part of this design
 and should be marketed as such: **there is no join.** You run the same binary
-with the same bucket URL; the bucket is the rendezvous, the membership list, and
-the routing table ([[design-principles]] #1). No seed list, no quorum, no
-consistent hashing, no even-node-count problem — two nodes is a valid cluster,
-so is one. Routing is the SDK reading the ownership record and connecting
-straight to the owner, which also means **no load balancer** (DigitalOcean's is
-$12/mo — more than two droplets). One honest limit remains: nodes must be
-mutually reachable on a private network. The other limit this page originally
-named — sticky ownership meaning a new node absorbs no existing load — is
-closed by pressure shedding (Limit 2 below, shipped).
+with the same bucket URL and each node's private address; the bucket is the
+rendezvous, the membership list, and the routing table ([[design-principles]]
+#1). No seed list, no quorum, no consistent hashing, no even-node-count problem
+— two nodes is a valid cluster, so is one. Routing is the SDK reading the
+ownership record and connecting straight to the owner, which also means **no
+load balancer** (DigitalOcean's is $12/mo — more than two droplets). One honest
+limit remains: nodes must be mutually reachable on a private network. The other
+limit this page originally named — sticky ownership meaning a new node absorbs
+no existing load — is closed by pressure shedding (Limit 2 below, shipped).
 
 ## The target UX (ry, 2026-07-22): "as easy as Tailscale"
 
 ```sh
 curl -fsSL https://celld.dev/install.sh | sh     # prebuilt binary; no local compilation
-celld --no-control-plane --bucket s3://my-bucket # creds from env / ~/.aws
+private_ip=10.0.0.12
+celld --no-control-plane --bucket s3://my-bucket \
+  --listen 0.0.0.0:8080 \
+  --internal-listen "$private_ip:8081" \
+  --advertise "$private_ip:8081"                # creds from env / ~/.aws
 ```
 
-Second VM, third VM: **byte-identical commands.** That is the whole cluster
-setup. The Tailscale analogy is exact in the part that matters — Tailscale is
-easy because a control plane does discovery and key exchange for you, and **our
-control plane is the bucket the user already supplies.** The bucket is the
-tailnet.
+The second and third VMs use the same command shape with their own private IPs.
+That is the whole cluster setup. The Tailscale analogy is exact in the part that
+matters — Tailscale is easy because a control plane does discovery and key
+exchange for you, and **our control plane is the bucket the user already
+supplies.** The bucket is the discovery plane; the VPC or overlay supplies
+reachability.
 
 **Bucket credentials should be the only credential.** The first node to start
 generates the cluster secret and writes `cluster.json`; later nodes read it with
@@ -58,12 +63,14 @@ have, as the bucket) _and_ NAT traversal via STUN/DERP relays (which we do not
 have, and which the 2026-07-16 routing-plane rejection forbids us from
 building). So:
 
-- VMs with public IPs, or sharing a VPC (same DO/Hetzner region) → works out of
-  the box, nothing to configure.
+- VMs sharing a VPC (same DO/Hetzner region) → bind and advertise each node's
+  VPC address. No separate overlay is necessary.
 - VMs behind NAT, mixed providers, home boxes → **tell the user to run actual
-  Tailscale.** `celld --advertise $(tailscale ip -4):8080` and the mesh
-  problem is solved by the people who solved it. This composes perfectly and
-  costs us zero engineering.
+  Tailscale.** Bind the internal listener with
+  `--internal-listen "$(tailscale ip -4):8081"`, then set
+  `--advertise "$(tailscale ip -4):8081"`. The public listener stays separate.
+  The mesh problem is solved by the people who solved it. This composes
+  perfectly and costs us zero engineering.
 
 Documenting "use Tailscale for the hard topology" is a stronger position than a
 half-built relay network, and it keeps the promise honest: we do discovery, not
@@ -87,10 +94,10 @@ rotation, and no ACME client in a `curl | sh` binary.
 Three conditions make it safe rather than negligent:
 
 1. **State the trust boundary loudly and refuse to be ambiguous about it.**
-   "celld speaks plaintext HTTP and must only be exposed on a network you trust:
-   a VPC, a LAN, or a WireGuard mesh. Never bind it to a public interface."
-   Ideally enforce it: refuse to bind a non-private address unless
-   `--insecure-public` is passed.
+   "celld speaks plaintext peer HTTP and must expose its internal listener only
+   on a network you trust: a VPC, a LAN, or a WireGuard mesh." Enforce the
+   common mistake: refuse a public advertised IP unless
+   `--unsafe-public-advertise` is passed.
 2. **Never send a replayable credential.** A bearer token over plaintext is
    harvested by anyone on-path and replayed forever — this is the one place
    where "no TLS" turns into a real vulnerability rather than a scope decision.

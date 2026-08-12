@@ -666,7 +666,7 @@ struct AppHandle {
     /// Concurrent outbound WebSockets one cell may hold, for the refusal
     /// message; the core enforces it.
     max_outbound_websockets: usize,
-    /// Set the instant a graceful shutdown begins, so `/health` reports
+    /// Set the instant a graceful shutdown begins, so `/__celld/health` reports
     /// unhealthy and a load balancer stops routing here before teardown.
     draining: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1041,7 +1041,11 @@ impl Actor {
             .and_then(|value| value.parse().ok())
             .unwrap_or(if managed { 0 } else { ttl_ms });
         let lease_spec = NodeLeaseSpec {
-            addr: std::env::var("CELLD_ADVERTISE").unwrap_or(advertise),
+            // Startup has already resolved the environment and CLI settings
+            // into this validated internal address. Reading the environment
+            // again would let CELLD_ADVERTISE override a later CLI option and
+            // publish an address that the bound listener did not validate.
+            addr: advertise,
             peer_protocol: peer_auth::PROTOCOL_VERSION,
             generation: std::env::var("CELLD_TEST_GENERATION").unwrap_or(process_generation),
             resume_generation,
@@ -3613,30 +3617,64 @@ async fn internal_probe(request: Request<Incoming>, app: AppHandle) -> HttpReply
     }
 }
 
-async fn handle(
+async fn handle_public(
     request: Request<Incoming>,
     app: AppHandle,
-    shutdown: mpsc::UnboundedSender<ShutdownMode>,
     connection: ConnectionWorkerRequests,
 ) -> Result<HttpReply, Infallible> {
     let path = request.uri().path().to_string();
-    let preserve_ownership = request
-        .uri()
-        .query()
-        .is_some_and(|query| query.split('&').any(|part| part == "handoff=preserve"));
+    let draining = app.is_draining();
+    if draining && path != "/__celld/health" {
+        let mut refused = response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"ok\":false,\"draining\":true}",
+        );
+        refused.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from_static("1"),
+        );
+        refused.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+        return Ok(refused);
+    }
+    if path != "/__celld/health"
+        && app.runtime.is_some()
+        && fastwebsockets::upgrade::is_upgrade_request(&request)
+    {
+        return Ok(handle_websocket(request, app).await);
+    }
+    let mut result = match path.as_str() {
+        "/__celld/health" if !app.is_draining() && app.healthy().await => {
+            response(StatusCode::OK, "{\"ok\":true}")
+        }
+        "/__celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
+        _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
+        _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
+    };
+    if draining {
+        result.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
+    Ok(result)
+}
+
+async fn handle_internal(
+    request: Request<Incoming>,
+    app: AppHandle,
+    shutdown: mpsc::UnboundedSender<ShutdownMode>,
+) -> Result<HttpReply, Infallible> {
+    let path = request.uri().path().to_string();
     let draining = app.is_draining();
     // A draining node accepts no new work: a request for a cell it just
     // released would re-claim the cell and undo the handoff, so everything
     // but diagnostics is refused, and `Connection: close` tears the
     // keep-alive down so the drain loop can finish instead of holding every
     // idle connection open until the deadline.
-    if draining
-        && !matches!(
-            path.as_str(),
-            "/__celld/health" | "/__celld/probe" | "/health" | "/state"
-        )
-        && !path.starts_with("/__abort/")
-    {
+    if draining && !matches!(path.as_str(), "/__celld/probe" | "/state") {
         let mut refused = response(
             StatusCode::SERVICE_UNAVAILABLE,
             "{\"ok\":false,\"draining\":true}",
@@ -3654,37 +3692,17 @@ async fn handle(
     if path.starts_with("/__ws/") && fastwebsockets::upgrade::is_upgrade_request(&request) {
         return Ok(handle_peer_websocket(request, app, &path).await);
     }
-    if app.runtime.is_some() && fastwebsockets::upgrade::is_upgrade_request(&request) {
-        return Ok(handle_websocket(request, app).await);
-    }
     let result = match path.as_str() {
-        "/js" if app.runtime.is_some() => {
-            let runtime = app.runtime.as_ref().expect("checked runtime");
-            let (url, method, body, headers) = match request_payload(request).await {
-                Ok(payload) => payload,
-                Err(response) => return Ok(response),
-            };
-            match runtime.fetch_worker(url, method, body, headers).await {
-                Ok(worker_response) => runtime_response(worker_response),
-                Err(error) => response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Worker failed: {error:#}"),
-                ),
-            }
-        }
-        "/__celld/health" if !app.is_draining() && app.healthy().await => {
-            response(StatusCode::OK, "{\"ok\":true}")
-        }
-        "/__celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
         "/__celld/probe" => internal_probe(request, app).await,
-        "/health" if app.runtime.is_none() && !app.is_draining() && app.healthy().await => {
-            response(StatusCode::OK, "{\"ok\":true}")
-        }
-        "/health" if app.runtime.is_none() => {
-            response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}")
-        }
         "/state" => response(StatusCode::OK, app.snapshot().await),
+        "/shutdown" if request.method() != hyper::Method::POST => {
+            response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
         "/shutdown" => {
+            let preserve_ownership = request
+                .uri()
+                .query()
+                .is_some_and(|query| query.split('&').any(|part| part == "handoff=preserve"));
             let mode = if preserve_ownership {
                 ShutdownMode::Preserve
             } else {
@@ -3813,7 +3831,6 @@ async fn handle(
             app.evict(path[7..].to_string()).await;
             response(StatusCode::OK, "{\"ok\":true}")
         }
-        _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
     // Close the connection behind any response sent while draining, so
@@ -3828,6 +3845,71 @@ async fn handle(
         );
     }
     Ok(result)
+}
+
+#[derive(Clone, Copy)]
+enum HttpSurface {
+    Public,
+    Internal,
+}
+
+fn serve_http_connection(
+    stream: tokio::net::TcpStream,
+    surface: HttpSurface,
+    app: AppHandle,
+    shutdown: mpsc::UnboundedSender<ShutdownMode>,
+    mut connection_drain: watch::Receiver<bool>,
+    connection_grace: std::time::Duration,
+) -> ConnectionFuture {
+    Box::pin(async move {
+        // Serve on the runtime, not on this task. `main` drives its loop with
+        // `block_on`, so serving there put every connection on one core.
+        // Awaiting the spawned task keeps shutdown tracking unchanged.
+        let served = tokio::spawn(async move {
+            let connection_requests = ConnectionWorkerRequests::default();
+            let service_requests = connection_requests.clone();
+            let service = service_fn(move |request| {
+                let app = app.clone();
+                let shutdown = shutdown.clone();
+                let service_requests = service_requests.clone();
+                async move {
+                    match surface {
+                        HttpSurface::Public => handle_public(request, app, service_requests).await,
+                        HttpSurface::Internal => handle_internal(request, app, shutdown).await,
+                    }
+                }
+            });
+            let connection = http1::Builder::new()
+                // Reclaim a connection that never sends a complete request
+                // head. The timeout also bounds an idle keep-alive waiting
+                // for its next request.
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(std::time::Duration::from_secs(30))
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades();
+            tokio::pin!(connection);
+            let result = tokio::select! {
+                result = &mut connection => Some(result),
+                _ = connection_drain.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    tokio::time::timeout(connection_grace, &mut connection)
+                        .await
+                        .ok()
+                }
+            };
+            connection_requests.abort_all();
+            match result {
+                Some(Err(error)) => eprintln!("celld connection failed: {error}"),
+                None => tracing::warn!(
+                    event = "connection_drain_forced",
+                    grace_ms = connection_grace.as_millis(),
+                    "forced an HTTP connection closed after its graceful drain"
+                ),
+                Some(Ok(())) => {}
+            }
+        });
+        let _ = served.await;
+    })
 }
 
 #[path = "main/cli.rs"]
@@ -3926,22 +4008,28 @@ async fn async_main() -> anyhow::Result<()> {
             mut settings,
             peers,
         } => {
-            let bound = celld::startup::bind_listener(&celld::startup::RuntimeSettings {
-                listen: settings.listen.clone(),
-                advertise: settings.advertise.clone(),
-                unsafe_public_advertise: settings.unsafe_public_advertise,
-            })
-            .await?;
+            let ingress = celld::startup::bind_ingress_listener(&settings.listen).await?;
+            let internal =
+                celld::startup::bind_internal_listener(&celld::startup::InternalListenerSettings {
+                    listen: settings.internal_listen.clone(),
+                    advertise: settings.advertise.clone(),
+                    unsafe_public_advertise: settings.unsafe_public_advertise,
+                })
+                .await?;
             // The bind proves the address is free; diagnose never serves on it,
             // and an operator should not read this line as a running listener.
             println!(
                 "ok listen {} (bind check; diagnose does not serve)",
-                bound.listen
+                ingress.listen
+            );
+            println!(
+                "ok internal listen {} (bind check; diagnose does not serve)",
+                internal.listen
             );
             println!(
                 "ok advertise {} ({}; direct reachability is not inferred)",
-                bound.advertise,
-                bound.advertise.scope()
+                internal.advertise,
+                internal.advertise.scope()
             );
             let managed_storage = if settings.control_plane {
                 match celld::control_plane::installation_storage().context(
@@ -3987,15 +4075,18 @@ async fn async_main() -> anyhow::Result<()> {
         .unwrap_or(usize::MAX);
     let local_cache_max_bytes = local_cache_max_bytes_from_environment()?;
     let fail_publish_once = std::env::var_os("CELLD_TEST_FAIL_PUBLISH_ONCE").is_some();
-    let bound = celld::startup::bind_listener(&celld::startup::RuntimeSettings {
-        listen: settings.listen.clone(),
-        advertise: settings.advertise.clone(),
-        unsafe_public_advertise: settings.unsafe_public_advertise,
-    })
-    .await?;
-    let advertise = bound.advertise.to_string();
-    let listen = bound.listen.to_string();
-    let listener = bound.listener;
+    let ingress = celld::startup::bind_ingress_listener(&settings.listen).await?;
+    let internal =
+        celld::startup::bind_internal_listener(&celld::startup::InternalListenerSettings {
+            listen: settings.internal_listen.clone(),
+            advertise: settings.advertise.clone(),
+            unsafe_public_advertise: settings.unsafe_public_advertise,
+        })
+        .await?;
+    let advertise = internal.advertise.to_string();
+    let listen = ingress.listen.to_string();
+    let listener = ingress.listener;
+    let internal_listener = internal.listener;
     let mut adapter_credential_version = None;
     let managed_storage = if settings.control_plane {
         // The control plane issues and validates S3-compatible storage
@@ -4547,6 +4638,11 @@ async fn async_main() -> anyhow::Result<()> {
         "celld listening on {} (ownership={ownership_name})",
         listener.local_addr()?
     );
+    println!(
+        "celld internal listening on {} (advertise={})",
+        internal_listener.local_addr()?,
+        app.advertise
+    );
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     // A SIGTERM (systemd stop, `docker stop`, a Kubernetes pod delete) or a
     // SIGINT begins the same graceful shutdown as `POST /shutdown`, so the
@@ -4580,68 +4676,25 @@ async fn async_main() -> anyhow::Result<()> {
         tokio::select! {
             connection = listener.accept() => {
                 let (stream, _) = connection?;
-                let app = app.clone();
-                let shutdown = shutdown_tx.clone();
-                let mut connection_drain = connection_drain.clone();
-                connections.push(Box::pin(async move {
-                    // Serve on the runtime, not on this task. `main` drives
-                    // this loop with `block_on`, which polls it on the main
-                    // thread, so serving here put every request of every
-                    // connection on one core: that thread pegged at 100% while
-                    // the other fifteen idled. Spawning moves the work to the
-                    // workers; awaiting the handle keeps this future alive for
-                    // the connection's life, so shutdown tracking is unchanged.
-                    let served = tokio::spawn(async move {
-                    let connection_requests = ConnectionWorkerRequests::default();
-                    let service_requests = connection_requests.clone();
-                    let service = service_fn(move |request| {
-                        handle(
-                            request,
-                            app.clone(),
-                            shutdown.clone(),
-                            service_requests.clone(),
-                        )
-                    });
-                    let connection = http1::Builder::new()
-                        // header_read_timeout needs a timer: hyper is runtime
-                        // agnostic and will not assume tokio's.
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        // Reclaim a connection that opens but never sends a
-                        // complete request head. Without this a slowloris —
-                        // partial headers, dribbled forever — holds its
-                        // connection and file descriptor for the life of the
-                        // process, and enough of them exhaust the descriptor
-                        // limit until accept() fails and the node stops
-                        // serving entirely. 30 s is far longer than any real
-                        // client needs to send a header block, and it also
-                        // bounds an idle keep-alive waiting for its next
-                        // request (engine/pathological-load.md).
-                        .header_read_timeout(std::time::Duration::from_secs(30))
-                        .serve_connection(TokioIo::new(stream), service)
-                        .with_upgrades();
-                    tokio::pin!(connection);
-                    let result = tokio::select! {
-                        result = &mut connection => Some(result),
-                        _ = connection_drain.changed() => {
-                            connection.as_mut().graceful_shutdown();
-                            tokio::time::timeout(connection_grace, &mut connection)
-                                .await
-                                .ok()
-                        }
-                    };
-                    connection_requests.abort_all();
-                    match result {
-                        Some(Err(error)) => eprintln!("celld connection failed: {error}"),
-                        None => tracing::warn!(
-                            event = "connection_drain_forced",
-                            grace_ms = connection_grace.as_millis(),
-                            "forced an HTTP connection closed after its graceful drain"
-                        ),
-                        Some(Ok(())) => {}
-                    }
-                    });
-                    let _ = served.await;
-                }));
+                connections.push(serve_http_connection(
+                    stream,
+                    HttpSurface::Public,
+                    app.clone(),
+                    shutdown_tx.clone(),
+                    connection_drain.clone(),
+                    connection_grace,
+                ));
+            }
+            connection = internal_listener.accept() => {
+                let (stream, _) = connection?;
+                connections.push(serve_http_connection(
+                    stream,
+                    HttpSurface::Internal,
+                    app.clone(),
+                    shutdown_tx.clone(),
+                    connection_drain.clone(),
+                    connection_grace,
+                ));
             }
             Some(()) = connections.next(), if !connections.is_empty() => {}
             call = do_call_rx.recv() => {
@@ -4767,14 +4820,22 @@ async fn async_main() -> anyhow::Result<()> {
             }
         }
     };
-    // Graceful shutdown. Stop accepting (the loop is already exited), report
-    // unhealthy so a load balancer sheds this node, and refuse new requests.
-    // A node removal hands every resident cell to a peer. A planned same-node
-    // replacement preserves ownership and its local replica cache, so the
-    // replacement does not create a fleet-wide cold handoff or lasting skew.
+    // Graceful shutdown. Report unhealthy so a load balancer sheds this node,
+    // and refuse new work. Keep accepting bounded health and diagnostic
+    // requests while the semantic drain runs. A node removal hands every
+    // resident cell to a peer. A planned same-node replacement preserves
+    // ownership and its local replica cache, so the replacement does not
+    // create a fleet-wide cold handoff or lasting skew.
     app.draining
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = connection_drain_tx.send(true);
+    // Receivers cloned from `connection_drain` have already observed an old
+    // version, so `changed()` would close each newly accepted connection
+    // before it could send a diagnostic response. Give drain-time connections
+    // their own signal. They are deliberately absent from `shell_drained`: an
+    // incomplete health request must not prevent a clean reload certificate.
+    let (drain_connection_tx, drain_connection) = watch::channel(false);
+    let mut drain_connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     if shutdown_mode == ShutdownMode::Handoff {
         let _ = app.tx.send(Message::ReleaseAll);
     } else {
@@ -4807,6 +4868,29 @@ async fn async_main() -> anyhow::Result<()> {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break false,
             _ = handoff.tick() => {}
+            connection = listener.accept() => {
+                let (stream, _) = connection?;
+                drain_connections.push(serve_http_connection(
+                    stream,
+                    HttpSurface::Public,
+                    app.clone(),
+                    shutdown_tx.clone(),
+                    drain_connection.clone(),
+                    connection_grace,
+                ));
+            }
+            connection = internal_listener.accept() => {
+                let (stream, _) = connection?;
+                drain_connections.push(serve_http_connection(
+                    stream,
+                    HttpSurface::Internal,
+                    app.clone(),
+                    shutdown_tx.clone(),
+                    drain_connection.clone(),
+                    connection_grace,
+                ));
+            }
+            Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
             Some(_) = connections.next(), if !connections.is_empty() => {}
             Some(_) = do_calls.next(), if !do_calls.is_empty() => {}
             Some(_) = gate_calls.next(), if !gate_calls.is_empty() => {}
@@ -4815,6 +4899,7 @@ async fn async_main() -> anyhow::Result<()> {
             Some(_) = websockets.next(), if !websockets.is_empty() => {}
         }
     };
+    let _ = drain_connection_tx.send(true);
     if !drained && shutdown_mode == ShutdownMode::Handoff {
         match tokio::time::timeout(
             std::time::Duration::from_millis(50),

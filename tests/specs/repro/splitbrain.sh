@@ -26,6 +26,8 @@ SKEW_MS="${SKEW_MS:-15}"          # seconds ahead for node B
 S3_PORT=9111
 A_PORT=9555
 B_PORT=9666
+A_INTERNAL_PORT=9556
+B_INTERNAL_PORT=9667
 
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1
 export S3_ENDPOINT="http://127.0.0.1:$S3_PORT"
@@ -55,7 +57,8 @@ say "1. deploy"
 say "2. node A -- true clock -- on $A_PORT"
 CELLD_WATCH="$HERE/.run/a" setsid "$CELLD" --bucket s3://bucket \
   --endpoint "$S3_ENDPOINT" --region us-east-1 \
-  --listen "127.0.0.1:$A_PORT" --advertise "127.0.0.1:$A_PORT" \
+  --listen "127.0.0.1:$A_PORT" \
+  --internal-listen "127.0.0.1:$A_INTERNAL_PORT" \
   >"$HERE/.run/sb-a.log" 2>&1 &
 for i in $(seq 1 60); do ask "http://127.0.0.1:$A_PORT/" >/dev/null 2>&1 && break; sleep 1; done
 
@@ -67,7 +70,8 @@ CELLD_WATCH="$HERE/.run/b" \
 LD_PRELOAD="$FAKELIB" FAKETIME="+${SKEW_MS}s" FAKETIME_DONT_FAKE_MONOTONIC=1 \
   setsid "$CELLD" --bucket s3://bucket \
   --endpoint "$S3_ENDPOINT" --region us-east-1 \
-  --listen "127.0.0.1:$B_PORT" --advertise "127.0.0.1:$B_PORT" \
+  --listen "127.0.0.1:$B_PORT" \
+  --internal-listen "127.0.0.1:$B_INTERNAL_PORT" \
   >"$HERE/.run/sb-b.log" 2>&1 &
 for i in $(seq 1 60); do ask "http://127.0.0.1:$B_PORT/" >/dev/null 2>&1 && break; sleep 1; done
 

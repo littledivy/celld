@@ -98,6 +98,18 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const portA = availableLoopbackPort();
   let portB = availableLoopbackPort();
   while (portB === portA) portB = availableLoopbackPort();
+  let internalPortA = availableLoopbackPort();
+  while (internalPortA === portA || internalPortA === portB) {
+    internalPortA = availableLoopbackPort();
+  }
+  let internalPortB = availableLoopbackPort();
+  while (
+    internalPortB === portA ||
+    internalPortB === portB ||
+    internalPortB === internalPortA
+  ) {
+    internalPortB = availableLoopbackPort();
+  }
   const children: Deno.ChildProcess[] = [];
   const childLogs: Promise<string>[] = [];
   const commonEnvironment = {
@@ -123,8 +135,8 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
         origin(bucket.server),
         "--listen",
         `127.0.0.1:${port}`,
-        "--advertise",
-        `127.0.0.1:${port}`,
+        "--internal-listen",
+        `127.0.0.1:${port === portA ? internalPortA : internalPortB}`,
       ],
       env: {
         ...commonEnvironment,
@@ -241,7 +253,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     assert.match(peerSecret.key, /^[0-9a-f]{64}$/);
 
     const abortPath = `/__abort/${scope}/00000000000000000000000000000001`;
-    const unsigned = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+    const unsigned = await fetch(`http://127.0.0.1:${internalPortA}${abortPath}`, {
       method: "POST",
     });
     assert.equal(unsigned.status, 401);
@@ -258,7 +270,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       path: abortPath,
       nonce: "01".repeat(16),
     });
-    const accepted = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+    const accepted = await fetch(`http://127.0.0.1:${internalPortA}${abortPath}`, {
       method: "POST",
       headers: replayHeaders,
     });
@@ -267,7 +279,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       accepted.headers.get("x-cells-peer-version"),
       PEER_PROTOCOL_VERSION_TEXT,
     );
-    const replayed = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+    const replayed = await fetch(`http://127.0.0.1:${internalPortA}${abortPath}`, {
       method: "POST",
       headers: replayHeaders,
     });
@@ -281,7 +293,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       path: abortPath,
     });
     const wrongTargetResponse = await fetch(
-      `http://127.0.0.1:${portA}${abortPath}`,
+      `http://127.0.0.1:${internalPortA}${abortPath}`,
       {
         method: "POST",
         headers: wrongTarget,
@@ -296,7 +308,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     const forgedWrongTarget = new Headers(wrongTarget);
     forgedWrongTarget.set("x-cells-peer-signature", "00".repeat(32));
     const forgedWrongTargetResponse = await fetch(
-      `http://127.0.0.1:${portA}${abortPath}`,
+      `http://127.0.0.1:${internalPortA}${abortPath}`,
       {
         method: "POST",
         headers: forgedWrongTarget,
@@ -318,7 +330,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       timestamp: Date.now() - 30_001,
     });
     assert.equal(
-      (await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+      (await fetch(`http://127.0.0.1:${internalPortA}${abortPath}`, {
         method: "POST",
         headers: expired,
       })).status,
@@ -335,7 +347,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       body: "",
     });
     assert.equal(
-      (await fetch(`http://127.0.0.1:${portA}${rpcPath}`, {
+      (await fetch(`http://127.0.0.1:${internalPortA}${rpcPath}`, {
         method: "POST",
         headers: bodyTamper,
         body: "{}",
@@ -343,7 +355,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       401,
     );
 
-    const incompatible = await fetch(`http://127.0.0.1:${portA}${abortPath}`, {
+    const incompatible = await fetch(`http://127.0.0.1:${internalPortA}${abortPath}`, {
       method: "POST",
       headers: { "x-cells-peer-version": "1" },
     });
@@ -437,7 +449,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       path: stalePath,
       body: staleBody,
     });
-    const stale = await fetch(`http://127.0.0.1:${portB}${stalePath}`, {
+    const stale = await fetch(`http://127.0.0.1:${internalPortB}${stalePath}`, {
       method: "POST",
       headers: staleHeaders,
       body: staleBody,
@@ -539,7 +551,9 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     assert.match(diagnosticOutput, /ok bucket s3:\/\/managed-test/);
     assert.match(
       diagnosticOutput,
-      new RegExp(`ok peer ${ownerNode} at 127\\.0\\.0\\.1:${portA} \\(signed direct probe\\)`),
+      new RegExp(
+        `ok peer ${ownerNode} at 127\\.0\\.0\\.1:${internalPortA} \\(signed direct probe\\)`,
+      ),
     );
     assert.equal(
       bucket.readText(ownershipKey),
@@ -787,8 +801,6 @@ export async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
       "--endpoint",
       origin(bucket.server),
       "--listen",
-      `127.0.0.1:${port}`,
-      "--advertise",
       `127.0.0.1:${port}`,
     ],
     env: {

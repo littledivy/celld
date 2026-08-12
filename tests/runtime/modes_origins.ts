@@ -309,8 +309,18 @@ export async function sameWorkerServesAcrossRuntimeModes(
     assert.doesNotMatch(standaloneRemoteLogText, /restored local crash epoch/);
 
     const onlinePort = availableLoopbackPort();
+    let onlineInternalPort = availableLoopbackPort();
+    while (onlineInternalPort === onlinePort) {
+      onlineInternalPort = availableLoopbackPort();
+    }
     const online = new Deno.Command(binary, {
-      args: ["--control-plane", "--listen", `127.0.0.1:${onlinePort}`],
+      args: [
+        "--control-plane",
+        "--listen",
+        `127.0.0.1:${onlinePort}`,
+        "--internal-listen",
+        `127.0.0.1:${onlineInternalPort}`,
+      ],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
@@ -354,7 +364,13 @@ export async function sameWorkerServesAcrossRuntimeModes(
     );
     const onlineRestartPort = onlinePort;
     const onlineRestart = new Deno.Command(binary, {
-      args: ["--control-plane", "--listen", `127.0.0.1:${onlineRestartPort}`],
+      args: [
+        "--control-plane",
+        "--listen",
+        `127.0.0.1:${onlineRestartPort}`,
+        "--internal-listen",
+        `127.0.0.1:${onlineInternalPort}`,
+      ],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,
@@ -417,7 +433,7 @@ export async function sameWorkerServesAcrossRuntimeModes(
     assert.ok(onlineNodeRecord, "managed restart must publish its authoritative lease");
     assert.equal(
       JSON.parse(onlineNodeRecord).addr,
-      `127.0.0.1:${onlineRestartPort}`,
+      `127.0.0.1:${onlineInternalPort}`,
     );
     const shadowDeadline = Date.now() + 5_000;
     while (
@@ -439,7 +455,7 @@ export async function sameWorkerServesAcrossRuntimeModes(
     )?.lease_shadow as Record<string, unknown> | undefined;
     assert.ok(shadow, "shadow mode must independently read the bucket node lease");
     assert.equal(shadow.node, onlineNode);
-    assert.equal(shadow.advertise, `127.0.0.1:${onlineRestartPort}`);
+    assert.equal(shadow.advertise, `127.0.0.1:${onlineInternalPort}`);
     assert.ok(Number(shadow.expires_ms) > Number(shadow.checked_at_ms));
     // Count only what diagnose could be responsible for. The node under test
     // keeps its own agent loop running against this control plane, and that
@@ -480,7 +496,7 @@ export async function sameWorkerServesAcrossRuntimeModes(
     assert.match(
       diagnosticOutput,
       new RegExp(
-        `ok peer ${onlineNode} at 127\\.0\\.0\\.1:${onlineRestartPort} \\(signed direct probe\\)`,
+        `ok peer ${onlineNode} at 127\\.0\\.0\\.1:${onlineInternalPort} \\(signed direct probe\\)`,
       ),
     );
     assert.equal(
@@ -542,7 +558,13 @@ export async function sameWorkerServesAcrossRuntimeModes(
     onlineControlAvailable = true;
     const onlineRemotePort = onlinePort;
     const onlineRemote = new Deno.Command(binary, {
-      args: ["--control-plane", "--listen", `127.0.0.1:${onlineRemotePort}`],
+      args: [
+        "--control-plane",
+        "--listen",
+        `127.0.0.1:${onlineRemotePort}`,
+        "--internal-listen",
+        `127.0.0.1:${onlineInternalPort}`,
+      ],
       env: {
         ...commonEnvironment,
         CELLD_CONFIG_DIR: onlineConfig,

@@ -21,9 +21,10 @@ pointer. It installs but does not execute the daemon, enroll with CMCP, create
 a bucket, or make an unsolicited serving connection.
 
 Install an exact version with `CELLD_VERSION`, then verify provenance with
-GitHub's attestation tooling. Rerunning the installer with an older exact tag is
-the native rollback path. Uninstallation uses the guarded public script and
-does not delete an operator's bucket or application state.
+GitHub's attestation tooling. Rerunning the installer with an older exact tag
+restores that executable. Restore its matching service configuration before
+the daemon restarts. Uninstallation uses the guarded public script and does not
+delete an operator's bucket or application state.
 
 Native celld expects Litestream on `PATH` or at `LITESTREAM_BIN`. `celld deploy`
 also needs esbuild (`CELLD_ESBUILD`) for Worker code; asset-only deployments do
@@ -63,7 +64,8 @@ docker run --rm --network host \
   --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
   --region auto \
   --listen 0.0.0.0:8080 \
-  --advertise node-a.internal:8080
+  --internal-listen 10.0.0.12:8081 \
+  --advertise node-a.internal:8081
 ```
 
 The public Dockerfile is cache-structured so a celld source edit does not
@@ -83,9 +85,19 @@ For a multi-node fleet:
 5. Continue one node at a time, stopping on a failed health gate.
 6. Keep the prior exact binary/image until the soak completes.
 
-Compatible rolling updates preserve bucket protocol and peer-version
-interoperability. A failed node update is rolled back by restoring the previous
-exact selector and restarting only that node.
+Compatible rolling updates preserve the bucket protocol, peer-version
+interoperability, and the listener configuration contract. Treat the binary or
+image selector and its service configuration as one release unit. Stage and
+activate both parts together on each node.
+
+A failed node update is rolled back by restoring the previous exact selector
+and its previous service configuration, then restarting only that node. A
+predecessor can reject a new flag, but it silently ignores an unknown
+environment variable. Therefore, selector-only rollback can fail or start with
+the wrong listener configuration, so it is not a supported transition.
+Alpha releases also do not guarantee cross-version operator API compatibility.
+A listener-boundary change uses a normal rolling stop/start with the matching
+service configuration, not a preserve reload across versions.
 
 Do not use a mutable tag as rollout state. Do not restart the whole fleet at
 once merely because every image is staged. A rolling process restart also
@@ -105,7 +117,8 @@ pair. They are separate operations and need separate rollback:
 
 - application rollback repoints the deployment to an earlier compatible
   bundle; and
-- runtime rollback restarts the previous exact binary/image.
+- runtime rollback restores the previous exact binary/image and its matching
+  service configuration, then restarts the process.
 
 Neither operation may silently interpret removal/rename of a historical
 Durable Object class as data deletion. Class migration and quarantine remain an

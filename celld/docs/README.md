@@ -175,8 +175,9 @@ celld \
   --region "$AWS_REGION"
 ```
 
-For a fleet node, bind the service. Advertise an address that the other
-nodes and the ingress can reach:
+For a fleet node, bind the public and internal listeners separately. The
+ingress can reach the public listener, and the other nodes can reach the
+internal listener:
 
 ```sh
 celld \
@@ -184,34 +185,50 @@ celld \
   --endpoint "$S3_ENDPOINT" \
   --region "$AWS_REGION" \
   --listen 0.0.0.0:8080 \
-  --advertise node-a.internal:8080
+  --internal-listen 10.0.0.12:8081 \
+  --advertise node-a.internal:8081
 ```
+
+An explicit advertised address requires an explicit internal-listener address.
+Set both command-line options, or use their equivalent environment variables.
+celld also rejects an explicit non-loopback public listener without an explicit
+internal listener. This rule identifies an obsolete one-listener configuration.
+
+celld cannot verify that an advertised hostname or a translated port reaches
+the internal listener. You must route the advertised address to the internal
+listener, and you must not route it to the public Worker listener.
 
 ## Add nodes
 
-Start each node with the same bucket settings. Give each node a different
-`--advertise` address that the other nodes can reach. The nodes find each
-other through the leases in the bucket. There is no join command and no
-fixed membership list.
+Start each node with the same bucket settings. Give each internal listener a
+different address that the other nodes can reach. Set `--advertise` to that
+internal address. The nodes find each other through the leases in the bucket.
+There is no join command and no fixed membership list.
 
 The bucket supplies discovery and authority. The bucket does not supply
 network reachability. The peer HTTP protocol has a version, a body
 signature, an HMAC, a clock limit, and replay protection. celld does not
 terminate TLS. Put the advertised addresses on a private network that you
-trust, or on an encrypted overlay such as WireGuard or Tailscale. Do not
-show the peer port to the public internet.
+trust, or on an encrypted overlay such as WireGuard or Tailscale. The internal
+listener also has an unauthenticated operator API, so do not show it to the
+public internet. See the [security](security.md) page for the complete boundary.
 
 ## Shut down and roll out a node
 
 celld shuts a node down gracefully on SIGTERM or SIGINT, and these are the
 signals `systemctl stop`, `docker stop`, and a Kubernetes pod delete send.
-The node reports unhealthy so a load balancer stops routing to it, and it
+The `/__celld/health` path reports the node as unhealthy, so a load balancer
+stops routing to it. The node
 answers each new request with a 503 and closes the connection, so a client
 retries on a healthy node. The node then hands every resident cell to a
 peer by releasing its ownership, and it finishes the requests already in
 flight. A cell that serves a request is handed off when that request
 finishes. A peer takes over each released cell at once, so the node leaves
 without the takeover gap of an abrupt kill.
+
+The internal listener continues to accept `/state` requests during the drain.
+The response reports the `occupied`, `evicting`, and `restoring` values. The
+public health response identifies the active drain with a 503 status.
 
 The handoff runs at most `CELLD_RELEASES` releases at the same time, and
 the default is 128. This bound keeps a node with many cells from flooding
@@ -226,6 +243,12 @@ To roll out a new version, use the rolling update of your orchestrator:
 stop each node with SIGTERM, wait for its replacement to report healthy,
 then move to the next node. celld has no rollout command, because the
 health signal lets the orchestrator pace the roll.
+
+The internal listener also provides an alpha operator API. `/state` reports the
+node state, and `POST /shutdown` starts the same graceful handoff. The
+`POST /shutdown?handoff=preserve` request prepares a clean same-node reload and
+keeps the ownership records. A release can change this API, so keep the
+operator tooling and the celld release together.
 
 ## Diagnose a fleet
 
@@ -263,9 +286,10 @@ For the full list, run `celld -h`. This table shows the primary settings:
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | The storage region |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Explicit AWS credentials. The standard AWS credential chain is also available |
 | `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT_KEY` | Google credentials for a `gs://` bucket. Application Default Credentials are also available |
-| `CELLD_ADDR` | The listener. The same as `--listen` |
-| `CELLD_ADVERTISE` | The address that peers can reach. The same as `--advertise` |
-| `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `on` to permit a public peer IP |
+| `CELLD_ADDR` | The public Worker listener. The same as `--listen` |
+| `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
+| `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
+| `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `on` to permit a literal public IP in `CELLD_ADVERTISE`. This setting does not resolve a DNS name or restrict the internal listener |
 | `CELLD_NODE` | An explicit node-session ID |
 | `CELLD_WATCH` | The local work directory for SQLite and replication |
 | `CELLD_ESBUILD` | The path of the esbuild executable |

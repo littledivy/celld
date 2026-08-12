@@ -22,6 +22,7 @@ if [[ ! -f "$CONFIG" || ! -f "$STATE/overlay.json" || ! -f "$STATE/fleet-vms.jso
 fi
 # shellcheck disable=SC1090
 source "$CONFIG"
+LAB_INTERNAL_PORT=${LAB_INTERNAL_PORT:-8081}
 if ((LAB_NODE_COUNT <= LAB_LOADED_NODE_COUNT)); then
   echo "a configured spare VM is required for the remote driver" >&2
   exit 2
@@ -131,8 +132,10 @@ git -C "$REPO" archive --format=tar "$commit" \
   deno.json deno.lock tests/lab/working-set.ts tests/lab/chatroom/index.js |
   ssh "${ssh_opts[@]}" "$target" "tar -xf - -C '$remote_source'"
 
-jq -n --argjson port "$LAB_PORT" --argjson ips "$(printf '%s\n' "${ingress_ips[@]}" | jq -R . | jq -s .)" \
-  '{ingresses:[$ips[] | "http://" + . + ":" + ($port | tostring)]}' \
+jq -n --argjson port "$LAB_PORT" --argjson internal_port "$LAB_INTERNAL_PORT" \
+  --argjson ips "$(printf '%s\n' "${ingress_ips[@]}" | jq -R . | jq -s .)" \
+  '{ingresses:[$ips[] | "http://" + . + ":" + ($port | tostring)],
+    internals:[$ips[] | "http://" + . + ":" + ($internal_port | tostring)]}' \
   >"$local_output/manifest.json"
 scp "${ssh_opts[@]}" "$local_output/manifest.json" "$target:$remote_output/manifest.json"
 
