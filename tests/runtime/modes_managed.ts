@@ -641,3 +641,203 @@ export async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
     );
   }
 }
+
+// Regression case for denoland/celld#142 (celld.dev#28): a cell whose only
+// writes originate in alarm() handlers must ship LTX segments and survive
+// owner loss. On v0.1.0 the replicator only learned of a write from the
+// response path's await_durable, so alarm-only cells never looked dirty and
+// nothing uploaded until an unrelated HTTP write flushed the backlog.
+export async function alarmOnlyWritesAreDurablyReplicated(): Promise<void> {
+  const healthBody = `alarm-only-demo-${crypto.randomUUID()}`;
+  const source = `
+    export class Agent {
+      constructor(state) {
+        this.storage = state.storage;
+      }
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/arm") {
+          await this.storage.setAlarm(Date.now() + 100);
+          return new Response("armed");
+        }
+        return new Response(String((await this.storage.get("fires")) ?? 0));
+      }
+      async alarm() {
+        const fires = ((await this.storage.get("fires")) ?? 0) + 1;
+        await this.storage.put("fires", fires);
+        if (fires < 5) await this.storage.setAlarm(Date.now() + 100);
+      }
+    }
+    export default {
+      async fetch(request, env) {
+        const url = new URL(request.url);
+        const id = env.AGENT.idFromName("alarm-only-demo");
+        if (url.pathname === "/") return new Response(${JSON.stringify(healthBody)});
+        if (url.pathname === "/scope") {
+          return new Response("Agent:" + id.toString());
+        }
+        try {
+          const response = await env.AGENT.get(id).fetch("http://agent" + url.pathname);
+          return new Response(await response.text(), { status: response.status });
+        } catch (error) {
+          return new Response(JSON.stringify({
+            name: error?.name,
+            code: error?.code,
+            retryable: error?.retryable,
+          }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+    };`;
+  const bucket = managedBucket(source, {
+    doClasses: ["Agent"],
+    sqliteClasses: ["Agent"],
+    rawMetadata: {
+      bindings: [{
+        type: "durable_object_namespace",
+        name: "AGENT",
+        class_name: "Agent",
+      }],
+    },
+  });
+  const control = localServer((request) => {
+    const pathname = new URL(request.url).pathname;
+    if (
+      pathname === "/api/agent/presence" &&
+      request.headers.get("Upgrade")?.toLowerCase() === "websocket"
+    ) {
+      const { response } = Deno.upgradeWebSocket(request);
+      return response;
+    }
+    if (pathname === "/api/agent/commands/next" && request.method === "POST") {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  const configDirectory = await Deno.makeTempDir({
+    prefix: "cells-alarm-only-config-",
+  });
+  const runtimeDirectory = await Deno.makeTempDir({
+    prefix: "cells-alarm-only-runtime-",
+  });
+  await Deno.writeTextFile(
+    `${configDirectory}/cloud.json`,
+    JSON.stringify({
+      version: 1,
+      installation_id: "inst_alarm_only",
+      installation_token: "installation-secret",
+      credential_version: 1,
+      fleet_id: "fleet-alarm-only",
+      environment_id: "environment-alarm-only",
+      control_url: origin(control),
+      environment: "prod",
+      script_name: "hello",
+      storage: {
+        bucket: "managed-test",
+        endpoint: origin(bucket.server),
+        region: "auto",
+        access_key_id: "managed-access",
+        secret_access_key: "managed-secret",
+      },
+    }),
+  );
+  const environment = {
+    CELLD_CONFIG_DIR: configDirectory,
+    TMPDIR: runtimeDirectory,
+    CELLD_WORKERS: "1",
+    CELLD_TTL_MS: "1000",
+    CELLD_PRESENCE_HEARTBEAT_MS: "100",
+    CELLD_CLOUD_RESTART_ON_DEPLOY: "off",
+    // Alarms in this test are always due within 100 ms; keep their cell
+    // resident so every fire runs on the owner rather than through a wake.
+    CELLD_ALARM_RESIDENT_MS: "60000",
+    AWS_EC2_METADATA_DISABLED: "true",
+    RUST_LOG: "info",
+  };
+  const children: Deno.ChildProcess[] = [];
+  try {
+    const beforeA = await listeningDemoPorts();
+    const nodeA = new Deno.Command(binary, {
+      args: ["--control-plane"],
+      env: environment,
+      stdout: "null",
+      stderr: "null",
+    }).spawn();
+    children.push(nodeA);
+    const portA = await waitForNewDemoPort(beforeA);
+    await waitForBody(portA, healthBody);
+
+    const beforeB = await listeningDemoPorts();
+    const nodeB = new Deno.Command(binary, {
+      args: ["--control-plane"],
+      env: environment,
+      stdout: "null",
+      stderr: "null",
+    }).spawn();
+    children.push(nodeB);
+    const portB = await waitForNewDemoPort(beforeB);
+    await waitForBody(portB, healthBody);
+
+    const scope = await (await fetch(`http://127.0.0.1:${portA}/scope`)).text();
+    const segments = () =>
+      bucket.keys().filter((key) => key.startsWith(`cells/${scope}/`) && key.endsWith(".ltx"))
+        .length;
+
+    // One HTTP write arms the loop. The output gate proves the arm before
+    // acknowledging it, so any segment it ships is up when this returns.
+    const armed = await fetch(`http://127.0.0.1:${portA}/arm`);
+    assert.equal(armed.status, 200);
+    assert.equal(await armed.text(), "armed");
+    const base = segments();
+
+    // The property under test: with no further HTTP touching the cell, the
+    // alarm writes alone must reach the bucket. Poll the bucket only — a
+    // request to the cell here could flush the backlog and mask the bug.
+    const shipDeadline = Date.now() + 20_000;
+    while (segments() <= base && Date.now() < shipDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(
+      segments() > base,
+      "alarm-driven writes must ship LTX segments without any HTTP write",
+    );
+
+    const fireDeadline = Date.now() + 20_000;
+    let fires = 0;
+    while (fires < 5 && Date.now() < fireDeadline) {
+      const response = await fetch(`http://127.0.0.1:${portA}/fires`);
+      fires = Number(await response.text());
+      if (fires < 5) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(fires, 5, "the alarm loop must complete its five fires");
+
+    nodeA.kill("SIGKILL");
+    await nodeA.status;
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const recoverDeadline = Date.now() + 10_000;
+    let survivor = -1;
+    while (Date.now() < recoverDeadline) {
+      const response = await fetch(`http://127.0.0.1:${portB}/fires`);
+      if (response.status === 200) {
+        survivor = Number(await response.text());
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    // At most the final in-flight alarm may be unproven at the kill, and
+    // at-least-once delivery may refire it once after the restore; anything
+    // below 4 is lost durable history (v0.1.0 read 0 here).
+    assert.ok(
+      survivor >= 4 && survivor <= 6,
+      `a survivor must restore the alarm-written state, read ${survivor}`,
+    );
+  } finally {
+    await stop(
+      children,
+      [control, bucket.server],
+      [configDirectory, runtimeDirectory],
+    );
+  }
+}

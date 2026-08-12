@@ -33,6 +33,7 @@ import {
   sqliteExplorerReadsHibernatedReplica,
 } from "./modes_lazy.ts";
 import {
+  alarmOnlyWritesAreDurablyReplicated,
   managedStartupFailureStatesAreSpecific,
   revokedControlCredentialDoesNotStopServing,
   twoBareManagedNodesProxyAndFailOver,
@@ -74,6 +75,7 @@ if (
     "credentials",
     "managed-startup",
     "managed-failover",
+    "alarm-durability",
     "origins",
     "explorer",
     "activation-cancel",
@@ -105,7 +107,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|alarm-durability|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 async function publicHelpListsConfigurationSurface(): Promise<void> {
@@ -3082,6 +3084,8 @@ if (selectedSuite === "pressure-sticky") {
   await managedStartupFailureStatesAreSpecific();
 } else if (selectedSuite === "managed-failover") {
   await twoBareManagedNodesProxyAndFailOver();
+} else if (selectedSuite === "alarm-durability") {
+  await alarmOnlyWritesAreDurablyReplicated();
 } else if (selectedSuite === "wake-entries") {
   await wakeEntriesMirrorCommittedAlarms();
   await dueAlarmsDispatchWhileMaintenanceIsLoaded();
@@ -3135,6 +3139,7 @@ if (
   selectedSuite !== "credentials" &&
   selectedSuite !== "managed-startup" &&
   selectedSuite !== "managed-failover" &&
+  selectedSuite !== "alarm-durability" &&
   selectedSuite !== "explorer" &&
   selectedSuite !== "activation-cancel" &&
   selectedSuite !== "activation-startup" &&
@@ -3160,6 +3165,7 @@ if (selectedSuite === "all") {
   await twoCachedManagedNodesStartWhileControlIsUnavailable();
   await warmManagedRestartUsesSavedEnrollment();
   await twoBareManagedNodesProxyAndFailOver();
+  await alarmOnlyWritesAreDurablyReplicated();
   await activationWaitsForIsolateStartup();
   await failedIsolateStartupDoesNotPoisonIngress();
   await coldActivationsRespectDedicatedBudget();
