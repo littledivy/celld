@@ -99,7 +99,6 @@ export async function lazyShadowOnlyObservesRelease(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
       CELLD_LEASE_LINGER_MS: "0",
@@ -295,7 +294,6 @@ export async function sqliteExplorerReadsHibernatedReplica(): Promise<void> {
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
       CELLD_PRESENCE_HEARTBEAT_MS: "100",
@@ -548,7 +546,6 @@ export async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void>
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "1",
       CELLD_LAZY_NODE_LEASE: "lazy",
@@ -862,7 +859,6 @@ export async function lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes(
         CELLD_CONFIG_DIR: configDirectory,
         TMPDIR: runtimeDirectory,
         CELLD_NODE: `lazy-fence-${mode.name}`,
-        CELLD_WORKERS: "1",
         CELLD_TTL_MS: "1000",
         CELLD_IDLE_EVICT_S: "60",
         CELLD_LEASE_LINGER_MS: "0",

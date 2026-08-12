@@ -54,35 +54,33 @@ workers historically had no egress control at all.
 Reused from the engine: the isolate/context factory (`load_config_owned`, the
 only `v8::Isolate::new` in the tree), the module registry/resolver, response
 marshalling, declarative `build_env` generation, the structured-clone RPC
-transport, and the co-hosted isolate pool. The architecture chosen was
-thread-per-load from a bounded pool (each isolate pinned to its own OS
-thread), which keeps the "one isolate, one thread, compile once" invariant.
+transport, and the stateless turn driver. Loaded Workers compile on Tokio's
+blocking pool. Each request enters the isolate for one synchronous turn, then
+awaits its operations on celld's shared runtime without holding an isolate or
+an OS thread.
 
 ## Performance (MEASURED, release build, Darwin/arm64)
 
-`worker_loader_perf_probe` in `tests/workerd/js/web_platform.rs`:
+The retired thread-per-load probe measured the original implementation:
 
 - **Cold load** (fresh isolate + harness install + module compile): **~3.7 ms**.
-- **Thread-per-load cold path** (thread spawn + load + first fetch):
-  **~4.4 ms**; thread spawn adds ~0.7 ms.
 - **Warm fetch** on a loaded worker: **~50 µs**.
 - **Memory**: a full V8 isolate, on the order of a resident cell (~3.3 MB
-  marginal, [[spec-sheet]]) plus one OS thread — PREDICTED from the cell
-  figure, not isolated for the loader.
+  marginal, [[spec-sheet]]) — PREDICTED from the cell figure, not isolated for
+  the loader.
 
 For the target workload — one load per agent turn — cold and warm costs are
 negligible against LLM-turn latency. Per-load latency is not the concern.
 
 ## The concern is accumulation — three bounds
 
-A loaded worker holds a thread + isolate for its whole life, so without
-eviction every `load()` leaks one. Three mechanisms bound it:
+A loaded Worker holds an isolate for its whole life, so without eviction every
+`load()` leaks one. Three mechanisms bound it:
 
 1. **Explicit disposal (deterministic).** The stub exposes `dispose()` /
-   `[Symbol.dispose]` → `op_loader_drop(id)` removes the registry entry,
-   dropping the job-channel `Sender` so the worker thread's receive loop ends
-   and the isolate drops. The primary, tested path (`disposeEvictsWorker`) and
-   the right one for Code Mode.
+   `[Symbol.dispose]` → `op_loader_drop(id)` removes the registry entry and
+   drops the isolate after in-flight calls finish. The primary, tested path
+   (`disposeEvictsWorker`) and the right one for Code Mode.
 2. **GC backstop.** Anonymous `load()` stubs register a `FinalizationRegistry`
    that calls the same drop when the stub is collected. Like workerd's
    `worker-loader-gc-test`, GC eviction is not deterministically testable — a
@@ -90,12 +88,7 @@ eviction every `load()` leaks one. Three mechanisms bound it:
    memoization map, not finalized.
 3. **Concurrency cap.** `op_loader_load` rejects once the live count reaches
    `CELLD_MAX_LOADED_WORKERS` (default 256), so a runaway agent loop cannot
-   exhaust threads/isolates before the GC backstop catches up.
-
-Remaining nit: `dispose()` frees the isolate, but the OS thread parks on its
-channel until the `Sender` drops — cheap. A warm pool that reuses
-threads/isolates across loads would cut the ~4 ms cold path if load churn ever
-becomes hot; not needed at current cardinality.
+   exhaust isolates before the GC backstop catches up.
 
 ## What this is NOT
 

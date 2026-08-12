@@ -27,8 +27,8 @@ fencing epoch.
 
 ## Current shape
 
-One isolate/thread per active cell, plus a pool of stateless Worker
-isolates (`CELLD_WORKERS`, round-robin). `env.DO.get(id).fetch()` is a
+Cells share isolates per script, and a separate pool serves stateless Worker
+requests. `env.DO.get(id).fetch()` is a
 single universal op — `__do_call` → host `run_do` → the cell's own
 isolate (local) or a proxy to the owner (remote). The Worker awaits the
 DO call across threads; each cell thread self-polls its own alarm

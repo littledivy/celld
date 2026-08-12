@@ -34,10 +34,8 @@ async function measure(count: number): Promise<Sample> {
       CELLD_TEST_DATA_DIR: data,
       CELLD_TTL_MS: "600000",
       RUST_LOG: "error",
-      // The knob under test. CELLD_WORKERS is raised past it so the pool, and
-      // not the ingress lane count, is what bounds concurrency.
+      // The isolate ceiling is the knob under test.
       CELLD_MAX_STATELESS_ISOLATES: String(count),
-      CELLD_WORKERS: "16",
     },
     stdout: "null",
     stderr: "null",

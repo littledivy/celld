@@ -773,7 +773,6 @@ experiment measures pressure eviction rather than ordinary idle eviction:
 ./fleet.sh stop-all
 
 # Set these in ~/.celld-lab/config.env before reconfiguring.
-LAB_WORKERS=128
 LAB_ACTIVATIONS=96
 LAB_HIBERNATIONS=4
 LAB_IDLE_EVICT_S=86400

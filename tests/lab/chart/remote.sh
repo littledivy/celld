@@ -63,7 +63,7 @@ trap stop_celld EXIT
 
 case "$SWEEP" in
   knee)
-    start_celld "CELLD_WORKERS=16"
+    start_celld ""
     ssh "${SSH_OPTS[@]}" "root@$DRIVER_SSH" \
       "/root/.deno/bin/deno run -A /root/chart/drive-remote.ts knee http://$TARGET_IP:$PORT"
     ;;
@@ -71,7 +71,7 @@ case "$SWEEP" in
     # Each step needs its own celld, because the isolate ceiling is read once
     # at startup. The driver is told one step at a time.
     for isolates in 1 2 4 8 12 16 24; do
-      start_celld "CELLD_WORKERS=32 CELLD_MAX_STATELESS_ISOLATES=$isolates"
+      start_celld "CELLD_MAX_STATELESS_ISOLATES=$isolates"
       ssh "${SSH_OPTS[@]}" "root@$DRIVER_SSH" \
         "/root/.deno/bin/deno run -A /root/chart/drive-remote.ts scaling http://$TARGET_IP:$PORT $isolates"
     done

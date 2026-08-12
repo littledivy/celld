@@ -96,12 +96,11 @@ impl Slot {
         Affiliation(self.clone())
     }
 
-    /// A slot holding a worker the caller built, outside any pool.
+    /// A slot holding a Worker outside a placement pool.
     ///
-    /// Test-only. The corpus drives events against one isolate it owns and
-    /// has no pool to place into, and this keeps it on the same `turn`
-    /// path production uses rather than a mutex of its own.
-    pub fn for_test(worker: js::Worker) -> Arc<Self> {
+    /// Dynamic Workers and the conformance corpus each own exactly one
+    /// isolate, so neither needs admission, growth, or retirement policy.
+    pub(crate) fn standalone(worker: js::Worker) -> Arc<Self> {
         Arc::new(Slot {
             id: 0,
             worker: tokio::sync::Mutex::new(Some(worker)),
@@ -111,6 +110,11 @@ impl Slot {
             cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn for_test(worker: js::Worker) -> Arc<Self> {
+        Self::standalone(worker)
     }
 
     /// Give this isolate a cell's realm. Held for as long as the cell lives

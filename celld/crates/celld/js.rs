@@ -18,7 +18,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::task::JoinSet;
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
 /// The pending exception text from a TryCatch scope (a macro so it needs no
@@ -198,7 +197,7 @@ pub fn set_gate_tx(tx: tokio::sync::mpsc::UnboundedSender<GateReq>) {
 
 /// A service-binding call: `env.NAME.fetch()`. Unlike a Durable Object call
 /// there is no identity to resolve — any isolate running `script` will do — so
-/// the runtime hands this straight to that script's worker pool.
+/// the runtime hands this straight to that script's stateless isolate pool.
 pub struct SvcCallReq {
     /// Fires when the caller's request signal aborts, so the router stops
     /// waiting on the target instead of leaving the call outstanding.
@@ -974,11 +973,10 @@ pub fn handler_budget() -> Duration {
     })
 }
 
-/// Aborts raised on another thread — an HTTP or service-binding caller
-/// disconnecting while the target runs in a worker pool. Durable Object aborts
-/// also arrive as a reentrant `CellJob::AbortFetch` when a cell thread can
-/// service its own channel; a pool worker is blocked inside its handler, so
-/// the abort has to be visible from wherever the loop happens to be.
+/// Aborts raised by an HTTP or service-binding caller disconnecting while the
+/// target runs in the stateless isolate pool. Durable Object aborts can also
+/// arrive as a reentrant `CellJob::AbortFetch`, so the abort has to be visible
+/// from whichever turn observes it.
 ///
 /// The counter keeps the common path to one relaxed atomic load per loop turn:
 /// with nothing pending, the mutex is never taken.
@@ -1018,196 +1016,6 @@ pub fn take_request_cancellation(request_id: Option<RequestId>) -> bool {
     })
 }
 
-enum RunLoopOutcome<T> {
-    Complete(T),
-    RequestCancelled,
-}
-
-/// Drive a promise and apply `on_fulfilled` as soon as it settles. The callback
-/// may return a composite waitUntil promise after publishing its response.
-/// Top-level fetches retain only registered waitUntil work; Durable Object
-/// events additionally drain I/O started by the handler because libraries
-/// commonly launch that work from synchronous callbacks.
-///
-/// Every exit path drops the region and purges unresolved host promises. A
-/// panicked/aborted op is rejected into JS rather than hanging the isolate.
-fn run_loop_then<'s, T, F>(
-    tc: &mut v8::PinScope<'s, '_>,
-    promise: v8::Local<v8::Promise>,
-    request_id: Option<RequestId>,
-    drain_spawned_ops: bool,
-    on_fulfilled: F,
-) -> Result<RunLoopOutcome<T>>
-where
-    F: FnOnce(
-        &mut v8::PinScope<'s, '_>,
-        v8::Local<'s, v8::Value>,
-    ) -> Result<(T, Option<v8::Local<'s, v8::Promise>>)>,
-{
-    let mut region: JoinSet<(u64, Result<asyncrt::OpOut, String>)> = JoinSet::new();
-    ws_region_enter();
-    // Paired with `ws_region_exit` on the close path below, which every exit
-    // from this function reaches.
-    struct WsRegionGuard;
-    impl Drop for WsRegionGuard {
-        fn drop(&mut self) {
-            ws_region_exit();
-        }
-    }
-    let _ws_region = WsRegionGuard;
-    let mut idmap: HashMap<tokio::task::Id, u64> = HashMap::new();
-    let started = Instant::now();
-    let budget = handler_budget();
-    let mut on_fulfilled = Some(on_fulfilled);
-    let mut output = None;
-    let mut background = None;
-    let mut request_cancelled = false;
-    let result = loop {
-        let mut published_this_turn = false;
-        if !request_cancelled && take_request_cancellation(request_id) {
-            request_cancelled = true;
-            if let Some(id) = request_id {
-                let _ = abort_incoming_request(tc, id);
-            }
-            background = end_event_context(tc)?;
-        }
-        for (id, fut) in asyncrt::drain_spawns() {
-            let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
-            idmap.insert(h.id(), id);
-        }
-        tc.perform_microtask_checkpoint(); // fire .then chains; they may enqueue ops
-        if let Some(error) = take_execution_termination(tc) {
-            break Err(error);
-        }
-        for (id, fut) in asyncrt::drain_spawns() {
-            let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
-            idmap.insert(h.id(), id);
-        }
-        if !request_cancelled && output.is_none() {
-            match promise.state() {
-                v8::PromiseState::Fulfilled => {
-                    let callback = on_fulfilled.take().expect("handler callback used once");
-                    let (value, wait_until) = callback(tc, promise.result(tc))?;
-                    published_this_turn = wait_until.is_some();
-                    output = Some(value);
-                    background = wait_until;
-                }
-                v8::PromiseState::Rejected => {
-                    break Err(anyhow!("rejected: {}", reject_reason(tc, promise)))
-                }
-                v8::PromiseState::Pending => {}
-            }
-        }
-        // Response marshalling can start a bounded JS-to-host body pump and
-        // register it with waitUntil. Drive the pump once and move its native
-        // ops into this event region before checking whether the region is
-        // empty. Pending handlers pay only the branch above.
-        if published_this_turn {
-            tc.perform_microtask_checkpoint();
-            if let Some(error) = take_execution_termination(tc) {
-                break Err(error);
-            }
-            for (id, fut) in asyncrt::drain_spawns() {
-                let h = region.spawn_on(async move { (id, fut.await) }, &asyncrt::op_handle());
-                idmap.insert(h.id(), id);
-            }
-        }
-        if request_cancelled || output.is_some() {
-            let event_done = match background {
-                None => true,
-                Some(wait_until) => match wait_until.state() {
-                    v8::PromiseState::Fulfilled => true,
-                    v8::PromiseState::Rejected => {
-                        tracing::warn!(
-                            error = %reject_reason(tc, wait_until),
-                            "waitUntil aggregate rejected",
-                        );
-                        true
-                    }
-                    v8::PromiseState::Pending => false,
-                },
-            };
-            if event_done && (request_cancelled || !drain_spawned_ops || region.is_empty()) {
-                if request_cancelled {
-                    break Ok(RunLoopOutcome::RequestCancelled);
-                }
-                break Ok(RunLoopOutcome::Complete(output.take().unwrap()));
-            }
-        }
-        if region.is_empty() {
-            if request_cancelled {
-                tracing::warn!("request-cancellation waitUntil stalled with no pending op");
-                break Ok(RunLoopOutcome::RequestCancelled);
-            }
-            break match output.take() {
-                Some(_) => Err(anyhow!("waitUntil stalled with no pending op")),
-                None => Err(anyhow!("handler stalled: awaited work with no pending op")),
-            };
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= budget {
-            if request_cancelled {
-                tracing::warn!("request-cancellation waitUntil exceeded handler budget");
-                break Ok(RunLoopOutcome::RequestCancelled);
-            }
-            break Err(anyhow!("handler exceeded {}s budget", budget.as_secs()));
-        }
-        // block until one op completes (or the remaining budget elapses). The
-        // timeout must be built INSIDE the runtime context, hence the async {}.
-        let remaining = budget - elapsed;
-        // An abortable ingress or service-binding request has to notice a
-        // cancellation raised on another thread, so its wait is bounded the
-        // same way an actor's is. Non-abortable internal fetches retain the
-        // uncapped wait.
-        let wait = if request_id.is_some() {
-            remaining.min(Duration::from_millis(10))
-        } else {
-            remaining
-        };
-        let joined = asyncrt::block_on(async {
-            tokio::time::timeout(wait, region.join_next_with_id()).await
-        });
-        match joined {
-            Ok(Some(Ok((tid, (id, res))))) => {
-                idmap.remove(&tid);
-                resolve_res(tc, id, res);
-            }
-            Ok(Some(Err(je))) => {
-                // op panicked/aborted → reject its promise
-                if let Some(id) = idmap.remove(&je.id()) {
-                    resolve_res(tc, id, Err("op aborted".into()));
-                }
-            }
-            Ok(None) => {} // region drained concurrently; loop re-checks
-            Err(_) if request_id.is_some() => continue,
-            Err(_) => break Err(anyhow!("handler exceeded {}s budget", budget.as_secs())),
-        }
-    };
-    // region close: `region` drops here (aborts survivors); purge resolvers for
-    // anything still pending or enqueued-but-unspawned so PROMISES can't leak.
-    {
-        let state = actor_runtime_state(tc);
-        let mut promises = state.promises.lock().unwrap();
-        for id in idmap.values() {
-            promises.remove(id);
-        }
-        for (id, _) in asyncrt::drain_spawns() {
-            promises.remove(&id);
-        }
-    }
-    result
-}
-
-fn run_loop<'s>(
-    tc: &mut v8::PinScope<'s, '_>,
-    promise: v8::Local<v8::Promise>,
-) -> Result<v8::Local<'s, v8::Value>> {
-    match run_loop_then(tc, promise, None, false, |_tc, value| Ok((value, None)))? {
-        RunLoopOutcome::Complete(value) => Ok(value),
-        RunLoopOutcome::RequestCancelled => Err(anyhow!("The client has disconnected")),
-    }
-}
-
 fn resolved_promise<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -1216,90 +1024,6 @@ fn resolved_promise<'s>(
         v8::PromiseResolver::new(tc).ok_or_else(|| anyhow!("could not create event promise"))?;
     resolver.resolve(tc, value);
     Ok(resolver.get_promise(tc))
-}
-
-/// Publish a fetch response when the handler settles, then keep driving the
-/// event region so waitUntil work can complete without delaying headers or a
-/// streaming body.
-fn complete_fetch_event<'s>(
-    tc: &mut v8::PinScope<'s, '_>,
-    ret: v8::Local<'s, v8::Value>,
-    critical_scope: Option<&str>,
-    // The cell's committed-write position sampled before the handler ran. The
-    // response's `write_position` is set only if the handler advanced it, so
-    // the output gate sees a per-request write and ignores celld's own
-    // activation-time writes (the DO actor name, alarm bookkeeping).
-    writes_before: Option<u64>,
-    request_id: Option<RequestId>,
-    reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-) {
-    let promise = match ret.try_cast::<v8::Promise>() {
-        Ok(promise) => Ok(promise),
-        Err(_) => resolved_promise(tc, ret),
-    };
-    let mut reply = Some(reply);
-    let result = promise.and_then(|promise| {
-        run_loop_then(tc, promise, request_id, false, |tc, value| {
-            if let Some(error) = critical_scope.and_then(storage::sql_critical_error) {
-                return Err(anyhow!(error));
-            }
-            let mut response = read_response(tc, value)?;
-            // Gate on durability only if this handler advanced the cell's
-            // committed-write position past where it was before the handler
-            // ran -- a per-request write, not celld's activation writes.
-            response.write_position = write_delta(
-                writes_before,
-                critical_scope.and_then(storage::write_position),
-            );
-            let wait_until = end_event_context(tc)?;
-            if let Some(reply) = reply.take() {
-                let _ = reply.send(Ok(response));
-            }
-            Ok(((), wait_until))
-        })
-    });
-    let result = match critical_scope.and_then(storage::sql_critical_error) {
-        Some(error) => Err(anyhow!(error)),
-        None => result,
-    };
-    match result {
-        Ok(RunLoopOutcome::Complete(())) => {}
-        Ok(RunLoopOutcome::RequestCancelled) => {
-            if let Some(reply) = reply.take() {
-                let _ = reply.send(Err(anyhow!("The client has disconnected")));
-            }
-        }
-        Err(error) => {
-            let _ = end_event_context(tc);
-            if let Some(reply) = reply.take() {
-                let _ = reply.send(Err(error));
-            } else {
-                tracing::warn!(%error, "post-response event work failed");
-            }
-        }
-    }
-}
-
-fn run_event_value<'s>(
-    tc: &mut v8::PinScope<'s, '_>,
-    ret: v8::Local<'s, v8::Value>,
-    request_id: Option<RequestId>,
-) -> Result<v8::Local<'s, v8::Value>> {
-    let promise = match ret.try_cast::<v8::Promise>() {
-        Ok(promise) => promise,
-        Err(_) => resolved_promise(tc, ret)?,
-    };
-    let result = run_loop_then(tc, promise, request_id, true, |tc, value| {
-        Ok((value, end_event_context(tc)?))
-    });
-    match result {
-        Ok(RunLoopOutcome::Complete(value)) => Ok(value),
-        Ok(RunLoopOutcome::RequestCancelled) => Err(anyhow!("The client has disconnected")),
-        Err(error) => {
-            let _ = end_event_context(tc);
-            Err(error)
-        }
-    }
 }
 
 fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Result<bool> {
@@ -1499,8 +1223,6 @@ impl WorkerConfig {
 
 pub struct Worker {
     inner: Option<WorkerIsolate>,
-    config: Arc<WorkerConfig>,
-    owned: Arc<[String]>,
 }
 
 pub struct WorkerIsolate {
@@ -1524,7 +1246,6 @@ pub struct WorkerIsolate {
     /// cell, which is most of what sharing an isolate saves.
     realm: Realm,
     original_heap_limit: usize,
-    runtime_state: Arc<ActorRuntimeState>,
     /// The storage of the cells this isolate hosts.
     ///
     /// It lives here, and not in a thread-local, because a driven cell's
@@ -1621,7 +1342,6 @@ struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
-    worker_exit_requested: AtomicBool,
     egress: EgressPolicy,
 }
 
@@ -1996,8 +1716,8 @@ impl InFlight {
     ///
     /// An op that never completes would otherwise leave its
     /// `Global<PromiseResolver>` in the isolate's map for as long as the
-    /// isolate lives. `run_loop_then` does the same when its region closes;
-    /// a request that drives itself has to do it on its own way out.
+    /// isolate lives. A request that drives itself has to purge them on its
+    /// own way out.
     pub fn abandon(&mut self) {
         if self.ops.is_empty() {
             return;
@@ -2238,7 +1958,7 @@ impl Worker {
 ///
 /// Draining before step 2 is the bug that made a streaming handler answer
 /// with nothing outstanding and conclude it was waiting on nothing.
-/// `run_loop_then` does the same thing at `published_this_turn`.
+/// The checkpoint before adoption is what makes response-body pumps visible.
 fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     settle(tc, entry);
     tc.perform_microtask_checkpoint();
@@ -2364,9 +2084,8 @@ fn begin<'s>(
 ///
 /// The same shape as a fetch and deliberately so: call the handler, keep the
 /// promise, and let `drive` pump it with no isolate held across the awaits.
-/// `dispatch_entrypoint_rpc` did this by blocking inside `run_event_value`,
-/// which is why RPC needed a thread of its own and why `WorkerPool` outlived
-/// the fetch path.
+/// The old dispatcher blocked until the promise settled, which is why RPC
+/// needed a thread of its own and why `WorkerPool` outlived the fetch path.
 fn begin_entrypoint_rpc(
     tc: &mut v8::PinScope,
     entrypoint: &str,
@@ -3186,29 +2905,9 @@ impl Worker {
                     .unwrap_or_else(|error| panic!("cell isolate cannot be shared: {error}")),
                 realm: Realm { context, fetch },
                 original_heap_limit,
-                runtime_state,
                 cells: storage::Cells::default(),
             }),
-            config,
-            owned,
         })
-    }
-
-    fn reload_after_process_exit(&mut self) -> Result<()> {
-        if !self
-            .runtime_state
-            .worker_exit_requested
-            .load(Ordering::Relaxed)
-        {
-            return Ok(());
-        }
-        let config = self.config.clone();
-        let owned = self.owned.clone();
-        drop(self.inner.take());
-        let replacement = Self::load_config_owned(config, owned)
-            .map_err(|error| anyhow!("reload after process.exit: {error:#}"))?;
-        self.inner = replacement.inner;
-        Ok(())
     }
 
     /// Restore an idFromName() actor's human-readable identity before its
@@ -3342,113 +3041,6 @@ impl Worker {
         };
         let (_locker, _cells) = inner.lock();
         entry.settle_alarm(false, false);
-    }
-
-    /// Invoke `method` on the named `WorkerEntrypoint`. The service-binding
-    /// counterpart of `dispatch_rpc_data`: no actor scope, so no cell
-    /// receiver and no SQL critical-error check. Arguments and result are V8
-    /// structured-clone bytes.
-    pub fn dispatch_entrypoint_rpc(
-        &mut self,
-        entrypoint: &str,
-        method: &str,
-        args: Vec<u8>,
-    ) -> Result<Vec<u8>> {
-        let (mut locker, _cells) = self.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-        let global = context.global(tc);
-        let key = v8::String::new(tc, "__dispatchEntrypointRpc").unwrap();
-        let f: v8::Local<v8::Function> = global
-            .get(tc, key.into())
-            .ok_or_else(|| anyhow!("no __dispatchEntrypointRpc"))?
-            .try_into()
-            .map_err(|_| anyhow!("not fn"))?;
-        let entrypoint = v8::String::new(tc, entrypoint).unwrap();
-        let method = v8::String::new(tc, method).unwrap();
-        let args = bytes_value(tc, args);
-        let recv = v8::undefined(tc).into();
-        begin_event_context(tc)?;
-        let Some(ret) = f.call(tc, recv, &[entrypoint.into(), method.into(), args]) else {
-            let _ = end_event_context(tc);
-            return Err(anyhow!("entrypoint RPC threw: {}", exc!(tc)));
-        };
-        let ret = run_event_value(tc, ret, None)?;
-        view_bytes(ret).ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"))
-    }
-
-    /// Run the worker `fetch` and reply on the oneshot. Test-only: it drives
-    /// one request at a time and registers no signal, so the shipped binary
-    /// never needs it.
-    #[cfg(all(test, celld_internal_tests))]
-    pub fn fetch_and_reply(
-        &mut self,
-        url: &str,
-        method: &str,
-        body: &[u8],
-        headers: &[(String, String)],
-        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-    ) -> Result<()> {
-        self.fetch_and_reply_id(url, method, body, headers, None, reply)
-    }
-
-    /// As `fetch_and_reply`, but the request's signal is registered under
-    /// `request_id` so an HTTP or service-binding caller that disconnects
-    /// reaches the target's `request.signal` mid-flight.
-    pub fn fetch_and_reply_id(
-        &mut self,
-        url: &str,
-        method: &str,
-        body: &[u8],
-        headers: &[(String, String)],
-        request_id: Option<RequestId>,
-        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-    ) -> Result<()> {
-        self.fetch_and_reply_inner(url, method, body, headers, request_id, reply);
-        self.reload_after_process_exit()
-    }
-
-    fn fetch_and_reply_inner(
-        &mut self,
-        url: &str,
-        method: &str,
-        body: &[u8],
-        headers: &[(String, String)],
-        request_id: Option<RequestId>,
-        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-    ) {
-        let (mut locker, _cells) = self.lock();
-        v8::scope!(let hs, &mut *locker);
-        let realm = self.realm(hs);
-        let context = realm.context;
-        let cs = &mut v8::ContextScope::new(hs, context);
-        let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let tc = &mut tc.init();
-
-        // This request's context, current for as long as its JS runs. Held
-        // across the whole handler while a worker serves one request at a
-        // time; the multiplexing pump installs it per turn instead.
-        let _context = CurrentGuard::enter(IoContext::new());
-        let (ret, active_request_id) =
-            match start_fetch(tc, realm.fetch, url, method, body, headers, request_id) {
-                Ok(Started::Running(ret, active_request_id)) => (ret, active_request_id),
-                Ok(Started::Threw) => {
-                    let _ = reply.send(Err(anyhow!("fetch threw: {}", exc!(tc))));
-                    return;
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                    return;
-                }
-            };
-        complete_fetch_event(tc, ret, None, None, active_request_id, reply);
-        if let Some(request_id) = active_request_id {
-            finish_incoming_request(tc, request_id);
-        }
     }
 }
 
@@ -3728,37 +3320,23 @@ fn op_svc_call_impl(
 }
 
 // --- Worker Loader: dynamic isolates for Code Mode ---
-// A running Worker spawns a fresh isolate from code it supplies at runtime and
-// invokes it. Walking skeleton: `env.LOADER.load(code)` -> stub;
-// `stub.getEntrypoint().fetch(req)` runs the loaded worker's default fetch,
-// reusing the co-hosted-worker thread model and `__svc_call` response
-// marshalling. Capability-scoped env, controlled outbound, named-entrypoint
-// RPC, and memoized `get(name, getCode)` are not yet wired.
+// A running Worker creates a fresh isolate from code it supplies at runtime
+// and invokes it. The loaded isolate uses the same turn driver as every
+// stateless Worker, so an awaited operation holds no thread or isolate.
 
 // Mirror the workerd dynamic-worker limits (worker-loader.c++): 64 MiB total
 // module bytes, 1 MiB env. Messages match so the conformance cases pass.
 const MAX_DYNAMIC_WORKER_CODE_SIZE: usize = 64 * 1024 * 1024;
 const MAX_DYNAMIC_WORKER_ENV_SIZE: usize = 1024 * 1024;
 
-enum LoaderJob {
-    Fetch {
-        url: String,
-        method: String,
-        body: Vec<u8>,
-        headers: Vec<(String, String)>,
-        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
-    },
-    // Named-entrypoint RPC: args and result are V8 structured-clone bytes,
-    // like the service-binding `__svc_rpc` path.
-    Rpc {
-        entrypoint: String,
-        method: String,
-        args: Vec<u8>,
-        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
-    },
+#[derive(Clone)]
+enum LoaderState {
+    Loading,
+    Ready(Arc<crate::pool::Slot>),
+    Failed(Arc<str>),
 }
 
-type LoaderRegistry = HashMap<u64, std::sync::mpsc::Sender<LoaderJob>>;
+type LoaderRegistry = HashMap<u64, tokio::sync::watch::Receiver<LoaderState>>;
 static LOADER_REGISTRY: OnceLock<std::sync::Mutex<LoaderRegistry>> = OnceLock::new();
 static LOADER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -3772,11 +3350,26 @@ fn loader_throw(scope: &mut v8::PinScope, message: &str) {
     scope.throw_exception(exception);
 }
 
+async fn loaded_worker_slot(
+    mut state: tokio::sync::watch::Receiver<LoaderState>,
+) -> Result<Arc<crate::pool::Slot>, String> {
+    loop {
+        match state.borrow().clone() {
+            LoaderState::Ready(slot) => return Ok(slot),
+            LoaderState::Failed(error) => return Err(error.to_string()),
+            LoaderState::Loading => {}
+        }
+        state
+            .changed()
+            .await
+            .map_err(|_| "worker loader: load task dropped".to_string())?;
+    }
+}
+
 /// `__loader_load(codeJson)` -> stub id. Builds a WorkerConfig from the
-/// supplied modules, spawns a fresh isolate on its own thread (isolates are
-/// pinned per thread), and registers its job channel. The isolate compiles
-/// asynchronously; jobs queue until it is ready, and a load failure drains
-/// queued jobs with the error rather than dropping their reply channels.
+/// supplied modules and registers its asynchronous load state. Compilation
+/// runs on Tokio's blocking pool. Calls wait for that result and then use the
+/// normal stateless turn driver.
 fn op_loader_load(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -3903,7 +3496,7 @@ fn op_loader_load(
         }
     };
     // Bound live loaded workers so a runaway agent loop cannot exhaust
-    // threads and isolates. Evicted workers (dropped stubs) free their slot.
+    // isolates. Evicted workers (dropped stubs) free their slot.
     let max = crate::env_vars::positive_or("CELLD_MAX_LOADED_WORKERS", 256)
         .expect("validated CELLD_MAX_LOADED_WORKERS");
     if loader_registry().lock().unwrap().len() >= max {
@@ -3936,56 +3529,24 @@ fn op_loader_load(
         .with_egress(egress)
         .with_loader_env(loader_env),
     );
-    let (tx, rx) = std::sync::mpsc::channel::<LoaderJob>();
-    loader_registry().lock().unwrap().insert(id, tx);
-    std::thread::spawn(move || {
-        asyncrt::init();
-        let mut w = match Worker::load_config(config, &[]) {
-            Ok(w) => w,
-            Err(e) => return drain_loader_load_error(rx, &format!("{e}")),
-        };
-        for job in rx {
-            match job {
-                LoaderJob::Fetch {
-                    url,
-                    method,
-                    body,
-                    headers,
-                    reply,
-                } => {
-                    if w.fetch_and_reply_id(&url, &method, &body, &headers, None, reply)
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                LoaderJob::Rpc {
-                    entrypoint,
-                    method,
-                    args,
-                    reply,
-                } => {
-                    let _ = reply.send(w.dispatch_entrypoint_rpc(&entrypoint, &method, args));
-                }
-            }
-        }
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle,
+        Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
+    };
+    let (loaded, state) = tokio::sync::watch::channel(LoaderState::Loading);
+    loader_registry().lock().unwrap().insert(id, state);
+    handle.spawn(async move {
+        let state =
+            match tokio::task::spawn_blocking(move || Worker::load_config(config, &[])).await {
+                Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::standalone(worker)),
+                Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
+                Err(error) => LoaderState::Failed(Arc::from(format!(
+                    "worker loader: load task failed: {error}"
+                ))),
+            };
+        loaded.send_replace(state);
     });
     rv.set(v8::Number::new(scope, id as f64).into());
-}
-
-/// Reply to every queued job with the load error, so a worker that failed to
-/// compile rejects its callers cleanly instead of dropping their channels.
-fn drain_loader_load_error(rx: std::sync::mpsc::Receiver<LoaderJob>, error: &str) {
-    for job in rx {
-        match job {
-            LoaderJob::Fetch { reply, .. } => {
-                let _ = reply.send(Err(anyhow!("{error}")));
-            }
-            LoaderJob::Rpc { reply, .. } => {
-                let _ = reply.send(Err(anyhow!("{error}")));
-            }
-        }
-    }
 }
 
 /// `__loader_fetch(id, url, method, body, headersJson)` -> Promise<json>. The
@@ -4001,30 +3562,28 @@ fn op_loader_fetch(
     let body = view_bytes(args.get(3)).unwrap_or_default();
     let headers =
         serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)).unwrap_or_default();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let sent = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|s| {
-            s.send(LoaderJob::Fetch {
-                url,
-                method,
-                body,
-                headers,
-                reply: tx,
-            })
-            .is_ok()
-        })
-        .unwrap_or(false);
+    let loaded = loader_registry().lock().unwrap().get(&id).cloned();
     let async_id = asyncrt::enqueue(async move {
-        if !sent {
-            return Err("worker loader: unknown worker".into());
-        }
-        match rx.await {
+        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
+        let slot = loaded_worker_slot(state).await?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Fetch {
+            queued_at: Instant::now(),
+            url,
+            method,
+            body,
+            headers,
+            request_id: None,
+            reply,
+        };
+        let driving = tokio::spawn(crate::runtime::drive(slot, job, None));
+        match receive.await {
             Ok(Ok(response)) => Ok(encode_http_response(response, false)),
             Ok(Err(error)) => Err(format!("{error}")),
-            Err(error) => Err(format!("loaded worker dropped: {error}")),
+            Err(_) => match driving.await {
+                Err(error) => Err(format!("loaded worker task died: {error}")),
+                Ok(()) => Err("loaded worker dropped response".to_string()),
+            },
         }
     });
     rv.set(promise_for(scope, async_id));
@@ -4042,46 +3601,47 @@ fn op_loader_rpc(
     let entrypoint = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let call_args = view_bytes(args.get(3)).unwrap_or_default();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let sent = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|s| {
-            s.send(LoaderJob::Rpc {
-                entrypoint,
-                method,
-                args: call_args,
-                reply: tx,
-            })
-            .is_ok()
-        })
-        .unwrap_or(false);
+    let loaded = loader_registry().lock().unwrap().get(&id).cloned();
     let async_id = asyncrt::enqueue(async move {
-        if !sent {
-            return Err("worker loader: unknown worker".into());
-        }
-        match rx.await {
+        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
+        let slot = loaded_worker_slot(state).await?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Rpc {
+            entrypoint,
+            method,
+            args: call_args,
+            reply,
+        };
+        let driving = tokio::spawn(crate::runtime::drive(slot, job, None));
+        match receive.await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(error)) => Err(format!("{error}")),
-            Err(error) => Err(format!("loaded worker dropped: {error}")),
+            Err(_) => match driving.await {
+                Err(error) => Err(format!("loaded worker task died: {error}")),
+                Ok(()) => Err("loaded worker dropped RPC result".to_string()),
+            },
         }
     });
     rv.set(promise_for(scope, async_id));
 }
 
 /// `__loader_drop(id)` — evict a loaded worker. Called from a
-/// FinalizationRegistry when its stub is GC'd: removing the registry entry
-/// drops the job-channel Sender, so the worker thread's receive loop ends and
-/// the isolate is dropped on that thread. Without this every load() would leak
-/// a thread and isolate.
+/// FinalizationRegistry when its stub is GC'd. Removing the registry entry
+/// drops the isolate after any calls that already cloned its load state end.
 fn op_loader_drop(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    loader_registry().lock().unwrap().remove(&id);
+    if let Some(state) = loader_registry().lock().unwrap().remove(&id) {
+        // This op runs while the parent isolate is entered. The load state can
+        // own the loaded isolate, and V8 forbids dropping one isolate while a
+        // different isolate is entered on the same thread. Hand the final
+        // reference to the host scheduler so destruction happens after this
+        // turn has left V8.
+        asyncrt::op_handle().spawn(async move { drop(state) });
+    }
 }
 
 /// `__loader_count()` -> live loaded-worker count, for eviction tests.
@@ -5149,6 +4709,13 @@ fn op_process_exit(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let code = args.get(0).integer_value(scope).unwrap_or(0);
+    if current_context().depth() == 0 {
+        tracing::warn!(
+            code,
+            "process.exit called without an active request; ignoring"
+        );
+        return;
+    }
     let actor_scope = args.get(1).to_rust_string_lossy(scope);
     let actor_scope = (!actor_scope.is_empty()).then_some(actor_scope);
     let state = actor_runtime_state(scope);
@@ -5158,8 +4725,6 @@ fn op_process_exit(
             .lock()
             .expect("pending puts lock poisoned")
             .remove(actor_scope);
-    } else {
-        state.worker_exit_requested.store(true, Ordering::Relaxed);
     }
     *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
         error: format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
@@ -6043,11 +5608,12 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
     let out = f
         .call(scope, recv, &[ret])
         .ok_or_else(|| anyhow!("readResponse threw"))?;
-    let out = if let Ok(promise) = out.try_cast::<v8::Promise>() {
-        run_loop(scope, promise)?
-    } else {
-        out
-    };
+    // The harness response reader is synchronous. Keeping this assertion at
+    // the native boundary prevents a future harness change from quietly
+    // reintroducing a nested async runtime while an isolate is entered.
+    if out.is_promise() {
+        return Err(anyhow!("__readResponse returned a promise"));
+    }
     let out = out.to_object(scope).ok_or_else(|| anyhow!("not object"))?;
     let sk = v8::String::new(scope, "status").unwrap();
     let bk = v8::String::new(scope, "bodyBytes").unwrap();

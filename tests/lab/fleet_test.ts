@@ -230,7 +230,6 @@ Deno.test("paid release lab validates frozen intent and current R2 bucket creden
     },
     runtime: {
       retained_heap_bytes_per_room: 102400,
-      workers_per_node: 16,
       max_resident_cells_per_node: 1250,
       max_rss_mb_per_node: 6400,
     },
@@ -274,7 +273,7 @@ Deno.test("paid release lab validates frozen intent and current R2 bucket creden
         "LAB_VM_DISK=160GB",
         "LAB_VM_IMAGE=default",
         "LAB_HEAP_KB=100",
-        "LAB_WORKERS=16",
+        "LAB_ACTIVATIONS=16",
         "LAB_MAX_RESIDENT_CELLS=1250",
         "LAB_MAX_RSS_MB=6400",
         "",

@@ -70,14 +70,9 @@ was machine drift, and only the A/B separated the two.
 Resolution is breadth-first over the whole service graph, so a target's own
 bindings work; leaving it at one level meant `env.OTHER` inside a target was
 silently undefined. A visited set breaks cycles — A→B→A is legal at runtime,
-it is just a nested fetch, but must not loop while loading — and
-`CELLD_MAX_COHOSTED` (default 8) bounds how many isolates one manifest can pull
-into the process, since each co-hosted script needs its own and cells-per-box
-is a headline number ([[spec-sheet]]).
-
-Policy settled as automatic-with-a-cap rather than an explicit script list:
-it matches Wrangler semantics, and the cap gives the predictability the
-explicit list would have bought.
+and it is only a nested fetch — without looping during deployment loading.
+celld loads the complete finite graph declared by the deployment. It does not
+impose a second script-count limit that can reject a valid deployment.
 
 A co-hosted target also keeps its own Durable Object, R2 and AI bindings. The
 first cut handed it empty vectors, so `env.NS` inside it was undefined even

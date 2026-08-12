@@ -106,11 +106,13 @@ the local state directory deleted.
 `tests/runtime/celld.ts`, "celld cold-restores acknowledged writes made by an
 RPC method", with the fixture at `tests/lab/rpc-durability/`.
 
-The first version passed with the fix removed. The harness co-hosts the
-Durable Object in the calling isolate by default, which takes the same-isolate
-fast path — and that path was already gated. The test set
-`CELLD_MAX_COHOSTED=0` only after that was noticed, which forces the cell into
-its own isolate and onto the cross-isolate RPC path that was broken.
+The first version passed with the fix removed because it took the same-isolate
+fast path, which was already gated. The final test starts celld through the
+deployment path. The stateless Worker and the Durable Object use separate
+isolate pools there, so the call takes the cross-isolate RPC path that was
+broken. An earlier account incorrectly attributed that boundary to
+`CELLD_MAX_COHOSTED=0`; that variable only limited how many service-binding
+scripts celld loaded.
 
 With the sampling removed from both dispatch implementations the test now
 fails with `cold restore answered count=1: 10 acknowledged RPC write(s) never

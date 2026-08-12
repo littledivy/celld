@@ -337,7 +337,6 @@ export async function outboundWebSocketClients(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: "outbound-ws",
       // Short enough to assert on, long enough not to race a local handshake.
@@ -736,7 +735,6 @@ export async function outboundWebSocketsSurviveConcurrentLoad(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "4",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: "ws-stress",
       AWS_ACCESS_KEY_ID: "standalone-access",

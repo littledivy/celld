@@ -291,7 +291,7 @@ spuriously. That is a correctness consequence of the multiplexing change,
 not a nicety.
 
 celld's equivalents exist but are scattered across `main.rs` env reads
-(`CELLD_V8_HEAP_LIMIT_MB`, `CELLD_FETCH_TIMEOUT_S`, `CELLD_MAX_COHOSTED`,
+(`CELLD_V8_HEAP_LIMIT_MB`, `CELLD_FETCH_TIMEOUT_S`,
 `CELLD_MAX_OUTBOUND_WEBSOCKETS`) with only the websocket bound reaching
 `celld-logic` (`Config::max_outbound_websockets`, used by
 `pressure::may_pin_outbound`). That one is the model to follow: a limit

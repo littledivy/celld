@@ -164,7 +164,7 @@ await Deno.writeTextFile(
           `${data.stepMs / 1000} s per step; only 200s with the expected body are ` +
           `counted, non-200s and transport errors are reported separately`,
         ],
-        ["celld", "release build, CELLD_WORKERS=16, 997 cells created before timing starts"],
+        ["celld", "release build, 997 cells created before timing starts"],
       ],
     },
     body,

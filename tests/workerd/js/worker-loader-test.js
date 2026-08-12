@@ -5,8 +5,8 @@
 import { strictEqual, ok } from 'node:assert';
 
 // Load a module at runtime and fetch its default entrypoint. Exercises the
-// full path: __loader_load spawns a fresh isolate on its own thread,
-// __loader_fetch dispatches to it, and the response is marshalled back.
+// full path: __loader_load builds a fresh isolate, __loader_fetch drives it
+// one turn at a time, and the response is marshalled back.
 export const loadAndFetch = {
   async test(_ctrl, env) {
     const worker = env.loader.load({

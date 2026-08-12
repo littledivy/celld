@@ -609,7 +609,6 @@ const child = new Deno.Command(celld, {
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_EC2_METADATA_DISABLED: "true",
     CELLD_NODE: `native-deploy-${crypto.randomUUID()}`,
-    CELLD_WORKERS: "1",
     RUST_LOG: "celld=info",
   },
   stdout: "piped",

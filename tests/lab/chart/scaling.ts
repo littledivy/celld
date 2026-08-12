@@ -184,8 +184,7 @@ await Deno.writeTextFile(
       ],
       [
         "celld",
-        "release build; CELLD_WORKERS=16 held fixed, so the isolate " +
-        "ceiling is the only knob that moves" +
+        "release build; the isolate ceiling is the only knob that moves" +
         (data.preload ? `; allocator: ${data.preload} via LD_PRELOAD` : ""),
       ],
     ],

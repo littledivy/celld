@@ -4180,13 +4180,13 @@ async fn async_main() -> anyhow::Result<()> {
     let clean_reload_node = node.clone();
     celld::control_plane::install_reexec_node_session_id(&node)?;
     let probe_public_key = celld::peer_probe::install_signer()?;
-    let workers = celld::env_vars::positive("CELLD_WORKERS")?.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-    });
-    let max_activations = celld::env_vars::positive::<usize>("CELLD_ACTIVATIONS")?
-        .unwrap_or_else(|| workers.min(DEFAULT_MAX_CONCURRENT_ACTIVATIONS));
+    let max_activations =
+        celld::env_vars::positive::<usize>("CELLD_ACTIVATIONS")?.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .min(DEFAULT_MAX_CONCURRENT_ACTIVATIONS)
+        });
     // CELLD_HIBERNATIONS is the old name. It bounded every eviction, not
     // only the ones that land in the hibernated state, so the variable was
     // named for the rarer outcome. Read it as a fallback so a running
@@ -4234,8 +4234,6 @@ async fn async_main() -> anyhow::Result<()> {
             if let Some(resolver) = deployment.assets.take() {
                 asset_resolvers.insert(primary_script.clone(), resolver);
             }
-            let max_cohosted = celld::env_vars::with_default("CELLD_MAX_COHOSTED", 8usize)
-                .expect("validated CELLD_MAX_COHOSTED");
             let mut visited = BTreeSet::from([primary_script.clone()]);
             let mut queue = deployment
                 .services
@@ -4246,11 +4244,6 @@ async fn async_main() -> anyhow::Result<()> {
             while let Some(target) = queue.pop_front() {
                 if target == primary_script || !visited.insert(target.clone()) {
                     continue;
-                }
-                if cohosted.len() >= max_cohosted {
-                    anyhow::bail!(
-                    "service binding graph exceeds CELLD_MAX_COHOSTED={max_cohosted} at {target}"
-                );
                 }
                 let mut loaded = fleet::load_named_worker(&client, &target, node.clone())
                     .await
@@ -4269,7 +4262,6 @@ async fn async_main() -> anyhow::Result<()> {
                     options: loaded.options,
                     services: loaded.services,
                     asset_binding: loaded.asset_binding,
-                    workers: 2,
                 });
             }
             let wake = Arc::new(celld::wake::WakeFlusher::new());
@@ -4296,7 +4288,6 @@ async fn async_main() -> anyhow::Result<()> {
                 asset_binding: deployment.asset_binding,
                 loader_binding: worker_loader_binding(),
                 cohosted,
-                workers,
                 data_dir: data_dir.clone(),
                 replication,
                 wake: Some(wake.clone()),
@@ -4390,7 +4381,6 @@ async fn async_main() -> anyhow::Result<()> {
                     asset_binding: None,
                     loader_binding: worker_loader_binding(),
                     cohosted: Vec::new(),
-                    workers,
                     data_dir: data_dir.clone(),
                     replication: None,
                     wake: wake.clone(),
@@ -4540,10 +4530,12 @@ async fn async_main() -> anyhow::Result<()> {
     celld::js::set_asset_call_tx(asset_call_tx);
     let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
     celld::js::set_outbound_ws_tx(outbound_ws_tx);
-    // The core owns the node lease timer, so ingress, proxy retries, and
-    // restore completions must not consume every scheduler turn it needs.
-    // A separate single-thread runtime also keeps all state transitions
-    // serialized exactly as the deterministic executor models them.
+    // The core is a serial ownership actor, not a Worker executor. It owns the
+    // node lease timer, so ingress, proxy retries, and restore completions must
+    // not consume every scheduler turn it needs. Its isolated single-thread
+    // runtime also keeps state transitions ordered exactly as the deterministic
+    // executor models them. Request work, restores, and blocking scans stay on
+    // the shared runtime and report their results back as messages.
     let (actor_exit_tx, mut actor_exit_rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("celld-core".into())

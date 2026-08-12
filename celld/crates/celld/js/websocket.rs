@@ -384,7 +384,7 @@ fn ws_emit(id: u64, out: WsOut) {
             // resolves with no isolate involvement. Both region-owned homes
             // silently kill it: `asyncrt::enqueue`'s future is aborted when
             // the dispatch region closes, and the isolate thread's local
-            // runtime (`asyncrt::handle`) stops being polled the moment the
+            // request driver stops polling its operation future the moment the
             // dispatch returns. Either way the frames never left the
             // process.
             asyncrt::op_handle().spawn(async move {

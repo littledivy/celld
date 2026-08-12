@@ -204,7 +204,6 @@ pub struct CohostedWorker {
     pub options: WorkerConfigOptions,
     pub services: Vec<(String, String, Option<String>)>,
     pub asset_binding: Option<String>,
-    pub workers: usize,
 }
 
 pub struct RuntimeOptions {
@@ -213,7 +212,6 @@ pub struct RuntimeOptions {
     pub asset_binding: Option<String>,
     pub loader_binding: Option<String>,
     pub cohosted: Vec<CohostedWorker>,
-    pub workers: usize,
     pub data_dir: PathBuf,
     pub replication: Option<Replication>,
     pub wake: Option<Arc<WakeFlusher>>,
@@ -389,7 +387,6 @@ impl RuntimeManager {
             asset_binding,
             loader_binding,
             cohosted,
-            workers,
             data_dir,
             replication,
             wake,
@@ -397,9 +394,6 @@ impl RuntimeManager {
             node,
             region,
         } = options;
-        if workers == 0 {
-            return Err(anyhow!("stateless runtime requires at least one worker"));
-        }
         init_v8();
 
         let node: Arc<str> = Arc::from(node);
@@ -1225,19 +1219,21 @@ fn adopt(ops: &mut Ops, started: Vec<js::Op>) {
 /// The loop the pump used to run, owned by the request instead. Between turns
 /// it holds no isolate — only its affiliation, which is memory rather than
 /// CPU — so a handler awaiting I/O stops nothing else in that isolate.
-async fn drive(
+pub(crate) async fn drive(
     slot: Arc<crate::pool::Slot>,
     job: crate::WorkerJob,
-    node: Arc<str>,
-    region: Arc<str>,
+    telemetry: Option<(Arc<str>, Arc<str>)>,
 ) {
     // One sampling decision per request, shared by the SERVER span and
     // the turn context the handler's console/fetch children inherit. A
     // caller's traceparent is honored per the spec: ids adopted either
     // way, its sampled flag deciding only under a parentbased sampler.
-    let remote = inbound_parent(&job);
-    let trace = crate::telemetry::start_trace_with_parent(remote.as_ref());
-    let mut timing = FetchTiming::start(&job, slot.id, node, region, trace, remote);
+    let remote = telemetry.as_ref().and_then(|_| inbound_parent(&job));
+    let trace = telemetry
+        .as_ref()
+        .and_then(|_| crate::telemetry::start_trace_with_parent(remote.as_ref()));
+    let mut timing = telemetry
+        .map(|(node, region)| FetchTiming::start(&job, slot.id, node, region, trace, remote));
     // Held for the request's whole life, suspended or running: its promise
     // lives in this isolate's heap and every later turn must come back here.
     let _affiliation = slot.affiliate();
@@ -1247,10 +1243,10 @@ async fn drive(
     let (begun, started) = slot.turn(|worker| worker.turn_begin(job, trace)).await;
     adopt(&mut ops, started);
     // Nothing is in flight; the reply already carries the error.
-    let Some(mut entry) = begun else {
-        return;
-    };
-    timing.answered(&entry);
+    let Some(mut entry) = begun else { return };
+    if let Some(timing) = &mut timing {
+        timing.answered(&entry);
+    }
 
     while !entry.finished() {
         let started = match wake(&mut ops, &entry, budget).await {
@@ -1270,7 +1266,9 @@ async fn drive(
             Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
         };
         adopt(&mut ops, started);
-        timing.answered(&entry);
+        if let Some(timing) = &mut timing {
+            timing.answered(&entry);
+        }
     }
 
     // Dropping `ops` aborts whatever is still pending, which is what a region
@@ -1547,7 +1545,11 @@ impl StatelessRuntime {
         // Spawned rather than awaited inline, because the response and the
         // request are not the same event: `waitUntil` work outlives the
         // answer, and the driver keeps turning until it settles.
-        let driving = tokio::spawn(drive(slot, job, self.node.clone(), self.region.clone()));
+        let driving = tokio::spawn(drive(
+            slot,
+            job,
+            Some((self.node.clone(), self.region.clone())),
+        ));
         match receive.await {
             Ok(response) => response,
             // The driver dropped the reply without sending. Joining it here —
@@ -1562,8 +1564,8 @@ impl StatelessRuntime {
 
     /// An entrypoint RPC, on the isolate pool like fetch.
     ///
-    /// It used to go to the worker threads, because `dispatch_entrypoint_rpc`
-    /// blocked inside `run_event_value` while the handler awaited — and a
+    /// It used to go to the worker threads, because the old RPC dispatcher
+    /// blocked while the handler awaited — and a
     /// blocking call cannot hold a pool slot without parking a tokio worker
     /// on V8. Turning it into `begin`/`drive` removes the blocking, and with
     /// it the last reason `WorkerPool` existed.
@@ -1582,7 +1584,11 @@ impl StatelessRuntime {
             args,
             reply,
         };
-        let driving = tokio::spawn(drive(slot, job, self.node.clone(), self.region.clone()));
+        let driving = tokio::spawn(drive(
+            slot,
+            job,
+            Some((self.node.clone(), self.region.clone())),
+        ));
         match receive.await {
             Ok(result) => result,
             Err(_) => match driving.await {
@@ -1641,7 +1647,6 @@ impl CellIsolateStartupTiming {
 /// No cells yet: `Worker::own_cell` fills in `__cell.owned` as each is
 /// placed here, because this isolate outlives any of them.
 fn load_cell_isolate(config: Arc<WorkerConfig>) -> anyhow::Result<Worker> {
-    asyncrt::init();
     #[cfg(debug_assertions)]
     if let Ok(barrier) = std::env::var("CELLD_TEST_CELL_STARTUP_BARRIER") {
         while !Path::new(&barrier).exists() {

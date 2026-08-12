@@ -12,7 +12,7 @@
 // listed in the suite's case ledger rather than silently skipped.
 
 use super::{init_engine_for_tests, Worker};
-use crate::{asyncrt, storage};
+use crate::storage;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
@@ -251,9 +251,8 @@ struct SuiteBindings {
     /// `reject_stubbed_imports`.
     stubbed_ok: Vec<&'static str>,
     /// Worker scripts co-hosted alongside the suite, so `[[services]]` can
-    /// target scripts other than the suite's own. Each runs its own isolate
-    /// on its own thread; the process-wide service router dispatches to it
-    /// by script name.
+    /// target scripts other than the suite's own. Each uses the same turn
+    /// driver as a production stateless Worker.
     workers: Vec<ExtraWorker>,
     /// The suite worker's compatibility switches, mirroring the upstream
     /// `.wd-test` `compatibilityFlags`.
@@ -273,10 +272,10 @@ struct ExtraWorker {
 
 type HttpReply =
     tokio::sync::oneshot::Sender<anyhow::Result<super::HttpResponse>>;
-type SvcRoutes = HashMap<String, std::sync::mpsc::Sender<SvcJob>>;
+type SvcRoutes = HashMap<String, tokio::sync::mpsc::UnboundedSender<SvcJob>>;
 
-/// A job for a co-hosted worker's thread. Reply senders are forwarded from
-/// the runtime's service-binding requests unchanged.
+/// A job for a co-hosted Worker. Reply senders are forwarded from the
+/// runtime's service-binding requests unchanged.
 enum SvcJob {
     Fetch {
         url: String,
@@ -356,36 +355,63 @@ fn install_svc_routes() {
     });
 }
 
-/// Host one co-hosted worker on its own thread. Dropping the returned sender
-/// ends the loop and drops the isolate on that thread.
+/// Host one co-hosted Worker with the production turn driver.
 fn spawn_extra_worker(
     config: std::sync::Arc<crate::js::WorkerConfig>,
-) -> std::sync::mpsc::Sender<SvcJob> {
-    let (sender, receiver) = std::sync::mpsc::channel::<SvcJob>();
+) -> tokio::sync::mpsc::UnboundedSender<SvcJob> {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<SvcJob>();
     std::thread::spawn(move || {
-        asyncrt::init();
-        let mut worker = Worker::load_config(config, &[])
-            .expect("load co-hosted suite worker");
-        for job in receiver {
-            match job {
-                SvcJob::Fetch { url, method, body, headers, reply } => {
-                    // An Err is a failed post-exit isolate reload; dropping
-                    // the loop drops later callers' reply channels, which
-                    // reject rather than hang.
-                    if worker
-                        .fetch_and_reply(&url, &method, &body, &headers, reply)
-                        .is_err()
-                    {
-                        break;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("co-hosted suite runtime");
+        let worker = crate::pool::Slot::for_test(
+            Worker::load_config(config, &[]).expect("load co-hosted suite worker"),
+        );
+        runtime.block_on(async move {
+            while let Some(job) = receiver.recv().await {
+                match job {
+                    SvcJob::Fetch {
+                        url,
+                        method,
+                        body,
+                        headers,
+                        reply,
+                    } => {
+                        tokio::spawn(crate::runtime::drive(
+                            worker.clone(),
+                            crate::WorkerJob::Fetch {
+                                queued_at: std::time::Instant::now(),
+                                url,
+                                method,
+                                body,
+                                headers,
+                                request_id: None,
+                                reply,
+                            },
+                            None,
+                        ));
+                    }
+                    SvcJob::Rpc {
+                        entrypoint,
+                        method,
+                        args,
+                        reply,
+                    } => {
+                        tokio::spawn(crate::runtime::drive(
+                            worker.clone(),
+                            crate::WorkerJob::Rpc {
+                                entrypoint,
+                                method,
+                                args,
+                                reply,
+                            },
+                            None,
+                        ));
                     }
                 }
-                SvcJob::Rpc { entrypoint, method, args, reply } => {
-                    let _ = reply.send(worker.dispatch_entrypoint_rpc(
-                        &entrypoint, &method, args,
-                    ));
-                }
             }
-        }
+        });
     });
     sender
 }
@@ -513,7 +539,6 @@ fn run_suite_with(
 ) -> serde_json::Map<String, serde_json::Value> {
     reject_stubbed_imports(source, &extra.stubbed_ok);
     init_engine_for_tests();
-    asyncrt::init();
     // A cell's storage belongs to the isolate that hosts it. This suite opens
     // a database before it builds the worker that serves it, so the thread
     // stands in for the isolate and the worker joins it.
@@ -685,8 +710,7 @@ fn run_suite_with(
     if !extra.workers.is_empty() {
         let mut routes = svc_routes().lock().unwrap();
         for worker_ in &extra.workers {
-            // Dropping the sender ends the worker's thread, which drops its
-            // isolate there.
+            // Dropping the sender ends the worker's driver and drops its isolate.
             routes.remove(&worker_.script);
         }
     }
@@ -985,11 +1009,10 @@ fn cross_script_service_binding_reaches_cohosted_worker() {
     check_suite(&results, &[]);
 }
 
-/// worker-loader-test slice (Phase 1 walking skeleton): `env.loader.load()`
-/// spawns a fresh isolate from supplied code on its own thread, and the loaded
-/// worker's default `fetch` runs and marshals a response back through the same
-/// cross-isolate path as a service binding. Covers load+run, isolation with a
-/// request body, and a clean rejection on a load failure. See
+/// worker-loader-test slice: `env.loader.load()` creates a fresh isolate, and
+/// the loaded worker's default `fetch` uses the production turn driver.
+/// Covers load+run, isolation with a request body, and a clean rejection on a
+/// load failure. See
 /// wiki/designs/worker-loader.md.
 #[test]
 fn workerd_worker_loader_basics_runs_through_raw_v8() {
@@ -1816,78 +1839,6 @@ const URL_KNOWN_FAILURES: &[&str] = &["urlConstructorTests"];
 /// See `encoding-cases.md`.
 const ENCODING_KNOWN_FAILURES: &[&str] = &[];
 
-/// Performance probe for the Worker Loader (wiki/designs/worker-loader.md).
-/// `#[ignore]`d — run explicitly:
-/// `cargo test -p celld worker_loader_perf_probe -- --ignored --nocapture`.
-/// Measures the dominant per-load cost (fresh isolate + harness install +
-/// module compile), a warm fetch on an already-loaded worker, and the full
-/// thread-per-load cold path that env.loader.load() + first fetch pays.
-#[test]
-#[ignore]
-fn worker_loader_perf_probe() {
-    use std::time::Instant;
-    init_engine_for_tests();
-    asyncrt::init();
-    let src = "export default { async fetch() { return new Response('x'); } };";
-    let make = || {
-        std::sync::Arc::new(crate::js::WorkerConfig::new(
-            crate::js::WorkerConfigOptions {
-                src: src.to_string(),
-                script_name: "probe".to_string(),
-                do_classes: Vec::new(),
-                bindings: Vec::new(),
-                r2_bindings: Vec::new(),
-                ai_binding: None,
-                vars: Vec::new(),
-                node: "probe-node".to_string(),
-                modules: Vec::new(),
-                compat: crate::js::Compat::default(),
-            },
-        ))
-    };
-    drop(Worker::load_config(make(), &[]).expect("warm load"));
-
-    let n = 50;
-    let t = Instant::now();
-    for _ in 0..n {
-        drop(Worker::load_config(make(), &[]).expect("load"));
-    }
-    let cold_load = t.elapsed() / n;
-
-    let mut w = Worker::load_config(make(), &[]).expect("load");
-    let t = Instant::now();
-    for _ in 0..n {
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        w.fetch_and_reply("http://x/", "GET", &[], &[], tx).expect("fetch");
-    }
-    let warm_fetch = t.elapsed() / n;
-    drop(w);
-
-    let m = 20;
-    let t = Instant::now();
-    for _ in 0..m {
-        let config = make();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            asyncrt::init();
-            let mut w = Worker::load_config(config, &[]).expect("load");
-            let (tx, _rx) = tokio::sync::oneshot::channel();
-            let _ = w.fetch_and_reply("http://x/", "GET", &[], &[], tx);
-            let _ = done_tx.send(());
-        });
-        done_rx.recv().unwrap();
-    }
-    let cold_path = t.elapsed() / m;
-
-    println!(
-        "LOADER PERF: cold load_config/isolate = {cold_load:?}, warm fetch = \
-         {warm_fetch:?}, thread-per-load cold path (spawn+load+fetch) = \
-         {cold_path:?}",
-    );
-}
-
-
-
 /// celld's own asymmetric key coverage. The vendored `crypto-keys-test.js`
 /// above cannot reach this surface — its groups read PEM fixtures bound onto
 /// `env` by a `.wd-test` that is not vendored — so every group there stays
@@ -1907,4 +1858,3 @@ fn node_crypto_asymmetric_keys_import_and_export() {
     );
     check_suite(&results, &[]);
 }
-

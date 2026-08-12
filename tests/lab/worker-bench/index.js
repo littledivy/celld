@@ -26,9 +26,8 @@ export default {
       if (url.pathname === "/worker/noop") {
         return Response.json({ source: "worker", version: VERSION, profile: "noop", seed });
       }
-      // A request that occupies its lane for a wall-clock interval without
-      // burning CPU: the shape that exposes head-of-line blocking, since
-      // `CELLD_WORKERS` bounds concurrent ingress entries.
+      // A request that waits for a wall-clock interval without burning CPU.
+      // The runtime must release its isolate while it waits.
       if (url.pathname === "/worker/slow") {
         const ms = integer(url.searchParams, "ms", 60_000);
         return scheduler.wait(ms).then(() =>

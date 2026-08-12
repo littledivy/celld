@@ -196,7 +196,6 @@ async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
         `127.0.0.1:${port}`,
       ],
       env: {
-        CELLD_WORKERS: "1",
         CELLD_TTL_MS: "10000",
         CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
         AWS_ACCESS_KEY_ID: accessKey,
@@ -375,7 +374,6 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_NODE: `truncated-proxy-${mode}`,
       AWS_ACCESS_KEY_ID: "standalone-access",
@@ -525,7 +523,6 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "dedicated-lease-transport",
-      CELLD_WORKERS: "32",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
@@ -663,7 +660,6 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
     env: {
       TMPDIR: runtime,
       CELLD_NODE: "shared-scope",
-      CELLD_WORKERS: "4",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "60",
@@ -848,7 +844,6 @@ async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
     env: {
       TMPDIR: runtime,
       CELLD_NODE: "event-order",
-      CELLD_WORKERS: "4",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "60",
@@ -955,7 +950,6 @@ async function concurrentBlockConcurrencyWhileStaysAtomic(): Promise<void> {
     env: {
       TMPDIR: runtime,
       CELLD_NODE: "input-gate",
-      CELLD_WORKERS: "4",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "60",
@@ -1075,7 +1069,6 @@ async function socketFramesStayOrderedPerSocket(): Promise<void> {
     env: {
       TMPDIR: runtime,
       CELLD_NODE: "ws-order",
-      CELLD_WORKERS: "4",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "60",
@@ -1200,7 +1193,6 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
     env: {
       TMPDIR: runtime,
       CELLD_NODE: "reentrant-fetch",
-      CELLD_WORKERS: "4",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "60",
@@ -1313,7 +1305,6 @@ async function coldActivationsRespectDedicatedBudget(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "activation-budget",
-      CELLD_WORKERS: "32",
       CELLD_ACTIVATIONS: "2",
       CELLD_TTL_MS: "10000",
       CELLD_IDLE_EVICT_S: "60",
@@ -1336,7 +1327,7 @@ async function coldActivationsRespectDedicatedBudget(): Promise<void> {
     assert.equal(
       bucket.maxConcurrentCellOwnershipRequests(),
       2,
-      "all cold ownership work must honor CELLD_ACTIVATIONS independently of CELLD_WORKERS",
+      "all cold ownership work must honor CELLD_ACTIVATIONS",
     );
   } finally {
     await stop([child], [bucket.server], [runtimeDirectory]);
@@ -1385,7 +1376,6 @@ async function cancelledColdRoutesReleaseActivationAdmission(): Promise<void> {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "activation-cancel",
       CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}`,
-      CELLD_WORKERS: "32",
       CELLD_ACTIVATIONS: "1",
       CELLD_TTL_MS: "10000",
       CELLD_IDLE_EVICT_S: "60",
@@ -1919,7 +1909,6 @@ async function activationWaitsForIsolateStartup(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "10000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       CELLD_TEST_CELL_STARTUP_BARRIER: barrier,
@@ -2099,7 +2088,6 @@ async function failedIsolateStartupDoesNotPoisonIngress(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "failed-isolate-startup",
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "10000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       CELLD_TEST_CELL_STARTUP_FAILURE: "1",
@@ -2176,7 +2164,6 @@ async function stalledLeaseRenewalStillSelfFences(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "stall-fence-node",
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_IDLE_EVICT_S: "600",
       AWS_ACCESS_KEY_ID: "standalone-access",
@@ -2255,7 +2242,6 @@ async function stalledStorageFailsRequestsInBoundedTime(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "bounded-storage-node",
-      CELLD_WORKERS: "1",
       // Long TTL: this test is about the REQUEST path's storage bound, not
       // about the lease watchdog fencing the process.
       CELLD_TTL_MS: "600000",
@@ -2356,7 +2342,6 @@ async function sameNodeWakeReusesLocalReplica(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "reuse-node",
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_IDLE_EVICT_S: "3",
       AWS_ACCESS_KEY_ID: "standalone-access",
@@ -2563,7 +2548,6 @@ async function localCacheStaysBoundedAndPrunedCellsStillWake(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "cache-node",
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_IDLE_EVICT_S: "3",
       // One page-ish: every preserved replica exceeds it, so the cache is
@@ -2668,7 +2652,6 @@ async function watchdogAloneFencesWithinTheModelledBound(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "watchdog-conformance-node",
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: String(ttlMs),
       CELLD_IDLE_EVICT_S: "600",
       // Only the watchdog may fence, so this test fails if it is removed.
@@ -2776,7 +2759,6 @@ async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "dispatch-node",
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       // Hibernate quickly so the alarm fires through the WAKE path — the one
       // that must not queue behind maintenance — rather than resident polling.
@@ -2919,7 +2901,6 @@ async function replicationGateHoldsConsumeDelete(
       // setAlarm is a write, and the output gate will not ack one the
       // replica cannot prove. The fault this test is named for is applied
       // after arming, the state whose behaviour it exists to observe.
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_ALARM_RESIDENT_MS: "2000",
       CELLD_IDLE_EVICT_S: "3",

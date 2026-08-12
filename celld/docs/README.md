@@ -293,8 +293,7 @@ For the full list, run `celld -h`. This table shows the primary settings:
 | `CELLD_NODE` | An explicit node-session ID |
 | `CELLD_WATCH` | The local work directory for SQLite and replication |
 | `CELLD_ESBUILD` | The path of the esbuild executable |
-| `CELLD_WORKERS` | The size of the stateless Worker pool (default: the number of available cores) |
-| `CELLD_ACTIVATIONS` | The limit for concurrent cold-cell activations (default: the Worker count or 128, the smaller value) |
+| `CELLD_ACTIVATIONS` | The limit for concurrent cold-cell activations (default: the available CPU count or 128, whichever is smaller) |
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |
 | `CELLD_WORKER_LOADER` | Bind a Worker Loader (Code Mode) at this `env` name. A Worker can then start isolates at runtime. Off unless set (experimental) |
 | `CELLD_MAX_LOADED_WORKERS` | The limit for concurrent loaded workers (default: 256) |

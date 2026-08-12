@@ -150,7 +150,6 @@ export async function revokedControlCredentialDoesNotStopServing(): Promise<void
     env: {
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       AWS_EC2_METADATA_DISABLED: "true",
@@ -239,7 +238,6 @@ export async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Pro
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    CELLD_WORKERS: "1",
     CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_EC2_METADATA_DISABLED: "true",
@@ -351,7 +349,6 @@ export async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    CELLD_WORKERS: "1",
     CELLD_TTL_MS: "60000",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_EC2_METADATA_DISABLED: "true",
@@ -523,7 +520,6 @@ export async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
@@ -746,7 +742,6 @@ export async function alarmOnlyWritesAreDurablyReplicated(): Promise<void> {
   const environment = {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
-    CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",

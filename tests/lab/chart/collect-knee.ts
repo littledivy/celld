@@ -63,7 +63,7 @@ async function withServer<T>(
 const SEEDS = 997;
 
 async function sweep(path: string, label: string): Promise<Sample[]> {
-  return await withServer({ CELLD_WORKERS: "8" }, async (port) => {
+  return await withServer({}, async (port) => {
     // Create every cell before timing anything. Without this the early part of
     // each step pays cell creation, and the curve reports that as dispatch —
     // which is a different claim, measured by a different chart.

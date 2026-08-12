@@ -51,7 +51,6 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_TOKIO_THREADS",
         "CELLD_TTL_MS",
         "CELLD_WAKER_TICK_MS",
-        "CELLD_WORKERS",
     ] {
         positive::<u64>(name)?;
     }
@@ -62,7 +61,6 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ASSET_CACHE_BYTES",
         "CELLD_LEASE_LINGER_MS",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
-        "CELLD_MAX_COHOSTED",
         "CELLD_MAX_RESIDENT_CELLS",
         "CELLD_MAX_RSS_MB",
     ] {

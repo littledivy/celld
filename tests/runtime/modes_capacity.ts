@@ -90,7 +90,6 @@ export async function concurrentCapacityHandoffsReserveBeforeActivation(): Promi
       env: {
         TMPDIR: runtimes[index],
         CELLD_NODE: node.name,
-        CELLD_WORKERS: "8",
         CELLD_ACTIVATIONS: String(node.activations),
         CELLD_TTL_MS: "10000",
         CELLD_IDLE_EVICT_S: "3600",
@@ -255,7 +254,6 @@ export async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<voi
   const port = availableLoopbackPort();
   const environment = {
     TMPDIR: runtime,
-    CELLD_WORKERS: "1",
     CELLD_TTL_MS: "3000",
     CELLD_IDLE_EVICT_S: "1",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
@@ -385,7 +383,6 @@ export async function idleEvictionRechecksAfterSlowReplicaVerification(): Promis
     ],
     env: {
       TMPDIR: runtime,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "4",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
@@ -495,7 +492,6 @@ export async function fullNodeDeclinesPlacementsToSpare(): Promise<void> {
   while (portSpare === portLoaded) portSpare = availableLoopbackPort();
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    CELLD_WORKERS: "1",
     CELLD_TTL_MS: "3000",
     CELLD_IDLE_EVICT_S: "3600",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
@@ -899,7 +895,6 @@ export async function rssLatchedNodeRefusesAdmissionToSpare(): Promise<void> {
   }
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
-    CELLD_WORKERS: "1",
     CELLD_TTL_MS: "3000",
     CELLD_IDLE_EVICT_S: "3600",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
@@ -1103,7 +1098,6 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
     env: {
       TMPDIR: runtime,
       CELLD_NODE: "transient-capacity",
-      CELLD_WORKERS: "16",
       CELLD_ACTIVATIONS: "8",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "3600",
@@ -1209,7 +1203,6 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
       env: {
         TMPDIR: ingressRuntime,
         CELLD_NODE: "transient-capacity-ingress",
-        CELLD_WORKERS: "8",
         CELLD_ACTIVATIONS: "4",
         CELLD_TTL_MS: "3000",
         CELLD_IDLE_EVICT_S: "3600",
@@ -1323,7 +1316,6 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
     env: {
       TMPDIR: runtime,
       CELLD_NODE: "pressure-sticky",
-      CELLD_WORKERS: "12",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "3600",
@@ -1572,7 +1564,6 @@ export async function abandonedCapacityWaitIsCancelledNotRetained(): Promise<voi
       TMPDIR: runtime,
       CELLD_NODE: "cap-cancel-node",
       CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}`,
-      CELLD_WORKERS: "4",
       CELLD_TTL_MS: "10000",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "1",

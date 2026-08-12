@@ -288,7 +288,6 @@ function startCelld(
       TMPDIR: runtimeDirectory,
       CELLD_ASSET_CACHE_DIR: cacheDirectory,
       CELLD_NODE: `assets-e2e-${crypto.randomUUID()}`,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "1000",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       AWS_EC2_METADATA_DISABLED: "true",

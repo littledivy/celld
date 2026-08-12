@@ -442,11 +442,10 @@ small companion/tail modules used exclusively by that suite.
 - [x] `src/workerd/api/node/tests/process-exit-test.{wd-test,js}` —
   `process.exit()` is now native V8 termination rather than a no-op. It rejects
   the active event, cancels unflushed writes, resets only the actor, and poisons
-  the observing stub until a replacement activates a fresh instance. Module
-  evaluation also stops on exit. A default Worker exit discards the whole
-  isolate before the next request, so neither module state nor a terminating
-  `finally` mutation leaks forward. See
-  [`../tests/workerd/js/process-exit-cases.md`](../tests/workerd/js/process-exit-cases.md).
+  the observing stub until a replacement activates a fresh instance. It does
+  not exit the host process or the isolate. Outside an active request, workerd
+  warns and ignores the call. See
+  [`js/process-exit-cases.md`](js/process-exit-cases.md).
 - [ ] `src/workerd/server/tests/unsafe-module/unsafe-module-test.{wd-test,js}` —
   explicit abort, delete, and eviction of all DOs; durable versus ephemeral and
   `preventEviction` behavior; storage and alarm cleanup; facet-tree eviction;
@@ -482,8 +481,8 @@ Cells test per box as it lands, as elsewhere in this file. Sources under
 
 Phase 1 — walking skeleton (proves the primitive exists):
 - [x] Minimal load+run: `env.loader.load(code)` → `getEntrypoint().fetch()`
-  runs the loaded worker's default `fetch` in a fresh per-load isolate on its
-  own thread and marshals the response back through the `__svc_call` path.
+  runs the loaded worker's default `fetch` in a fresh per-load isolate with
+  the production turn driver and marshals the response back.
   Asserted by `workerd_worker_loader_basics_runs_through_raw_v8`
   (`tests/workerd/js/worker-loader-test.js`): load+run, isolation via a request
   body echo, and clean rejection on a compile failure. Fleet opt-in is
@@ -517,8 +516,8 @@ Phase 2 — module + config surface:
 - [ ] `globalOutbound` inherit (:291) and Fetcher-broker override (:257).
 - [~] Named entrypoints + `props` (remainder of `basics`, :45). Named
   `WorkerEntrypoint` RPC is done — `getEntrypoint('Class').method(args)`
-  dispatches via `__loader_rpc` to `dispatch_entrypoint_rpc` in the loaded
-  worker, args/result by structured clone (loaded workers get `js_rpc` on).
+  dispatches via `__loader_rpc` to the production turn driver, with arguments
+  and results crossing by structured clone (loaded workers get `js_rpc` on).
   Asserted by the `namedEntrypointRpc` group. Still `[~]`: caller `props` and
   default-export method RPC (celld exposes RPC only on named entrypoints, as
   with service bindings); deriving compat from the WorkerCode's

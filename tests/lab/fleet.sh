@@ -125,8 +125,7 @@ need_config() {
   : "${LAB_IDLE_EVICT_S:=86400}"
   : "${LAB_ALARM_RESIDENT_MS:=3600000}"
   : "${LAB_TTL_MS:=10000}"
-  : "${LAB_WORKERS:=16}"
-  : "${LAB_ACTIVATIONS:=}"
+  : "${LAB_ACTIVATIONS:=16}"
   : "${LAB_EVICTIONS:=4}"
   : "${LAB_PRESSURE_OWNERSHIP:=release}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
@@ -159,13 +158,7 @@ need_config() {
     echo "node counts must be positive integers with loaded <= total" >&2
     exit 2
   fi
-  if [[ ! "$LAB_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
-    echo "LAB_WORKERS must be a positive integer" >&2
-    exit 2
-  fi
-  if [[ -z "$LAB_ACTIVATIONS" ]]; then
-    LAB_ACTIVATIONS=$((LAB_WORKERS < 128 ? LAB_WORKERS : 128))
-  elif [[ ! "$LAB_ACTIVATIONS" =~ ^[1-9][0-9]*$ ]]; then
+  if [[ ! "$LAB_ACTIVATIONS" =~ ^[1-9][0-9]*$ ]]; then
     echo "LAB_ACTIVATIONS must be a positive integer" >&2
     exit 2
   fi
@@ -403,7 +396,6 @@ preregister_check() {
       --arg region "$region" \
       --arg size "$size" \
       --arg image "$image" \
-      --argjson workers "$LAB_WORKERS" \
       --argjson max_resident "$LAB_MAX_RESIDENT_CELLS" \
       --argjson max_rss_mb "$LAB_MAX_RSS_MB" \
       '
@@ -411,7 +403,6 @@ preregister_check() {
         .fleet.size == $size and
         .fleet.image == $image and
         .storage.clean_start_required == true and
-        .runtime.workers_per_node == $workers and
         .runtime.max_resident_cells_per_node == $max_resident and
         .runtime.max_rss_mb_per_node == $max_rss_mb and
         .workload.room_steps[-1] == 10000 and
@@ -2306,7 +2297,6 @@ configure() {
         "CELLD_TTL_MS=$LAB_TTL_MS" \
         "CELLD_IDLE_EVICT_S=$LAB_IDLE_EVICT_S" \
         "CELLD_ALARM_RESIDENT_MS=$LAB_ALARM_RESIDENT_MS" \
-        "CELLD_WORKERS=$LAB_WORKERS" \
         "CELLD_ACTIVATIONS=$LAB_ACTIVATIONS" \
         "CELLD_EVICTIONS=$LAB_EVICTIONS" \
         "CELLD_PRESSURE_OWNERSHIP=$LAB_PRESSURE_OWNERSHIP" \
@@ -3216,7 +3206,6 @@ REMOTE
     --arg candidate_mode "$candidate_mode" \
     --arg runtime_image "$runtime_image" \
     --arg runtime_image_revision "$runtime_image_revision" \
-    --argjson workers "$LAB_WORKERS" \
     --argjson activations "$LAB_ACTIVATIONS" \
     --argjson hibernations "$LAB_EVICTIONS" \
     --arg pressure_ownership "$LAB_PRESSURE_OWNERSHIP" \
@@ -3244,7 +3233,6 @@ REMOTE
       runtime_image:$runtime_image,
       runtime_image_revision:$runtime_image_revision,
       runtime_policy:{
-        workers:$workers,
         activations:$activations,
         hibernations:$hibernations,
         pressure_ownership:$pressure_ownership,

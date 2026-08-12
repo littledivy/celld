@@ -114,12 +114,11 @@ admission wait (`admit_or_wait`) already bound it — but only when the knob
 is set, and it is unset by default, so out of the box the cell path has no
 backpressure at all.
 
-**The fix (open question for a human).** A sensible default
-`max_requests` — some multiple of the worker count — would give every node
-backpressure without an operator having to know to set it. This is a
-default-policy decision, not a mechanism change, so it is recorded here
-rather than taken: the safe default depends on the memory a suspended
-request pins, which pathology 1's fix changes.
+**The fix (open question for a human).** A sensible `max_requests` default
+would give every node backpressure without an operator having to set it. This
+is a default-policy decision, not a mechanism change, so it is recorded here
+rather than taken. The safe default depends on the memory that a suspended
+request pins.
 
 ## 3. Slowloris — connections held open forever on no timeout
 

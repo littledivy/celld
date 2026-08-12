@@ -42,7 +42,7 @@ scp -q -o StrictHostKeyChecking=accept-new \
     CELLD_TEST_DO_CLASSES=Cell CELLD_TEST_DO_BINDINGS=CELL=Cell \
     CELLD_TEST_DATA_DIR=/root/celld-data CELLD_TTL_MS=600000 \
     RUST_LOG=error CELLD_MAX_REQUESTS=$MAX_REQUESTS \
-    CELLD_MAX_STATELESS_ISOLATES=16 CELLD_WORKERS=16 \
+    CELLD_MAX_STATELESS_ISOLATES=16 \
     /usr/local/bin/celld' >/root/celld.log 2>&1 </dev/null &
   for _ in \$(seq 1 100); do
     curl -sf -m 1 -o /dev/null http://$TARGET_IP:$PORT/health && exit 0

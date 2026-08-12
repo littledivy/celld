@@ -9,7 +9,7 @@ use super::{
     Compat, DoCallReq, RpcCallReq, RpcOutcome, Worker, WorkerConfig,
     WorkerConfigOptions,
 };
-use crate::{asyncrt, storage};
+use crate::storage;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -272,7 +272,6 @@ fn test_worker_for_script_with_owned(
 ) -> Cell {
     arm_test_watchdog();
     init_engine_for_tests();
-    asyncrt::init();
     let worker = Worker::load(
         WorkerConfigOptions {
             src: include_str!("actor-sqlite-runtime.js").to_string(),
@@ -405,6 +404,26 @@ fn cell_event<T: Send + 'static>(
         receive
             .await
             .map_err(|_| anyhow::anyhow!("cell dropped the reply"))?
+    })
+}
+
+fn worker_fetch(cell: &Cell, url: &str) -> anyhow::Result<super::HttpResponse> {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let job = crate::WorkerJob::Fetch {
+        queued_at: std::time::Instant::now(),
+        url: url.to_string(),
+        method: "GET".to_string(),
+        body: Vec::new(),
+        headers: Vec::new(),
+        request_id: None,
+        reply,
+    };
+    let slot = cell.slot();
+    cell.drive(async move {
+        tokio::spawn(crate::runtime::drive(slot, job, None));
+        receive
+            .await
+            .map_err(|_| anyhow::anyhow!("Worker dropped the reply"))?
     })
 }
 
@@ -830,7 +849,6 @@ fn workerd_get_exported_handler_rejects_do_class_and_missing_entrypoints() {
     // exported-but-unconfigured `extends DurableObject` class is recognized
     // too. See cpp-ports/worker-getexportedhandler-cases.md.
     init_engine_for_tests();
-    asyncrt::init();
     let script = r#"
       import { DurableObject } from "cloudflare:workers";
       export class SomeActor extends DurableObject {}
@@ -1304,17 +1322,17 @@ fn workerd_process_exit_is_uncatchable_and_resets_the_actor() {
 }
 
 #[test]
-fn workerd_process_exit_during_module_evaluation_stops_evaluation() {
+fn workerd_process_exit_without_a_request_does_not_stop_module_evaluation() {
     init_engine_for_tests();
-    asyncrt::init();
-    let source = r#"
-      process.exit(9999);
-      throw new Error("code after process.exit must not run");
-      export default { fetch() { return new Response("unreachable"); } };
-    "#;
-    let result = Worker::load(
+    Worker::load(
         WorkerConfigOptions {
-            src: source.to_string(),
+            src: r#"
+              process.exit(9999);
+              export default {
+                fetch() { return new Response("module continued"); },
+              };
+            "#
+            .to_string(),
             script_name: "process-exit-module-test".to_string(),
             do_classes: Vec::new(),
             bindings: Vec::new(),
@@ -1326,45 +1344,33 @@ fn workerd_process_exit_during_module_evaluation_stops_evaluation() {
             compat: Compat::default(),
         },
         &[],
-    );
-    let error = match result {
-        Ok(_) => panic!("process.exit must stop module evaluation"),
-        Err(error) => error,
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("The Node.js process.exit(9999) API was called."),
-        "{error:#}",
-    );
-    assert!(!error.to_string().contains("code after"), "{error:#}");
+    )
+    .expect("process.exit outside a request is ignored");
 }
 
 #[test]
-fn workerd_process_exit_replaces_the_default_worker_isolate() {
+fn workerd_process_exit_terminates_only_the_active_stateless_request() {
     init_engine_for_tests();
-    asyncrt::init();
-    let source = r#"
-      let requestCount = 0;
-      let finallyRan = false;
-
-      export default {
-        fetch(request) {
-          requestCount++;
-          if (new URL(request.url).pathname === "/exit") {
-            try {
-              process.exit(123);
-            } finally {
-              finallyRan = true;
-            }
-          }
-          return new Response(JSON.stringify({ requestCount, finallyRan }));
-        },
-      };
-    "#;
-    let mut worker = Worker::load(
+    let worker = Worker::load(
         WorkerConfigOptions {
-            src: source.to_string(),
+            src: r#"
+              let requests = 0;
+              let finallyRan = false;
+              export default {
+                fetch(request) {
+                  requests++;
+                  if (new URL(request.url).pathname === "/exit") {
+                    try {
+                      process.exit(123);
+                    } finally {
+                      finallyRan = true;
+                    }
+                  }
+                  return Response.json({ requests, finallyRan });
+                },
+              };
+            "#
+            .to_string(),
             script_name: "process-exit-worker-test".to_string(),
             do_classes: Vec::new(),
             bindings: Vec::new(),
@@ -1377,41 +1383,30 @@ fn workerd_process_exit_replaces_the_default_worker_isolate() {
         },
         &[],
     )
-    .expect("load process-exit worker");
+    .expect("load process.exit Worker");
+    let worker = Cell::new(worker);
 
-    let (reply, result) = tokio::sync::oneshot::channel();
-    worker
-        .fetch_and_reply("http://cell/exit", "GET", b"", &[], reply)
-        .expect("replace the exited Worker isolate");
-    let exit_result = result
-        .blocking_recv()
-        .expect("process-exit reply channel");
-    let error = match exit_result {
-        Ok(_) => panic!("process.exit must reject the active Worker event"),
+    let response = worker_fetch(&worker, "http://worker/state").expect("initial request");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response.body).expect("initial state JSON"),
+        json!({ "requests": 1, "finallyRan": false }),
+    );
+
+    let error = match worker_fetch(&worker, "http://worker/exit") {
+        Ok(_) => panic!("process.exit must reject the active request"),
         Err(error) => error,
     };
     assert!(
         error
             .to_string()
-            .contains("The Node.js process.exit(123) API was called."),
+            .contains("The Node.js process.exit(123)"),
         "{error:#}",
     );
 
-    let (reply, result) = tokio::sync::oneshot::channel();
-    worker
-        .fetch_and_reply("http://cell/state", "GET", b"", &[], reply)
-        .expect("keep the replacement Worker isolate healthy");
-    let response = result
-        .blocking_recv()
-        .expect("post-exit reply channel")
-        .expect("replacement isolate serves the next request");
+    let response = worker_fetch(&worker, "http://worker/state").expect("request after exit");
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&response.body)
-            .expect("state response is JSON"),
-        json!({
-            "requestCount": 1,
-            "finallyRan": false,
-        }),
+        serde_json::from_slice::<serde_json::Value>(&response.body).expect("later state JSON"),
+        json!({ "requests": 3, "finallyRan": true }),
     );
 }
 
@@ -2743,7 +2738,6 @@ fn workerd_canceling_inline_forwarded_response_aborts_each_request() {
 fn cross_node_proxy_preserves_streaming_response_backpressure() {
     use std::io::{Read, Write};
 
-    asyncrt::init();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (release_sender, release_receiver) = std::sync::mpsc::channel();
@@ -2779,7 +2773,11 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
         epoch: 1,
         peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
     };
-    let mut response = asyncrt::block_on(async {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("proxy test runtime");
+    let mut response = runtime.block_on(async {
         let storage_config = crate::control_plane::ManagedStorageConfig {
             bucket: "stream-test".to_string(),
             endpoint: "http://127.0.0.1:1".to_string(),
@@ -2827,7 +2825,7 @@ fn cross_node_proxy_preserves_streaming_response_backpressure() {
         .any(|(name, _)| name == "x-celld-body-stream"));
     let mut stream = response.stream.take().expect("streaming body");
     release_sender.send(()).unwrap();
-    let chunks = asyncrt::block_on(async {
+    let chunks = runtime.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             let mut body = Vec::new();
             while let Some(chunk) = stream.recv().await {

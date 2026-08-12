@@ -1,4 +1,4 @@
-// The `origins` suite: one worker served identically across every
+// The `origins` suite: one script served identically across every
 // runtime mode and storage origin. Extracted verbatim from
 // runtime_modes.ts; the harness lives in modes_shared.ts.
 import assert from "node:assert/strict";
@@ -177,7 +177,6 @@ export async function sameWorkerServesAcrossRuntimeModes(
   );
 
   const commonEnvironment = {
-    CELLD_WORKERS: "1",
     CELLD_TTL_MS: "1000",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_PRESENCE_SHADOW: "1",

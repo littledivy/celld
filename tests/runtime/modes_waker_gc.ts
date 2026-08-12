@@ -66,7 +66,6 @@ export async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
     ],
     env: {
       TMPDIR: runtimeDirectory,
-      CELLD_WORKERS: "1",
       CELLD_TTL_MS: "60000",
       // the alarm is ~8 s out; a 2 s residency window puts it on the
       // hibernate-behind-an-entry path instead of keeping the cell pinned,
@@ -265,7 +264,6 @@ export async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise
       env: {
         TMPDIR: runtimeDirectory,
         CELLD_NODE: `waker-gc-current-${index}`,
-        CELLD_WORKERS: "1",
         CELLD_TTL_MS: "1000",
         CELLD_WAKER_TICK_MS: "100",
         CELLD_MAX_RESIDENT_CELLS: "1",

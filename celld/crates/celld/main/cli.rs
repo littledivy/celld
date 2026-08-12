@@ -253,10 +253,8 @@ ENVIRONMENT:
   CELLD_NODE                      Node-session ID (default: generated)
   CELLD_WATCH                     Local SQLite/replication working directory
   CELLD_ESBUILD                   Override esbuild executable path
-  CELLD_WORKERS                   Stateless Worker pool size
   CELLD_ACTIVATIONS               Concurrent cold activations
   CELLD_EVICTIONS                 Concurrent evictions (default: 4)
-  CELLD_MAX_COHOSTED              Service-binding isolate limit (default: 8)
   CELLD_VARS_FILE, CELLD_VAR_*    Worker variable overrides
   CELLD_ASSET_CACHE_DIR           Downloaded static-asset cache directory
   CELLD_ASSET_CACHE_BYTES         Asset cache limit

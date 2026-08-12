@@ -395,7 +395,6 @@ Deno.test("celld rejects malformed environment values before startup", async () 
       ["CELLD_CLOUD", "on", "must be 0 or 1"],
       ["CELLD_OTEL", "true", "must be 0 or 1"],
       ["CELLD_TTL_MS", "ten", "invalid value"],
-      ["CELLD_WORKERS", "0", "greater than zero"],
       ["CELLD_LAZY_NODE_LEASE", "on", "continuous, lazy, or shadow"],
     ] as const
   ) {
@@ -2254,7 +2253,6 @@ Deno.test("celld serves a response from the production V8 adapter", async () => 
   );
   const { child, origin } = await start({
     CELLD_TEST_SCRIPT_PATH: scriptPath,
-    CELLD_WORKERS: "2",
   });
   try {
     const response = await fetch(`${origin}/js`);
@@ -2625,19 +2623,13 @@ Deno.test({
   // ignore: false with the change.
   ignore: false,
   fn: async () => {
-    // The stateless pool is CELLD_WORKERS isolates, one request each. A handler
-    // that merely awaits (no CPU) must not occupy its isolate for the wait, or
-    // one slow client takes the whole pool -- measured on the fleet as a 99%
-    // throughput collapse at exactly CELLD_WORKERS concurrent slow requests.
-    // With a single worker the property is stark: the fast request has to
-    // answer while the slow one is still sleeping.
+    // A handler that merely awaits (no CPU) must release its isolate for the
+    // wait. The fast request has to answer while the slow request still sleeps.
     const scriptPath = decodeURIComponent(
       new URL("../fixtures/celld/awaiting.js", import.meta.url).pathname,
     );
     const { child, origin } = await start({
       CELLD_TEST_SCRIPT_PATH: scriptPath,
-      CELLD_WORKERS: "1",
-      CELLD_WORKER_MULTIPLEX: "1",
     });
     try {
       const slowStarted = Date.now();
@@ -2675,7 +2667,6 @@ Deno.test("celld exposes the opt-in Worker Loader through production startup", a
   );
   const disabled = await start({
     CELLD_TEST_SCRIPT_PATH: scriptPath,
-    CELLD_WORKERS: "1",
   });
   try {
     const response = await fetch(disabled.origin, {
@@ -2690,7 +2681,6 @@ Deno.test("celld exposes the opt-in Worker Loader through production startup", a
 
   const enabled = await start({
     CELLD_TEST_SCRIPT_PATH: scriptPath,
-    CELLD_WORKERS: "1",
     CELLD_WORKER_LOADER: "loader",
   });
   try {
@@ -3828,15 +3818,13 @@ Deno.test("celld cold-restores acknowledged writes made by an RPC method", async
   }).output();
   assert(deployed.success, new TextDecoder().decode(deployed.stderr));
 
-  // CELLD_MAX_COHOSTED=0 forces the Durable Object into its own isolate, so
-  // the call takes the cross-isolate RPC path. Co-hosted, it would take the
-  // same-isolate fast path, which was already gated -- and the test would
-  // pass with the fix removed.
+  // The stateless Worker and the Durable Object use separate isolate pools,
+  // so this call takes the cross-isolate RPC path. The same-isolate fast path
+  // was already gated, so it would not detect this regression.
   const first = await start({
     ...credentials,
     CELLD_NODE: "rpc-durable-a",
     CELLD_TEST_DATA_DIR: firstData,
-    CELLD_MAX_COHOSTED: "0",
   }, args);
   const WRITES = 10;
   const counts = await Promise.all(
@@ -3863,7 +3851,6 @@ Deno.test("celld cold-restores acknowledged writes made by an RPC method", async
     ...credentials,
     CELLD_NODE: "rpc-durable-b",
     CELLD_TEST_DATA_DIR: secondData,
-    CELLD_MAX_COHOSTED: "0",
   }, args);
   try {
     const response = await fetch(`${second.origin}/rpc-durable`);
@@ -4118,7 +4105,6 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
   const { child, origin } = await start({
     CELLD_TEST_SCRIPT_PATH: scriptPath,
     CELLD_TEST_DO_CLASSES: "Counter",
-    CELLD_WORKERS: "2",
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_TEST_FAIL_PUBLISH_ONCE: "1",
   });
@@ -4172,7 +4158,6 @@ Deno.test("celld routes a production Durable Object namespace binding through th
     CELLD_TEST_SCRIPT_PATH: scriptPath,
     CELLD_TEST_DO_CLASSES: "Counter",
     CELLD_TEST_DO_BINDINGS: "COUNTER=Counter",
-    CELLD_WORKERS: "2",
     CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
@@ -4533,7 +4518,6 @@ Deno.test("celld releases residency when cell storage cannot open", async () => 
   const { child, origin } = await start({
     CELLD_TEST_SCRIPT_PATH: scriptPath,
     CELLD_TEST_DO_CLASSES: "Counter",
-    CELLD_WORKERS: "2",
     CELLD_TEST_DATA_DIR: dataDir,
   });
   try {
