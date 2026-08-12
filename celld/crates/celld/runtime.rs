@@ -96,6 +96,7 @@ pub fn admission_wait() -> std::time::Duration {
 pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
     const GROW_AT: usize = 2;
     const SHRINK_UNDER: usize = 1;
+    const MAX_CELLS_PER_ISOLATE: usize = 32;
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -106,11 +107,9 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
         shrink_under: SHRINK_UNDER,
         max_stateless: env_usize("CELLD_MAX_STATELESS_ISOLATES").unwrap_or(cores),
         max_requests: env_usize("CELLD_MAX_REQUESTS"),
-        max_cells: env_usize("CELLD_MAX_CELLS_PER_ISOLATE").unwrap_or(32),
-        // Not core count: cell isolates hold memory rather than use CPU, and
-        // a node serving ten thousand cells needs far more than it has
-        // cores. 32 x 512 is 16k cells before the ceiling starts cramming.
-        max_cell_isolates: env_usize("CELLD_MAX_CELL_ISOLATES").unwrap_or(512),
+        // This is an engine blast-radius policy. The resident-cell and RSS
+        // limits are the operator controls for node memory.
+        max_cells: MAX_CELLS_PER_ISOLATE,
     }
 }
 
@@ -442,26 +441,43 @@ impl RuntimeManager {
         }
         let cells = Arc::new(Mutex::new(CellRegistry::default()));
         let alarm_reporter = alarm_reporter(&cells, &alarm_observer);
+        let cell_isolates: Arc<HashMap<String, Arc<crate::pool::Pool>>> = Arc::new(
+            cell_configs
+                .values()
+                .map(|config| {
+                    let config = config.clone();
+                    let build = config.clone();
+                    (
+                        config.script_name.clone(),
+                        Arc::new(crate::pool::Pool::new(
+                            pool_limits(),
+                            admission_wait(),
+                            Box::new(move || load_cell_isolate(build.clone())),
+                        )),
+                    )
+                })
+                .collect(),
+        );
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let reaping = cell_isolates.clone();
+            handle.spawn(async move {
+                let mut tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + REAP_INTERVAL,
+                    REAP_INTERVAL,
+                );
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    for pool in reaping.values() {
+                        pool.reap_empty();
+                    }
+                }
+            });
+        }
         Ok(Self {
             stateless,
             services: Arc::new(service_pools),
-            cell_isolates: Arc::new(
-                cell_configs
-                    .values()
-                    .map(|config| {
-                        let config = config.clone();
-                        let build = config.clone();
-                        (
-                            config.script_name.clone(),
-                            Arc::new(crate::pool::Pool::new(
-                                pool_limits(),
-                                admission_wait(),
-                                Box::new(move || load_cell_isolate(build.clone())),
-                            )),
-                        )
-                    })
-                    .collect(),
-            ),
+            cell_isolates,
             cell_configs: Arc::new(cell_configs),
             cells,
             alarm_reporter,
@@ -1228,6 +1244,15 @@ pub(crate) async fn drive(
     job: crate::WorkerJob,
     telemetry: Option<(Arc<str>, Arc<str>)>,
 ) {
+    drive_affiliated(slot.affiliate(), job, telemetry).await;
+}
+
+async fn drive_affiliated(
+    affiliation: crate::pool::Affiliation,
+    job: crate::WorkerJob,
+    telemetry: Option<(Arc<str>, Arc<str>)>,
+) {
+    let slot = affiliation.slot().clone();
     // One sampling decision per request, shared by the SERVER span and
     // the turn context the handler's console/fetch children inherit. A
     // caller's traceparent is honored per the spec: ids adopted either
@@ -1238,9 +1263,10 @@ pub(crate) async fn drive(
         .and_then(|_| crate::telemetry::start_trace_with_parent(remote.as_ref()));
     let mut timing = telemetry
         .map(|(node, region)| FetchTiming::start(&job, slot.id, node, region, trace, remote));
-    // Held for the request's whole life, suspended or running: its promise
-    // lives in this isolate's heap and every later turn must come back here.
-    let _affiliation = slot.affiliate();
+    // Admission created `affiliation` before returning the isolate. It stays
+    // here for the request's whole life, so maintenance cannot free the heap
+    // between placement and this first turn or while a promise is suspended.
+    let _affiliation = affiliation;
     let budget = js::handler_budget();
     let mut ops = Ops::new();
 
@@ -1535,7 +1561,7 @@ impl StatelessRuntime {
         request_id: Option<js::RequestId>,
     ) -> anyhow::Result<HttpResponse> {
         let shedding = crate::ownership_store::node_is_shedding();
-        let slot = self.isolates.admit_or_wait(shedding).await?;
+        let affiliation = self.isolates.admit_or_wait(shedding).await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Fetch {
             queued_at: Instant::now(),
@@ -1549,8 +1575,8 @@ impl StatelessRuntime {
         // Spawned rather than awaited inline, because the response and the
         // request are not the same event: `waitUntil` work outlives the
         // answer, and the driver keeps turning until it settles.
-        let driving = tokio::spawn(drive(
-            slot,
+        let driving = tokio::spawn(drive_affiliated(
+            affiliation,
             job,
             Some((self.node.clone(), self.region.clone())),
         ));
@@ -1580,7 +1606,7 @@ impl StatelessRuntime {
         args: Vec<u8>,
     ) -> anyhow::Result<Vec<u8>> {
         let shedding = crate::ownership_store::node_is_shedding();
-        let slot = self.isolates.admit_or_wait(shedding).await?;
+        let affiliation = self.isolates.admit_or_wait(shedding).await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Rpc {
             entrypoint,
@@ -1588,8 +1614,8 @@ impl StatelessRuntime {
             args,
             reply,
         };
-        let driving = tokio::spawn(drive(
-            slot,
+        let driving = tokio::spawn(drive_affiliated(
+            affiliation,
             job,
             Some((self.node.clone(), self.region.clone())),
         ));

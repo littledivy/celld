@@ -119,13 +119,21 @@ impl Slot {
 
     /// Give this isolate a cell's realm. Held for as long as the cell lives
     /// here, which is what stops the isolate being retired underneath it.
-    pub fn house(self: &Arc<Self>) -> Residency {
+    fn house(self: &Arc<Self>) -> Residency {
         self.cells.fetch_add(1, Ordering::Relaxed);
         Residency(self.clone())
     }
 
     pub fn is_retiring(&self) -> bool {
         self.retiring.load(Ordering::Relaxed)
+    }
+
+    fn is_reusable(&self) -> bool {
+        let load = self.observe();
+        if !load.retiring || load.turns != 0 || load.requests != 0 || load.cells != 0 {
+            return false;
+        }
+        self.worker.try_lock().is_ok_and(|worker| worker.is_none())
     }
 }
 
@@ -175,6 +183,10 @@ pub struct Pool {
     build: Build,
     freed: Arc<tokio::sync::Notify>,
     admission_wait: std::time::Duration,
+    /// Keeps admission and cell placement from racing isolate retirement.
+    /// Stateless admission takes a shared guard, while maintenance and cell
+    /// placement take the exclusive guard.
+    maintenance: RwLock<()>,
 }
 
 impl Pool {
@@ -185,6 +197,7 @@ impl Pool {
             build,
             freed: Arc::new(tokio::sync::Notify::new()),
             admission_wait,
+            maintenance: RwLock::new(()),
         }
     }
 
@@ -213,24 +226,29 @@ impl Pool {
     /// The isolate is constructed before the lock is taken: loading a script
     /// runs JS and can take milliseconds, and holding the pool lock across it
     /// would stall every other placement on the node.
-    /// Build an isolate, unless the pool reached `cap` while this one was
-    /// being built.
+    /// Build an isolate, unless a capped pool reached `cap` while this one
+    /// was being built. Cell placement passes no cap because node memory is
+    /// bounded before placement and its per-isolate limit must remain exact.
     ///
     /// `cap` is re-checked under the write lock because admission decides
     /// against a snapshot it does not hold. Without the re-check every
     /// request that saw the same pre-growth snapshot grows, so a cap of two
     /// produced sixteen isolates under load — the breach scaled with offered
     /// concurrency, and the configured limit was met only when serialised.
-    fn grow(&self, cap: usize) -> Result<Arc<Slot>> {
+    fn grow(&self, cap: Option<usize>) -> Result<Arc<Slot>> {
         let worker = (self.build)()?;
         let mut slots = self.slots.write().expect("pool poisoned");
         let live = slots.iter().filter(|slot| !slot.is_retiring()).count();
-        if live >= cap {
+        if cap.is_some_and(|cap| live >= cap) {
             if let Some(slot) = slots.iter().find(|slot| !slot.is_retiring()) {
                 return Ok(slot.clone());
             }
         }
-        let id = slots.len();
+        // A freed slot has no worker, work, affiliations, or cells. Reuse its
+        // stable index so placement scans scale with the current pool rather
+        // than with every isolate created during the process lifetime.
+        let reusable = slots.iter().position(|slot| slot.is_reusable());
+        let id = reusable.unwrap_or(slots.len());
         let slot = Arc::new(Slot {
             id,
             worker: tokio::sync::Mutex::new(Some(worker)),
@@ -240,12 +258,16 @@ impl Pool {
             cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
         });
-        slots.push(slot.clone());
+        if let Some(id) = reusable {
+            slots[id] = slot.clone();
+        } else {
+            slots.push(slot.clone());
+        }
         tracing::info!(isolate = id, total = slots.len(), "isolate started");
         Ok(slot)
     }
 
-    fn resolve(&self, placement: Placement, cap: usize) -> Result<Arc<Slot>> {
+    fn resolve(&self, placement: Placement, cap: Option<usize>) -> Result<Arc<Slot>> {
         match placement {
             Placement::Existing(id) => Ok(self.get(id)),
             Placement::Grow => self.grow(cap),
@@ -261,7 +283,7 @@ impl Pool {
     /// inside the first request adds its whole cost to that request's latency,
     /// which a startup probe reads as a node that never came up.
     pub fn warm(&self) -> Result<()> {
-        self.grow(self.limits.max_stateless)?;
+        self.grow(Some(self.limits.max_stateless))?;
         Ok(())
     }
 
@@ -269,9 +291,23 @@ impl Pool {
     ///
     /// One call against one snapshot: admission and placement are the same
     /// decision, so the node cannot admit a request it then fails to place.
-    pub fn admit(&self, shedding: bool) -> Result<Arc<Slot>, AdmitError> {
+    pub fn admit(&self, shedding: bool) -> Result<Affiliation, AdmitError> {
+        // A configured request ceiling must remain exact under concurrent
+        // admission, so serialize the check and reservation only in that
+        // mode. The default unbounded path keeps concurrent shared access.
+        if self.limits.max_requests.is_some() {
+            let _maintenance = self.maintenance.write().expect("pool poisoned");
+            self.admit_locked(shedding)
+        } else {
+            let _maintenance = self.maintenance.read().expect("pool poisoned");
+            self.admit_locked(shedding)
+        }
+    }
+
+    fn admit_locked(&self, shedding: bool) -> Result<Affiliation, AdmitError> {
         let placement = celld_logic::isolate::admit(&self.load(), shedding)?;
-        self.resolve(placement, self.limits.max_stateless)
+        self.resolve(placement, Some(self.limits.max_stateless))
+            .map(|slot| slot.affiliate())
             .map_err(AdmitError::Build)
     }
 
@@ -286,7 +322,7 @@ impl Pool {
     /// behind connections nobody is reading. `NodePressured` still
     /// refuses at once: pressure means give resources back, not hold
     /// callers.
-    pub async fn admit_or_wait(&self, shedding: bool) -> Result<Arc<Slot>, AdmitError> {
+    pub async fn admit_or_wait(&self, shedding: bool) -> Result<Affiliation, AdmitError> {
         let deadline = tokio::time::Instant::now() + self.admission_wait;
         loop {
             // Armed before the check: a slot freed between a failed admit
@@ -314,10 +350,12 @@ impl Pool {
     /// a cell needs a realm, ownership has already agreed the node serves
     /// it, so `celld_logic::isolate::place_cell` always answers.
     pub fn place_cell(&self) -> Result<Residency> {
+        let _maintenance = self.maintenance.write().expect("pool poisoned");
         let placement = celld_logic::isolate::place_cell(&self.load());
-        Ok(self
-            .resolve(placement, self.limits.max_cell_isolates)?
-            .house())
+        // Cell isolates have no arbitrary total cap. The resident-cell and
+        // RSS limits bound node memory before placement. The lock keeps this
+        // reservation exact and prevents maintenance from retiring the slot.
+        Ok(self.resolve(placement, None)?.house())
     }
 
     /// One maintenance pass: give back an isolate the pool no longer needs,
@@ -328,16 +366,40 @@ impl Pool {
     /// which is the whole reason `celld_logic::isolate::retire` exists —
     /// and, until this existed, the reason it was dead code hiding a leak.
     ///
-    /// At most one retirement per pass, because the decision is made against
-    /// one snapshot: retiring two would judge the second against a pool that
-    /// still contained the first.
+    /// Retire at most one isolate. Stateless pools use this paced maintenance
+    /// so a quiet interval does not discard every warm compiled Worker.
     pub fn reap(&self) {
-        if let Some(id) = celld_logic::isolate::retire(&self.load()) {
-            let slot = self.get(id);
-            if !slot.retiring.swap(true, Ordering::Relaxed) {
-                tracing::info!(isolate = id, "isolate retiring");
-            }
+        // Maintenance runs on a Tokio worker. Skip this pass when a blocking
+        // cell start is compiling an isolate instead of blocking the worker.
+        let Ok(_maintenance) = self.maintenance.try_write() else {
+            return;
+        };
+        self.retire_one();
+        self.free_retired();
+    }
+
+    /// Retire every empty isolate. Cell pools use this after eviction because
+    /// an empty cell heap carries no warm request capacity worth preserving.
+    pub fn reap_empty(&self) {
+        let Ok(_maintenance) = self.maintenance.try_write() else {
+            return;
+        };
+        while self.retire_one() {}
+        self.free_retired();
+    }
+
+    fn retire_one(&self) -> bool {
+        let Some(id) = celld_logic::isolate::retire(&self.load()) else {
+            return false;
+        };
+        let slot = self.get(id);
+        if !slot.retiring.swap(true, Ordering::Relaxed) {
+            tracing::info!(isolate = id, "isolate retiring");
         }
+        true
+    }
+
+    fn free_retired(&self) {
         // A retiring isolate takes no new work, so once its counters reach
         // zero nothing can enter it again and its heap can go. `try_lock`
         // rather than blocking: if a turn holds it, it is not drained and

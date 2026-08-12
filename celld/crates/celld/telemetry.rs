@@ -99,30 +99,25 @@ impl Config {
     /// `None` when `CELLD_OTEL` is unset or `0` — the default, and the
     /// only zero-cost state.
     pub fn from_env() -> anyhow::Result<Option<Config>> {
-        Self::from_lookup(|name| {
-            std::env::var(name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
+        let enabled = crate::env_vars::flag("CELLD_OTEL", false)?;
+        Self::from_lookup(enabled, crate::env_vars::value)
     }
 
-    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Config>> {
-        match get("CELLD_OTEL").as_deref() {
-            Some("1") => {}
-            Some("0") | None => return Ok(None),
-            Some(other) => bail!("CELLD_OTEL must be 0 or 1, not {other:?}"),
-        }
-        let sink = match get("CELLD_OTEL_SINK").as_deref() {
+    fn from_lookup(
+        enabled: bool,
+        get: impl Fn(&str) -> anyhow::Result<Option<String>>,
+    ) -> anyhow::Result<Option<Config>> {
+        let sink = match get("CELLD_OTEL_SINK")?.as_deref() {
             None | Some("bucket") => SinkChoice::Bucket,
             Some("otlp") => SinkChoice::Otlp,
             Some(other) => bail!("unknown CELLD_OTEL_SINK {other:?}"),
         };
-        let otlp_endpoint = get("OTEL_EXPORTER_OTLP_ENDPOINT")
+        let otlp_endpoint = get("OTEL_EXPORTER_OTLP_ENDPOINT")?
             .unwrap_or_else(|| "http://localhost:4318".to_string())
             .trim_end_matches('/')
             .to_string();
         let mut otlp_headers = Vec::new();
-        if let Some(list) = get("OTEL_EXPORTER_OTLP_HEADERS") {
+        if let Some(list) = get("OTEL_EXPORTER_OTLP_HEADERS")? {
             for pair in list.split(',').filter(|pair| !pair.trim().is_empty()) {
                 let (name, value) = pair
                     .split_once('=')
@@ -130,30 +125,25 @@ impl Config {
                 otlp_headers.push((name.trim().to_string(), value.trim().to_string()));
             }
         }
-        let otlp_timeout = get("OTEL_EXPORTER_OTLP_TIMEOUT")
-            .map(|value| {
-                value
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|ms| *ms > 0)
-                    .ok_or_else(|| anyhow!("OTEL_EXPORTER_OTLP_TIMEOUT: {value:?}"))
-            })
-            .transpose()?
-            .map(Duration::from_millis)
-            .unwrap_or(Duration::from_secs(10));
-        let service = get("OTEL_SERVICE_NAME").unwrap_or_else(|| "celld".to_string());
+        let otlp_timeout = crate::env_vars::parse_positive::<u64>(
+            "OTEL_EXPORTER_OTLP_TIMEOUT",
+            get("OTEL_EXPORTER_OTLP_TIMEOUT")?,
+        )?
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(10));
+        let service = get("OTEL_SERVICE_NAME")?.unwrap_or_else(|| "celld".to_string());
         // Per the otel spec: a `parentbased_*` sampler defers to the
         // caller's sampled flag and decides itself only for roots. That
         // is an explicit statement of upstream trust — appropriate here,
         // because celld's ingress sits behind the operator's own edge.
-        let sampler = get("OTEL_TRACES_SAMPLER");
+        let sampler = get("OTEL_TRACES_SAMPLER")?;
         let sampler = sampler.as_deref().unwrap_or("parentbased_always_on");
         let parent_based = sampler.starts_with("parentbased_");
         let sample_ratio = match sampler {
             "parentbased_always_on" | "always_on" => 1.0,
             "parentbased_always_off" | "always_off" => 0.0,
             "traceidratio" | "parentbased_traceidratio" => {
-                let arg = get("OTEL_TRACES_SAMPLER_ARG")
+                let arg = get("OTEL_TRACES_SAMPLER_ARG")?
                     .ok_or_else(|| anyhow!("OTEL_TRACES_SAMPLER_ARG is required"))?;
                 let ratio: f64 = arg
                     .parse()
@@ -165,7 +155,7 @@ impl Config {
             }
             other => bail!("unsupported OTEL_TRACES_SAMPLER {other:?}"),
         };
-        let retention = match get("CELLD_OTEL_RETENTION").as_deref() {
+        let retention = match get("CELLD_OTEL_RETENTION")?.as_deref() {
             None => Retention::Days(30),
             Some("none") => Retention::None,
             Some(value) => {
@@ -182,41 +172,26 @@ impl Config {
         // The production cadence is policy, not operator configuration. The
         // short override exists only so the black-box retention test does not
         // wait six hours.
-        let sweep = get("CELLD_TEST_OTEL_SWEEP_MS")
-            .map(|value| {
-                value
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|ms| *ms > 0)
-                    .ok_or_else(|| anyhow!("CELLD_TEST_OTEL_SWEEP_MS: {value:?}"))
-            })
-            .transpose()?
-            .map(Duration::from_millis)
-            .unwrap_or(Duration::from_secs(6 * 3600));
-        let flush = get("CELLD_OTEL_FLUSH_MS")
-            .map(|value| {
-                value
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|ms| *ms > 0)
-                    .ok_or_else(|| anyhow!("CELLD_OTEL_FLUSH_MS: {value:?}"))
-            })
-            .transpose()?
-            .map(Duration::from_millis)
-            .unwrap_or(Duration::from_secs(300));
-        let flush_bytes = get("CELLD_OTEL_FLUSH_BYTES")
-            .map(|value| {
-                value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|bytes| *bytes > 0)
-                    .ok_or_else(|| anyhow!("CELLD_OTEL_FLUSH_BYTES: {value:?}"))
-            })
-            .transpose()?
-            .unwrap_or(5 * 1024 * 1024);
-        Ok(Some(Config {
+        let sweep = crate::env_vars::parse_positive::<u64>(
+            "CELLD_TEST_OTEL_SWEEP_MS",
+            get("CELLD_TEST_OTEL_SWEEP_MS")?,
+        )?
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(6 * 3600));
+        let flush = crate::env_vars::parse_positive::<u64>(
+            "CELLD_OTEL_FLUSH_MS",
+            get("CELLD_OTEL_FLUSH_MS")?,
+        )?
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(300));
+        let flush_bytes = crate::env_vars::parse_positive::<usize>(
+            "CELLD_OTEL_FLUSH_BYTES",
+            get("CELLD_OTEL_FLUSH_BYTES")?,
+        )?
+        .unwrap_or(5 * 1024 * 1024);
+        Ok(enabled.then_some(Config {
             sink,
-            bucket_override: get("CELLD_OTEL_BUCKET")
+            bucket_override: get("CELLD_OTEL_BUCKET")?
                 .map(|name| name.trim_start_matches("s3://").to_string()),
             otlp_endpoint,
             otlp_headers,
@@ -1025,17 +1000,22 @@ mod tests {
 
     fn config(vars: &[(&str, &str)]) -> anyhow::Result<Option<Config>> {
         let map: HashMap<&str, &str> = vars.iter().copied().collect();
-        Config::from_lookup(|name| map.get(name).map(|value| value.to_string()))
+        let enabled =
+            crate::env_vars::parse_flag("CELLD_OTEL", map.get("CELLD_OTEL").copied(), false)?;
+        Config::from_lookup(enabled, |name| {
+            Ok(map.get(name).map(|value| value.to_string()))
+        })
     }
 
     #[test]
     fn off_by_default_and_zero_is_none() {
         assert!(config(&[]).unwrap().is_none());
         assert!(config(&[("CELLD_OTEL", "0")]).unwrap().is_none());
+        assert!(config(&[("CELLD_OTEL", "0"), ("CELLD_OTEL_FLUSH_MS", "bad")]).is_err());
     }
 
     #[test]
-    fn on_defaults_to_bucket_thirty_days_full_sampling() {
+    fn enabled_defaults_to_bucket_thirty_days_full_sampling() {
         let config = config(&[("CELLD_OTEL", "1")]).unwrap().unwrap();
         assert_eq!(config.retention, Retention::Days(30));
         assert_eq!(config.sample_ratio, 1.0);

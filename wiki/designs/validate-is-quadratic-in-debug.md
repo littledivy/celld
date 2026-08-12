@@ -45,9 +45,8 @@ Worth recording, because the first two write-ups of this were wrong:
   workload 113x faster (216s -> 1.9s). Depth was never the variable; the
   waterfall was just a machine for minting 11 cells per request. The
   failing case has no cycle in it at all.
-- **Not per isolate.** Forcing 512 isolates, 16, or 1 with
-  `CELLD_MAX_CELLS_PER_ISOLATE` changes nothing (7.5s / 6.8s / 7.0s).
-  The cost is per cell.
+- **Not per isolate.** Experimental builds that forced 512 isolates, 16, or
+  1 changed nothing (7.5s / 6.8s / 7.0s). The cost is per cell.
 - **Not ingress, the listen backlog, the activation budget or the
   worker count.** Each was varied; none moved the boundary. `/health`
   answers in under 2ms while 256 waterfalls are in flight.

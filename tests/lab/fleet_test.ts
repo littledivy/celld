@@ -1,6 +1,53 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
+Deno.test("release lab accepts only numeric boolean settings", async () => {
+  const fleet = fileURLToPath(new URL("./fleet.sh", import.meta.url));
+  for (
+    const name of [
+      "LAB_OTEL",
+      "LAB_LTX_COMPACTION",
+      "LAB_SSH_VIA_OVERLAY",
+      "LAB_VULTR_REAPER_ARMED",
+    ]
+  ) {
+    const state = await Deno.makeTempDir({ prefix: "celld-lab-flags-" });
+    const config = `${state}/config.env`;
+    try {
+      await Deno.writeTextFile(
+        config,
+        [
+          "LAB_PREFIX=flag-test",
+          "LAB_BUCKET=flag-test",
+          "LAB_R2_ACCOUNT_ID=account",
+          "LAB_PROVIDER=exe",
+          "LAB_NODE_COUNT=1",
+          "LAB_LOADED_NODE_COUNT=1",
+          "LAB_VM_CPU=1",
+          "LAB_VM_MEMORY=2GB",
+          "LAB_VM_DISK=10GB",
+          "LAB_VM_IMAGE=default",
+          `${name}=on`,
+          "",
+        ].join("\n"),
+      );
+      const result = await new Deno.Command(fleet, {
+        args: ["status"],
+        env: { LAB_STATE_DIR: state, LAB_CONFIG: config },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assert.equal(result.code, 2, `${name}=on was accepted`);
+      assert.match(
+        new TextDecoder().decode(result.stderr),
+        new RegExp(`${name} must be 0 or 1`),
+      );
+    } finally {
+      await Deno.remove(state, { recursive: true });
+    }
+  }
+});
+
 Deno.test("celld lab stages remote builder artifacts without Docker", async () => {
   const state = await Deno.makeTempDir({ prefix: "celld-prebuilt-" });
   const script = fileURLToPath(

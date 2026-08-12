@@ -18,7 +18,6 @@ mod tests {
             shrink_under: 4,
             max_stateless: 4,
             max_requests: None,
-            max_cell_isolates: 4,
             max_cells: 4,
         }
     }
@@ -155,18 +154,12 @@ mod tests {
         assert_eq!(place_cell(&pool(&[hosting(4)])), Placement::Grow);
     }
 
-    /// At the pool ceiling there is nowhere left to grow, and the cell must
-    /// still run: the node already took ownership of it, so refusing here
-    /// would strand it.
-    /// The ceiling cells grow against is their own, not the stateless one.
-    /// Sharing it meant `max_cells` stopped bounding anything past a few
-    /// hundred cells, because the pool hit a core-count ceiling and crammed
-    /// every later cell into the emptiest isolate.
+    /// The cell pool grows independently of the stateless CPU ceiling.
+    /// Cell count and RSS admission bound node memory instead.
     #[test]
     fn cells_grow_past_the_stateless_ceiling() {
         let mut limits = limits();
         limits.max_stateless = 1;
-        limits.max_cell_isolates = 8;
         let load = PoolLoad {
             isolates: vec![hosting(4)],
             limits,
@@ -175,9 +168,9 @@ mod tests {
     }
 
     #[test]
-    fn at_the_pool_ceiling_a_full_isolate_takes_the_cell_anyway() {
+    fn full_cell_isolates_always_grow() {
         let load = pool(&[hosting(9), hosting(4), hosting(7), hosting(6)]);
-        assert_eq!(place_cell(&load), Placement::Existing(1));
+        assert_eq!(place_cell(&load), Placement::Grow);
     }
 
     #[test]

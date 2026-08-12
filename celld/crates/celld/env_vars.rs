@@ -18,7 +18,6 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_CLOUD",
         "CELLD_CLOUD_RESTART_ON_DEPLOY",
         "CELLD_LTX_COMPACTION",
-        "CELLD_OTEL",
         "CELLD_OUTPUT_GATE",
         "CELLD_PRESENCE_SHADOW",
         "CELLD_UNSAFE_PUBLIC_ADVERTISE",
@@ -34,8 +33,6 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_IDLE_EVICT_S",
         "CELLD_LTX_COMPACTIONS",
         "CELLD_LTX_COMPACTION_MIN_TXIDS",
-        "CELLD_MAX_CELLS_PER_ISOLATE",
-        "CELLD_MAX_CELL_ISOLATES",
         "CELLD_MAX_LOADED_WORKERS",
         "CELLD_MAX_OUTBOUND_WEBSOCKETS",
         "CELLD_MAX_REQUESTS",
@@ -96,7 +93,12 @@ pub fn value(name: &str) -> anyhow::Result<Option<String>> {
 }
 
 pub fn flag(name: &str, default: bool) -> anyhow::Result<bool> {
-    match value(name)?.as_deref() {
+    let value = value(name)?;
+    parse_flag(name, value.as_deref(), default)
+}
+
+pub fn parse_flag(name: &str, value: Option<&str>, default: bool) -> anyhow::Result<bool> {
+    match value {
         None => Ok(default),
         Some("0") => Ok(false),
         Some("1") => Ok(true),
@@ -109,7 +111,15 @@ where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    value(name)?
+    parse_optional(name, value(name)?)
+}
+
+pub fn parse_optional<T>(name: &str, value: Option<String>) -> anyhow::Result<Option<T>>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value
         .map(|value| {
             value
                 .parse::<T>()
@@ -131,7 +141,15 @@ where
     T: std::str::FromStr + Default + PartialOrd + std::fmt::Display,
     T::Err: std::fmt::Display,
 {
-    let Some(value) = optional::<T>(name)? else {
+    parse_positive(name, value(name)?)
+}
+
+pub fn parse_positive<T>(name: &str, value: Option<String>) -> anyhow::Result<Option<T>>
+where
+    T: std::str::FromStr + Default + PartialOrd + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    let Some(value) = parse_optional::<T>(name, value)? else {
         return Ok(None);
     };
     if value <= T::default() {

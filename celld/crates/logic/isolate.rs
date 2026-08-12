@@ -75,16 +75,6 @@ pub struct PoolLimits {
     /// buffers wherever it landed, and spreading the same requests over more
     /// isolates does not make them cheaper.
     pub max_requests: Option<usize>,
-    /// Isolates the pool may build for cells.
-    ///
-    /// Separate from `max_stateless`, which is derived from core count
-    /// because stateless isolates exist to use CPU. Cell isolates exist to
-    /// hold memory, and a node serving ten thousand cells needs far more of
-    /// them than it has cores. Sharing the stateless ceiling meant
-    /// `max_cells` stopped bounding anything past a few hundred cells: the
-    /// pool hit the ceiling and every later cell was crammed into the
-    /// emptiest isolate, which is the failure `max_cells` exists to stop.
-    pub max_cell_isolates: usize,
     /// Cells one isolate may host. Past it, cell placement builds another
     /// isolate rather than adding a realm.
     ///
@@ -252,27 +242,18 @@ pub fn place(load: &PoolLoad) -> Placement {
 /// the ceiling is per-isolate for the reason in [`PoolLimits::max_cells`] —
 /// too many cells in one heap is one OOM that takes all of them.
 ///
-/// There is no refusal here. Whether this node should host the cell at all
-/// is ownership's question, answered before the shell gets this far; by the
-/// time a cell needs a realm the node has already agreed to serve it.
-///
-/// So the ceiling is a *last* resort, not a bound: at `max_cell_isolates`
-/// the emptiest isolate takes the cell however full it is. That is
-/// deliberate — a cell the node owns and cannot place is a cell nobody
-/// serves — but it means the ceiling must be set from memory the node
-/// actually has, or it silently becomes the common case.
+/// There is no separate cell-isolate ceiling. The node-wide resident and RSS
+/// limits decide whether this node can host another cell. Once ownership has
+/// admitted the cell, placement always provides enough isolates to preserve
+/// the per-isolate limit.
 pub fn place_cell(load: &PoolLoad) -> Placement {
     match load.live().min_by_key(|(_, l)| l.cells) {
         // No isolate, or every one of them is draining.
         None => Placement::Grow,
         Some((id, l)) => {
-            if l.cells >= load.limits.max_cells && load.live_count() < load.limits.max_cell_isolates
-            {
+            if l.cells >= load.limits.max_cells {
                 Placement::Grow
             } else {
-                // At the pool ceiling the emptiest isolate takes it anyway.
-                // A cell the node has agreed to own must run somewhere, and
-                // refusing here would strand it after ownership was granted.
                 Placement::Existing(id)
             }
         }
@@ -300,10 +281,9 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
 /// forever — refused new work, never drained, never freed — which is a
 /// smaller pool and a leak at the same time.
 ///
-/// That filter is **unreachable today** and deliberately kept: the only
-/// caller is the stateless pool, whose slots host no cells, because cells
-/// have their own isolates until step 7 merges the two. It is here so the
-/// merge cannot silently reintroduce the leak, and the DST covers it.
+/// Cell and stateless pools both run this maintenance decision. The cell pool
+/// uses this filter to reclaim empty heaps after eviction while preserving
+/// every isolate that still holds a realm.
 pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
     let live = load.live().count();
     if live == 0 {

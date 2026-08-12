@@ -129,6 +129,10 @@ need_config() {
   : "${LAB_EVICTIONS:=4}"
   : "${LAB_PRESSURE_OWNERSHIP:=release}"
   : "${LAB_ESBUILD_VERSION:=0.28.1}"
+  : "${LAB_OTEL:=0}"
+  : "${LAB_LTX_COMPACTION:=1}"
+  : "${LAB_SSH_VIA_OVERLAY:=0}"
+  : "${LAB_VULTR_REAPER_ARMED:=0}"
   : "${LAB_VULTR_LEASE_HOURS:=6}"
   : "${LAB_VULTR_REAPER_LEASE_HOURS:=7}"
   : "${LAB_VULTR_REAPER_PLAN:=vc2-1c-1gb}"
@@ -170,6 +174,13 @@ need_config() {
     echo "LAB_DIAGNOSE_TIMEOUT_S must be a positive integer" >&2
     exit 2
   fi
+  local flag
+  for flag in LAB_OTEL LAB_LTX_COMPACTION LAB_SSH_VIA_OVERLAY LAB_VULTR_REAPER_ARMED; do
+    if [[ "${!flag}" != 0 && "${!flag}" != 1 ]]; then
+      echo "$flag must be 0 or 1, not ${!flag@Q}" >&2
+      exit 2
+    fi
+  done
   if [[ "$LAB_PRESSURE_OWNERSHIP" != release &&
         "$LAB_PRESSURE_OWNERSHIP" != sticky ]]; then
     echo "LAB_PRESSURE_OWNERSHIP must be release or sticky" >&2
@@ -246,7 +257,7 @@ release_fleet_operation_lock() {
 
 target() {
   local node=$1 ip
-  if [[ "${LAB_SSH_VIA_OVERLAY:-0}" == 1 ]]; then
+  if [[ "$LAB_SSH_VIA_OVERLAY" == 1 ]]; then
     if [[ ! -f "$STATE/overlay.json" ]]; then
       echo "missing overlay inventory for LAB_SSH_VIA_OVERLAY=1" >&2
       return 1
@@ -1488,7 +1499,7 @@ provision_to() {
   fi
   preregister_check
   if [[ "$LAB_PROVIDER" == vultr &&
-        "${LAB_VULTR_REAPER_ARMED:-0}" != 1 ]]; then
+        "$LAB_VULTR_REAPER_ARMED" != 1 ]]; then
     echo "refusing paid Vultr provisioning without LAB_VULTR_REAPER_ARMED=1" >&2
     echo "install the VULTR_API_KEY GitHub secret and test the reaper first" >&2
     return 1
@@ -2306,7 +2317,7 @@ configure() {
       fi
       # Telemetry: wide events as Parquet into the fleet bucket, sampled
       # so the instrument never becomes the workload.
-      if [[ "${LAB_OTEL:-0}" == 1 ]]; then
+      if [[ "$LAB_OTEL" == 1 ]]; then
         printf '%s\n' \
           "CELLD_OTEL=1" \
           "OTEL_TRACES_SAMPLER=traceidratio" \
@@ -2319,7 +2330,7 @@ configure() {
       fi
       # LTX compaction is on by default. A canary setting disables it on every
       # other node, so an experiment still has one writer and many readers.
-      compact=${LAB_LTX_COMPACTION:-1}
+      compact=$LAB_LTX_COMPACTION
       if [[ -n "${LAB_LTX_COMPACTION_CANARY:-}" &&
         "$node" != "$LAB_LTX_COMPACTION_CANARY" ]]; then
         compact=0

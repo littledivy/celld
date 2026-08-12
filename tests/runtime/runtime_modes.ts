@@ -688,42 +688,43 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
     };
 
     // Sequential, so `shared` is a count and not a race.
-    const seen = [
-      await call("alpha"),
-      await call("alpha"),
-      await call("beta"),
-      await call("gamma"),
-      await call("alpha"),
-    ];
+    const seen = [await call("alpha"), await call("alpha")];
+    for (let index = 1; index < 32; index++) {
+      seen.push(await call(`cell-${index}`));
+    }
+    seen.push(await call("overflow"), await call("alpha"));
 
     // The guaranteed half, true of every cell however it is placed: `this`
     // belongs to the cell. alpha counts 1,2,3 across its own calls while
     // beta and gamma each start again.
     assert.deepEqual(
-      seen.map((result) => result.own),
+      [seen[0].own, seen[1].own, seen[2].own, seen[33].own, seen[34].own],
       [1, 2, 1, 1, 3],
-      "`this` state must stay private to each cell",
+      "`this` state must stay private across the placement boundary",
     );
 
-    // The observable half, and only observable *because* these three cells
-    // are colocated: three cells is far below CELLD_MAX_CELLS_PER_ISOLATE,
-    // so placement puts them in one isolate and one context. Cells in
-    // different isolates would share nothing, which is why Cloudflare says
-    // "may share global memory" rather than "shares".
-    //
-    // So this asserts colocation implies sharing, not that sharing is
-    // guaranteed. Getting that backwards is what an earlier version of this
-    // test did — it read as a semantic and would have failed the moment
-    // placement spread cells, while the behaviour stayed conformant.
+    // The first 32 cells fill one isolate. The 33rd distinct cell must start
+    // a second isolate, while alpha must return to its original isolate.
     assert.equal(
       new Set(seen.map((result) => result.moduleId)).size,
-      1,
-      "three cells this far under the per-isolate limit must be colocated",
+      2,
+      "the 33rd cell must cross the engine's per-isolate placement limit",
     );
-    assert.deepEqual(
-      seen.map((result) => result.shared),
-      [1, 2, 3, 4, 5],
-      "colocated cells of one class must share module scope",
+    assert.equal(seen[0].moduleId, seen[32].moduleId);
+    assert.notEqual(seen[32].moduleId, seen[33].moduleId);
+    assert.equal(seen[0].moduleId, seen[34].moduleId);
+    assert.deepEqual([seen[32].shared, seen[33].shared, seen[34].shared], [33, 1, 34]);
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 64 }, (_, index) => call(`concurrent-${index}`)),
+    );
+    const perModule = new Map<string, number>();
+    for (const result of concurrent) {
+      perModule.set(result.moduleId, (perModule.get(result.moduleId) ?? 0) + 1);
+    }
+    assert.ok(
+      [...perModule.values()].every((cells) => cells <= 32),
+      `concurrent placement overfilled an isolate: ${JSON.stringify([...perModule])}`,
     );
   } finally {
     await stop([child], [bucket.server], [runtime]);

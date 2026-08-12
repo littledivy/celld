@@ -90,9 +90,10 @@ interleaves instead of holding its cell, so throughput rises 43% and the
 tail falls by a factor of five.
 
 **600 cells sit in 21 isolates at ~283 KB each.** That is the first check of
-`max_cells` (32) and `max_cell_isolates` (512) against a measurement rather
-than a guess: 600 cells wants 19 isolates and got 21, and ten thousand
-cells projects to about 2.8 GB and 313 isolates — inside the ceiling.
+the engine's 32-cell isolate policy against a measurement rather than a guess:
+600 cells wants 19 isolates and got 21, and ten thousand cells projects to
+about 2.8 GB and 313 isolates. Resident-cell and RSS admission bound the
+node-wide total.
 
 Two costs came off the cell path, both found by profiling `/c/hello` with
 `/hello` as the control, and neither of them the plumbing the turn model

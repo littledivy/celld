@@ -221,9 +221,9 @@ stopping; it does not.
 **What was observed.** With `CELLD_IDLE_EVICT_S=4`, RSS fell from 3,613 MB
 to 3,573 MB over a full minute — essentially flat. Raising the eviction
 budget to 64 (`CELLD_EVICTIONS=64`) and giving each cell its own isolate
-(`CELLD_MAX_CELLS_PER_ISOLATE=1`, so an eviction can retire a whole heap)
-did not change it: 2,000 own-isolate cells sat at ~9.4 GB and dropped under
-100 MB in 32 s, where full reclamation would free ~9 GB.
+(using an experimental one-cell engine build, so an eviction can retire a
+whole heap) did not change it: 2,000 own-isolate cells sat at ~9.4 GB and
+dropped under 100 MB in 32 s, where full reclamation would free ~9 GB.
 
 **What was ruled in and out.** `evict_idle` *is* reached every load sample
 (1 s) and *does* identify cold cells — instrumentation showed a single

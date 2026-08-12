@@ -3965,6 +3965,9 @@ const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_
 
 fn main() -> anyhow::Result<()> {
     celld::env_vars::validate()?;
+    // Parse the telemetry group once, before any command or runtime work.
+    // Its specialized values share the strict scalar parsers in env_vars.
+    let telemetry_config = celld::telemetry::Config::from_env()?;
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -3976,10 +3979,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(workers) = celld::env_vars::positive::<usize>("CELLD_TOKIO_THREADS")? {
         builder.worker_threads(workers);
     }
-    builder.build()?.block_on(async_main())
+    builder.build()?.block_on(async_main(telemetry_config))
 }
 
-async fn async_main() -> anyhow::Result<()> {
+async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyhow::Result<()> {
     celld::asyncrt::set_host_handle(tokio::runtime::Handle::current());
     // Docker and journald can stop consuming the process pipe during a log
     // burst. Logging must lose diagnostics under that backpressure rather
@@ -4195,9 +4198,6 @@ async fn async_main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld-{}", std::process::id())));
-    // Parsed before anything is built so a bad value fails startup, not
-    // the first flush. `None` is the default and the only zero-cost state.
-    let telemetry_config = celld::telemetry::Config::from_env()?;
     let mut deploy_agent = None;
     let (runtime, ownership, peer_key, wake_scan, assets, asset_script) =
         if let Some(bucket) = settings.bucket.clone().filter(|_| settings.load_deployment) {
