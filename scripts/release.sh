@@ -26,7 +26,7 @@ set -euo pipefail
 # published release for the tag is replaced. Flip to 0 at the
 # announcement to get the append-only chain and fast-forward-only main
 # (then enable release immutability in the repo settings).
-PRE_ANNOUNCEMENT=1
+PRE_ANNOUNCEMENT=0
 
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
