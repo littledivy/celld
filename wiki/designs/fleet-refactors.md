@@ -75,3 +75,15 @@ during the compaction A/B nights.
   Export them (and `restore_plan` / `ltx_compaction` events) to
   Parquet continuously so duckdb can join client-side windows against
   engine events; `export-mix-telemetry.sh` is most of the way there.
+
+- **Lease renewals need an attempt bound tied to proven authority.**
+  The 2026-08-12 10:15Z R2 brownout fenced 9 of 18 nodes the same way:
+  one renewal in flight, hung, still inside the S3 client's 15 s
+  timeout when the watchdog expired — a single stuck CAS eats the
+  whole authority window. Bound each attempt to
+  min(~2.5 s, remaining/2) on the lease's own transport and retry at
+  once on timeout; two or three fresh attempts fit where one hung one
+  died, and a fresh attempt escapes a black-holed connection. Timeout
+  maps to the existing Ambiguous outcome, so safety is unchanged.
+  This is the concrete form of 4c1e9af8's "budget lease I/O against
+  proven authority."
