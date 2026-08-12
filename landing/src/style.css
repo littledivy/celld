@@ -1475,6 +1475,36 @@ section {
   border-radius: 3px;
   background: var(--sunk);
 }
+/* Build-time syntax highlighting tokens, tuned to the dark code block.
+   Restrained on purpose: comments recede, strings and keywords carry the
+   structure, everything else stays near the base ink. */
+.docs-content .hljs-comment,
+.docs-content .hljs-quote {
+  color: #8aa08c;
+  font-style: italic;
+}
+.docs-content .hljs-keyword,
+.docs-content .hljs-selector-tag,
+.docs-content .hljs-built_in {
+  color: #e89a5f;
+}
+.docs-content .hljs-string,
+.docs-content .hljs-attr {
+  color: #b5d9a8;
+}
+.docs-content .hljs-number,
+.docs-content .hljs-literal {
+  color: #dcc98a;
+}
+.docs-content .hljs-title,
+.docs-content .hljs-function .hljs-title,
+.docs-content .hljs-variable {
+  color: #f0f7f0;
+}
+.docs-content .hljs-meta,
+.docs-content .hljs-operator {
+  color: #c9d8ca;
+}
 .docs-content table {
   width: 100%;
   border-collapse: collapse;

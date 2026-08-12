@@ -1,4 +1,25 @@
 import { Marked, Renderer } from "npm:marked@18.0.7";
+// @ts-types="./hljs.d.ts"
+import hljs from "npm:highlight.js@11.11.1/lib/core";
+// @ts-types="./hljs-language.d.ts"
+import langBash from "npm:highlight.js@11.11.1/lib/languages/bash";
+// @ts-types="./hljs-language.d.ts"
+import langSql from "npm:highlight.js@11.11.1/lib/languages/sql";
+// @ts-types="./hljs-language.d.ts"
+import langJs from "npm:highlight.js@11.11.1/lib/languages/javascript";
+// @ts-types="./hljs-language.d.ts"
+import langJson from "npm:highlight.js@11.11.1/lib/languages/json";
+
+// Build-time syntax highlighting: the site ships no client JS beyond
+// enhance.js, so tokens are baked into the prerendered HTML. Only the
+// languages the docs actually use are registered.
+hljs.registerLanguage("bash", langBash);
+hljs.registerLanguage("sh", langBash);
+hljs.registerLanguage("sql", langSql);
+hljs.registerLanguage("js", langJs);
+hljs.registerLanguage("javascript", langJs);
+hljs.registerLanguage("json", langJson);
+hljs.registerLanguage("jsonc", langJson);
 
 export interface DocumentationSource {
   filename: string;
@@ -59,6 +80,15 @@ function renderMarkdown(page: DocumentationPage): string {
     headingCounts.set(base, count + 1);
     const id = count === 0 ? base : `${base}-${count + 1}`;
     return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
+  };
+
+  renderer.code = function ({ text, lang }) {
+    const language = (lang ?? "").trim().toLowerCase();
+    if (language && hljs.getLanguage(language)) {
+      const { value } = hljs.highlight(text, { language });
+      return `<pre><code class="hljs language-${language}">${value}</code></pre>\n`;
+    }
+    return `<pre><code>${escapeHtml(text)}</code></pre>\n`;
   };
 
   renderer.link = function ({ href, title, tokens }) {

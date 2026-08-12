@@ -650,10 +650,12 @@ const sampleNodeSteps = (f: (n: number) => number): [number, number][] => {
   }
   return pts.sort((a, b) => a[0] - b[0]);
 };
-// On-screen angle (deg) of a cost line at n, from two nearby points — so a curve
-// label can be rotated to sit along the line it names.
-const slopeDeg = (f: (n: number) => number, n: number) => {
-  const a = n / 1.25, b = n * 1.25;
+// On-screen angle (deg) of a cost line at n, from two points `spread` apart —
+// so a curve label can be rotated to sit along the line it names. A staircase
+// needs a wide spread: a tight secant at a step boundary measures the riser,
+// not the trend the eye follows.
+const slopeDeg = (f: (n: number) => number, n: number, spread = 1.25) => {
+  const a = n / spread, b = n * spread;
   return Math.atan2(cly(f(b)) - cly(f(a)), clx(b) - clx(a)) * 180 / Math.PI;
 };
 const DOTS = [10, 100, 1000, 10000, 100000];
@@ -897,11 +899,11 @@ function CostChart() {
           </text>
           <text
             className="c-lbl-cells"
-            x={clx(10000)}
-            y={cly(CEm(10000)) - 11}
+            x={clx(25000)}
+            y={cly(CEm(25000)) - 13}
             textAnchor="middle"
-            transform={`rotate(${slopeDeg(CEm, 10000)} ${clx(10000)} ${
-              cly(CEm(10000)) - 11
+            transform={`rotate(${slopeDeg(CEm, 25000, 2)} ${clx(25000)} ${
+              cly(CEm(25000)) - 13
             })`}
           >
             CELLD
