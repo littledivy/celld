@@ -205,7 +205,8 @@ Both tracks landed and are the default. Full progress is in [[log]]; the shape:
   worker runs its `fetch` inline; that path bypassed the gate and was the source
   of a real steady-state loss until closed), and **WebSocket** broadcasts (a
   per-cell FIFO barrier holds the frames a `webSocketMessage` produces until its
-  write is durable). `CELLD_OUTPUT_GATE=0` opts out.
+  write is durable). `CELLD_OUTPUT_GATE=0` trades that guarantee for a write
+  response that does not wait for object-store replication.
 - **In-process `celld-ltx` (Track 2), the only replicator.** The external
   Litestream backend was removed from the engine the next day (`a408050`;
   `CELLD_REPLICATOR` and `LITESTREAM_BIN` are no longer read — see

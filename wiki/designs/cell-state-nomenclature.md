@@ -237,8 +237,8 @@ Steps 0, 1 and 6 are done for `celld-logic` and the `celld` crate:
   `eviction_refused_mono_ms`. These bound every eviction, not only the ones
   landing in state 4.
 - `RuntimeManager::hibernate` and `LtxReplicator::hibernate` → `evict`.
-- `CELLD_HIBERNATIONS` → **`CELLD_EVICTIONS`**, with the old name still read
-  as a fallback so a running deployment keeps its setting.
+- `CELLD_HIBERNATIONS` → **`CELLD_EVICTIONS`**. The compatibility fallback
+  was removed after the fleet and examples moved to the precise name.
 - The preserved snapshot extension `.hibernated` → **`.evicted`**, with the
   old name still read, so an upgrade reuses the snapshots already on disk
   instead of restoring every cell from the bucket.

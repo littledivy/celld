@@ -22,7 +22,6 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_OUTPUT_GATE",
         "CELLD_PRESENCE_SHADOW",
         "CELLD_UNSAFE_PUBLIC_ADVERTISE",
-        "CELLD_VALIDATE",
     ] {
         flag(name, false)?;
     }
@@ -32,11 +31,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_EVICTIONS",
         "CELLD_FETCH_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",
-        "CELLD_HIBERNATIONS",
         "CELLD_IDLE_EVICT_S",
-        "CELLD_ISOLATE_GROW_AT",
-        "CELLD_ISOLATE_SHRINK_UNDER",
-        "CELLD_LOAD_SAMPLE_MS",
         "CELLD_LTX_COMPACTIONS",
         "CELLD_LTX_COMPACTION_MIN_TXIDS",
         "CELLD_MAX_CELLS_PER_ISOLATE",

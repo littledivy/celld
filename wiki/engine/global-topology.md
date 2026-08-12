@@ -42,7 +42,7 @@ The critical question is **which operations touch the bucket at all**:
 | cool activation (unowned)                 | GET own + CAS PUT + LTX GETs ≈ 3 sequential | ~75ms      | ~360ms          | ~495ms     | ~525ms     |
 | `stash()` with flush-on-write             | 1 PUT                                       | ~25ms      | ~120ms          | ~165ms     | ~175ms     |
 | write, gated (default): 1 upload on the path | 1 PUT                                    | ~25ms      | ~120ms          | ~165ms     | ~175ms     |
-| write, gate off (`CELLD_OUTPUT_GATE=0`)   | none on path                                | local      | local           | local      | local      |
+| write, gate off (`CELLD_OUTPUT_GATE=0`; acknowledged writes can be lost) | none on path | local      | local           | local      | local      |
 | node lease renewal                        | 1 PUT / 30s                                 | background | background      | background | background |
 | request to a cell owned in another region | proxy hop                                   | —          | eu→Tokyo ~230ms | —          | —          |
 
@@ -223,5 +223,4 @@ CAS matrix), [[adding-nodes]] (join/routing model), [[cost]] and
 `raw/2026-06-19-cloudflare-do-pricing.md` (duration meter). RTTs and VPS list
 prices are estimates, not measurements; density assumption is ry's 30 MB worst
 case, 2026-07-22.
-
 

@@ -94,12 +94,16 @@ pub fn admission_wait() -> std::time::Duration {
 }
 
 pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
+    const GROW_AT: usize = 2;
+    const SHRINK_UNDER: usize = 1;
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
     celld_logic::isolate::PoolLimits {
-        grow_at: env_usize("CELLD_ISOLATE_GROW_AT").unwrap_or(2),
-        shrink_under: env_usize("CELLD_ISOLATE_SHRINK_UNDER").unwrap_or(1),
+        // These thresholds form one hysteresis policy, so they are constants
+        // rather than two independently configurable values.
+        grow_at: GROW_AT,
+        shrink_under: SHRINK_UNDER,
         max_stateless: env_usize("CELLD_MAX_STATELESS_ISOLATES").unwrap_or(cores),
         max_requests: env_usize("CELLD_MAX_REQUESTS"),
         max_cells: env_usize("CELLD_MAX_CELLS_PER_ISOLATE").unwrap_or(32),

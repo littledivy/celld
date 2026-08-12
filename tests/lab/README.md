@@ -774,7 +774,7 @@ experiment measures pressure eviction rather than ordinary idle eviction:
 
 # Set these in ~/.celld-lab/config.env before reconfiguring.
 LAB_ACTIVATIONS=96
-LAB_HIBERNATIONS=4
+LAB_EVICTIONS=4
 LAB_IDLE_EVICT_S=86400
 LAB_MAX_RESIDENT_CELLS=1250
 LAB_MAX_RSS_MB=6400

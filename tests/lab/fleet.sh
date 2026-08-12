@@ -3207,7 +3207,7 @@ REMOTE
     --arg runtime_image "$runtime_image" \
     --arg runtime_image_revision "$runtime_image_revision" \
     --argjson activations "$LAB_ACTIVATIONS" \
-    --argjson hibernations "$LAB_EVICTIONS" \
+    --argjson evictions "$LAB_EVICTIONS" \
     --arg pressure_ownership "$LAB_PRESSURE_OWNERSHIP" \
     --argjson ttl_ms "$LAB_TTL_MS" \
     --argjson idle_evict_s "$LAB_IDLE_EVICT_S" \
@@ -3234,7 +3234,7 @@ REMOTE
       runtime_image_revision:$runtime_image_revision,
       runtime_policy:{
         activations:$activations,
-        hibernations:$hibernations,
+        evictions:$evictions,
         pressure_ownership:$pressure_ownership,
         ttl_ms:$ttl_ms,
         idle_evict_s:$idle_evict_s,

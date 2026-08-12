@@ -91,8 +91,7 @@ pub struct Config {
     /// node's Parquet objects near this size instead of thousands of
     /// slivers per hour.
     pub flush_bytes: usize,
-    /// How often the retention sweep runs. Only a test has a reason to
-    /// change it.
+    /// How often the retention sweep runs.
     pub sweep: Duration,
 }
 
@@ -180,13 +179,16 @@ impl Config {
                 Retention::Days(days)
             }
         };
-        let sweep = get("CELLD_OTEL_SWEEP_MS")
+        // The production cadence is policy, not operator configuration. The
+        // short override exists only so the black-box retention test does not
+        // wait six hours.
+        let sweep = get("CELLD_TEST_OTEL_SWEEP_MS")
             .map(|value| {
                 value
                     .parse::<u64>()
                     .ok()
                     .filter(|ms| *ms > 0)
-                    .ok_or_else(|| anyhow!("CELLD_OTEL_SWEEP_MS: {value:?}"))
+                    .ok_or_else(|| anyhow!("CELLD_TEST_OTEL_SWEEP_MS: {value:?}"))
             })
             .transpose()?
             .map(Duration::from_millis)

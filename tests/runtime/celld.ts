@@ -2468,7 +2468,7 @@ Deno.test("celld sweeps telemetry older than the retention window", async () => 
     CELLD_TEST_DATA_DIR: dataDir,
     CELLD_OTEL: "1",
     CELLD_OTEL_FLUSH_MS: "100",
-    CELLD_OTEL_SWEEP_MS: "200",
+    CELLD_TEST_OTEL_SWEEP_MS: "200",
   });
   try {
     assertEquals(await (await fetch(`${origin}/js`)).text(), "ok");

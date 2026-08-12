@@ -120,8 +120,10 @@ copies accelerate restart and wake but are never the only durable authority.
 celld reproduces Cloudflare's output-gate durability guarantee: a synchronous
 gate holds a write's response until it is replicated, so an acknowledged write is
 durable (RPO=0). It covers HTTP DO writes, co-hosted (same-isolate) DO writes,
-and WebSocket-message writes; `CELLD_OUTPUT_GATE=0` opts out. If a node loses
-bucket access it must self-fence before another node may safely take over.
+and WebSocket-message writes. `CELLD_OUTPUT_GATE=0` removes the replication
+wait from the response path, which reduces write latency but permits the loss
+of an acknowledged write. If a node loses bucket access it must self-fence
+before another node may safely take over.
 
 Graceful shutdown drains alarm hints and replication. SIGKILL and node loss are
 normal fault inputs, not special recovery procedures. The release corpus checks

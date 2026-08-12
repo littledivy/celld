@@ -262,7 +262,7 @@ ENVIRONMENT:
 TUNING:
   CELLD_TTL_MS                    Node lease lifetime (default: 10000)
   CELLD_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
-  CELLD_IDLE_EVICT_S              Idle-cell eviction age (default: 300)
+  CELLD_IDLE_EVICT_S              Idle-cell eviction age (off unless set)
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
   CELLD_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
   CELLD_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
@@ -273,6 +273,7 @@ TUNING:
   CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
   CELLD_TOKIO_THREADS             Tokio runtime worker threads
+  CELLD_OUTPUT_GATE               `0` removes the durability wait from writes
   RUST_LOG                        Runtime log filter (default: info)
 
 EXPERIMENTAL:

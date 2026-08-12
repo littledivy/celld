@@ -959,7 +959,8 @@ struct Actor {
     /// assertion code alone. It is a model-checking assertion, and the place
     /// it earns its keep is simulation, which can afford to run it after
     /// every event over far more schedules than production will ever see.
-    /// Debug builds keep it; release builds opt in with CELLD_VALIDATE=1.
+    /// Debug builds keep it. Release builds rely on the deterministic model,
+    /// because this full-table scan is too expensive for production traffic.
     validate_invariants: bool,
     /// Carries the previous CPU tick reading; a rate needs two samples.
     load_sampler: ProcessLoadSampler,
@@ -1107,8 +1108,7 @@ impl Actor {
             lease_spec,
             live_load,
             load_sampler: ProcessLoadSampler::default(),
-            validate_invariants: cfg!(debug_assertions)
-                || celld::env_vars::flag("CELLD_VALIDATE", false)?,
+            validate_invariants: cfg!(debug_assertions),
             started_at: Instant::now(),
             fence,
             timers: DelayQueue::new(),
@@ -4187,12 +4187,7 @@ async fn async_main() -> anyhow::Result<()> {
                 .unwrap_or(1)
                 .min(DEFAULT_MAX_CONCURRENT_ACTIVATIONS)
         });
-    // CELLD_HIBERNATIONS is the old name. It bounded every eviction, not
-    // only the ones that land in the hibernated state, so the variable was
-    // named for the rarer outcome. Read it as a fallback so a running
-    // deployment keeps its setting.
     let max_evictions = celld::env_vars::positive::<usize>("CELLD_EVICTIONS")?
-        .or(celld::env_vars::positive::<usize>("CELLD_HIBERNATIONS")?)
         .unwrap_or(DEFAULT_MAX_CONCURRENT_EVICTIONS);
     let max_releases = celld::env_vars::positive::<usize>("CELLD_RELEASES")?
         .unwrap_or(DEFAULT_MAX_CONCURRENT_RELEASES);
@@ -4503,13 +4498,9 @@ async fn async_main() -> anyhow::Result<()> {
         advertise: advertise.clone(),
         websockets: websocket_tx,
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        // Opt-in while the write-detection signal is corrected. A fleet run
-        // (2026-08-04) showed `write_position` over-reports: it is
-        // `sqlite3_total_changes` on the connection, which counts celld's own
-        // internal writes (the DO actor name in `kv`, alarm bookkeeping) on
-        // activation, so the first request after a takeover trips the gate and
-        // fails on the not-yet-replicated fresh epoch. The signal must become
-        // the per-request delta of committed app writes before default-on.
+        // RPO=0 is the default. An operator can disable the output gate to
+        // remove object-store replication latency from the write response,
+        // explicitly accepting that an acknowledged write can be lost.
         output_gate: celld::env_vars::flag("CELLD_OUTPUT_GATE", true)?,
         max_outbound_websockets: celld::env_vars::positive_or(
             "CELLD_MAX_OUTBOUND_WEBSOCKETS",
@@ -4552,12 +4543,9 @@ async fn async_main() -> anyhow::Result<()> {
     // nothing. Everything downstream of the numbers -- the latch, the target,
     // which cell goes -- is in the core, so a sample sequence replays.
     {
-        let period = std::time::Duration::from_millis(celld::env_vars::positive_or(
-            "CELLD_LOAD_SAMPLE_MS",
-            1_000,
-        )?);
+        const LOAD_SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(period);
+            let mut tick = tokio::time::interval(LOAD_SAMPLE_PERIOD);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;

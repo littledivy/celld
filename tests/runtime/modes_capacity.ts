@@ -1320,10 +1320,7 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       CELLD_TTL_MS: "3000",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "8",
-      // Deliberately the pre-2026-08-05 name: this is the only coverage of
-      // the CELLD_HIBERNATIONS fallback, which exists so an upgrade does not
-      // silently drop an operator's setting.
-      CELLD_HIBERNATIONS: "4",
+      CELLD_EVICTIONS: "4",
       CELLD_PRESSURE_OWNERSHIP: "sticky",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       AWS_ACCESS_KEY_ID: "standalone-access",
