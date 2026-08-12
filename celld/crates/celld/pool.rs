@@ -98,8 +98,8 @@ impl Slot {
 
     /// A slot holding a Worker outside a placement pool.
     ///
-    /// Dynamic Workers and the conformance corpus each own exactly one
-    /// isolate, so neither needs admission, growth, or retirement policy.
+    /// A dynamic Worker owns exactly one isolate, so it needs no
+    /// admission, growth, or retirement policy.
     pub(crate) fn standalone(worker: js::Worker) -> Arc<Self> {
         Arc::new(Slot {
             id: 0,

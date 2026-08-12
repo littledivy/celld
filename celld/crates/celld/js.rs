@@ -4990,8 +4990,7 @@ pub struct IoContext {
     ///
     /// Nesting is per-request and strictly LIFO — a service-binding
     /// dispatch, an RPC entry, or a DO construction pushes its own frame so
-    /// its `waitUntil` binds to that dispatch — and the conformance corpus
-    /// pins that against workerd.
+    /// its `waitUntil` binds to that dispatch, matching workerd.
     events: Mutex<Vec<Vec<v8::Global<v8::Promise>>>>,
     /// Isolate-polled sockets opened by each nested run loop of this
     /// request, innermost last. `asyncrt` aborts a region's pending ops when
