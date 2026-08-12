@@ -244,6 +244,14 @@ stop each node with SIGTERM, wait for its replacement to report healthy,
 then move to the next node. celld has no rollout command, because the
 health signal lets the orchestrator pace the roll.
 
+The upgrade from v0.1.0 to v0.2.0 must not be a rolling update. Stop
+every v0.1.0 node, then start the v0.2.0 nodes. Two changes require
+this: v0.2.0 nodes advertise the internal listener, so ownership
+records that v0.1.0 nodes wrote name an address that v0.1.0 peers can
+not follow to a v0.2.0 node; and v0.2.0 compacts replicated data into
+block objects that a v0.1.0 reader can not restore. A fleet must not
+mix the two versions.
+
 The internal listener also provides an alpha operator API. `/state` reports the
 node state, and `POST /shutdown` starts the same graceful handoff. The
 `POST /shutdown?handoff=preserve` request prepares a clean same-node reload and
