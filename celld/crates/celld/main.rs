@@ -1638,7 +1638,32 @@ impl Actor {
                             .unwrap_or(0),
                         "node lease attempt started"
                     );
-                    let result = ownership.cas_node_lease(guard, record).await;
+                    // A renewal must return while proven authority remains,
+                    // because only a returned attempt lets the ambiguity
+                    // read-back run before the watchdog. The 10:15Z R2
+                    // brownout fenced 9 nodes whose sole hung attempt was
+                    // still inside the transport's 15 s timeout when the
+                    // 10 s TTL expired. Bound the attempt to half the
+                    // remaining authority (capped, floored) and map timeout
+                    // to Ambiguous — the same conservative outcome a lost
+                    // response already produces, so safety is unchanged.
+                    let result = match authority_expires_ms {
+                        Some(expires_ms) => {
+                            let remaining = expires_ms.saturating_sub(now_ms());
+                            let bound =
+                                std::time::Duration::from_millis((remaining / 2).clamp(250, 2_500));
+                            match tokio::time::timeout(
+                                bound,
+                                ownership.cas_node_lease(guard, record),
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(Failure::Ambiguous),
+                            }
+                        }
+                        None => ownership.cas_node_lease(guard, record).await,
+                    };
                     let completed_ms = now_ms();
                     let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
                     let prior_authority_headroom_ms = authority_expires_ms
