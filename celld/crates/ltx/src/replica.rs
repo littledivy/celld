@@ -46,6 +46,7 @@ use crate::{Pos, TXID};
 use futures_util::stream;
 use futures_util::StreamExt;
 use futures_util::TryStreamExt;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -313,7 +314,7 @@ impl<C: ReplicaClient> Replica<C> {
     /// most-recent state (no target TXID). Mirrors the common
     /// `Replica.Restore(ctx, opt)` call with `OutputPath` set and no TXID
     /// (replica.go:533).
-    pub async fn restore(&self, output_path: impl AsRef<Path>) -> Result<()> {
+    pub async fn restore(&self, output_path: impl AsRef<Path>) -> Result<RestorePlanStats> {
         restore(&self.client, output_path, TXID(0)).await
     }
 
@@ -394,8 +395,17 @@ pub async fn restore<C: ReplicaClient>(
     client: &C,
     output_path: impl AsRef<Path>,
     txid: TXID,
-) -> Result<()> {
+) -> Result<RestorePlanStats> {
     restore_with_download_slots(client, output_path, txid, Arc::new(Semaphore::new(1))).await
+}
+
+/// What a restore read: the plan's shape, for the caller's telemetry.
+#[derive(Debug, Clone)]
+pub struct RestorePlanStats {
+    pub objects: usize,
+    pub bytes: u64,
+    /// Object count per compaction level, ordered by level.
+    pub by_level: BTreeMap<i32, usize>,
 }
 
 /// Restores a database like [`restore`], but downloads independent LTX files
@@ -406,7 +416,7 @@ pub async fn restore_with_download_slots<C: ReplicaClient>(
     output_path: impl AsRef<Path>,
     txid: TXID,
     download_slots: Arc<Semaphore>,
-) -> Result<()> {
+) -> Result<RestorePlanStats> {
     let output_path = output_path.as_ref();
 
     // Ensure output path does not already exist (replica.go:591-595).
@@ -443,6 +453,15 @@ pub async fn restore_with_download_slots<C: ReplicaClient>(
                 .into(),
             ));
         }
+    }
+
+    let mut stats = RestorePlanStats {
+        objects: infos.len(),
+        bytes: infos.iter().map(|info| info.size.max(0) as u64).sum(),
+        by_level: BTreeMap::new(),
+    };
+    for info in &infos {
+        *stats.by_level.entry(info.level).or_insert(0) += 1;
     }
 
     // Files are independent reads. `buffered` overlaps them but yields them in
@@ -484,7 +503,7 @@ pub async fn restore_with_download_slots<C: ReplicaClient>(
     let tmp_output_path = append_ext(output_path, "tmp");
     write_file_atomic(&tmp_output_path, output_path, &image)?;
 
-    Ok(())
+    Ok(stats)
 }
 
 /// Returns the ordered list of LTX files needed to restore the database at

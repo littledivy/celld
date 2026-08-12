@@ -2327,6 +2327,22 @@ configure() {
       if [[ -n "${LAB_MAX_RSS_MB:-}" ]]; then
         printf '%s\n' "CELLD_MAX_RSS_MB=$LAB_MAX_RSS_MB"
       fi
+      # LTX compaction is a one-way reader-version door: once a node
+      # publishes an L1 block object, that cell's takeover targets must all
+      # read v0.5.2 blocks. Default off. LAB_LTX_COMPACTION_CANARY names the
+      # one node that compacts; everyone else gets the reader only.
+      if [[ "${LAB_LTX_COMPACTION:-off}" == on &&
+        ( -z "${LAB_LTX_COMPACTION_CANARY:-}" ||
+        "$node" == "${LAB_LTX_COMPACTION_CANARY:-}" ) ]]; then
+        printf '%s\n' "CELLD_LTX_COMPACTION=on"
+        if [[ -n "${LAB_LTX_COMPACTION_MIN_TXIDS:-}" ]]; then
+          printf '%s\n' \
+            "CELLD_LTX_COMPACTION_MIN_TXIDS=$LAB_LTX_COMPACTION_MIN_TXIDS"
+        fi
+        if [[ -n "${LAB_LTX_COMPACTIONS:-}" ]]; then
+          printf '%s\n' "CELLD_LTX_COMPACTIONS=$LAB_LTX_COMPACTIONS"
+        fi
+      fi
     } | ssh "${SSH_OPTS[@]}" "$(target "$node")" \
       'sudo install -o celld -g celld -m 600 /dev/stdin /etc/cells-release-lab.env'
 

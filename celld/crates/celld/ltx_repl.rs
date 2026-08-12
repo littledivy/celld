@@ -445,7 +445,7 @@ impl LtxRepl {
                 let client = self.client_for(cell, from);
                 let cap = self.read_or_seal(cell, from, epoch, &client).await?;
                 let _ = std::fs::remove_file(&dst);
-                replica::restore_with_download_slots(
+                let stats = replica::restore_with_download_slots(
                     &client,
                     &dst,
                     TXID(cap),
@@ -453,6 +453,21 @@ impl LtxRepl {
                 )
                 .await
                 .map_err(|error| anyhow!("restore {cell} e{from}@{cap}: {error}"))?;
+                let levels = stats
+                    .by_level
+                    .iter()
+                    .map(|(level, count)| format!("L{level}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                info!(
+                    event = "restore_plan",
+                    cell,
+                    epoch = from,
+                    objects = stats.objects,
+                    bytes = stats.bytes,
+                    %levels,
+                    "computed restore plan"
+                );
                 info!(cell, from, to = epoch, cap, "restored remote replica");
                 restored = true;
             }

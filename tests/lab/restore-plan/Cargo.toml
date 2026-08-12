@@ -1,0 +1,12 @@
+[package]
+name = "restore-plan"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+celld-ltx = { path = "../../../celld/crates/ltx" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[workspace]
