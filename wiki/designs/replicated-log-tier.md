@@ -176,6 +176,51 @@ path.
   rates; carries the ack-path SPOF; not worth its operational weight
   here.
 
+## Prior art, mapped to our risks
+
+The design sits in well-charted territory; each precedent below
+retires a specific risk rather than being generic inspiration.
+
+- **Apache BookKeeper is the 1:1 architectural match** with ZooKeeper
+  where we would put S3 CAS: dumb storage nodes holding replicated log
+  segments, an external metadata master owning membership and epochs,
+  fencing tokens enforced at the storage nodes (our zombie-append
+  obligation, hardened by a decade of Pulsar production), and ledger
+  recovery — read the tail from a quorum, compute last-add-confirmed,
+  seal — which is our tail-gather-and-seal obligation verbatim.
+  Reading BK's ledger recovery and fencing design is the single
+  highest-value derisk.
+- **Vertical Paxos / Viewstamped Replication** give the theory frame:
+  replication with reconfiguration delegated to an external
+  configuration master is a proven protocol family, and celld's
+  S3-CAS epoch machinery is that master. The proofs we must re-derive
+  have published skeletons. From the same family, **chain replication
+  with an external config master tolerates f failures with f+1
+  replicas** (quorum needs 2f+1): with S3 as master, two disks
+  tolerate one loss — possibly cheaper and simpler proofs than a
+  quorum protocol.
+- **Neon's safekeepers** are the closest open-source implementation:
+  Postgres WAL streams acked at quorum, tiered to S3, with a
+  documented consensus protocol and a TLA+ spec to crib. The project
+  already has TLA+ practice (CelldPersistence.tla).
+- **WarpStream** validates the bundle-file + index + background
+  compaction data plane as the S3-cost fix at commercial scale.
+  **AutoMQ** is nearly our final shape by another route: a small
+  authoritative WAL on EBS, tiered to S3, leaning on the block
+  store's internal replication instead of an application quorum. That
+  suggests an extra derisking rung: the write-behind flag pointed at a
+  network-replicated disk (EBS/Hyperdisk) yields ~RPO=0 against
+  machine loss with zero new protocol — sellable while the real tier
+  is designed, though useless for bare metal, which is why the
+  in-fleet tier remains the destination.
+- **Kafka's ISR + KIP-966, BookKeeper's LAC, and Aurora's VCL** are
+  three independent namings of "the certified quorum-acked prefix,"
+  with a documented catalog of data-loss edge cases (unclean
+  elections, the KIP-101/279 truncation bugs) to seed the DST's
+  failure hunt. **FoundationDB's tlog/epoch recovery** is the
+  existence proof that a simulation-tested log tier of exactly this
+  kind reaches industrial strength — validating the DST-first plan.
+
 ## Sequencing and sizing
 
 Ship the write-behind knob first (default off; the flagship claim
