@@ -953,8 +953,18 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
     compaction.queued.store(false, Ordering::SeqCst);
 
     if completed && !compaction.cancelled.load(Ordering::SeqCst) {
-        let durable_txid = handle.durable_txid.load(Ordering::SeqCst);
-        maybe_queue_compaction(&handle, durable_txid);
+        // Pace consecutive rounds for one cell: a restart with a large tail
+        // otherwise drains back-to-back for minutes. The pause matches the
+        // round it follows (capped), so a cell compacts at half duty cycle
+        // while the worker slot frees for other cells immediately — this
+        // task detaches and does not hold the concurrency permit.
+        let pause = started.elapsed().min(std::time::Duration::from_secs(2));
+        let handle_ = handle.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(pause).await;
+            let durable_txid = handle_.durable_txid.load(Ordering::SeqCst);
+            maybe_queue_compaction(&handle_, durable_txid);
+        });
     }
 }
 

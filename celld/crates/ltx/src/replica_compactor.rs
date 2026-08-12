@@ -163,16 +163,23 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
             readers.push(Cursor::new(bytes));
         }
 
-        let mut compactor = Compactor::new(Vec::new(), readers);
-        compactor.header_flags = HEADER_FLAG_NO_CHECKSUM;
-        compactor.compact()?;
-        let header = compactor.header();
+        // The merge is pure CPU over as much as 64 MiB and must not hold a
+        // runtime worker: a restart drain runs rounds back-to-back, and on a
+        // 4-vCPU node two pegged workers starved co-owned cells' durable
+        // writes (2026-08-12 fleet roll).
+        let (header, output) = tokio::task::spawn_blocking(move || {
+            let mut compactor = Compactor::new(Vec::new(), readers);
+            compactor.header_flags = HEADER_FLAG_NO_CHECKSUM;
+            compactor.compact()?;
+            Ok::<_, Error>((compactor.header(), compactor.into_writer()))
+        })
+        .await
+        .map_err(|_| invalid("the compaction merge task panicked"))??;
         if header.min_txid != min_txid || header.max_txid != max_txid {
             return Err(invalid(
                 "a compaction source key does not match its LTX header",
             ));
         }
-        let output = compactor.into_writer();
         let info = self
             .client
             .write_ltx_file(destination_level, min_txid, max_txid, &output)
