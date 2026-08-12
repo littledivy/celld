@@ -54,10 +54,12 @@ files. Litestream v0.5.11 can read only the older frame files. This is a reader
 compatibility boundary because LTX keeps file version 3 for both layouts.
 
 The ordinary celld L0 writer still emits the older frame representation. The
-v0.5.2 encoder and compactor emit exact block files. Celld contains an optional
-node-wide scheduler that publishes additive L1 files, but the scheduler is off
-by default. Enable it only after every takeover target has the dual decoder.
-The same reader-first requirement applies to a later L0 writer switch.
+v0.5.2 encoder and compactor emit exact block files. Celld contains a
+node-wide scheduler that publishes additive L1 files, and the scheduler is on
+by default. Every takeover target must have the dual decoder before the first
+L1 publication, so a mixed fleet must set `CELLD_LTX_COMPACTION=0` until all
+nodes can read block files. The same reader-first requirement applies to a
+later L0 writer switch.
 
 `differential_xtool` checks LTX reads and writes against a real Litestream
 binary in three directions. It skips when the binary is absent, so the fast CI
