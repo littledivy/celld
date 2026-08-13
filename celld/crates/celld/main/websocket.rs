@@ -684,10 +684,11 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     };
     let runtime = app.runtime.as_ref().expect("WebSocket runtime checked");
     let body_started = Instant::now();
-    let (url, method, body, headers) = match request_payload(request).await {
-        Ok(payload) => payload,
-        Err(response) => return response,
-    };
+    let (url, method, body, headers) =
+        match request_payload(request, app.trust_forwarded_headers).await {
+            Ok(payload) => payload,
+            Err(response) => return response,
+        };
     let body_read_us = body_started.elapsed().as_micros() as u64;
     let worker_started = Instant::now();
     let worker_response = match runtime

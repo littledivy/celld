@@ -16,6 +16,9 @@ pub(crate) struct Settings {
     pub(crate) internal_listen: celld::startup::Listen,
     pub(crate) advertise: Option<String>,
     pub(crate) unsafe_public_advertise: bool,
+    /// Whether forwarded scheme and host headers can set `request.url`.
+    /// This option is off unless a trusted proxy replaces both headers.
+    pub(crate) trust_forwarded_headers: bool,
     /// Whether a node tests the bucket's conditional write before it
     /// serves. On by default, because a store that accepts the
     /// precondition and ignores it makes the node self-fence in a loop.
@@ -117,6 +120,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             .unwrap_or(celld::startup::Listen::LoopbackEphemeral),
         advertise: configured_advertise,
         unsafe_public_advertise: celld::env_vars::flag("CELLD_UNSAFE_PUBLIC_ADVERTISE", false)?,
+        trust_forwarded_headers: celld::env_vars::flag("CELLD_TRUST_FORWARDED_HEADERS", false)?,
         storage_probe: celld::env_vars::flag("CELLD_STORAGE_PROBE", true)?,
     };
     let mut args = arguments.into_iter();
@@ -162,6 +166,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 );
             }
             "--unsafe-public-advertise" => settings.unsafe_public_advertise = true,
+            "--trust-forwarded-headers" => settings.trust_forwarded_headers = true,
             "--peer" if diagnose => {
                 let peer = args
                     .next()
@@ -251,6 +256,10 @@ OPTIONS:
                          Peer traffic has no built-in TLS, and operator routes
                          permit unauthenticated work, eviction, state inspection,
                          and shutdown
+  --trust-forwarded-headers
+                         Let X-Forwarded-Host and X-Forwarded-Proto set the
+                         scheme and host in request.url. Set this option only
+                         when a trusted proxy replaces both headers
   -h, --help             Show this help
   -V, --version          Show the celld version
 
@@ -267,6 +276,8 @@ ENVIRONMENT:
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
                                   CELLD_ADVERTISE; it does not resolve hostnames
                                   or restrict CELLD_INTERNAL_ADDR
+  CELLD_TRUST_FORWARDED_HEADERS   `1` trusts X-Forwarded-Host and
+                                  X-Forwarded-Proto
   CELLD_NODE                      Node-session ID (default: generated)
   CELLD_WATCH                     Local SQLite/replication working directory
   CELLD_ESBUILD                   Override esbuild executable path

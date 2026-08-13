@@ -63,6 +63,45 @@ function freePort(): number {
   return port;
 }
 
+async function rawRequestBody(
+  origin: string,
+  target: string,
+  headers: Record<string, string>,
+): Promise<string> {
+  const { hostname, port } = new URL(origin);
+  const connection = await Deno.connect({ hostname, port: Number(port) });
+  try {
+    const fields = Object.entries(headers)
+      .map(([name, value]) => `${name}: ${value}\r\n`)
+      .join("");
+    await connection.write(
+      new TextEncoder().encode(
+        `GET ${target} HTTP/1.1\r\n${fields}Connection: close\r\n\r\n`,
+      ),
+    );
+    const chunks: Uint8Array[] = [];
+    const buffer = new Uint8Array(4096);
+    for (;;) {
+      const read = await connection.read(buffer);
+      if (read === null) break;
+      chunks.push(buffer.slice(0, read));
+    }
+    const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const reply = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      reply.set(chunk, offset);
+      offset += chunk.length;
+    }
+    const decoded = new TextDecoder().decode(reply);
+    const separator = decoded.indexOf("\r\n\r\n");
+    assert(separator >= 0, decoded);
+    return decoded.slice(separator + 4);
+  } finally {
+    connection.close();
+  }
+}
+
 async function start(
   extraEnv: Record<string, string> = {},
   args: string[] = [],
@@ -394,6 +433,7 @@ Deno.test("celld rejects malformed environment values before startup", async () 
     const [name, value, message] of [
       ["CELLD_CLOUD", "on", "must be 0 or 1"],
       ["CELLD_OTEL", "true", "must be 0 or 1"],
+      ["CELLD_TRUST_FORWARDED_HEADERS", "on", "must be 0 or 1"],
       ["CELLD_TTL_MS", "ten", "invalid value"],
       ["CELLD_LAZY_NODE_LEASE", "on", "continuous, lazy, or shadow"],
     ] as const
@@ -2513,6 +2553,59 @@ Deno.test("celld serves a response from the production V8 adapter", async () => 
     assertEquals(response.status, 200);
     assertEquals(response.headers.get("content-type"), "text/plain");
     assertEquals(await response.text(), "hello world");
+  } finally {
+    await stop(child, origin);
+  }
+});
+
+Deno.test("celld ignores untrusted forwarded and request-target authorities", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/request-url.js", import.meta.url).pathname,
+  );
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_WORKERS: "2",
+  });
+  const { host } = new URL(origin);
+  try {
+    const spoofed = await fetch(origin, {
+      headers: {
+        "x-forwarded-host": "evil.example",
+        "x-forwarded-proto": "https",
+      },
+    });
+    assertEquals(await spoofed.text(), `http://${host}/`);
+
+    assertEquals(
+      await rawRequestBody(origin, "https://evil.example/probe", {
+        Host: "safe.example",
+      }),
+      "http://safe.example/probe",
+    );
+  } finally {
+    await stop(child, origin);
+  }
+});
+
+Deno.test("celld reads the last forwarded value when the operator trusts it", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/request-url.js", import.meta.url).pathname,
+  );
+  const { child, origin } = await start(
+    {
+      CELLD_TEST_SCRIPT_PATH: scriptPath,
+      CELLD_WORKERS: "2",
+    },
+    ["--trust-forwarded-headers"],
+  );
+  try {
+    const forwarded = await fetch(origin, {
+      headers: {
+        "x-forwarded-host": "evil.example, proxy.example",
+        "x-forwarded-proto": "http, https",
+      },
+    });
+    assertEquals(await forwarded.text(), "https://proxy.example/");
   } finally {
     await stop(child, origin);
   }

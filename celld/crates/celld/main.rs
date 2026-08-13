@@ -669,6 +669,9 @@ struct AppHandle {
     /// Set the instant a graceful shutdown begins, so `/__celld/health` reports
     /// unhealthy and a load balancer stops routing here before teardown.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether forwarded scheme and host headers can set `request.url`.
+    /// The default is false because a direct client controls both headers.
+    trust_forwarded_headers: bool,
 }
 
 impl AppHandle {
@@ -3023,6 +3026,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
 
 async fn request_payload(
     request: Request<Incoming>,
+    trust_forwarded_headers: bool,
 ) -> Result<(String, String, Vec<u8>, Vec<(String, String)>), HttpReply> {
     let (parts, body) = request.into_parts();
     let body = body.collect().await.map_err(|error| {
@@ -3042,7 +3046,7 @@ async fn request_payload(
         })
         .collect();
     Ok((
-        request_url(&parts),
+        request_url(&parts, trust_forwarded_headers),
         parts.method.to_string(),
         body.to_bytes().to_vec(),
         headers,
@@ -3063,29 +3067,45 @@ fn malformed_scope() -> HttpReply {
     )
 }
 
-/// `request.url` must name the URL the client asked for, because applications
-/// route on its hostname and build absolute redirects from it. Cloudflare
-/// reports the real scheme and host, so celld reads the same sources: the
-/// absolute-form URI, then the pair an ingress proxy forwards, then Host.
-/// `celld.local` remains the fallback for a request that carries none of them.
-fn request_url(parts: &hyper::http::request::Parts) -> String {
-    if parts.uri.authority().is_some() {
-        return parts.uri.to_string();
-    }
-    let first = |name| {
+/// `request.url` controls application routing and absolute links, so celld
+/// does not let an untrusted forwarding header or request-target authority set
+/// its scheme or host. The path and query always come from the request target.
+/// The host comes from `Host`, and the scheme is `http` because celld does not
+/// terminate TLS.
+///
+/// An operator can set `--trust-forwarded-headers` when a trusted proxy
+/// replaces both forwarded headers. The trusted read takes the last value
+/// because a proxy can append its value after a client-supplied value.
+fn request_url(parts: &hyper::http::request::Parts, trust_forwarded_headers: bool) -> String {
+    let header = |name: &str, take_last: bool| {
         parts
             .headers
             .get(name)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
+            .and_then(|value| {
+                if take_last {
+                    value.split(',').next_back()
+                } else {
+                    value.split(',').next()
+                }
+            })
             .map(str::trim)
             .filter(|value| !value.is_empty())
     };
-    let host = first("x-forwarded-host")
-        .or_else(|| first("host"))
+    let forwarded = |name: &str| {
+        trust_forwarded_headers
+            .then(|| header(name, true))
+            .flatten()
+    };
+    let host = forwarded("x-forwarded-host")
+        .or_else(|| header("host", false))
         .unwrap_or("celld.local");
-    let scheme = first("x-forwarded-proto").unwrap_or("http");
-    format!("{scheme}://{host}{}", parts.uri)
+    let scheme = forwarded("x-forwarded-proto").unwrap_or("http");
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or("/", hyper::http::uri::PathAndQuery::as_str);
+    format!("{scheme}://{host}{path_and_query}")
 }
 
 async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) -> HttpReply {
@@ -3537,10 +3557,11 @@ async fn handle_ingress(
         }
     }
 
-    let (url, method, body, headers) = match request_payload(request).await {
-        Ok(payload) => payload,
-        Err(response) => return response,
-    };
+    let (url, method, body, headers) =
+        match request_payload(request, app.trust_forwarded_headers).await {
+            Ok(payload) => payload,
+            Err(response) => return response,
+        };
     match app
         .fetch_worker(url, method, body, headers, connection)
         .await
@@ -3777,10 +3798,11 @@ async fn handle_internal(
                     return Ok(response(StatusCode::BAD_REQUEST, format!("{error:#}")));
                 }
             };
-            let (url, method, body, headers) = match request_payload(request).await {
-                Ok(payload) => payload,
-                Err(response) => return Ok(response),
-            };
+            let (url, method, body, headers) =
+                match request_payload(request, app.trust_forwarded_headers).await {
+                    Ok(payload) => payload,
+                    Err(response) => return Ok(response),
+                };
             // The same dispatcher a Durable Object call from inside a Worker
             // goes through. Public ingress used to resolve the route itself
             // and, on finding another owner, answer with a 307 and a JSON
@@ -4538,6 +4560,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         advertise: advertise.clone(),
         websockets: websocket_tx,
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        trust_forwarded_headers: settings.trust_forwarded_headers,
         // RPO=0 is the default. An operator can disable the output gate to
         // remove object-store replication latency from the write response,
         // explicitly accepting that an acknowledged write can be lost.
