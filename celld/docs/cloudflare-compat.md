@@ -44,7 +44,10 @@ Not planned: **KV** (a different consistency model), **R2** (celld runs
 platform services; an experimental HTTP adapter for an AI binding exists
 behind `CELLD_AI_URL`), **cron triggers, custom domains, TLS
 termination** (platform surface; celld has its own durable alarms; put
-TLS in your ingress proxy).
+TLS in your ingress proxy), **Python Workers** (workerd supplies the
+Pyodide runtime and the Python module shim; that layer is platform
+surface, not a function on Durable Objects; celld can add support if
+demand appears).
 
 ## Runtime APIs
 
