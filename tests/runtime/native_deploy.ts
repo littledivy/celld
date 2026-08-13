@@ -227,6 +227,7 @@ await Deno.writeTextFile(
     "name": "no-bundle",
     "main": "index.js",
     "compatibility_date": "2026-01-01",
+    "compatibility_flags": ["sqlite_vec"],
     "no_bundle": true
   }`,
 );
@@ -239,6 +240,10 @@ assert.match(
   /return new Response\("no_bundle"\)/,
   "the entry file should be uploaded verbatim",
 );
+const unbundledManifest = JSON.parse(
+  s3.text(`deploy/no-bundle/${unbundledVersion}/manifest.json`),
+);
+assert.deepEqual(unbundledManifest.required_features, ["sqlite-vec-v1"]);
 for (const key of [...s3.objects.keys()]) s3.objects.delete(key);
 s3.preconditions.length = 0;
 

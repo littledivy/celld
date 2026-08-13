@@ -302,6 +302,7 @@ Deno.test("Wrangler asset session streams a body and attaches a canonical asset 
       JSON.stringify({
         main_module: "index.js",
         compatibility_date: "2026-07-27",
+        compatibility_flags: ["sqlite_vec"],
         bindings: [{ name: "ASSETS", type: "assets" }],
         assets: {
           jwt: uploaded.result.jwt,
@@ -355,7 +356,7 @@ Deno.test("Wrangler asset session streams a body and attaches a canonical asset 
     assert.equal(manifest.schema_version, 2);
     assert.equal(manifest.assets.index, "assets.json");
     assert.equal(manifest.assets.sha256, deployment.asset_index_sha256);
-    assert.deepEqual(manifest.required_features, ["assets-v1"]);
+    assert.deepEqual(manifest.required_features, ["assets-v1", "sqlite-vec-v1"]);
     assert.equal(manifest.raw_metadata.assets.jwt, undefined);
 
     const indexBytes = artifacts.get(deployment.asset_index_artifact_key);
@@ -367,7 +368,7 @@ Deno.test("Wrangler asset session streams a body and attaches a canonical asset 
       not_found_handling: "single-page-application",
       run_worker_first: ["/api/*"],
       compatibility_date: "2026-07-27",
-      compatibility_flags: [],
+      compatibility_flags: ["sqlite_vec"],
     });
     assert.equal(index.entries["/index.html"].bytes, assetBody.byteLength);
     assert.equal(index.entries["/index.html"].content_type, "text/html; charset=utf-8");

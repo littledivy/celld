@@ -1060,7 +1060,7 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
     // enforces them, so this string moves whenever a feature lands.
     assertEquals(
       presence.capabilities,
-      "assets-v1,wasm-v1,sqlite-explorer-v1,sqlite-explorer-v2",
+      "assets-v1,sqlite-vec-v1,wasm-v1,sqlite-explorer-v1,sqlite-explorer-v2",
     );
     assert(presence.hostname);
 

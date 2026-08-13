@@ -296,6 +296,13 @@ async function uploadScript(
   const deploymentId = crypto.randomUUID();
   const prefix = `deploy/${scriptName}/${version}`;
   const doClasses = durableObjectClasses(metadata);
+  const requiredFeatures = [
+    ...(preparedAssets ? ["assets-v1"] : []),
+    ...(Array.isArray(normalizedMetadata.compatibility_flags) &&
+        normalizedMetadata.compatibility_flags.includes("sqlite_vec")
+      ? ["sqlite-vec-v1"]
+      : []),
+  ];
   const manifest = {
     schema_version: preparedAssets ? 2 : 1,
     version,
@@ -316,9 +323,9 @@ async function uploadScript(
           file_count: preparedAssets.fileCount,
           total_bytes: preparedAssets.totalBytes,
         },
-        required_features: ["assets-v1"],
       }
       : {}),
+    ...(requiredFeatures.length ? { required_features: requiredFeatures } : {}),
     raw_metadata: normalizedMetadata,
   };
   const pointer = {

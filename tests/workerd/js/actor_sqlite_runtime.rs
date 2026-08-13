@@ -270,6 +270,20 @@ fn test_worker_for_script_with_owned(
     delete_all_deletes_alarm: bool,
     owned: &[String],
 ) -> Cell {
+    test_worker_for_script_with_compat(
+        script_name,
+        delete_all_deletes_alarm,
+        false,
+        owned,
+    )
+}
+
+fn test_worker_for_script_with_compat(
+    script_name: &str,
+    delete_all_deletes_alarm: bool,
+    sqlite_vec: bool,
+    owned: &[String],
+) -> Cell {
     arm_test_watchdog();
     init_engine_for_tests();
     let worker = Worker::load(
@@ -295,6 +309,7 @@ fn test_worker_for_script_with_owned(
                 // upstream's DurableObjectExample.
                 js_rpc: true,
                 fetcher_get_put_delete: false,
+                sqlite_vec,
                 websocket_standard_binary_type: false,
             },
         },
@@ -343,6 +358,10 @@ fn arm_test_watchdog() {
 
 fn test_worker(scope: &str, delete_all_deletes_alarm: bool) -> Cell {
     test_worker_for_script(scope, "workerd-test-script", delete_all_deletes_alarm)
+}
+
+fn test_worker_with_sqlite_vec(scope: &str) -> Cell {
+    test_worker_for_script_with_compat("workerd-test-script", false, true, &[scope.to_string()])
 }
 
 /// An isolate under test, entered exactly the way production enters one.
@@ -1763,11 +1782,28 @@ fn celld_sql_vec0_crud_knn_shadow_tables_and_reopen_work() {
         ],
     });
 
+    let disabled = test_worker(&database.scope, false);
+    let error = try_rpc(&disabled, &database.scope, "exerciseSqlVec", "[]")
+        .expect_err("sqlite_vec is unavailable without its compatibility flag");
+    assert!(
+        error.to_string().to_ascii_lowercase().contains("no such module: vec0"),
+        "unexpected sqlite_vec-disabled error: {error:#}"
+    );
+    drop(disabled);
+
+    storage::close(&database.scope);
+    storage::open_with_compat(
+        &database.scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+        true,
+    )
+    .expect("reopen database with sqlite_vec");
     {
-        let worker = test_worker(&database.scope, false);
+        let worker = test_worker_with_sqlite_vec(&database.scope);
         assert_eq!(
             rpc(&worker, &database.scope, "exerciseSqlVec"),
             json!({
+                "enabled": true,
                 "version": "v0.1.9",
                 "nearest": [1, 2],
                 "afterMutation": expected.clone(),
@@ -1776,12 +1812,13 @@ fn celld_sql_vec0_crud_knn_shadow_tables_and_reopen_work() {
     }
 
     storage::close(&database.scope);
-    storage::open(
+    storage::open_with_compat(
         &database.scope,
         database.path.to_str().expect("temporary path is UTF-8"),
+        true,
     )
     .expect("reopen vec0 database");
-    let worker = test_worker(&database.scope, false);
+    let worker = test_worker_with_sqlite_vec(&database.scope);
     assert_eq!(
         rpc(&worker, &database.scope, "inspectSqlVec"),
         expected,

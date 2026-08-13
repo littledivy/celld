@@ -1098,6 +1098,9 @@ pub struct Compat {
     /// default on for dates >= 2024-03-26): the deprecated `get()`/`put()`/
     /// `delete()` HTTP helpers on stubs (Workerd http.c++ Fetcher).
     pub fetcher_get_put_delete: bool,
+    /// `sqlite_vec`: expose the pre-v1 sqlite-vec extension to SQLite-backed
+    /// Durable Objects. This switch is explicit and has no date default.
+    pub sqlite_vec: bool,
     /// `websocket_standard_binary_type`: `binaryType` defaults to `"blob"` and
     /// a binary message arrives as a `Blob`, per the WHATWG default. Without
     /// it celld keeps the historical `"arraybuffer"`.
@@ -1246,6 +1249,7 @@ pub struct WorkerIsolate {
     /// cell, which is most of what sharing an isolate saves.
     realm: Realm,
     original_heap_limit: usize,
+    compat: Compat,
     /// The storage of the cells this isolate hosts.
     ///
     /// It lives here, and not in a thread-local, because a driven cell's
@@ -2905,6 +2909,7 @@ impl Worker {
                     .unwrap_or_else(|error| panic!("cell isolate cannot be shared: {error}")),
                 realm: Realm { context, fetch },
                 original_heap_limit,
+                compat,
                 cells: storage::Cells::default(),
             }),
         })
@@ -2933,13 +2938,14 @@ impl Worker {
         db_path: Option<&str>,
         owned: bool,
     ) -> Result<Option<i64>> {
+        let compat = self.inner.as_ref().expect("live worker isolate").compat;
         let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        adopt_cell(&mut tc.init(), cell, db_path, owned)
+        adopt_cell(&mut tc.init(), cell, db_path, owned, compat)
     }
 
     /// Drain the alarm moves the last turn committed in this isolate.

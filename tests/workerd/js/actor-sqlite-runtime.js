@@ -1784,6 +1784,7 @@ export class RuntimeStorageDO {
     `);
 
     return {
+      enabled: Cloudflare.compatibilityFlags.sqlite_vec,
       version: sql.exec("SELECT vec_version() AS version").one().version,
       nearest,
       afterMutation: this.inspectSqlVec(),

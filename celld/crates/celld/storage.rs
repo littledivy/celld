@@ -613,17 +613,23 @@ fn register_vec0_extension(connection: &Connection) -> anyhow::Result<()> {
 
 /// Open (or replace) the connection for `scope`'s db file.
 pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
-    finish_open(scope, Connection::open(path)?)
+    open_with_compat(scope, path, false)
+}
+
+pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Result<()> {
+    finish_open(scope, Connection::open(path)?, sqlite_vec)
 }
 
 /// Open `scope` through the fault-injection VFS so tests can fail its writes.
 #[cfg(all(test, celld_internal_tests))]
 pub fn open_with_fault_vfs_for_test(scope: &str, path: &str) -> anyhow::Result<()> {
-    finish_open(scope, crate::fault::open_database(path)?)
+    finish_open(scope, crate::fault::open_database(path)?, false)
 }
 
-fn finish_open(scope: &str, c: Connection) -> anyhow::Result<()> {
-    register_vec0_extension(&c)?;
+fn finish_open(scope: &str, c: Connection, sqlite_vec: bool) -> anyhow::Result<()> {
+    if sqlite_vec {
+        register_vec0_extension(&c)?;
+    }
     schema(&c)?;
     // Match Workerd's SQLite security budgets. Applying native connection
     // limits once here avoids request-path parsing and keeps rejected queries

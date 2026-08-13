@@ -129,6 +129,7 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             "fetcher_has_get_put_delete",
             "2024-03-26",
         ),
+        sqlite_vec: has_flag("sqlite_vec"),
         websocket_standard_binary_type: has_flag("websocket_standard_binary_type"),
     }
 }

@@ -1518,6 +1518,7 @@ fn workerd_js_rpc_flag_suite_runs_through_raw_v8() {
                 delete_all_deletes_alarm: false,
                 js_rpc: true,
                 fetcher_get_put_delete: true,
+                        sqlite_vec: false,
                         websocket_standard_binary_type: false,
         },
             ..Default::default()
@@ -1618,6 +1619,7 @@ fn workerd_stub_storage_suite_runs_through_raw_v8() {
                 delete_all_deletes_alarm: false,
                 js_rpc: true,
                 fetcher_get_put_delete: false,
+                        sqlite_vec: false,
                         websocket_standard_binary_type: false,
         },
             ..Default::default()
@@ -1741,6 +1743,7 @@ fn stored_stubs_round_trip_through_do_kv() {
                 delete_all_deletes_alarm: false,
                 js_rpc: true,
                 fetcher_get_put_delete: false,
+                        sqlite_vec: false,
                         websocket_standard_binary_type: false,
         },
             ..Default::default()

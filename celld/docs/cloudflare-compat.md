@@ -151,8 +151,10 @@ use the Wrangler-style unenv polyfills):
 
 `compatibility_date` and `compatibility_flags` are honored for the
 switches that celld models: `delete_all_deletes_alarm`, `js_rpc`,
-`fetcher_no_get_put_delete`, `websocket_standard_binary_type`, and the
-assets navigation behavior. `Cloudflare.compatibilityFlags` reports only
+`fetcher_no_get_put_delete`, `sqlite_vec`, `websocket_standard_binary_type`,
+and the assets navigation behavior. The `sqlite_vec` flag enables the pre-v1
+sqlite-vec extension, and a compatibility date never enables it.
+`Cloudflare.compatibilityFlags` reports only
 the flags that celld honors. A flag that celld does not model is absent
 rather than reported as enabled, and celld accepts it without effect.
 
