@@ -1,11 +1,12 @@
 name: Full private tests
 
 # The heavy tier: the hidden conformance corpus, deep simulation, and the
-# real minio alarm e2e. It is ~20 minutes, so it runs nightly and
-# on demand rather than per-push — CI minutes are not free, and the fast tier
-# (ci.yml) already covers every push and PR in minutes. Dispatch it manually
-# (workflow_dispatch) before staging a release. Real distributed-systems
-# validation lives in the on-demand real-fleet tests/lab, not here.
+# real-process alarm e2e against pinned VersityGW. It is ~20 minutes, so it
+# runs nightly and on demand rather than per-push — CI minutes are not free,
+# and the fast tier (ci.yml) already covers every push and PR in minutes.
+# Dispatch it manually (workflow_dispatch) before staging a release. Real
+# distributed-systems validation lives in the on-demand real-fleet tests/lab,
+# not here.
 # Distribution happens through the public repository's attested GitHub
 # Releases; see wiki/releases.md.
 on:
@@ -100,15 +101,6 @@ jobs:
       # replication — hibernate, tier-2 wake, kill/restart/boot scan, and
       # entry cleanup after a revival by a process that never hibernated
       # the cell.
-      - name: Install minio for the alarm e2e
-        run: |
-          set -euo pipefail
-          curl -fsSLo "$RUNNER_TEMP/minio" \
-            https://dl.min.io/server/minio/release/linux-amd64/minio
-          curl -fsSLo "$RUNNER_TEMP/mc" \
-            https://dl.min.io/client/mc/release/linux-amd64/mc
-          chmod +x "$RUNNER_TEMP/minio" "$RUNNER_TEMP/mc"
-
       - name: Alarm wake end to end
         # Reported but non-blocking: a real-subprocess SIGKILL/timing test. NOTE
         # the "acked arm left no durable wake entry at SIGKILL" failure is under
@@ -117,7 +109,6 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          export PATH="$RUNNER_TEMP:$PATH"
           cargo build -p celld --locked --manifest-path celld/Cargo.toml
           bash tests/p0/alarm/wake-e2e.sh celld/target/debug/celld
 

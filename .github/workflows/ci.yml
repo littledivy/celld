@@ -2,7 +2,7 @@ name: CI
 
 # The fast tier. Runs on every push and pull request so main is never
 # quietly broken; the full corpus (private conformance, deep simulation,
-# the real minio alarm e2e, four-platform builds) runs in
+# the real-process alarm e2e, four-platform builds) runs in
 # "Private release gate" before anything is published.
 #
 # Budget: this workflow should stay under ~5 minutes. Anything slower than
@@ -42,6 +42,76 @@ jobs:
           deno-version: ${{ env.DENO_VERSION }}
       - run: deno task check
       - run: deno task test
+
+  s3-compatibility:
+    name: S3 compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CELLD_LTX_S3_ENDPOINT: http://127.0.0.1:7070
+      CELLD_LTX_S3_BUCKET: celld-ltx
+      CELLD_LTX_S3_REQUIRED: "1"
+      AWS_ACCESS_KEY_ID: celld-ltx-access-key
+      AWS_SECRET_ACCESS_KEY: celld-ltx-secret-key-for-ci
+      AWS_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+      AWS_MAX_ATTEMPTS: "1"
+      AWS_RETRY_MODE: standard
+      AWS_PAGER: ""
+    steps:
+      - uses: actions/checkout@v6
+      - name: Start VersityGW v1.7.0
+        run: |
+          set -euo pipefail
+          mkdir -p \
+            "$RUNNER_TEMP/versitygw/s3" \
+            "$RUNNER_TEMP/versitygw/versioning" \
+            "$RUNNER_TEMP/versitygw/iam"
+          # v1.7.0 is executable-pinned by its multi-platform OCI index digest.
+          image="ghcr.io/versity/versitygw@sha256:c4cbd9d9cb8dedbb055ac788dbd02635651b9b1cebac95b095b3217231aa87ad"
+          docker run --detach --name celld-ltx-versitygw \
+            --publish 127.0.0.1:7070:7070 \
+            --env ROOT_ACCESS_KEY="$AWS_ACCESS_KEY_ID" \
+            --env ROOT_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
+            --volume "$RUNNER_TEMP/versitygw:/data" \
+            "$image" \
+            --port :7070 --iam-dir /data/iam \
+            posix --versioning-dir /data/versioning /data/s3
+      - name: Create S3 fixture bucket
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if aws --endpoint-url "$CELLD_LTX_S3_ENDPOINT" s3api create-bucket \
+              --bucket "$CELLD_LTX_S3_BUCKET" >/dev/null 2>&1; then
+              exit 0
+            fi
+            if [ "$(docker inspect --format '{{.State.Running}}' celld-ltx-versitygw 2>/dev/null || true)" != "true" ]; then
+              docker logs celld-ltx-versitygw || true
+              exit 1
+            fi
+            sleep 1
+          done
+          docker logs celld-ltx-versitygw || true
+          echo "VersityGW did not accept the bucket create within 30 seconds" >&2
+          exit 1
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ltx-s3-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock') }}
+          restore-keys: ltx-s3-${{ runner.os }}-
+      - name: Run required S3 integration gate
+        run: >-
+          cargo test --locked --manifest-path celld/Cargo.toml
+          -p celld-ltx --test integration_s3 -- --nocapture
+      - name: Stop S3 fixture
+        if: always()
+        run: docker rm --force celld-ltx-versitygw 2>/dev/null || true
 
   # celld.dev is served by the control-plane worker itself — the landing page
   # is its static asset tree — so shipping the page ships the CMCP: D1, the

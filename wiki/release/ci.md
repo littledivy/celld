@@ -18,9 +18,10 @@ nothing ran on a pull request at all. CI is now tiered by cost:
 
 - **Quick — `.github/workflows/ci.yml`, every push and pull request.**
   Control-plane check + worker tests, engine unit tests, and the
-  simulator at 1,000 seeds *including the teeth meta-test*. Budget: five
-  minutes. Anything slower belongs in the release gate — a slow quick
-  tier gets ignored, and an ignored gate is the same as no gate.
+  simulator at 1,000 seeds *including the teeth meta-test*. The workflow also
+  runs the `celld-ltx` S3 compatibility gate against a pinned VersityGW
+  fixture. Budget: five minutes. Anything slower belongs in the release gate —
+  a slow quick tier gets ignored, and an ignored gate is the same as no gate.
 - **Full — `full-tests.yml`, nightly (08:00 UTC) and on demand
   (`workflow_dispatch`); dispatch before staging a release. (Was
   per-`main`-push through 2026-07-30; see the 2026-07-31 note below.)**
@@ -29,11 +30,11 @@ nothing ran on a pull request at all. CI is now tiered by cost:
   (40,000 seeds — the faithful entry model needs ~2,050 steps per seed
   against the old ~850, so this explores about as many total schedules as
   100,000 did before, at 3.6 min instead of 8.7), and the alarm wake
-  end-to-end against real minio and
-  litestream. This e2e exercises the optional Litestream backend, which cannot
-  live-sync on macOS (hibernation fails closed there) — so it runs in Linux CI;
-  before today it ran nowhere. The default in-process replicator (`celld-ltx`)
-  has no such macOS limitation.
+  end-to-end against pinned VersityGW v1.7.0 and the in-process `celld-ltx`
+  replicator. This real-process E2E exercises hibernation, SIGKILL recovery,
+  a boot scan, and entry cleanup, so it runs in Linux CI. It remains
+  non-blocking because its process timing is not a deterministic correctness
+  gate.
 
 ### Nightly cadence and watching it (2026-07-31)
 
@@ -91,13 +92,17 @@ Both workflows cache Cargo downloads without caching the multi-gigabyte
 running arbitrary pull-request code beside the private corpus would make the
 test source readable to that code.
 
-This is the green baseline, not the finished Tier 1 design. MinIO and real-store
-bucket conformance do not yet have a single release-gate harness. A static musl
-build also remains an unproved target; the initial Linux release artifacts are
-native GNU builds on Ubuntu 22.04 runners. `rustfmt --check` gates `celld/`
-in the engine job and `tests/dst/` in the simulator job. The mechanical
-baseline-format commit landed on 2026-08-07, so a formatting failure is a
-regression, never pre-existing state.
+This is the green baseline, not the finished Tier 1 design. The quick workflow
+runs the provider-neutral `celld-ltx` S3 integration gate against VersityGW
+v1.7.0, pinned by an OCI digest. The gate fails when the fixture is unavailable
+or the required S3 behavior fails. Real-store bucket conformance does not yet
+have a single release-gate harness. The full workflow uses the same pinned
+fixture for the non-blocking, real-process Alarm wake E2E. A static musl build
+also remains an unproved target; the initial Linux release artifacts are native
+GNU builds on Ubuntu 22.04 runners. `rustfmt --check` gates `celld/` in the
+engine job and `tests/dst/` in the simulator job. The mechanical baseline-format
+commit landed on 2026-08-07, so a formatting failure is a regression, never
+pre-existing state.
 
 ## The governing rule
 
@@ -113,15 +118,15 @@ leads: months of intermittent failures and a three-commit bisect series titled
 
 ## Tier 1 — every trusted main commit, target < 10 minutes
 
-| check                           | gate                                        | why                                                                                                                        |
-| ------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| **Simulator, smoke**            | ~10⁷ steps, **zero violations**             | ~10 s at the measured 1M steps/s ([`p0/P0F-SIMULATION.md`](../history/p0/P0F-SIMULATION.md)). Cheap enough to run on every push |
-| **Seed corpus**                 | every historical failure seed replays clean | see below — this is the regression suite                                                                                   |
-| `core` purity                   | zero I/O deps, build-enforced               | class 5 is only closed while the core stays sans-IO. A dependency creeping in is the regression to catch                   |
-| Unit tests                      | pass                                        |                                                                                                                            |
-| Bucket conformance vs **MinIO** | `check-bucket` passes                       | MinIO does full CAS (measured, [`p0/RESULTS.md`](../history/p0/RESULTS.md)), so the local tier needs no cloud credentials       |
-| Static musl build               | artifact produced                           | the install story depends on one self-contained binary                                                                     |
-| `deno fmt` / `clippy`           | clean                                       |                                                                                                                            |
+| check                                        | gate                                        | why                                                                                                                        |
+| -------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| **Simulator, smoke**                         | ~10⁷ steps, **zero violations**             | ~10 s at the measured 1M steps/s ([`p0/P0F-SIMULATION.md`](../history/p0/P0F-SIMULATION.md)). Cheap enough to run on every push |
+| **Seed corpus**                              | every historical failure seed replays clean | see below — this is the regression suite                                                                                   |
+| `core` purity                                | zero I/O deps, build-enforced               | class 5 is only closed while the core stays sans-IO. A dependency creeping in is the regression to catch                   |
+| Unit tests                                   | pass                                        |                                                                                                                            |
+| S3 compatibility vs pinned **VersityGW**     | `integration_s3` passes                     | a local S3 fixture proves the adapter contract without cloud credentials                                                   |
+| Static musl build                            | artifact produced                           | the install story depends on one self-contained binary                                                                     |
+| `deno fmt` / `clippy`                        | clean                                       |                                                                                                                            |
 
 ## Tier 2 — nightly
 
