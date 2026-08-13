@@ -492,7 +492,16 @@ impl RuntimeManager {
         })
     }
 
+    /// Resolve a client-supplied cell id to a scope.
+    ///
+    /// The id arrives from the network, and the scope it becomes is used as a
+    /// path component and as an object-store key, so the charset gate runs
+    /// first. Without it a scope carries its own path segments and `db_path`
+    /// walks out of the data directory through them.
     pub fn cell_scope(&self, id: &str) -> anyhow::Result<String> {
+        if !celld_logic::cell::valid_cell_scope(id) {
+            return Err(anyhow!("cell id is not a well-formed scope"));
+        }
         if id.contains(':') {
             return Ok(id.to_string());
         }

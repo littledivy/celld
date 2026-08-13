@@ -4403,6 +4403,83 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
   }
 });
 
+/// A cell scope becomes a path component under the data directory and a key
+/// under the bucket prefix, so a scope carrying its own path segments walks out
+/// of both. `fetch` normalises `..` away before the request leaves, so the
+/// traversal only reaches celld over a raw socket — which is exactly how an
+/// attacker would send it.
+async function rawRequestStatus(origin: string, path: string): Promise<number> {
+  const { hostname, port } = new URL(origin);
+  const connection = await Deno.connect({
+    hostname,
+    port: Number(port),
+  });
+  try {
+    await connection.write(
+      new TextEncoder().encode(
+        `GET ${path} HTTP/1.1\r\nHost: ${hostname}\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    const reply = new Uint8Array(256);
+    const read = await connection.read(reply);
+    const status = new TextDecoder().decode(reply.subarray(0, read ?? 0));
+    return Number(status.split(" ")[1]);
+  } finally {
+    connection.close();
+  }
+}
+
+Deno.test("celld refuses a cell scope that would escape the data directory", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-scope-fence-" });
+  const escape = await Deno.makeTempDir({ prefix: "celld-scope-escape-" });
+  const { child, origin, internalOrigin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_WORKERS: "2",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  try {
+    // `escape` is a sibling of the data directory. Three `..` reach it, not
+    // two: the leading `Counter:..` is a LITERAL directory name, so climbing
+    // out of it consumes the first one. Without the gate this exact request
+    // answers 200 and leaves a db.sqlite (plus -wal and -shm) under `escape`.
+    const target = `../../../${escape.split("/").pop()}/pwn`;
+
+    // The class is real, so nothing but the scope gate stands in the way.
+    assertEquals(await rawRequestStatus(internalOrigin, `/do/Counter:${target}`), 400);
+    // And a class that does not exist must be refused at the same point: the
+    // restore effect runs on a successful ownership claim, before the class is
+    // ever checked, so the directories appear either way.
+    assertEquals(await rawRequestStatus(internalOrigin, `/do/Z:${target}`), 400);
+
+    assertEquals(
+      await Array.fromAsync(Deno.readDir(escape)),
+      [],
+      "nothing may be created outside the data directory",
+    );
+    // The literal `Counter:..` and `Z:..` directories the unfenced path leaves
+    // behind inside the data directory must not appear either.
+    assertEquals(
+      (await Array.fromAsync(Deno.readDir(dataDir)))
+        .map((entry) => entry.name)
+        .filter((name) => name.includes("..")),
+      [],
+      "no traversal component may reach the data directory",
+    );
+    assertEquals((await internalJson(origin, "/state")).body.residents, []);
+
+    // The fence must not cost a legitimate scope.
+    assertEquals(await (await fetch(`${internalOrigin}/do/counter-a`)).text(), "1");
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+    await Deno.remove(escape, { recursive: true });
+  }
+});
+
 Deno.test("celld routes a production Durable Object namespace binding through the core", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/counter.js", import.meta.url).pathname,

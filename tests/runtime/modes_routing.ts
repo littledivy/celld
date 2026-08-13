@@ -278,6 +278,24 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
       accepted.headers.get("x-cells-peer-version"),
       PEER_PROTOCOL_VERSION_TEXT,
     );
+
+    const malformedAbortPath = `/__abort/Counter:..%2F..%2Fpwn/00000000000000000000000000000002`;
+    const malformedAbortHeaders = await signedPeerHeaders({
+      key: peerSecret.key,
+      source: "black-box-test",
+      target: ownerNode,
+      method: "POST",
+      path: malformedAbortPath,
+    });
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${internalPortA}${malformedAbortPath}`, {
+        method: "POST",
+        headers: malformedAbortHeaders,
+      })).status,
+      400,
+      "an authenticated abort cannot carry a storage path in its scope",
+    );
+
     const replayed = await fetch(`http://127.0.0.1:${internalPortA}${abortPath}`, {
       method: "POST",
       headers: replayHeaders,

@@ -3049,6 +3049,20 @@ async fn request_payload(
     ))
 }
 
+/// The refusal every path arm gives a cell scope that fails the charset gate.
+///
+/// A scope taken from a URL segment reaches `db_path`, which joins it under the
+/// data directory, and the replication client, which builds a bucket key from
+/// it, so a scope carrying its own path segments walks out of both. The gate
+/// itself is reified in `celld_logic::cell`, next to the peer-identity gate it
+/// mirrors.
+fn malformed_scope() -> HttpReply {
+    response(
+        StatusCode::BAD_REQUEST,
+        "{\"error\":\"malformed_cell_scope\"}",
+    )
+}
+
 /// `request.url` must name the URL the client asked for, because applications
 /// route on its hostname and build absolute redirects from it. Cloudflare
 /// reports the real scheme and host, so celld reads the same sources: the
@@ -3311,6 +3325,9 @@ async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String
         Ok(scope) => scope.into_owned(),
         Err(_) => return peer_response(response(StatusCode::BAD_REQUEST, "invalid abort scope")),
     };
+    if !celld_logic::cell::valid_cell_scope(&scope) {
+        return peer_response(malformed_scope());
+    }
     let Some(request_id) = celld::js::parse_request_id(encoded_request) else {
         return peer_response(response(StatusCode::BAD_REQUEST, "invalid request id"));
     };
@@ -3739,10 +3756,18 @@ async fn handle_internal(
             internal_abort(request, app, path).await
         }
         _ if path.starts_with("/__do/") && app.runtime.is_some() => {
-            internal_do(request, app, path[6..].to_string()).await
+            if celld_logic::cell::valid_cell_scope(&path[6..]) {
+                internal_do(request, app, path[6..].to_string()).await
+            } else {
+                peer_response(malformed_scope())
+            }
         }
         _ if path.starts_with("/__rpc/") && app.runtime.is_some() => {
-            internal_rpc(request, app, path[7..].to_string()).await
+            if celld_logic::cell::valid_cell_scope(&path[7..]) {
+                internal_rpc(request, app, path[7..].to_string()).await
+            } else {
+                peer_response(malformed_scope())
+            }
         }
         _ if path.starts_with("/do/") && app.runtime.is_some() => {
             let runtime = app.runtime.as_ref().expect("checked runtime");
@@ -3817,6 +3842,9 @@ async fn handle_internal(
                 ),
             }
         }
+        _ if path.starts_with("/cell/") && !celld_logic::cell::valid_cell_scope(&path[6..]) => {
+            malformed_scope()
+        }
         _ if path.starts_with("/cell/") => {
             let cell = path[6..].to_string();
             match app.request(cell.clone()).await {
@@ -3850,6 +3878,9 @@ async fn handle_internal(
                     format!("{{\"error\":\"{error:?}\"}}"),
                 ),
             }
+        }
+        _ if path.starts_with("/evict/") && !celld_logic::cell::valid_cell_scope(&path[7..]) => {
+            malformed_scope()
         }
         _ if path.starts_with("/evict/") => {
             app.evict(path[7..].to_string()).await;

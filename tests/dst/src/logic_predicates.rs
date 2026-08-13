@@ -4,6 +4,7 @@
 //! ship as production code; only their coverage lives here. Each test doubles as
 //! a tooth: a sabotage of the reified decision fails it.
 
+use celld_logic::cell;
 use celld_logic::peer;
 use celld_logic::restore;
 use celld_logic::sqlite;
@@ -74,6 +75,82 @@ fn previous_epoch_reuse_needs_an_advance_and_no_takeover() {
         !restore::previous_epoch_reusable(5, true),
         "a takeover invalidates the stale snapshot"
     );
+}
+
+// ---- cell::valid_cell_scope — the scope charset fence ----
+
+#[test]
+fn valid_cell_scope_admits_the_shapes_that_actually_occur() {
+    // A class and a 64-character hex id, which is what idFromName produces.
+    assert!(cell::valid_cell_scope(
+        "Counter:32f7ce5ceac27cc99133a1a2d4a0755904ed511d7d07ca992b97f425f80cb53a"
+    ));
+    // A class and a developer-chosen instance name.
+    assert!(cell::valid_cell_scope("Counter:counter-a"));
+    // A bare instance, which the runtime prefixes with the single class.
+    assert!(cell::valid_cell_scope("new-cell"));
+    // `$` is a legal JavaScript identifier character, so a legal class name.
+    assert!(cell::valid_cell_scope("My$Class:room_42.v1"));
+    assert!(
+        cell::valid_cell_scope(&"a".repeat(512)),
+        "exactly 512 taken"
+    );
+}
+
+#[test]
+fn valid_cell_scope_rejects_anything_that_could_carry_a_path_segment() {
+    assert!(!cell::valid_cell_scope(""), "empty rejected");
+    assert!(
+        !cell::valid_cell_scope(&"a".repeat(513)),
+        "over 512 rejected"
+    );
+    assert!(
+        !cell::valid_cell_scope("Z:../../../../tmp/pwn"),
+        "the traversal that escapes the data directory and the bucket prefix"
+    );
+    assert!(
+        !cell::valid_cell_scope("Counter:a/b"),
+        "a slash alone is enough to make the scope more than one component"
+    );
+    assert!(
+        !cell::valid_cell_scope("Counter:a\\b"),
+        "backslash rejected"
+    );
+    assert!(!cell::valid_cell_scope("Counter:a\0b"), "NUL rejected");
+    assert!(!cell::valid_cell_scope("Counter:a b"), "space rejected");
+    assert!(
+        !cell::valid_cell_scope("Counter:%2e%2e"),
+        "percent rejected"
+    );
+    assert!(!cell::valid_cell_scope("Counter:a\nb"), "newline rejected");
+}
+
+/// The charset is a fence around a filesystem behaviour, so assert the
+/// behaviour and not only the predicate: an admitted scope is exactly one path
+/// component, which is what makes `..` inside it inert.
+#[test]
+fn an_admitted_scope_is_one_path_component_under_its_base() {
+    let base = std::path::Path::new("/var/lib/celld");
+    for scope in [
+        "Counter:counter-a",
+        "Counter:..",
+        "Counter:...",
+        "..$",
+        "new-cell",
+    ] {
+        assert!(cell::valid_cell_scope(scope), "{scope} is admitted");
+        let joined = base.join(scope);
+        assert_eq!(
+            joined.parent(),
+            Some(base),
+            "{scope} must not climb out of its base"
+        );
+        assert_eq!(
+            joined.components().count(),
+            base.components().count() + 1,
+            "{scope} must add exactly one component"
+        );
+    }
 }
 
 // ---- peer — the three peer-auth security predicates ----
