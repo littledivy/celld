@@ -95,7 +95,9 @@ Shipped and recorded: [`celld.md`](designs/celld.md) (the deterministic core),
 [`gcs-support.md`](designs/gcs-support.md),
 [`arm-time-wake.md`](designs/arm-time-wake.md),
 [`deploy-without-cmcp.md`](designs/deploy-without-cmcp.md),
-[`placement-sheds-at-the-watermark.md`](designs/placement-sheds-at-the-watermark.md).
+[`placement-sheds-at-the-watermark.md`](designs/placement-sheds-at-the-watermark.md),
+[`storage-conformance.md`](designs/storage-conformance.md) (proving the bucket
+can fence, and what the probe deliberately skips).
 
 Open: [`coordination-hardening.md`](designs/coordination-hardening.md) (the
 tracker for the Cellarium and TLA+ review findings),
