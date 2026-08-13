@@ -1963,6 +1963,260 @@ Deno.test("celld deploys and serves the existing lab Worker through the fleet CL
   }
 });
 
+// ── The storage conformance probe (denoland/celld#137) ─────────────────
+//
+// A store can accept If-Match and ignore it. celld decides cell ownership
+// with a conditional write, so such a store lets two nodes own one cell —
+// and celld, unable to confirm its lease, self-fences in a restart loop.
+// These tests hold the line that `celld diagnose` and node startup name
+// the store as the fault before an operator loses hours to it.
+
+const probeCredentials = {
+  AWS_ACCESS_KEY_ID: "fixture-access",
+  AWS_SECRET_ACCESS_KEY: "fixture-secret",
+  AWS_REGION: "auto",
+  AWS_EC2_METADATA_DISABLED: "true",
+  AWS_MAX_ATTEMPTS: "1",
+};
+
+function probeBucketArgs(s3: S3Fixture, extra: string[] = []) {
+  return [
+    "--listen",
+    "127.0.0.1:0",
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+    ...extra,
+  ];
+}
+
+async function runDiagnose(s3: S3Fixture, extra: string[] = []) {
+  const result = await new Deno.Command(binary, {
+    args: ["diagnose", ...probeBucketArgs(s3, extra)],
+    env: { ...Deno.env.toObject(), ...probeCredentials },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  return {
+    success: result.success,
+    stdout: new TextDecoder().decode(result.stdout),
+    stderr: new TextDecoder().decode(result.stderr),
+  };
+}
+
+Deno.test("celld diagnose verifies the conditional write and cleans up after itself", async () => {
+  const s3 = new S3Fixture();
+  try {
+    const diagnosed = await runDiagnose(s3);
+    assert(diagnosed.success, diagnosed.stderr);
+    assert(
+      diagnosed.stdout.includes("ok bucket conditional write"),
+      diagnosed.stdout,
+    );
+    // The probe object is debris, so it must not outlive the run.
+    const leftover = [...s3.objects.keys()].filter((key) => key.startsWith("probe/"));
+    assertEquals(leftover, []);
+    // And the probe must actually have exercised both preconditions.
+    const sent = s3.preconditions.filter((entry) => entry.key.startsWith("probe/"));
+    assert(sent.some((entry) => entry.ifNoneMatch === "*"), "no create precondition");
+    assert(sent.some((entry) => entry.ifMatch !== null), "no update precondition");
+  } finally {
+    await s3.server.shutdown();
+  }
+});
+
+Deno.test("celld diagnose fails a store that ignores its write preconditions", async () => {
+  const s3 = new S3Fixture();
+  s3.ignoreWritePreconditions = true;
+  try {
+    const diagnosed = await runDiagnose(s3);
+    assert(!diagnosed.success, "a store that cannot fence must fail diagnose");
+    assert(
+      diagnosed.stderr.includes("fail bucket conditional write"),
+      diagnosed.stderr,
+    );
+    assert(
+      diagnosed.stderr.includes("two nodes can own one cell"),
+      diagnosed.stderr,
+    );
+  } finally {
+    await s3.server.shutdown();
+  }
+});
+
+Deno.test("celld diagnose fails a store that errors where it owes a rejection", async () => {
+  const s3 = new S3Fixture();
+  s3.failWritePreconditions = true;
+  try {
+    const diagnosed = await runDiagnose(s3);
+    assert(!diagnosed.success, "an ambiguous conditional write must fail diagnose");
+    assert(
+      diagnosed.stderr.includes("fail bucket conditional write"),
+      diagnosed.stderr,
+    );
+    assert(diagnosed.stderr.includes("clean rejection"), diagnosed.stderr);
+  } finally {
+    await s3.server.shutdown();
+  }
+});
+
+Deno.test("celld diagnose --read-only skips the write probe entirely", async () => {
+  const s3 = new S3Fixture();
+  // The store cannot fence, and --read-only must still pass: the flag is
+  // for an operator whose credential cannot write, so it must not run the
+  // probe at all rather than run it and forgive the answer.
+  s3.ignoreWritePreconditions = true;
+  try {
+    const diagnosed = await runDiagnose(s3, ["--read-only"]);
+    assert(diagnosed.success, diagnosed.stderr);
+    assert(
+      diagnosed.stdout.includes("skip bucket write probe"),
+      diagnosed.stdout,
+    );
+    const wrote = s3.requests.filter(
+      (entry) => entry.method === "PUT" && entry.key.startsWith("probe/"),
+    );
+    assertEquals(wrote, []);
+  } finally {
+    await s3.server.shutdown();
+  }
+});
+
+Deno.test("a node refuses to start on a store that cannot fence", async () => {
+  const s3 = new S3Fixture();
+  s3.ignoreWritePreconditions = true;
+  // `start()` waits on /__celld/health, which never comes up here, so this
+  // waits on the exit instead. The point of the startup probe is exactly
+  // that the process stops rather than looping.
+  const child = new Deno.Command(binary, {
+    args: probeBucketArgs(s3),
+    env: { ...Deno.env.toObject(), ...probeCredentials, CELLD_NODE: "node-probe" },
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const guard = setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already gone, which is the outcome under test.
+    }
+  }, 30_000);
+  try {
+    const result = await child.output();
+    const stderr = new TextDecoder().decode(result.stderr);
+    assert(!result.success, `the node must not serve on this store: ${stderr}`);
+    assert(stderr.includes("conditional-write contract"), stderr);
+  } finally {
+    clearTimeout(guard);
+    await s3.server.shutdown();
+  }
+});
+
+Deno.test("an ambiguous conditional write does not stop a node", async () => {
+  const s3 = new S3Fixture();
+  // This store errors where it owes a rejection, and celld cannot tell
+  // that answer from a write that committed. One dropped connection at
+  // boot looks the same, so the node must warn and serve. A node that
+  // refused here would let a transient fault stop a whole fleet.
+  s3.failWritePreconditions = true;
+  await seedCounterDeployment(s3);
+  const { child, origin } = await start(
+    { ...probeCredentials, CELLD_NODE: "node-ambiguous" },
+    ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"],
+  );
+  try {
+    assert((await fetch(`${origin}/__celld/health`)).ok);
+    // Pin that the node served *through* the probe, not around it: a
+    // regression that skipped the probe would otherwise pass here.
+    assert(
+      s3.requests.some((entry) => entry.key.startsWith("probe/")),
+      "the node did not run the probe at all",
+    );
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+  }
+});
+
+Deno.test("CELLD_STORAGE_PROBE=0 skips the startup probe", async () => {
+  const s3 = new S3Fixture();
+  // The store cannot fence, so the probe would refuse to start. The
+  // escape hatch must both let the node serve and skip the write.
+  s3.ignoreWritePreconditions = true;
+  await seedCounterDeployment(s3);
+  const { child, origin } = await start(
+    {
+      ...probeCredentials,
+      CELLD_NODE: "node-probe-off",
+      CELLD_STORAGE_PROBE: "0",
+    },
+    ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"],
+  );
+  try {
+    assert((await fetch(`${origin}/__celld/health`)).ok);
+    assertEquals(s3.requests.filter((entry) => entry.key.startsWith("probe/")), []);
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+  }
+});
+
+Deno.test("a managed node reports why it refused to serve", async () => {
+  // A self-hosted operator reads the refusal on stderr. An enrolled one
+  // watches the Managed Control Plane instead, so a refusal that only
+  // logs locally makes the node disappear without a reason — the exact
+  // opposite of what this probe exists to do.
+  const s3 = new S3Fixture();
+  s3.ignoreWritePreconditions = true;
+  s3.requiredSignedAccessKey = "managed-access";
+  s3.requiredSignedSessionToken = "managed-session";
+  const control = new ControlPlaneFixture(s3, "export default { fetch() {} };");
+  const configDir = await Deno.makeTempDir({ prefix: "celld-managed-violation-config-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-managed-violation-data-" });
+  const child = new Deno.Command(binary, {
+    args: ["--control-plane", "--listen", "127.0.0.1:0"],
+    env: {
+      ...Deno.env.toObject(),
+      CELLD_CONTROL_URL: control.origin(),
+      CELLD_CONFIG_DIR: configDir,
+      CELLD_TEST_DATA_DIR: dataDir,
+      CELLD_NODE: "node-managed-violation",
+      CELLD_PRESENCE_HEARTBEAT_MS: "50",
+      AWS_EC2_METADATA_DISABLED: "true",
+      AWS_MAX_ATTEMPTS: "1",
+    },
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const guard = setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already gone, which is the outcome under test.
+    }
+  }, 30_000);
+  try {
+    const result = await child.output();
+    const stderr = new TextDecoder().decode(result.stderr);
+    const stdout = new TextDecoder().decode(result.stdout);
+    assert(!result.success, `the node must not serve on this store: ${stderr}`);
+    // The refusal reaches the operator as an error on stderr; the
+    // machine-readable state an enrolled installation acts on is a
+    // tracing event, and tracing writes to stdout.
+    assert(stderr.includes("conditional-write contract"), stderr);
+    assert(stdout.includes("storage_contract_violated"), stdout);
+  } finally {
+    clearTimeout(guard);
+    await control.server.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(configDir, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld serves deployed assets, Worker-first routes, and the assets binding", async () => {
   const s3 = new S3Fixture();
   const project = await Deno.makeTempDir({ prefix: "celld-assets-project-" });

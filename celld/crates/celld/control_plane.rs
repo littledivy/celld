@@ -106,6 +106,10 @@ pub enum ManagedRuntimeState {
     ControlPlaneUnavailable,
     BucketUnavailable,
     CredentialRevoked,
+    /// The bucket answers, and the credential works, but the store does
+    /// not enforce the conditional write celld fences with. Distinct from
+    /// `BucketUnavailable`, which a retry can clear: this one never does.
+    StorageContractViolated,
 }
 
 impl ManagedRuntimeState {
@@ -115,6 +119,7 @@ impl ManagedRuntimeState {
             Self::ControlPlaneUnavailable => "control_plane_unavailable",
             Self::BucketUnavailable => "bucket_unavailable",
             Self::CredentialRevoked => "credential_revoked",
+            Self::StorageContractViolated => "storage_contract_violated",
         }
     }
 }
@@ -152,6 +157,15 @@ pub fn report_managed_runtime_state(state: ManagedRuntimeState) {
             managed_state,
             "managed storage credential was rejected; restart celld to fetch a \
              fresh one, or run `celld credentials refresh` if a rotation is pending"
+        ),
+        // No remedy on this node: the store itself cannot fence, so a
+        // restart repeats the refusal. Name the two exits an operator has.
+        ManagedRuntimeState::StorageContractViolated => warn!(
+            event = "managed_runtime_state",
+            managed_state,
+            "the fleet bucket does not enforce the conditional write celld fences \
+             with, so serving cannot start; move the fleet to a store that does, \
+             or set CELLD_STORAGE_PROBE=0 to start without this test"
         ),
     }
 }

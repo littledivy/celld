@@ -67,6 +67,16 @@ export class S3Fixture {
   /// Reject replica reads: a restore that cannot fetch its LTX objects must
   /// surface a failure instead of wedging or fabricating empty state.
   failReplicaReads = false;
+  /// Accept `If-Match` / `If-None-Match` and then ignore them: every write
+  /// applies and answers a fresh etag. This is DigitalOcean Spaces
+  /// (denoland/celld#137), the failure the conformance probe exists for --
+  /// the store never refuses, so two nodes can hold one lease.
+  ignoreWritePreconditions = false;
+  /// Answer a server error where a clean 412 is owed. celld reads any
+  /// non-precondition failure as "may have committed" and reconciles, so this
+  /// is the shape that produces a self-fence loop. Writes that owe no
+  /// rejection still apply, so a probe reaches the rejection steps.
+  failWritePreconditions = false;
   requiredSignedAccessKey: string | null = null;
   requiredSignedSessionToken: string | null = null;
   readonly stalledNodeLeaseWrites: Array<() => void> = [];
@@ -260,7 +270,15 @@ export class S3Fixture {
       const ifMatch = request.headers.get("If-Match");
       const ifNoneMatch = request.headers.get("If-None-Match");
       this.preconditions.push({ key, ifMatch, ifNoneMatch });
-      if ((ifNoneMatch === "*" && current) || (ifMatch && ifMatch !== current?.etag)) {
+      const owesRejection = (ifNoneMatch === "*" && current) ||
+        (ifMatch && ifMatch !== current?.etag);
+      if (owesRejection && this.failWritePreconditions) {
+        return new Response("<Error><Code>InternalError</Code></Error>", {
+          status: 500,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      if (owesRejection && !this.ignoreWritePreconditions) {
         return new Response("<Error><Code>PreconditionFailed</Code></Error>", {
           status: 412,
           headers: { "Content-Type": "application/xml" },

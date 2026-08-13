@@ -5,7 +5,10 @@
 // CELLD_CONFORMANCE_BUCKET_TESTS slot, so it reaches the module's
 // private items directly. What it deliberately does not cover: whether
 // a real provider maps precondition failures to Ok(None) — that is the
-// env-gated live test's job, and a mock cannot answer it.
+// env-gated live test's job, and a mock cannot answer it. Nor does it
+// cover how `probe_cas_steps` classifies a store: the black-box suite
+// drives that through the real binary, against a fixture that can be
+// told to ignore or mishandle a precondition.
 
 use super::{split_spec, Bucket, StaticCredentials, StorageBackend};
 use object_store::gcp::GoogleCloudStorageBuilder;

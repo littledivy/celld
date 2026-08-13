@@ -4031,6 +4031,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         Action::Diagnose {
             mut settings,
             peers,
+            read_only,
         } => {
             let ingress = celld::startup::bind_ingress_listener(&settings.listen).await?;
             let internal =
@@ -4084,7 +4085,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 &settings.region,
                 managed_storage.as_ref(),
             )?;
-            return fleet::diagnose(&client, peers, settings.unsafe_public_advertise).await;
+            return fleet::diagnose(&client, peers, settings.unsafe_public_advertise, read_only)
+                .await;
         }
         Action::Run(settings) => settings,
     };
@@ -4211,6 +4213,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 fleet::validate_managed_bucket(&client).await?;
             } else {
                 fleet::validate_bucket(&client).await?;
+            }
+            // The list above proves the bucket answers; it does not prove
+            // the store enforces the conditional write this node fences
+            // with. A store that ignores it makes the node self-fence in
+            // a restart loop, so test it once, here, before serving.
+            if settings.storage_probe {
+                fleet::probe_storage_before_serving(&client, settings.control_plane).await?;
             }
             let lease_client = fleet::lease_bucket_client_with_credentials(
                 &bucket,
