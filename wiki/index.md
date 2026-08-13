@@ -95,6 +95,8 @@ Shipped and recorded: [`celld.md`](designs/celld.md) (the deterministic core),
 [`gcs-support.md`](designs/gcs-support.md),
 [`arm-time-wake.md`](designs/arm-time-wake.md),
 [`deploy-without-cmcp.md`](designs/deploy-without-cmcp.md),
+[`operational-minimalism.md`](designs/operational-minimalism.md) (the front
+door, certificates, and rollout are deleted mechanisms),
 [`placement-sheds-at-the-watermark.md`](designs/placement-sheds-at-the-watermark.md),
 [`storage-conformance.md`](designs/storage-conformance.md) (proving the bucket
 can fence, and what the probe deliberately skips).
