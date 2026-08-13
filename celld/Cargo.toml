@@ -107,7 +107,12 @@ sqlite-vec = "=0.1.9"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tikv-jemallocator = "0.6"
+# `stats` is what makes `stats.allocated` and `stats.resident` readable. The
+# pressure classifier needs their difference: the pages jemalloc keeps but no
+# cell uses. Without it a node that sheds its whole working set stays latched
+# on an RSS number the allocator, not celld, controls.
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+tikv-jemallocator = { version = "0.6", features = ["stats"] }
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-stream = "0.1"

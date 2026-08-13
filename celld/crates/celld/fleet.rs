@@ -295,16 +295,25 @@ pub async fn diagnose(
         } else {
             node.load.rss_bytes.to_string()
         };
+        // The shedding decision reads the in-use figure, not the resident set
+        // size, so a diagnosis that prints only the latter cannot explain why
+        // a node sheds. A node from before this field reports nothing, which
+        // is not the same as zero.
+        let in_use_bytes = node
+            .load
+            .in_use_bytes
+            .map_or_else(|| "unknown".to_string(), |bytes| bytes.to_string());
         println!(
             "ok peer {} at {} (signed direct probe) protocol={} resident_cells={} \
-             websockets={} rss_bytes={} cpu_percent={:.2} fds={}/{} pressured={} \
-             shed_cells={} restoring={} load_age_ms={}",
+             websockets={} rss_bytes={} in_use_bytes={} cpu_percent={:.2} fds={}/{} \
+             pressured={} shed_cells={} restoring={} load_age_ms={}",
             node.node,
             node.addr,
             node.peer_protocol,
             node.load.resident_cells,
             node.load.host_websockets,
             rss_bytes,
+            in_use_bytes,
             node.load.cpu_percent_x100 as f64 / 100.0,
             node.load.open_fds,
             node.load.fd_limit,

@@ -970,6 +970,9 @@ struct Actor {
     /// The counters peers rank this node by, when there is a bucket to
     /// publish them to.
     live_load: Option<Arc<celld::ownership_store::LiveLoad>>,
+    /// The shed reason last reported to the log, so a latch that holds for
+    /// minutes is reported once rather than on every sample.
+    logged_shed_reason: Option<&'static str>,
     started_at: Instant,
     fence: mpsc::UnboundedSender<i32>,
     timers: DelayQueue<Timer>,
@@ -1110,6 +1113,7 @@ impl Actor {
             stops: 0,
             lease_spec,
             live_load,
+            logged_shed_reason: None,
             load_sampler: ProcessLoadSampler::default(),
             validate_invariants: cfg!(debug_assertions),
             started_at: Instant::now(),
@@ -1269,12 +1273,37 @@ impl Actor {
                 // the number peers rank this node by must agree anyway.
                 let occupied = self.state.occupied();
                 let cpu = self.load_sampler.sample_cpu_percent_x100();
+                let memory = celld::memory::sample();
                 let load = celld_logic::pressure::Load {
                     resident_cells: occupied,
-                    rss_bytes: resident_memory_bytes(),
+                    rss_bytes: memory.rss_bytes,
+                    in_use_bytes: memory.in_use_bytes,
                 };
                 let now_mono_ms = self.started_at.elapsed().as_millis() as u64;
                 self.drive(Event::LoadSampled { load, now_mono_ms }, in_flight);
+                // Report a change of shed reason once. `rss-hard` is the one
+                // that needs an operator: it says the resident set size crossed
+                // the absolute cap, so the allocator is holding memory that
+                // shedding may not return, and the process is near a kill.
+                let reason = self.state.shed_reason();
+                if reason != self.logged_shed_reason {
+                    self.logged_shed_reason = reason;
+                    match reason {
+                        Some(celld_logic::pressure::SHED_RSS_HARD) => tracing::warn!(
+                            rss_bytes = load.rss_bytes,
+                            in_use_bytes = load.in_use_bytes,
+                            "shedding on the absolute resident-set cap: the \
+                             allocator holds memory that shedding cannot return"
+                        ),
+                        Some(reason) => tracing::info!(
+                            reason,
+                            rss_bytes = load.rss_bytes,
+                            in_use_bytes = load.in_use_bytes,
+                            "shedding"
+                        ),
+                        None => tracing::info!("no longer shedding"),
+                    }
+                }
                 // Republish what peers rank this node by. The same numbers the
                 // latch just saw: a node that reports last tick's residency
                 // attracts work it has already refused.
@@ -2257,8 +2286,11 @@ impl Actor {
             .map(|cell| format!("{cell:?}"))
             .collect::<Vec<_>>()
             .join(",");
+        // Both numbers: a gap between them is memory the allocator kept, which
+        // no eviction returns. One sample, so they cannot disagree.
+        let memory = celld::memory::sample();
         format!(
-            "{{\"ownership\":{:?},\"occupied\":{},\"evicting\":{},\"restoring\":{},\"shedding\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"occupied\":{},\"evicting\":{},\"restoring\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.occupied(),
             self.state.evicting(),
@@ -2266,6 +2298,8 @@ impl Actor {
             self.state
                 .shed_reason()
                 .map_or_else(|| "null".to_string(), |reason| format!("{reason:?}")),
+            memory.rss_bytes,
+            memory.in_use_bytes,
             residents,
             published,
             self.publishes,
@@ -4054,6 +4088,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    // After the subscriber, because this reports whether the allocator agreed
+    // to return freed pages on a timer. A node without that thread holds
+    // retention until a thread allocates again, which is the condition behind
+    // issue #36, so the operator has to be able to read the answer.
+    celld::memory::tune_allocator();
     let mut settings = match action_from_process()? {
         Action::Deploy(arguments) => return fleet::run_deploy(arguments).await,
         Action::Connect(arguments) => {
@@ -5036,7 +5075,7 @@ mod machine;
 use machine::{
     lease_ttl_ms_from_environment, local_cache_max_bytes_from_environment,
     ownership_on_evict_from_environment, pressure_config_from_environment, random_node_session_id,
-    random_peer_key, random_process_generation, resident_memory_bytes, ProcessLoadSampler,
+    random_peer_key, random_process_generation, ProcessLoadSampler,
     DEFAULT_MAX_OUTBOUND_WEBSOCKETS, PEER_CONNECT_TIMEOUT,
 };
 

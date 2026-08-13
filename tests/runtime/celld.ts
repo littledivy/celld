@@ -269,10 +269,37 @@ async function settledState(origin: string): Promise<Json> {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     const { body } = await internalJson(origin, "/state");
-    if ((body as { shedding: unknown }).shedding === null) return body;
+    if ((body as { shedding: unknown }).shedding === null) {
+      return withoutMemory(body);
+    }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  return (await internalJson(origin, "/state")).body;
+  return withoutMemory((await internalJson(origin, "/state")).body);
+}
+
+/// /state without its two memory numbers, so the rest can be compared exactly.
+///
+/// `rss_bytes` and `in_use_bytes` vary from run to run, so a strict snapshot
+/// cannot name them. The one relation that must always hold is checked here
+/// instead: in-use bytes are RSS less the pages the allocator kept, so they can
+/// never exceed RSS. The gap between the two is what keeps a node that has shed
+/// its working set from latching forever.
+function withoutMemory(body: Json): Json {
+  const { rss_bytes, in_use_bytes, ...rest } = body as Record<string, number>;
+  assert(
+    typeof rss_bytes === "number" && typeof in_use_bytes === "number",
+    "/state must report both memory numbers",
+  );
+  assert(
+    in_use_bytes <= rss_bytes,
+    `in-use bytes ${in_use_bytes} exceed RSS ${rss_bytes}`,
+  );
+  return rest as Json;
+}
+
+/// The /state body with the memory numbers checked and removed.
+async function strictState(origin: string): Promise<Json> {
+  return withoutMemory((await internalJson(origin, "/state")).body);
 }
 
 function socketEvent(
@@ -3135,7 +3162,7 @@ Deno.test("celld sheds an idle resident when capacity is exhausted", async () =>
   try {
     assertEquals((await internalJson(origin, "/cell/a")).response.status, 200);
     assertEquals((await internalJson(origin, "/cell/b")).response.status, 200);
-    assertEquals((await internalJson(origin, "/state")).body, {
+    assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 1,
       evicting: 0,
@@ -4473,7 +4500,7 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
 
     assertEquals(await (await fetch(`${internal(origin)}/do/counter-a`)).text(), "1");
     assertEquals(await (await fetch(`${internal(origin)}/do/counter-a`)).text(), "2");
-    assertEquals((await internalJson(origin, "/state")).body, {
+    assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 1,
       evicting: 0,
@@ -4948,7 +4975,7 @@ Deno.test("celld releases residency when cell storage cannot open", async () => 
     const failed = await internalJson(origin, "/do/broken");
     assertEquals(failed.response.status, 503);
     assertEquals(failed.body, { error: "RuntimeFailed" });
-    assertEquals((await internalJson(origin, "/state")).body, {
+    assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 0,
       evicting: 0,
@@ -5015,7 +5042,7 @@ Deno.test("celld publish failure never leaks a resident route and retries cleanl
     const failed = await internalJson(origin, "/cell/x");
     assertEquals(failed.response.status, 503);
     assertEquals(failed.body, { error: "PublishFailed" });
-    assertEquals((await internalJson(origin, "/state")).body, {
+    assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 0,
       evicting: 0,
@@ -5030,7 +5057,7 @@ Deno.test("celld publish failure never leaks a resident route and retries cleanl
     const retried = await internalJson(origin, "/cell/x");
     assert(retried.response.ok);
     assertEquals(retried.body, { route: "local", cell: "x" });
-    assertEquals((await internalJson(origin, "/state")).body, {
+    assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 1,
       evicting: 0,

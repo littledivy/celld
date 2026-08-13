@@ -386,6 +386,50 @@ deno run -A tests/lab/chart/shedding-compare.ts \
   wiki/launch/charts/08-admission-wait.svg
 ```
 
+### The gate must read the memory cells hold, not RSS
+
+![Allocator retention before and after: 98% of RSS versus 1.4%](charts/13-pressure-gate.svg)
+
+The fault in [#36](https://github.com/denoland/celld.dev/issues/36) in one
+relation: a node had shed 98% of its working set, held an estimated 100 MB of
+cells, and sat at 5,390 MB resident. The gate read the resident set size, the resume line was
+5,000 MB, and the node never admitted a cell again. A restart dropped it to
+31 MB with the same data in the bucket.
+
+The bars are the two numbers and the bracket is the gap between them. The before
+column is from the issue and the previous binary, which the plot says on its
+face — a figure mixing two binaries has to name which bar came from which.
+
+```sh
+deno run -A tests/lab/chart/pressure-gate.ts \
+  tests/lab/chart/data/pressure-gate.json \
+  wiki/launch/charts/13-pressure-gate.svg "celld 0.2.0"
+```
+
+### A node can give back everything and still not reopen
+
+![Forced-pressure timeline: memory, cells, and the queue that never drains](charts/14-shed-recover.svg)
+
+The negative result, and the reason this one is worth posting. The memory gap
+runs from 34 MB to 92 MB across the walk down and settles at 88 MB — small
+throughout, and never the thing deciding the outcome, so the gate is reading the
+truth. That part of the change works. The node still does not recover. 5,944 cold activations stay queued, they need
+the residency a shedding node refuses, and nothing cancels them when their client
+disconnects. The memory they hold is inferred from what the resident cells cannot
+account for; `/state` reports no breakdown. The shaded region carries no
+load at all.
+
+The ceiling is forced to 4,000 MB. At the default this fleet holds 50,000 cells
+and never sheds, so the default draws a flat line and proves nothing about the
+walk down. The y axis starts at 3,000 MB, which the axis label states, because
+the question is where two lines sit against a resume line 78 MB away.
+
+```sh
+deno run -A tests/lab/chart/shed-recover.ts \
+  tests/lab/chart/data/pressure-gate.json \
+  wiki/launch/charts/14-shed-recover.svg "celld 0.2.0"
+```
+
 ## Still catalog
 **WebSocket broadcast (`chatroom/`, `swarm.ts`,
 `ws-client-bench.ts`).** Fan-out delivery CDF: send-to-delivery

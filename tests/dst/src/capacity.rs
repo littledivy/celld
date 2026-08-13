@@ -11,6 +11,7 @@ fn peer(node: &str, resident_cells: usize, sampled_ms: u64) -> CapacityPeer {
         resident_cells,
         host_websockets: 0,
         rss_bytes: 1,
+        in_use_bytes: Some(1),
         pressured: false,
     }
 }

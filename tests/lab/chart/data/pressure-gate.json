@@ -1,0 +1,412 @@
+{
+  "collected": "2026-08-13",
+  "note": "Samples read from /state on node i-08325b936bd16bf3d of the ops/aws-dev fleet, one of five. Every value under after_default_ceiling and forced_shed is a poll of the operator route, unsmoothed. The before block is different: it comes from issue #36, recorded on the previous binary, which had no in_use_bytes field at all. Its cells_hold_mb is an estimate from the issue's prose and is marked as one.",
+  "fleet": {
+    "nodes": 5,
+    "instance": "t4g.large",
+    "vcpu": 2,
+    "memory_mb": 7813,
+    "activations": 64,
+    "prefix": "verify36"
+  },
+  "ceiling": {
+    "default_high_mb": 6250,
+    "default_resume_mb": 5000,
+    "forced_high_mb": 4000,
+    "forced_resume_mb": 3200
+  },
+  "before": {
+    "source": "issue #36, same fleet, previous binary",
+    "rooms": 50000,
+    "cells_after_shed": 328,
+    "cells_before_shed": 20000,
+    "rss_mb": 5390,
+    "cells_hold_mb": 100,
+    "rss_after_restart_mb": 31,
+    "minutes_without_serving": 12,
+    "recovered": false,
+    "cells_hold_mb_is_estimate": true,
+    "note": "The previous binary published no in-use figure. 100 MB is the issue's own estimate of what 328 resident cells held."
+  },
+  "after_default_ceiling": {
+    "source": "run verify36b, this branch",
+    "rooms": 50000,
+    "sockets": 100000,
+    "rooms_verified": 50000,
+    "durable_messages": 180499,
+    "durable_messages_expected": 180499,
+    "shed_events": 0,
+    "plateau": [
+      {
+        "at": "14:52:51Z",
+        "cells": 10043,
+        "rss_mb": 5741,
+        "in_use_mb": 5576
+      },
+      {
+        "at": "14:53:17Z",
+        "cells": 10043,
+        "rss_mb": 5743,
+        "in_use_mb": 5576
+      },
+      {
+        "at": "14:54:18Z",
+        "cells": 10043,
+        "rss_mb": 5691,
+        "in_use_mb": 5607
+      },
+      {
+        "at": "14:55:15Z",
+        "cells": 10043,
+        "rss_mb": 5683,
+        "in_use_mb": 5599
+      },
+      {
+        "at": "14:56:12Z",
+        "cells": 10043,
+        "rss_mb": 5683,
+        "in_use_mb": 5599
+      },
+      {
+        "at": "14:57:09Z",
+        "cells": 10043,
+        "rss_mb": 5682,
+        "in_use_mb": 5599
+      },
+      {
+        "at": "14:58:06Z",
+        "cells": 10043,
+        "rss_mb": 5682,
+        "in_use_mb": 5599
+      },
+      {
+        "at": "14:59:03Z",
+        "cells": 10043,
+        "rss_mb": 5681,
+        "in_use_mb": 5599
+      },
+      {
+        "at": "15:00:00Z",
+        "cells": 10043,
+        "rss_mb": 5681,
+        "in_use_mb": 5599
+      },
+      {
+        "at": "15:01:53Z",
+        "cells": 10043,
+        "rss_mb": 5681,
+        "in_use_mb": 5599
+      }
+    ],
+    "fleet_at_plateau": [
+      {
+        "node": "16bf3d",
+        "cells": 10043,
+        "rss_mb": 5681,
+        "in_use_mb": 5599
+      },
+      {
+        "node": "fefabb",
+        "cells": 10053,
+        "rss_mb": 5712,
+        "in_use_mb": 5633
+      },
+      {
+        "node": "cd5d75",
+        "cells": 9909,
+        "rss_mb": 5624,
+        "in_use_mb": 5548
+      },
+      {
+        "node": "7c9257",
+        "cells": 9976,
+        "rss_mb": 5622,
+        "in_use_mb": 5543
+      },
+      {
+        "node": "5c4b58",
+        "cells": 10019,
+        "rss_mb": 5640,
+        "in_use_mb": 5550
+      }
+    ]
+  },
+  "forced_shed": {
+    "source": "run verify36shed, this branch, CELLD_MAX_RSS_MB=4000",
+    "note": "Load stopped at 15:29:00Z. The node was restarted at about 15:43:00Z. Samples are node 16bf3d.",
+    "load_stopped_at": "15:29:00Z",
+    "restarted_at": "15:43:00Z",
+    "samples": [
+      {
+        "at": "15:08:20Z",
+        "cells": 6734,
+        "restoring": 0,
+        "rss_mb": 4010,
+        "in_use_mb": 3976,
+        "shedding": null
+      },
+      {
+        "at": "15:09:12Z",
+        "cells": 5766,
+        "restoring": 2955,
+        "rss_mb": 4087,
+        "in_use_mb": 4053,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:10:04Z",
+        "cells": 4750,
+        "restoring": 6051,
+        "rss_mb": 4125,
+        "in_use_mb": 4087,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:11:05Z",
+        "cells": 3628,
+        "restoring": 9515,
+        "rss_mb": 4169,
+        "in_use_mb": 4130,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:12:02Z",
+        "cells": 2748,
+        "restoring": 12343,
+        "rss_mb": 4185,
+        "in_use_mb": 4136,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:13:00Z",
+        "cells": 1886,
+        "restoring": 15584,
+        "rss_mb": 4155,
+        "in_use_mb": 4099,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:13:57Z",
+        "cells": 922,
+        "restoring": 15019,
+        "rss_mb": 4066,
+        "in_use_mb": 3998,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:14:54Z",
+        "cells": 177,
+        "restoring": 13294,
+        "rss_mb": 3729,
+        "in_use_mb": 3645,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:15:51Z",
+        "cells": 144,
+        "restoring": 10434,
+        "rss_mb": 3525,
+        "in_use_mb": 3433,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:16:48Z",
+        "cells": 144,
+        "restoring": 8803,
+        "rss_mb": 3452,
+        "in_use_mb": 3364,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:17:45Z",
+        "cells": 144,
+        "restoring": 6414,
+        "rss_mb": 3412,
+        "in_use_mb": 3320,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:18:42Z",
+        "cells": 144,
+        "restoring": 5955,
+        "rss_mb": 3378,
+        "in_use_mb": 3288,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:19:52Z",
+        "cells": 144,
+        "restoring": 5954,
+        "rss_mb": 3370,
+        "in_use_mb": 3281,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:20:49Z",
+        "cells": 144,
+        "restoring": 5956,
+        "rss_mb": 3372,
+        "in_use_mb": 3283,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:21:46Z",
+        "cells": 144,
+        "restoring": 5953,
+        "rss_mb": 3370,
+        "in_use_mb": 3281,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:22:43Z",
+        "cells": 144,
+        "restoring": 5955,
+        "rss_mb": 3370,
+        "in_use_mb": 3282,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:23:40Z",
+        "cells": 144,
+        "restoring": 5956,
+        "rss_mb": 3369,
+        "in_use_mb": 3281,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:24:37Z",
+        "cells": 144,
+        "restoring": 5954,
+        "rss_mb": 3370,
+        "in_use_mb": 3282,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:25:34Z",
+        "cells": 144,
+        "restoring": 5957,
+        "rss_mb": 3372,
+        "in_use_mb": 3283,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:26:31Z",
+        "cells": 144,
+        "restoring": 5954,
+        "rss_mb": 3371,
+        "in_use_mb": 3283,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:27:28Z",
+        "cells": 144,
+        "restoring": 5955,
+        "rss_mb": 3372,
+        "in_use_mb": 3282,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:28:25Z",
+        "cells": 144,
+        "restoring": 5956,
+        "rss_mb": 3371,
+        "in_use_mb": 3281,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:30:15Z",
+        "cells": 144,
+        "restoring": 5944,
+        "rss_mb": 3366,
+        "in_use_mb": 3279,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:31:07Z",
+        "cells": 144,
+        "restoring": 5944,
+        "rss_mb": 3366,
+        "in_use_mb": 3278,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:31:59Z",
+        "cells": 144,
+        "restoring": 5944,
+        "rss_mb": 3366,
+        "in_use_mb": 3278,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:32:51Z",
+        "cells": 144,
+        "restoring": 5944,
+        "rss_mb": 3366,
+        "in_use_mb": 3278,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:33:44Z",
+        "cells": 144,
+        "restoring": 5944,
+        "rss_mb": 3366,
+        "in_use_mb": 3278,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:34:37Z",
+        "cells": 144,
+        "restoring": 5944,
+        "rss_mb": 3367,
+        "in_use_mb": 3278,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:35:29Z",
+        "cells": 144,
+        "restoring": 5944,
+        "rss_mb": 3367,
+        "in_use_mb": 3278,
+        "shedding": "memory"
+      },
+      {
+        "at": "15:36:21Z",
+        "cells": 144,
+        "restoring": 5944,
+        "rss_mb": 3366,
+        "in_use_mb": 3278,
+        "shedding": "memory"
+      }
+    ],
+    "after_restart": {
+      "cells": 0,
+      "restoring": 0,
+      "rss_mb": 32,
+      "in_use_mb": 25,
+      "shedding": null
+    }
+  },
+  "allocator_probe": {
+    "note": "A standalone probe on the platform of the fleet: Linux ARM64 under amazonlinux:2023, jemalloc with the background thread enabled. It holds 500 MB, frees it, then allocates nothing at all.",
+    "steps": [
+      {
+        "step": "holding 500 MB",
+        "allocated_mb": 500,
+        "resident_mb": 511,
+        "rss_mb": 515
+      },
+      {
+        "step": "just freed",
+        "allocated_mb": 0,
+        "resident_mb": 121,
+        "rss_mb": 125
+      },
+      {
+        "step": "25 s idle",
+        "allocated_mb": 0,
+        "resident_mb": 6,
+        "rss_mb": 11
+      }
+    ]
+  }
+}

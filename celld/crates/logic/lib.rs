@@ -420,10 +420,18 @@ pub struct State {
     /// last measured rather than aiming at a cell count that means nothing to
     /// it.
     shed_floor: usize,
-    /// RSS measured when the current shed floor was set. A later latched
-    /// sample compares against this: a completed cut that left RSS flat
-    /// makes another cut futile.
-    shed_cut_rss: Option<u64>,
+    /// The measurement the current shed floor was set from, and its value. A
+    /// later latched sample compares against this: a completed cut that left
+    /// the number flat makes another cut futile.
+    ///
+    /// The measurement travels with the value because the two are not
+    /// comparable. When the latches change, so does the number the walk down
+    /// reads, and comparing a fresh resident set size against a stale in-use
+    /// figure finds them flat by coincidence.
+    shed_cut: Option<(pressure::Metric, u64)>,
+    /// Which ceilings are latched. Held apart from `shed_reason`, which names
+    /// only the more serious crossing.
+    latches: pressure::Latches,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
@@ -478,7 +486,8 @@ impl State {
             now_ms: 0,
             now_mono_ms: 0,
             shed_floor: 0,
-            shed_cut_rss: None,
+            shed_cut: None,
+            latches: pressure::Latches::default(),
             shedding: false,
             shed_reason: None,
         }
@@ -2876,10 +2885,15 @@ impl State {
                 (peer, projected)
             })
             .min_by_key(|(peer, projected)| {
+                // The third key is the memory the peer holds, which is what
+                // the peer decides its own pressure on. A peer from before that
+                // field existed reports nothing, and its resident set size is
+                // the only number available -- which reads as more loaded than
+                // it is, and is the conservative direction for a tiebreak.
                 (
                     *projected,
                     peer.host_websockets,
-                    peer.rss_bytes,
+                    peer.in_use_bytes.unwrap_or(peer.rss_bytes),
                     peer.node.clone(),
                 )
             });
@@ -3600,18 +3614,23 @@ impl State {
     /// until every configured low watermark clears, so the node walks down to
     /// its target instead of oscillating around its ceiling.
     fn load_sampled(&mut self, load: pressure::Load, now_mono_ms: u64, effects: &mut Vec<Effect>) {
-        self.shedding = self.config.pressure.shedding(load, self.shedding);
-        self.shed_reason = self.shedding.then_some("rss");
+        // Both latches are folded, and the reason names the more serious of the
+        // two. The latches are state of their own: derived from the reason
+        // instead, one crossing holds the node against the other's watermark.
+        let (latches, reason) = self.config.pressure.classify(load, self.latches);
+        self.latches = latches;
+        self.shed_reason = reason;
+        self.shedding = reason.is_some();
         if !self.shedding {
             // Relieved. Whatever was queued for capacity may proceed.
-            self.shed_cut_rss = None;
+            self.shed_cut = None;
             self.pump_capacity(effects);
             self.evict_idle(now_mono_ms, effects);
             return;
         }
         // Evicting only helps if it returns memory. When the last cut has
-        // fully landed and this sample's RSS sits within 5% of what that cut
-        // measured, another cut is futile: the latch holds -- the node
+        // fully landed and this sample's in-use bytes sit within 5% of what
+        // that cut measured, another cut is futile: the latch holds -- the node
         // genuinely is over its ceiling, so admission stays closed -- but the
         // walk down stops spending the working set. Without this stopping
         // condition an unsatisfiable ceiling (one below the process's memory
@@ -3620,18 +3639,44 @@ impl State {
         // condition, the same shape as demand shedding for a waiter that can
         // never be admitted. A
         // sample that moves either way re-arms the walk down.
-        if let Some(cut_rss) = self.shed_cut_rss {
+        //
+        // The comparison reads whichever measurement the walk down works
+        // against. The ordinary ceiling wins whenever it is latched, even if
+        // the cap is latched too: eviction relieves the ordinary ceiling and
+        // may do nothing at all for the cap, so reading the cap's number while
+        // the node is genuinely over its ordinary ceiling stops the walk down
+        // exactly when it is needed. Under the cap alone the in-use figure is
+        // small and moves freely, so reading it there would find every sample
+        // "not flat" and drain the working set against a condition eviction
+        // cannot relieve.
+        //
+        // A change of measurement discards the baseline. The two numbers are
+        // not comparable, and on this fleet they sit within 2% of each other,
+        // so comparing across them finds them flat by coincidence and
+        // suppresses every further cut.
+        let metric = pressure::PressureConfig::walk_metric(latches);
+        let sample_bytes = match metric {
+            pressure::Metric::InUse => load.in_use_bytes,
+            pressure::Metric::Rss => load.rss_bytes,
+        };
+        if self
+            .shed_cut
+            .is_some_and(|(previous, _)| previous != metric)
+        {
+            self.shed_cut = None;
+        }
+        if let Some((_, cut_bytes)) = self.shed_cut {
             let cut_landed = self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
-            let flat = load.rss_bytes.abs_diff(cut_rss) <= cut_rss / 20;
+            let flat = sample_bytes.abs_diff(cut_bytes) <= cut_bytes / 20;
             if cut_landed && flat {
                 return;
             }
         }
         // How far this resource sample asks the node to come down: a proportion
-        // of what was just measured, because the effect of an eviction on RSS
-        // is not visible until the next sample.
+        // of what was just measured, because the effect of an eviction on the
+        // sample is not visible until the next one.
         self.shed_floor = pressure::PressureConfig::release_target(load.resident_cells);
-        self.shed_cut_rss = Some(load.rss_bytes);
+        self.shed_cut = Some((metric, sample_bytes));
         self.shed_toward_floor(effects);
     }
 

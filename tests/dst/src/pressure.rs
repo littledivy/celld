@@ -36,7 +36,8 @@ fn idle_config(max_resident: usize, idle_ms: u64) -> Config {
 fn shedding_config(high: usize, _low: usize) -> Config {
     Config {
         pressure: PressureConfig {
-            rss_high_bytes: Some(high as u64),
+            high_bytes: Some(high as u64),
+            rss_hard_bytes: None,
         },
         ..config(high)
     }
@@ -48,16 +49,29 @@ fn load(resident_cells: usize) -> Load {
     Load {
         resident_cells,
         rss_bytes: 0,
+        in_use_bytes: 0,
     }
 }
 
 /// A sample carrying real memory pressure: `resident_cells` cells resident and
-/// `rss_bytes` of RSS. Crossing the configured RSS ceiling is what drives a
-/// walk down.
+/// `rss_bytes` of RSS, all of which is in use. Crossing the configured ceiling
+/// is what drives a walk down. A node whose allocator holds pages nothing uses
+/// is `retained_load` below.
 fn rss_load(resident_cells: usize, rss_bytes: u64) -> Load {
     Load {
         resident_cells,
         rss_bytes,
+        in_use_bytes: rss_bytes,
+    }
+}
+
+/// A sample from a node whose allocator keeps freed pages: RSS says
+/// `rss_bytes`, but only `in_use_bytes` of it is memory a cell holds.
+fn retained_load(resident_cells: usize, rss_bytes: u64, in_use_bytes: u64) -> Load {
+    Load {
+        resident_cells,
+        rss_bytes,
+        in_use_bytes,
     }
 }
 
@@ -96,8 +110,33 @@ fn resident_and_idle(state: &mut State, request: u64, cell: &str) {
 fn ceiling_below_cap(max_resident: usize, high: usize, _low: usize) -> Config {
     Config {
         pressure: PressureConfig {
-            rss_high_bytes: Some(high as u64),
+            high_bytes: Some(high as u64),
+            rss_hard_bytes: None,
         },
+        ..config(max_resident)
+    }
+}
+
+/// The shape every node actually runs, built the way a node builds it.
+///
+/// The watermarks come from `PressureConfig::from_limits` and not from a
+/// hand-written pair, because a hand-written pair drifts. An earlier version of
+/// this helper encoded "the cap is at least 125% of the ceiling", which is the
+/// rule that put the cap at 100% of the machine and had to be removed -- so
+/// every case below was exercising a geometry the shipped code cannot produce.
+///
+/// `high` names the ceiling wanted; the machine is sized so the default rule
+/// lands there, which also gives the real spacing between the two watermarks.
+fn production_shape(max_resident: usize, high: u64) -> Config {
+    let machine = high / 4 * 5;
+    let pressure = PressureConfig::from_limits(Some(machine), None);
+    assert_eq!(
+        pressure.high_bytes,
+        Some(high),
+        "the machine sizes the ceiling"
+    );
+    Config {
+        pressure,
         ..config(max_resident)
     }
 }
@@ -204,7 +243,7 @@ mod tests {
     /// holds (the node genuinely is over its ceiling) but the walk down
     /// stops until a sample moves; a rising sample re-arms it.
     #[test]
-    fn a_cut_that_does_not_move_rss_stops_the_walk_down() {
+    fn a_cut_that_does_not_move_the_sample_stops_the_walk_down() {
         let mut state = State::new("n1", shedding_config(1_000, 800));
         for (request, cell) in [(1_u64, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] {
             resident_and_idle(&mut state, request, cell);
@@ -272,6 +311,340 @@ mod tests {
         );
         settle(&mut state, effects);
         state.validate().unwrap();
+    }
+
+    /// A node that gave back its working set must admit again, whatever RSS
+    /// says.
+    ///
+    /// jemalloc keeps freed pages rather than returning them to the operating
+    /// system. A five-node fleet shed 98% of its cells and RSS fell only 10%,
+    /// so every node stayed over the resume line and refused every cell for
+    /// the twelve minutes the run was watched. Nothing recovered it but a
+    /// restart, which dropped RSS from 5,390 MB to 31 MB with the same data in
+    /// the bucket. The gate read a number the allocator controls.
+    ///
+    /// The rule this proves: pressure is the memory a cell holds. Shedding
+    /// cannot return anything else, so nothing else may keep admission closed.
+    #[test]
+    fn a_node_whose_allocator_keeps_freed_pages_admits_again() {
+        // Ceiling 1,000, so the resume line is 800.
+        let mut state = State::new("n1", ceiling_below_cap(100, 1_000, 800));
+        for i in 0..10 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+
+        // Over the ceiling with every byte genuinely in use: the node latches
+        // and starts giving cells back.
+        let crossing = retained_load(state.occupied(), 1_200, 1_200);
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: crossing,
+                now_mono_ms: 0,
+            },
+        );
+        settle(&mut state, effects);
+        assert!(state.shedding(), "the node must latch on a real crossing");
+
+        // A request for a new cell arrives and queues behind the latch.
+        let resolve = begin(&mut state, 100, "queued");
+        let queued = on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: op(&resolve),
+                now_ms: 0,
+                result: Ok(None),
+            },
+        );
+        settle(&mut state, queued);
+        assert_eq!(
+            state.waiting(),
+            vec!["queued"],
+            "the request waits while the node is latched"
+        );
+
+        // The cells are gone and the memory they held is free, but the
+        // allocator keeps the pages, so RSS stays where it was.
+        let retained = retained_load(state.occupied(), 1_150, 100);
+        let relieved = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: retained,
+                now_mono_ms: 1_000,
+            },
+        );
+        assert!(
+            !state.shedding(),
+            "WEDGE: the node holds 100 bytes of cells and still refuses work, \
+             because RSS reports pages the allocator kept"
+        );
+        assert!(
+            relieved
+                .iter()
+                .any(|effect| matches!(effect, Effect::CasOwner { .. })),
+            "relief must hand the capacity to whoever was waiting: {relieved:?}"
+        );
+        settle(&mut state, relieved);
+        state.validate().unwrap();
+    }
+
+    /// And the other direction still holds: allocator retention does not hide
+    /// a node that really is full. A sample whose in-use bytes cross the
+    /// ceiling sheds, however small the gap to RSS.
+    #[test]
+    fn retention_accounting_does_not_hide_a_real_crossing() {
+        let mut state = State::new("n1", ceiling_below_cap(100, 1_000, 800));
+        for i in 0..10 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+        // Most of a large RSS is allocator retention; the rest is still over
+        // the ceiling on its own.
+        let crossing = retained_load(state.occupied(), 4_000, 1_100);
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: crossing,
+                now_mono_ms: 0,
+            },
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnsureDurable { .. })),
+            "in-use bytes over the ceiling must still shed: {effects:?}"
+        );
+    }
+
+    /// The production shape recovers, and that is what nothing tested before.
+    ///
+    /// Every `State` case here configured the absolute cap as `None`, so the
+    /// two ceilings were never exercised together — which is exactly the shape
+    /// every node runs. With one shared latch, an ordinary crossing armed the
+    /// cap's low watermark, that watermark reads the resident set size, and a
+    /// node that had given its cells back stayed closed on allocator retention.
+    /// #36 again, at a different number.
+    #[test]
+    fn a_node_with_both_ceilings_recovers_when_the_allocator_retains() {
+        // Ceiling 1,000, so the cap is 1,250 and its low watermark is 1,000.
+        // An ordinary crossing therefore sits above the cap's low watermark,
+        // which is the overlap that produced the wedge.
+        let mut state = State::new("n1", production_shape(100, 1_000));
+        for i in 0..10 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+
+        // A real crossing: every byte is in use.
+        let crossing = retained_load(state.occupied(), 1_100, 1_100);
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: crossing,
+                now_mono_ms: 0,
+            },
+        );
+        settle(&mut state, effects);
+        assert_eq!(
+            state.shed_reason(),
+            Some("memory"),
+            "an ordinary crossing must not report the absolute cap"
+        );
+
+        // A request arrives and queues behind the latch.
+        let resolve = begin(&mut state, 100, "queued");
+        let queued = on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: op(&resolve),
+                now_ms: 0,
+                result: Ok(None),
+            },
+        );
+        settle(&mut state, queued);
+        assert_eq!(state.waiting(), vec!["queued"]);
+
+        // The cells are gone. The allocator keeps the pages, so the resident
+        // set size stays above the cap's low watermark of 1,000.
+        let retained = retained_load(state.occupied(), 1_050, 80);
+        let relieved = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: retained,
+                now_mono_ms: 1_000,
+            },
+        );
+        assert!(
+            !state.shedding(),
+            "WEDGE: the absolute cap's low watermark held the node on \
+             retention that no cell owns"
+        );
+        assert!(
+            relieved
+                .iter()
+                .any(|effect| matches!(effect, Effect::CasOwner { .. })),
+            "relief must admit the waiter: {relieved:?}"
+        );
+        settle(&mut state, relieved);
+        state.validate().unwrap();
+    }
+
+    /// A node latched on the absolute cap must not drain its working set.
+    ///
+    /// The walk down stops when a completed cut leaves the sample flat. That
+    /// check has to read whichever number produced the reason: under the cap
+    /// the in-use figure is small and moves freely, so comparing it finds every
+    /// sample "not flat", re-arms the cut, and empties the node against a
+    /// condition eviction cannot relieve.
+    #[test]
+    fn a_node_latched_on_the_absolute_cap_keeps_its_working_set() {
+        let mut state = State::new("n1", production_shape(100, 1_000));
+        for i in 0..20 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+
+        // Over the cap (1,250) with almost nothing in use: retention the node
+        // cannot give back.
+        let crossing = retained_load(state.occupied(), 1_300, 60);
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: crossing,
+                now_mono_ms: 0,
+            },
+        );
+        settle(&mut state, effects);
+        assert_eq!(state.shed_reason(), Some("rss-hard"));
+        let after_first_cut = state.occupied();
+
+        // The resident set size does not move, because eviction cannot move
+        // it. The in-use figure wanders, which must not re-arm the walk down.
+        for round in 1..6u64 {
+            let occupied = state.occupied();
+            let sample = retained_load(occupied, 1_300, 40 + round * 7);
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: sample,
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+        }
+        assert_eq!(
+            state.occupied(),
+            after_first_cut,
+            "the node drained its working set against a cap that eviction \
+             cannot relieve; it held {} of 20 cells",
+            state.occupied()
+        );
+    }
+
+    /// A node over BOTH limits keeps shedding, because eviction relieves one
+    /// of them.
+    ///
+    /// The reason names the cap, because it is the more serious crossing. The
+    /// walk down must still work against the ordinary ceiling: eviction moves
+    /// the in-use figure and may never move the resident set size at all, so
+    /// reading the cap's number here stops the walk down exactly when the node
+    /// most needs it. A first version made one cut and then held, with the
+    /// in-use figure well above its ceiling and admission closed.
+    ///
+    /// The resident set size is pinned at 1,300 for the whole run, which is
+    /// what allocator retention does. The in-use figure tracks the cells, which
+    /// is what the fleet measured.
+    #[test]
+    fn a_node_over_both_limits_keeps_walking_down() {
+        let mut state = State::new("n1", production_shape(100, 1_000));
+        for i in 0..20 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+        // The cells are the memory, as they are on the fleet: 10,000 cells
+        // held 5,570 MB over a 25 MB floor. 20 cells is 1,200, over the
+        // ceiling of 1,000.
+        let in_use = |cells: usize| cells as u64 * 60;
+
+        for round in 0..8u64 {
+            let occupied = state.occupied();
+            let sample = retained_load(occupied, 1_300, in_use(occupied));
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: sample,
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+        }
+        assert_eq!(
+            state.shed_reason(),
+            Some("rss-hard"),
+            "the cap is the more serious crossing and stays the reported reason"
+        );
+        assert!(
+            state.occupied() <= 14,
+            "the node stopped at {} of 20 cells: the walk down read the cap's \
+             pinned number instead of the one its own evictions move",
+            state.occupied()
+        );
+    }
+
+    /// A change of reason discards the old walk-down baseline.
+    ///
+    /// The baseline is one number and the walk down reads two, depending on
+    /// which limit is latched. On this fleet the two sit within 2% of each
+    /// other, so comparing across a reason change finds them "flat" by
+    /// coincidence and suppresses every further cut -- a node crossing the
+    /// absolute cap then takes no action at all.
+    #[test]
+    fn a_change_of_reason_does_not_carry_the_old_baseline() {
+        let mut state = State::new("n1", production_shape(100, 1_000));
+        for i in 0..20 {
+            resident_and_idle(&mut state, i, &format!("c{i:02}"));
+        }
+
+        // The real geometry from `from_limits` on a machine of 1,250: ceiling
+        // 1,000, cap 1,140, and the cap's own low watermark at 912.
+        //
+        // Cross the ordinary ceiling first, staying under the cap: the baseline
+        // is an in-use figure of 1,100.
+        let first = retained_load(state.occupied(), 1_130, 1_100);
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: first,
+                now_mono_ms: 0,
+            },
+        );
+        settle(&mut state, effects);
+        assert_eq!(state.shed_reason(), Some("memory"));
+        let after_first = state.occupied();
+        assert!(after_first < 20, "the first crossing must cut");
+
+        // Now the in-use figure falls under the ordinary low watermark of 800,
+        // so that latch releases and only the cap holds the node. The walk down
+        // therefore switches to the resident set size -- and 1,145 is within 5%
+        // of the stale in-use baseline of 1,100, so a carried baseline reads as
+        // flat and stops the walk down on a coincidence.
+        let second = retained_load(state.occupied(), 1_145, 700);
+        let effects = on_event(
+            &mut state,
+            Event::LoadSampled {
+                load: second,
+                now_mono_ms: 1_000,
+            },
+        );
+        settle(&mut state, effects);
+        eprintln!(
+            "DBG after second: reason={:?} occupied={}",
+            state.shed_reason(),
+            state.occupied()
+        );
+        assert_eq!(state.shed_reason(), Some("rss-hard"));
+        assert!(
+            state.occupied() < after_first,
+            "the node crossed the absolute cap and cut nothing: it held {} cells, \
+             because a stale baseline from the other measurement read as flat",
+            state.occupied()
+        );
     }
 
     /// Admission and the hard cap are two different facts. A node holding the

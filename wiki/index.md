@@ -98,6 +98,8 @@ Shipped and recorded: [`celld.md`](designs/celld.md) (the deterministic core),
 [`operational-minimalism.md`](designs/operational-minimalism.md) (the front
 door, certificates, and rollout are deleted mechanisms),
 [`placement-sheds-at-the-watermark.md`](designs/placement-sheds-at-the-watermark.md),
+[`pressure-reads-memory-in-use.md`](designs/pressure-reads-memory-in-use.md)
+(why the shedding latch reads the memory cells hold and not RSS),
 [`storage-conformance.md`](designs/storage-conformance.md) (proving the bucket
 can fence, and what the probe deliberately skips).
 
