@@ -2060,6 +2060,26 @@ impl State {
             self.cell_ops.remove(&op);
             set_phase(&mut self.occupied, &mut cell, Phase::Resident { epoch });
         }
+        // A request that armed this alarm can finish its output gate after
+        // the alarm has started. Its activity report still carries the same
+        // cached deadline, but that is not a new arm: replacing `Firing`
+        // would retire the live op and schedule the due deadline again while
+        // its handler is still running. Keep the claim and only refresh its
+        // wake coverage. A real move to another deadline (or to no alarm)
+        // still replaces the firing state below, and the handler's own final
+        // observation settles an explicit re-arm to this same deadline.
+        if let Some(AlarmState::Firing {
+            at_ms: firing_at_ms,
+            covered: firing_covered,
+            ..
+        }) = &mut cell.alarm
+        {
+            if at_ms == Some(*firing_at_ms) {
+                *firing_covered = covered;
+                self.cells.insert(id.to_string(), cell);
+                return;
+            }
+        }
         let observed_before = match cell.alarm {
             Some(AlarmState::Armed { at_ms, .. }) | Some(AlarmState::Firing { at_ms, .. }) => at_ms,
             None => -1,

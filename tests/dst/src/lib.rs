@@ -1304,6 +1304,82 @@ fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
 }
 
 #[test]
+fn an_unchanged_observation_cannot_redispatch_a_firing_alarm() {
+    let mut state = State::new("n1", config(1));
+    let publish = drive_to_publish(&mut state, 1, "a");
+    on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+
+    let scheduled = one(without_wake_entry_effects(on_event(
+        &mut state,
+        Event::AlarmObserved {
+            cell: "a".into(),
+            at_ms: Some(1_500),
+            covered: false,
+            now_ms: 1_000,
+            now_mono_ms: 50,
+        },
+    )));
+    let Effect::ScheduleTimer { timer, .. } = scheduled else {
+        panic!("expected alarm timer")
+    };
+    let fire = one(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: timer.clone(),
+            now_ms: 1_500,
+            now_mono_ms: 550,
+        },
+    ));
+
+    // The request that armed the alarm can remain on the output gate until
+    // after the alarm starts. Its activity report observes the unchanged
+    // cached deadline; it must not turn the live firing back into an arm.
+    assert!(on_event(
+        &mut state,
+        Event::AlarmObserved {
+            cell: "a".into(),
+            at_ms: Some(1_500),
+            covered: true,
+            now_ms: 1_501,
+            now_mono_ms: 551,
+        },
+    )
+    .is_empty());
+    assert!(on_event(
+        &mut state,
+        Event::TimerFired {
+            timer,
+            now_ms: 1_501,
+            now_mono_ms: 551,
+        },
+    )
+    .is_empty());
+
+    let consumed = on_event(
+        &mut state,
+        Event::AlarmFinished {
+            op: op(&fire),
+            now_ms: 1_510,
+            now_mono_ms: 560,
+            result: Ok((None, true)),
+        },
+    );
+    assert_eq!(
+        wake_entry_effects(&consumed),
+        vec![("a".to_string(), -1)],
+        "the original firing must retain its claim through completion"
+    );
+    state.validate().unwrap();
+}
+
+#[test]
 fn observing_an_alarm_retires_a_racing_eviction() {
     let mut state = State::new("n1", config(1));
     let publish = drive_to_publish(&mut state, 1, "a");
