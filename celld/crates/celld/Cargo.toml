@@ -53,6 +53,7 @@ rand.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls", "stream", "json"] }
 rusqlite = { workspace = true, features = ["backup", "bundled", "hooks"] }
+sqlite-vec.workspace = true
 rustls.workspace = true
 rsa.workspace = true
 serde.workspace = true

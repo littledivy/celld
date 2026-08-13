@@ -1750,6 +1750,45 @@ fn workerd_sql_fts5_search_helpers_vocab_and_triggers_match() {
 }
 
 #[test]
+fn celld_sql_vec0_crud_knn_shadow_tables_and_reopen_work() {
+    let database = TestDatabase::new();
+    let expected = json!({
+        "count": 2,
+        "nearest": [2, 1],
+        "shadowTables": [
+            "sql_vec_memories_chunks",
+            "sql_vec_memories_info",
+            "sql_vec_memories_rowids",
+            "sql_vec_memories_vector_chunks00",
+        ],
+    });
+
+    {
+        let worker = test_worker(&database.scope, false);
+        assert_eq!(
+            rpc(&worker, &database.scope, "exerciseSqlVec"),
+            json!({
+                "version": "v0.1.9",
+                "nearest": [1, 2],
+                "afterMutation": expected.clone(),
+            }),
+        );
+    }
+
+    storage::close(&database.scope);
+    storage::open(
+        &database.scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+    )
+    .expect("reopen vec0 database");
+    let worker = test_worker(&database.scope, false);
+    assert_eq!(
+        rpc(&worker, &database.scope, "inspectSqlVec"),
+        expected,
+    );
+}
+
+#[test]
 fn workerd_sql_check_and_foreign_key_constraints_are_transactional() {
     let database = TestDatabase::new();
     let worker = test_worker(&database.scope, false);

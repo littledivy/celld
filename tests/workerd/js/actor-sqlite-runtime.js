@@ -1760,6 +1760,53 @@ export class RuntimeStorageDO {
     };
   }
 
+  exerciseSqlVec() {
+    const sql = this.ctx.storage.sql;
+    sql.exec(`
+      CREATE VIRTUAL TABLE sql_vec_memories USING VeC0(
+        embedding float[3]
+      );
+      INSERT INTO sql_vec_memories(rowid, embedding) VALUES
+        (1, '[1,0,0]'),
+        (2, '[0,1,0]'),
+        (3, '[0,0,1]');
+    `);
+
+    const nearest = sql.exec(`
+      SELECT rowid FROM sql_vec_memories
+      WHERE embedding MATCH '[0.9,0.1,0]' AND k = 2
+      ORDER BY distance
+    `).toArray().map((row) => row.rowid);
+
+    sql.exec(`
+      UPDATE sql_vec_memories SET embedding = '[0,0.9,0.1]' WHERE rowid = 1;
+      DELETE FROM sql_vec_memories WHERE rowid = 3;
+    `);
+
+    return {
+      version: sql.exec("SELECT vec_version() AS version").one().version,
+      nearest,
+      afterMutation: this.inspectSqlVec(),
+    };
+  }
+
+  inspectSqlVec() {
+    const sql = this.ctx.storage.sql;
+    return {
+      count: sql.exec("SELECT count(*) AS count FROM sql_vec_memories").one().count,
+      nearest: sql.exec(`
+        SELECT rowid FROM sql_vec_memories
+        WHERE embedding MATCH '[0,1,0]' AND k = 2
+        ORDER BY distance
+      `).toArray().map((row) => row.rowid),
+      shadowTables: sql.exec(`
+        SELECT name FROM sqlite_schema
+        WHERE type = 'table' AND name LIKE 'sql_vec_memories_%'
+        ORDER BY name
+      `).toArray().map((row) => row.name),
+    };
+  }
+
   exerciseSqlConstraints() {
     const storage = this.ctx.storage;
     const sql = storage.sql;
