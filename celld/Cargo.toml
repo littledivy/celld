@@ -43,7 +43,16 @@ celld-ltx = { path = "crates/ltx" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 encoding_rs = "0.8"
-fastwebsockets = { version = "0.8", default-features = false, features = ["upgrade", "with_axum"] }
+# unstable-split gives the read and write halves as separate objects. The
+# tunnel needs them: a WebSocket read is not cancel-safe, so a live read
+# future must survive while the same socket is written, and that is only
+# possible when the halves are not one borrow. See tests/p0/runtime/tunnel_cancel.rs.
+#
+# The feature is unstable by name, so a 0.8.x release can rename or drop it
+# without upstream calling that a break, and a caret range would take it. Deno
+# Land maintains fastwebsockets, so celld carries that risk knowingly; the
+# version is exact to keep the upgrade a decision rather than a surprise.
+fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "with_axum", "unstable-split"] }
 flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.3"

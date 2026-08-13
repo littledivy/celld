@@ -3,6 +3,7 @@
 // runtime_modes.ts.
 import assert from "node:assert/strict";
 import {
+  assertCrossNodeBroadcastSurvivesTraffic,
   assertCrossNodeWebSocketBroadcast,
   assertWebSocketEcho,
   availableLoopbackPort,
@@ -499,6 +500,7 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     );
     await assertWebSocketEcho(portB, "cross-node-routing", true);
     await assertCrossNodeWebSocketBroadcast(portA, portB);
+    await assertCrossNodeBroadcastSurvivesTraffic(portA, portB);
 
     // A remote route can outlive the owner's resident isolate. Restarting the
     // same node session preserves its advertised address and local state but

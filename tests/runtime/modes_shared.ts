@@ -917,3 +917,112 @@ export async function assertCrossNodeWebSocketBroadcast(
     sender.close(1000, "broadcast complete");
   }
 }
+
+/**
+ * Every broadcast must reach a client that reaches its cell through a peer,
+ * while both directions of that tunnel carry traffic.
+ *
+ * This is an end-to-end smoke test, not the proof of the read-cancellation
+ * defect. It passed against the cancelling tunnel as well, because a real
+ * kernel socket delivers a frame in one read far more often than a 256-byte
+ * duplex does. `tests/p0/runtime/tunnel_cancel.rs` is what actually goes red.
+ *
+ * What this adds is the wiring the unit test cannot reach: a real client, a
+ * real peer hop, and both directions busy at once. It is deliberately small, so
+ * a loaded runner cannot turn it into a flaky gate.
+ */
+export async function assertCrossNodeBroadcastSurvivesTraffic(
+  ownerPort: number,
+  ingressPort: number,
+): Promise<void> {
+  const messages = 40;
+  // The cell answers a message by broadcasting it to every socket it holds, and
+  // both ends below send, so each iteration puts two frames on the receiver's
+  // tunnel. The expected count must say so. Against `messages` the promise
+  // settles halfway through the loop and the remaining frames land before the
+  // assertion reads the counter, which fails at 80 !== 40.
+  const expected = messages * 2;
+  // Larger than one read of the socket, so the parser can await inside a frame.
+  const payload = "x".repeat(16 * 1024);
+
+  const open = async (port: number, name: string): Promise<WebSocket> => {
+    const socket = new WebSocket(
+      `ws://127.0.0.1:${port}/ws?name=${encodeURIComponent(name)}`,
+    );
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`${name} did not open`)), 5_000);
+      socket.addEventListener("open", () => {
+        clearTimeout(timeout);
+        resolve();
+      }, { once: true });
+      socket.addEventListener("error", () => {
+        clearTimeout(timeout);
+        reject(new Error(`${name} failed to open`));
+      }, { once: true });
+    });
+    return socket;
+  };
+
+  // The receiver holds its socket on the node that does not own the cell.
+  const receiver = await open(ingressPort, "tunnel-traffic-receiver");
+  const sender = await open(ownerPort, "tunnel-traffic-sender");
+
+  let delivered = 0;
+  // Every listener below is registered with this signal, so the `finally` block
+  // removes all of them at once. A listener left on a socket that failed keeps
+  // running against a settled promise.
+  const listening = new AbortController();
+  try {
+    const complete = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error(`only ${delivered} of ${expected} broadcasts arrived`)),
+        30_000,
+      );
+      const options = { signal: listening.signal };
+      receiver.addEventListener("message", () => {
+        delivered++;
+        if (delivered >= expected) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      }, options);
+      receiver.addEventListener("error", () => {
+        clearTimeout(timeout);
+        reject(new Error(`the tunnel of the receiver failed after ${delivered} broadcasts`));
+      }, options);
+      receiver.addEventListener("close", (event) => {
+        if (delivered < expected) {
+          clearTimeout(timeout);
+          reject(
+            new Error(
+              `the tunnel of the receiver closed after ${delivered} broadcasts: code ${
+                (event as CloseEvent).code
+              }`,
+            ),
+          );
+        }
+      }, options);
+    });
+
+    for (let index = 0; index < messages; index++) {
+      sender.send(payload);
+      // The receiver sends as well, so both directions of its tunnel are busy.
+      receiver.send(payload);
+      // Yield each iteration rather than every twentieth. Without this the loop
+      // queues the whole run before the socket drains any of it, which is how a
+      // small test becomes a memory spike on a loaded runner.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    await complete;
+    assert.equal(delivered, expected);
+  } finally {
+    listening.abort();
+    try {
+      receiver.close(1000, "traffic complete");
+      sender.close(1000, "traffic complete");
+    } catch {
+      // The sockets can already be closed when the tunnel fails.
+    }
+  }
+}
