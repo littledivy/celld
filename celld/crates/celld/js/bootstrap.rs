@@ -436,7 +436,8 @@ pub(super) fn inject_routing(scope: &mut v8::PinScope, owned: &[String], node: &
     Ok(())
 }
 
-/// Amend `inject_routing` for one cell, and restore its id name.
+/// Amend `inject_routing` for one cell, release its instance, and restore its
+/// id name.
 ///
 /// The isolate-side half of taking a cell in or giving it back. Kept beside
 /// `inject_routing` because it edits the table that function builds.
@@ -466,7 +467,21 @@ pub(super) fn adopt_cell(
     // before they shared isolates. Re-enabling the fast path needs the
     // target checked against what is already on the stack; correctness
     // first.
-    let source = format!("(() => {{ delete __cell.owned[{cell:?}]; }})();");
+    //
+    // The script also releases the instance, on both edges: the give-back
+    // frees whatever the application left on its fields — memory the node
+    // cannot shed, because the cell has left residency — and the take-in stops
+    // a stale instance spanning two epochs, which corrupts rather than leaks
+    // (#76). Neither deletion loses anything: `getWebSockets` reads the host
+    // registry, so a hibernated cell keeps its sockets, and
+    // `register_actor_name` persists the id name before writing it here, so
+    // the take-in below reads it back.
+    let source = format!(
+        "(() => {{ const s = {cell:?}; \
+         delete __cell.owned[s]; \
+         delete __cell.instances[s]; \
+         delete __cell.idNames[s]; }})();"
+    );
     let code = v8::String::new(tc, &source).unwrap();
     let script = v8::Script::compile(tc, code, None).ok_or_else(|| anyhow!("adopt compile"))?;
     script.run(tc).ok_or_else(|| anyhow!("adopt run"))?;

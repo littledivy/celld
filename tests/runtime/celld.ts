@@ -4614,6 +4614,65 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
   }
 });
 
+/// An eviction must destroy what a cell holds in memory, and nothing else.
+///
+/// The cell kept its JavaScript instance when it stopped, so the next event got
+/// the instance back and the constructor never ran a second time. A cell that
+/// cached a stored value in a field then served the cached value after a
+/// restore replaced the data underneath it, and the memory the instance held
+/// could not be reclaimed -- the node cannot shed a cell that already left
+/// residency. Releasing the instance is what fixes both, so this pins the
+/// release from all three sides: the field goes, and the storage and the id
+/// name stay.
+///
+/// The first two requests are the control. They share one residency, so the
+/// field must survive between them -- without that, an assertion that the field
+/// is gone after an eviction passes even if the field never worked at all.
+Deno.test("an evicted cell loses its memory and keeps its storage and name", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/instance.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-cell-instance-" });
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Instance",
+    CELLD_TEST_DO_BINDINGS: "INSTANCE=Instance",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  const call = async () =>
+    await (await fetch(`${origin}/cell?name=alice`)).json() as {
+      remembered: string | null;
+      stored: string | null;
+      name: string | null;
+    };
+  try {
+    assertEquals(await call(), {
+      remembered: null,
+      stored: "written",
+      name: "alice",
+    });
+    assertEquals(await call(), {
+      remembered: "yes",
+      stored: "written",
+      name: "alice",
+    });
+
+    const [scope] = (await internalJson(origin, "/state")).body
+      .residents as string[];
+    assert((await fetch(`${internal(origin)}/evict/${scope}`)).ok);
+    assertEquals((await internalJson(origin, "/state")).body.occupied, 0);
+
+    assertEquals(await call(), {
+      remembered: null,
+      stored: "written",
+      name: "alice",
+    });
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 /// A cell scope becomes a path component under the data directory and a key
 /// under the bucket prefix, so a scope carrying its own path segments walks out
 /// of both. `fetch` normalises `..` away before the request leaves, so the
