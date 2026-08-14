@@ -331,4 +331,48 @@ mod tests {
         assert_eq!(PressureConfig::release_target(5), 4);
         assert_eq!(PressureConfig::release_target(1), 0);
     }
+
+    /// The resume line is exactly the sample a latched ceiling releases at.
+    ///
+    /// Two callers read it: `classify`, which decides whether the latch still
+    /// holds, and the walk down's stopping condition, which asks whether
+    /// shedding can still get the sample down to it. A walk down aiming at a
+    /// number the latch does not release at either stops above a line it could
+    /// have reached, or never stops at all -- so the two are swept against each
+    /// other here rather than asserted to a constant.
+    #[test]
+    fn the_resume_line_is_where_the_latch_releases() {
+        for ceiling in [1_u64, 2, 5, 100, 999, 1_500, u64::MAX / 4] {
+            let config = PressureConfig {
+                high_bytes: Some(ceiling),
+                rss_hard_bytes: None,
+            };
+            let line = config
+                .resume_line(Metric::InUse)
+                .expect("a configured ceiling has a resume line");
+            assert!(
+                !shed(&config, load(line), memory_latched()),
+                "ceiling {ceiling}: a latched node at its resume line {line} \
+                 must release"
+            );
+            if line > 0 {
+                assert!(
+                    shed(&config, load(line + 1), memory_latched()),
+                    "ceiling {ceiling}: a latched node one byte above its \
+                     resume line {line} must hold"
+                );
+            }
+        }
+    }
+
+    /// A measurement with no ceiling has no line to walk down to.
+    #[test]
+    fn a_measurement_with_no_ceiling_has_no_resume_line() {
+        let config = PressureConfig {
+            high_bytes: Some(100),
+            rss_hard_bytes: None,
+        };
+        assert_eq!(config.resume_line(Metric::InUse), Some(80));
+        assert_eq!(config.resume_line(Metric::Rss), None);
+    }
 }

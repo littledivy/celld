@@ -132,6 +132,12 @@ the mechanism it names is removed, and the rest of the suite passes:
 | `a_node_over_both_limits_keeps_walking_down` | the walk down under both limits |
 | `a_node_latched_on_the_absolute_cap_keeps_its_working_set` | the walk down under the cap |
 | `a_change_of_reason_does_not_carry_the_old_baseline` | the shed baseline |
+| `the_resume_line_is_where_the_latch_releases` | one definition of the resume line |
+| `a_node_reaches_its_resume_line_when_the_fixed_part_dominates` | the walk down's stopping condition, reachable |
+| `a_node_walks_down_to_a_resume_line_its_projection_lands_exactly_on` | the same, at the line itself |
+| `an_unsatisfiable_ceiling_holds_its_cells_though_every_cut_returns_memory` | the stopping condition, unreachable |
+| `a_late_return_still_walks_the_node_down_to_a_line_it_can_reach` | both, against a delayed sample |
+| `a_late_return_does_not_drain_a_node_under_an_unsatisfiable_ceiling` | the same, other direction |
 
 `retention_accounting_does_not_hide_a_real_crossing` guards the other direction:
 in-use bytes over the ceiling still shed, however large the gap to RSS. It is
@@ -230,6 +236,69 @@ Every health signal stayed green throughout, which is #43 again.
 
 This change is therefore necessary and not sufficient. It removes the cause named
 in #36 and it does not make an overloaded fleet recover on its own.
+
+## The stopping condition, 2026-08-14
+
+The walk down's stopping condition is no longer a band on the last two samples.
+It projects the yield the last cut measured across the cells the node still
+holds. It stops only when shedding every one of them still lands above the
+resume line.
+
+The two bands before it — 5%, then 1% in
+[#60](https://github.com/denoland/celld.dev/pull/60) — compared a cut that is a
+proportion of the *cells* against a sample that also holds memory no cell owns.
+Once that fixed part dominates, a cut that helps moves the sample by less than
+any band, so the width is not the fault. A narrower band moves the ratio the
+wedge fires at, and it costs the working set when the line is out of reach.
+
+A sweep over that ratio measured all three rules, on 200 cells with a ceiling of
+100,000 and a line of 80,000. The axis is the share of the sample that is memory
+the cells do not own.
+
+| fixed share | 5% band | 1% band | projection |
+| --- | --- | --- | --- |
+| 0–25% | ok | ok | ok |
+| 40% | wedge: held 119, 88 clears | ok | ok |
+| 50% | wedge: held 180, 66 clears | ok | ok |
+| 60% | wedge: held 180, 33 clears | wedge: held 34, 33 clears | ok |
+| 70–81%, unreachable | ok, held 180 | drained 111–151 of 200 | ok, held 180 |
+| 85–99%, unreachable | ok, held 180 | ok | ok, held 180 |
+
+The projection has no wedge and no drain on the axis. It over-sheds by at most 7
+cells, which is the granularity of the 10% cut and not the stopping rule.
+
+**The seventh was a leak, not a delay.** #50 measured a cut that returned 52 KB
+for each cell, against a resident cell priced at about 367 KB. It read that gap
+as memory that arrives after the walk down asks for it. The memory does not
+arrive. [#76](https://github.com/denoland/celld.dev/issues/76) is the cause: a
+cell that stops being resident keeps its JavaScript instance, so `adopt_cell`
+frees the host side of the cell and nothing else. The host side is the 52 KB.
+The instance is the other 315 KB, and it survives without a bound.
+[#77](https://github.com/denoland/celld.dev/pull/77) releases it.
+
+The yield the walk down measured was therefore correct, and the projection built
+on it correctly read the line as out of reach. A node that cannot give memory
+back must stop spending its working set, which this rule does and the 1% band
+did not. The wedge that remained is not a fault in the stopping condition.
+
+**A sample that only lags does not wedge it either.** This is a weaker claim
+than this section made before #76, and it is the claim the tests pin. Modelled
+as a sample that closes 1/7 of the gap to residency on each round, the node
+releases in every reachable case, and holds 180 of 200 cells in every
+unreachable one. The cost is an over-shed: a node that can hold 66 cells and
+clear its line holds 34. The `removed == 0` arm carries this, so that arm is
+load-bearing and not defensive. A change that refreshes the baseline on the stop
+path, or that reads "no cells returned" as "no progress", puts the wedge back on
+any fleet whose sample lags.
+
+**#77 does not change this rule.** It makes the regime rarer and not absent. A
+process has a real memory floor, and a ceiling can sit near it: #50's own 70 MB
+reproduction sits about 44 MB above one, with no leak involved. A band is wrong
+there whatever the leak does. The projection reads a smaller fixed part as a
+larger per-cell yield and keeps walking.
+
+Cost per sample is unchanged: 19–21 ns quiet, and 209–212 ns on the latched path
+that runs the condition, against 201–213 ns for the band it replaced.
 
 Three related findings stay open. [#43](https://github.com/denoland/celld.dev/issues/43)
 is the reporting gap — a node that refuses cells keeps every health signal

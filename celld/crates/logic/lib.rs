@@ -3671,32 +3671,15 @@ impl State {
             self.evict_idle(now_mono_ms, effects);
             return;
         }
-        // Evicting only helps if it returns memory. When the last cut has
-        // fully landed and this sample's in-use bytes sit within 5% of what
-        // that cut measured, another cut is futile: the latch holds -- the node
-        // genuinely is over its ceiling, so admission stays closed -- but the
-        // walk down stops spending the working set. Without this stopping
-        // condition an unsatisfiable ceiling (one below the process's memory
-        // floor) evicts a proportion of whatever remains on every sample and
-        // walks the node to zero -- a latched walk down with no stopping
-        // condition, the same shape as demand shedding for a waiter that can
-        // never be admitted. A
-        // sample that moves either way re-arms the walk down.
-        //
-        // The comparison reads whichever measurement the walk down works
-        // against. The ordinary ceiling wins whenever it is latched, even if
-        // the cap is latched too: eviction relieves the ordinary ceiling and
-        // may do nothing at all for the cap, so reading the cap's number while
-        // the node is genuinely over its ordinary ceiling stops the walk down
-        // exactly when it is needed. Under the cap alone the in-use figure is
-        // small and moves freely, so reading it there would find every sample
-        // "not flat" and drain the working set against a condition eviction
-        // cannot relieve.
-        //
-        // A change of measurement discards the baseline. The two numbers are
-        // not comparable, and on this fleet they sit within 2% of each other,
-        // so comparing across them finds them flat by coincidence and
-        // suppresses every further cut.
+        // Evicting only helps if it can finish the job. Without a stopping
+        // condition, a ceiling below the process's memory floor cuts a
+        // proportion of whatever remains on every sample and walks the node to
+        // zero. So the latch holds -- admission stays closed, the node is over
+        // its ceiling -- while the walk down stops spending the working set.
+        // `walk_metric` documents which measurement it reads and why. Changing
+        // that measurement discards the baseline: the two numbers are not
+        // comparable, and they sit close enough to find each other flat by
+        // coincidence.
         let metric = pressure::PressureConfig::walk_metric(latches);
         let sample_bytes = match metric {
             pressure::Metric::InUse => load.in_use_bytes,
@@ -3710,19 +3693,15 @@ impl State {
         }
         if let Some((_, cut_bytes, cut_cells)) = self.shed_cut {
             let cut_landed = self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
-            // Did the last cut return anything? It is only evidence if it
-            // actually vacated cells: a walk down that has already stopped
-            // vacates nothing, and reading that as "no progress" would make the
-            // stop hold because it held.
-            let removed = cut_cells.saturating_sub(self.occupied());
-            // A tolerance, not a threshold. It absorbs the jitter of a live
-            // sample; it does not decide how much a cut must achieve. The old
-            // condition used 5% of the sample as a threshold, and that is the
-            // fault: a cut can help and still move a large sample by less.
-            let tolerance = cut_bytes / 100;
-            let fell = sample_bytes.saturating_add(tolerance) < cut_bytes;
-            let rose = sample_bytes > cut_bytes.saturating_add(tolerance);
-            if cut_landed && removed > 0 && !fell && !rose {
+            // A rising sample re-arms the walk down: the projection was built
+            // from a measurement that no longer describes the node, so take a
+            // fresh baseline. The band absorbs the jitter of a live sample and
+            // decides nothing about what a cut must achieve.
+            let rose = sample_bytes > cut_bytes.saturating_add(cut_bytes / 100);
+            if cut_landed
+                && !rose
+                && !self.shedding_can_reach_resume_line(metric, sample_bytes, cut_bytes, cut_cells)
+            {
                 return;
             }
         }
@@ -3734,18 +3713,51 @@ impl State {
         self.shed_toward_floor(effects);
     }
 
-    // The walk down's stopping condition lives in `load_sampled` above: a cut
-    // that vacated cells and did not lower the sample is futile, and the node
-    // holds what it has rather than spending the working set on a ceiling that
-    // eviction cannot satisfy.
-    //
-    // It asks whether the last cut *helped*, not whether it helped by some
-    // percentage. The cut is a proportion of the cells and the sample includes
-    // memory the cells do not own, so a cut that helps can still move the
-    // sample by very little -- and stopping there leaves the node above its own
-    // resume line with idle cells in hand, refusing every request for a cell.
-    // That is issue #50, measured on a fleet as nine hours of exactly that, and
-    // on one node as a walk down that stopped 14 MB short of its line.
+    /// Can shedding still get the sample down to the resume line?
+    ///
+    /// Do not replace this with a band on the last two samples, at any width.
+    /// A cut is a proportion of the cells while the sample also holds memory no
+    /// cell owns, so once that fixed part dominates, a cut that helps moves the
+    /// sample by less than the band and the walk down stops above a line it
+    /// could reach. That is #50, and 5% and 1% both had it.
+    ///
+    /// The yield is wanted honest, not corrected: a node that keeps part of a
+    /// stopped cell really does return less per eviction, and holding the
+    /// working set is the right answer there. A lagging sample under-reports it
+    /// for a sample or two, which the `removed == 0` arm below absorbs -- that
+    /// arm is load-bearing, not defensive.
+    fn shedding_can_reach_resume_line(
+        &self,
+        metric: pressure::Metric,
+        sample_bytes: u64,
+        cut_bytes: u64,
+        cut_cells: usize,
+    ) -> bool {
+        let Some(resume_line) = self.config.pressure.resume_line(metric) else {
+            // Unreachable: `walk_metric` only names a measurement whose ceiling
+            // is configured. With no line, the safe answer is that shedding
+            // buys nothing, so the caller keeps the working set.
+            return false;
+        };
+        let removed = cut_cells.saturating_sub(self.occupied());
+        if removed == 0 {
+            // The cut vacated nothing, so it measured nothing. There is no
+            // yield to project, and reading that as "cannot reach" would make
+            // a stopped walk down hold because it held.
+            return true;
+        }
+        let returned = cut_bytes.saturating_sub(sample_bytes);
+        // One division, at the end: a per-cell yield rounded to a whole number
+        // first is zero for any cell worth less than a byte more than the
+        // rounding, which reports every walk down on a large node as futile.
+        let projected = u128::from(returned).saturating_mul(self.occupied() as u128)
+            / u128::from(removed as u64);
+        let floor = u128::from(sample_bytes).saturating_sub(projected);
+        // Inclusive: `classify` holds the latch only *above* the low watermark,
+        // so a projection landing exactly on the line reaches a node that
+        // releases. A strict `<` here wedges that node.
+        floor <= u128::from(resume_line)
+    }
 
     /// Continue a latched walk down as each eviction lands.
     ///

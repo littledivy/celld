@@ -649,14 +649,17 @@ mod tests {
 
     /// A node that can reach its resume line by shedding must not stop above it.
     ///
-    /// This is issue #50, sans I/O. The walk down stops when a completed cut
-    /// leaves the sample within 5% of what the last cut measured, which exists
-    /// so an unsatisfiable ceiling cannot drain the working set. But the cut is
-    /// a proportion of the *cells*, and the sample includes memory the cells do
-    /// not own. Once the fixed part dominates, a 10% cut moves the sample by
-    /// less than 5%, the stop fires, and the node holds above its own resume
-    /// line with hundreds of evictable cells in hand -- refusing every request
-    /// for a cell, for as long as it is left alone.
+    /// This is issue #50, sans I/O. The walk down used to stop when a completed
+    /// cut left the sample within a percentage of what the last cut measured,
+    /// which exists so an unsatisfiable ceiling cannot drain the working set.
+    /// But the cut is a proportion of the *cells*, and the sample includes
+    /// memory the cells do not own. Once the fixed part dominates, a 10% cut
+    /// moves the sample by less than the band, the stop fires, and the node
+    /// holds above its own resume line with hundreds of evictable cells in
+    /// hand -- refusing every request for a cell, for as long as it is left
+    /// alone. `the_fixed_part_dominates` below is the same wedge at the ratio
+    /// a narrower band moved it to; the stopping condition now projects what
+    /// shedding can still buy instead of banding the last two samples.
     ///
     /// Measured on a laptop at a ceiling of 120 MB: 243 resident cells, in use
     /// 110 MB against a resume line of 96 MB, unchanged after two minutes with
@@ -711,6 +714,293 @@ mod tests {
             state.occupied(),
             in_use(state.occupied()),
         );
+    }
+
+    /// The same wedge, at the ratio a narrower band moves it to.
+    ///
+    /// The node holds much more fixed memory than one cell holds. A cut of 10%
+    /// of the cells therefore moves the sample by much less than 1%, so a band
+    /// of any width calls the cut futile. The 1% band stops at 73 cells; the 5%
+    /// band stops at 225. The line is 800, and 37 cells clear it.
+    #[test]
+    fn a_node_reaches_its_resume_line_when_the_fixed_part_dominates() {
+        let mut state = State::new(
+            "n1",
+            Config {
+                pressure: PressureConfig {
+                    high_bytes: Some(1_000),
+                    rss_hard_bytes: None,
+                },
+                ..config(300)
+            },
+        );
+        for i in 0..250 {
+            resident_and_idle(&mut state, i, &format!("c{i:03}"));
+        }
+        // 760 of fixed memory no eviction returns, plus one byte per cell.
+        let in_use = |cells: usize| 760 + cells as u64;
+
+        for round in 0..80u64 {
+            let occupied = state.occupied();
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(occupied, in_use(occupied)),
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+            if !state.shedding() {
+                break;
+            }
+        }
+
+        assert!(
+            !state.shedding(),
+            "WEDGE: the node holds {} cells and a sample of {} against a resume \
+             line of 800, and it has stopped shedding. Every one of those cells \
+             is idle and evictable, and 37 of them clear the line.",
+            state.occupied(),
+            in_use(state.occupied()),
+        );
+        state.validate().unwrap();
+    }
+
+    /// The same wedge at the boundary: a projection that lands *on* the line.
+    ///
+    /// The latch releases at the resume line, so a projection that lands on the
+    /// line describes a node that releases and the walk down must continue. A
+    /// strict comparison calls that line unreachable and holds the node one
+    /// byte short of relief.
+    ///
+    /// The fixed part is exactly the line, so the node must shed every cell.
+    #[test]
+    fn a_node_walks_down_to_a_resume_line_its_projection_lands_exactly_on() {
+        let mut state = State::new(
+            "n1",
+            Config {
+                pressure: PressureConfig {
+                    high_bytes: Some(1_000),
+                    rss_hard_bytes: None,
+                },
+                ..config(300)
+            },
+        );
+        for i in 0..250 {
+            resident_and_idle(&mut state, i, &format!("c{i:03}"));
+        }
+        let in_use = |cells: usize| 800 + cells as u64;
+
+        for round in 0..80u64 {
+            let occupied = state.occupied();
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(occupied, in_use(occupied)),
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+            if !state.shedding() {
+                break;
+            }
+        }
+
+        assert!(
+            !state.shedding(),
+            "WEDGE: the node holds {} cells and a sample of {} against a resume \
+             line of 800 that shedding lands exactly on, and it has stopped \
+             shedding. Every one of those cells is idle and evictable.",
+            state.occupied(),
+            in_use(state.occupied()),
+        );
+        state.validate().unwrap();
+    }
+
+    /// The other half: a ceiling shedding cannot reach must not drain the node.
+    ///
+    /// The two guards next to this one feed a flat sample, which any rule calls
+    /// futile. Here every cut returns real memory and the line is still out of
+    /// reach, because the process floor sits above it. A rule that reads "the
+    /// sample fell" as "keep going" drains the node: the 1% band took 250 cells
+    /// down to 60.
+    ///
+    /// The sample only falls here, so this pins the quiet node. A sample that
+    /// climbs past the re-arming band costs one more cut on each rise, which no
+    /// case covers.
+    #[test]
+    fn an_unsatisfiable_ceiling_holds_its_cells_though_every_cut_returns_memory() {
+        let mut state = State::new(
+            "n1",
+            Config {
+                pressure: PressureConfig {
+                    high_bytes: Some(500),
+                    rss_hard_bytes: None,
+                },
+                ..config(300)
+            },
+        );
+        for i in 0..250 {
+            resident_and_idle(&mut state, i, &format!("c{i:03}"));
+        }
+        // The floor is 600, above the ceiling of 500. No number of evictions
+        // brings this node under its ceiling, let alone to its resume line.
+        let in_use = |cells: usize| 600 + cells as u64;
+
+        let mut after_first_cut = None;
+        for round in 0..80u64 {
+            let occupied = state.occupied();
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(occupied, in_use(occupied)),
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+            after_first_cut.get_or_insert_with(|| state.occupied());
+        }
+
+        assert!(
+            state.shedding(),
+            "the node is still genuinely over a ceiling it cannot clear"
+        );
+        assert_eq!(
+            state.occupied(),
+            after_first_cut.unwrap(),
+            "the node drained its working set against a ceiling eviction cannot \
+             satisfy: it holds {} of the 250 cells it started with, and every \
+             cut it spent them on returned real memory that never reached the \
+             line",
+            state.occupied(),
+        );
+        state.validate().unwrap();
+    }
+
+    /// Drive a node whose evicted memory comes back *late*.
+    ///
+    /// Every other case models a sample that follows residency exactly. A real
+    /// allocator returns pages on its own schedule, so the sample can trail
+    /// residency. Here it gives back a `1/lag` share of the memory the evicted
+    /// cells still owe it on each round. A `lag` of 1 is the instantaneous
+    /// return the other cases assume.
+    ///
+    /// `lag` is a stress value and not a measurement. A node that yields little
+    /// *permanently* is the unsatisfiable case above.
+    ///
+    /// Returns what the node holds, and whether the latch released.
+    fn walk_down_with_a_late_return(
+        state: &mut State,
+        cells: usize,
+        fixed: u64,
+        per_cell: u64,
+        lag: u64,
+        rounds: u64,
+    ) -> (usize, bool) {
+        // What the sample still counts as cell-owned, in cells. It starts
+        // honest and then trails residency down.
+        let mut reported = cells;
+        for round in 0..rounds {
+            let occupied = state.occupied();
+            // At least one cell a round, so a gap smaller than `lag` still
+            // closes rather than rounding to a standstill.
+            reported -= (reported - occupied).div_ceil(lag as usize);
+            let bytes = fixed + reported as u64 * per_cell;
+            let effects = on_event(
+                state,
+                Event::LoadSampled {
+                    load: rss_load(occupied, bytes),
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(state, effects);
+            if !state.shedding() {
+                return (state.occupied(), true);
+            }
+        }
+        (state.occupied(), false)
+    }
+
+    /// A line the node can reach is still reached when the memory comes back
+    /// late.
+    ///
+    /// A sample that trails residency makes the yield read low, so the stop
+    /// fires early. The node must not stay stopped, and it does not. A stop
+    /// starts no cut, so the next sample finds the residency the baseline
+    /// recorded, `removed` is zero, and the walk down stays alive. This case
+    /// fails if an edit ever reads that arm as "no progress, so hold".
+    ///
+    /// The line is 80_000 and 66 cells clear it.
+    #[test]
+    fn a_late_return_still_walks_the_node_down_to_a_line_it_can_reach() {
+        let mut state = State::new(
+            "n1",
+            Config {
+                pressure: PressureConfig {
+                    high_bytes: Some(100_000),
+                    rss_hard_bytes: None,
+                },
+                ..config(300)
+            },
+        );
+        for i in 0..200 {
+            resident_and_idle(&mut state, i, &format!("c{i:03}"));
+        }
+
+        let (held, released) = walk_down_with_a_late_return(&mut state, 200, 60_000, 300, 7, 2_000);
+
+        assert!(
+            released,
+            "WEDGE: the node holds {held} cells against a resume line of 80_000 \
+             that 66 of them clear, and it has stopped shedding because its \
+             memory came back later than the sample that measured the cut"
+        );
+        // The node re-decides on a yield that has not landed, so it takes
+        // another cut and gives back more than it must. This is the cost of a
+        // trailing sample, and the number to watch if the interval changes.
+        assert!(
+            held <= 66,
+            "the node kept {held} cells, which is more than the 66 the line \
+             allows -- the latch cannot have released"
+        );
+        state.validate().unwrap();
+    }
+
+    /// A ceiling shedding cannot reach still keeps its cells when the memory
+    /// comes back late.
+    ///
+    /// The other half, against the same trailing sample. A late return makes
+    /// each cut look smaller than it is, and a rule that reads "bought little"
+    /// as "keep going" drains the node. The 1% band gives back 102 of 200 cells
+    /// here. The fixed part stays above the line however late the memory lands.
+    #[test]
+    fn a_late_return_does_not_drain_a_node_under_an_unsatisfiable_ceiling() {
+        let mut state = State::new(
+            "n1",
+            Config {
+                pressure: PressureConfig {
+                    high_bytes: Some(100_000),
+                    rss_hard_bytes: None,
+                },
+                ..config(300)
+            },
+        );
+        for i in 0..200 {
+            resident_and_idle(&mut state, i, &format!("c{i:03}"));
+        }
+
+        // 102_000 of fixed memory, above the line of 80_000: no eviction
+        // reaches it.
+        let (held, released) = walk_down_with_a_late_return(&mut state, 200, 102_000, 90, 7, 2_000);
+
+        assert!(!released, "no eviction clears a floor above the ceiling");
+        assert_eq!(
+            held, 180,
+            "the node drained its working set against a ceiling eviction cannot \
+             satisfy: it holds {held} of 200 cells, where one cut and a stop \
+             leaves 180"
+        );
+        state.validate().unwrap();
     }
 
     /// Admission and the hard cap are two different facts. A node holding the
