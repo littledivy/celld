@@ -647,6 +647,72 @@ mod tests {
         );
     }
 
+    /// A node that can reach its resume line by shedding must not stop above it.
+    ///
+    /// This is issue #50, sans I/O. The walk down stops when a completed cut
+    /// leaves the sample within 5% of what the last cut measured, which exists
+    /// so an unsatisfiable ceiling cannot drain the working set. But the cut is
+    /// a proportion of the *cells*, and the sample includes memory the cells do
+    /// not own. Once the fixed part dominates, a 10% cut moves the sample by
+    /// less than 5%, the stop fires, and the node holds above its own resume
+    /// line with hundreds of evictable cells in hand -- refusing every request
+    /// for a cell, for as long as it is left alone.
+    ///
+    /// Measured on a laptop at a ceiling of 120 MB: 243 resident cells, in use
+    /// 110 MB against a resume line of 96 MB, unchanged after two minutes with
+    /// no load, and a fresh cell request unanswered. Measured on a five-node
+    /// fleet at 1,500 MB: 204 resident, in use 1,388 MB against 1,200 MB,
+    /// unchanged for nine hours.
+    #[test]
+    fn a_node_that_can_reach_its_resume_line_does_not_stop_above_it() {
+        // The ceiling is 150 and the resume line is 120. Each cell is worth one
+        // byte of the sample over a fixed 80 that no eviction can return, which
+        // is the shape of a process whose base memory dwarfs a single cell.
+        let mut state = State::new(
+            "n1",
+            Config {
+                pressure: PressureConfig {
+                    high_bytes: Some(150),
+                    rss_hard_bytes: None,
+                },
+                ..config(200)
+            },
+        );
+        for i in 0..100 {
+            resident_and_idle(&mut state, i, &format!("c{i:03}"));
+        }
+        let in_use = |cells: usize| 80 + cells as u64;
+
+        // Sample until the node either recovers or stops moving. Forty rounds
+        // is far more than the eleven cuts a 10% walk down needs to reach 40
+        // cells from 100.
+        for round in 0..40u64 {
+            let occupied = state.occupied();
+            let sample = rss_load(occupied, in_use(occupied));
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: sample,
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+            if !state.shedding() {
+                break;
+            }
+        }
+
+        assert!(
+            !state.shedding(),
+            "WEDGE: the node holds {} cells and {} of sample against a resume \
+             line of 120, and it has stopped shedding. Every one of those cells \
+             is idle and evictable, so the node can reach its resume line and \
+             refuses to.",
+            state.occupied(),
+            in_use(state.occupied()),
+        );
+    }
+
     /// Admission and the hard cap are two different facts. A node holding the
     /// shedding latch refuses new residency even while it is under its hard
     /// cap, because the latch is the only thing entitled to say the node is

@@ -428,7 +428,7 @@ pub struct State {
     /// comparable. When the latches change, so does the number the walk down
     /// reads, and comparing a fresh resident set size against a stale in-use
     /// figure finds them flat by coincidence.
-    shed_cut: Option<(pressure::Metric, u64)>,
+    shed_cut: Option<(pressure::Metric, u64, usize)>,
     /// Which ceilings are latched. Held apart from `shed_reason`, which names
     /// only the more serious crossing.
     latches: pressure::Latches,
@@ -3661,14 +3661,25 @@ impl State {
         };
         if self
             .shed_cut
-            .is_some_and(|(previous, _)| previous != metric)
+            .is_some_and(|(previous, _, _)| previous != metric)
         {
             self.shed_cut = None;
         }
-        if let Some((_, cut_bytes)) = self.shed_cut {
+        if let Some((_, cut_bytes, cut_cells)) = self.shed_cut {
             let cut_landed = self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
-            let flat = sample_bytes.abs_diff(cut_bytes) <= cut_bytes / 20;
-            if cut_landed && flat {
+            // Did the last cut return anything? It is only evidence if it
+            // actually vacated cells: a walk down that has already stopped
+            // vacates nothing, and reading that as "no progress" would make the
+            // stop hold because it held.
+            let removed = cut_cells.saturating_sub(self.occupied());
+            // A tolerance, not a threshold. It absorbs the jitter of a live
+            // sample; it does not decide how much a cut must achieve. The old
+            // condition used 5% of the sample as a threshold, and that is the
+            // fault: a cut can help and still move a large sample by less.
+            let tolerance = cut_bytes / 100;
+            let fell = sample_bytes.saturating_add(tolerance) < cut_bytes;
+            let rose = sample_bytes > cut_bytes.saturating_add(tolerance);
+            if cut_landed && removed > 0 && !fell && !rose {
                 return;
             }
         }
@@ -3676,9 +3687,22 @@ impl State {
         // of what was just measured, because the effect of an eviction on the
         // sample is not visible until the next one.
         self.shed_floor = pressure::PressureConfig::release_target(load.resident_cells);
-        self.shed_cut = Some((metric, sample_bytes));
+        self.shed_cut = Some((metric, sample_bytes, load.resident_cells));
         self.shed_toward_floor(effects);
     }
+
+    // The walk down's stopping condition lives in `load_sampled` above: a cut
+    // that vacated cells and did not lower the sample is futile, and the node
+    // holds what it has rather than spending the working set on a ceiling that
+    // eviction cannot satisfy.
+    //
+    // It asks whether the last cut *helped*, not whether it helped by some
+    // percentage. The cut is a proportion of the cells and the sample includes
+    // memory the cells do not own, so a cut that helps can still move the
+    // sample by very little -- and stopping there leaves the node above its own
+    // resume line with idle cells in hand, refusing every request for a cell.
+    // That is issue #50, measured on a fleet as nine hours of exactly that, and
+    // on one node as a walk down that stopped 14 MB short of its line.
 
     /// Continue a latched walk down as each eviction lands.
     ///
