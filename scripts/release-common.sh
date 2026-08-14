@@ -8,7 +8,10 @@ CANDIDATE_REF="refs/heads/candidate"
 # Words the public tree must never contain. Names of private paths, the
 # managed control plane, the lab fleet, and this repository's own working
 # copies -- anything that only makes sense from inside the private repo.
-LEAK_PATTERN='private corpus|conformance corpus|release-lab|cmcp|vultr|reaper|wiki/log|celld\.dev-[a-z]'
+# `wiki/` covers every design-doc citation; a public reader cannot follow
+# one, so the comment has to carry the point itself. The `wikipedia`
+# filter below is what keeps ordinary external links legal.
+LEAK_PATTERN='private corpus|conformance corpus|release-lab|cmcp|vultr|reaper|wiki/|celld\.dev-[a-z]'
 
 # A candidate must already be publication-clean, so these run before any
 # public ref exists; rejecting here can only ever reject bytes that do

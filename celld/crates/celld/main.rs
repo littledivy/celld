@@ -1887,8 +1887,7 @@ impl Actor {
                             // asked the same question a second way and was
                             // wrong more often: it refused for any database
                             // the replicator never registered, leaving the
-                            // entry to outlive its alarm forever
-                            // (wiki/designs/wake-entry-consume.md).
+                            // entry to outlive its alarm forever.
                             celld::js::reconcile_wake_entry(&cell, next_alarm_ms, true).await;
                         });
                     }
@@ -2153,10 +2152,9 @@ impl Actor {
                         // still the owner — before the core learns the alarm
                         // settled. The consume-side wake-entry delete the core
                         // then orders always follows a proven commit, which is
-                        // what lets the shell drop the old sync_refused probe
-                        // (wiki/designs/wake-entry-consume.md). On failure the
-                        // core re-arms the alarm: at-least-once holds and the
-                        // entry stays discoverable.
+                        // what lets the shell drop the old sync_refused probe.
+                        // On failure the core re-arms the alarm: at-least-once
+                        // holds and the entry stays discoverable.
                         if let Ok((_, _, Some(position))) = result {
                             let proven = match runtime.await_durable(&cell, epoch, position).await {
                                 Ok(_) => match ownership.read_owner(&cell).await {

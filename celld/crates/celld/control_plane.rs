@@ -2870,9 +2870,9 @@ fn machine_hostname() -> String {
 }
 
 // The presence session read the socket in the same select! as the heartbeat
-// timer, so every tick dropped a read in progress. The private corpus holds the
-// test, because the fault is invisible from outside: the session reconnects and
-// only the messages in the window are gone.
+// timer, so every tick dropped a read in progress. The fault is invisible from
+// outside: the session reconnects and only the messages in the window are gone,
+// so it takes a test that watches the frames themselves.
 #[cfg(all(test, celld_internal_tests))]
 mod presence_cancel_private {
     include!(env!("CELLD_CONFORMANCE_PRESENCE_CANCEL_TESTS"));

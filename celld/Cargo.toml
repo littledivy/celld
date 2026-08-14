@@ -67,7 +67,7 @@ md-5 = "0.10"
 object_store = { version = "0.11", default-features = false }
 # The native column-writer API only: no `arrow` feature, so the arrow
 # crate stack stays out of the binary. Revisit only if the telemetry
-# schema ever grows nested columns (wiki/designs/otel.md).
+# schema ever grows nested columns.
 parquet = { version = "59.2.0", default-features = false, features = ["zstd"] }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 # The other NIST curves the Workers key surface accepts. Parsing and JWK
@@ -122,7 +122,7 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 urlpattern = "=0.4.2"
-# D1 (wiki/designs/isolate-threading.md) needs v8::Locker and Send Globals:
+# Shared isolates need v8::Locker and Send Globals:
 # denoland/rusty_v8#2044 and #2045. Both ship in 152.1.0, so this is an
 # ordinary dependency again — no path override, and no hand-built archive.
 v8 = "152.1"

@@ -27,7 +27,7 @@ use std::sync::Arc;
 /// Nothing here is synchronised, and it does not need to be: a turn holds
 /// the isolate lock, so exactly one thread can reach these maps at a time.
 /// That is the same guarantee the thread gave, obtained from the isolate
-/// instead. See `wiki/designs/deleting-the-pump.md`.
+/// instead.
 #[derive(Default)]
 pub struct Cells {
     dbs: RefCell<HashMap<String, Connection>>,

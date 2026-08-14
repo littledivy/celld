@@ -1003,9 +1003,9 @@ fn emit_websocket_connection_timing(
 }
 
 // The tunnel reads both directions in one select!, so it drops a read future on
-// every iteration. The private corpus holds the test that proves the drop is
-// not safe, because the workload oracle cannot see the fault: a lost frame
-// keeps the ledger exact while delivery is not.
+// every iteration. Proving the drop is not safe takes a test that watches the
+// frames, because a workload oracle cannot see the fault: a lost frame keeps
+// the ledger exact while delivery is not.
 #[cfg(all(test, celld_internal_tests))]
 mod tunnel_cancel_private {
     include!(env!("CELLD_CONFORMANCE_TUNNEL_CANCEL_TESTS"));
@@ -1013,9 +1013,9 @@ mod tunnel_cancel_private {
 
 // Both cell socket loops had the same hazard as the tunnel: they read the socket
 // in the same select! as the cell's outbound queue, so an outbound frame that
-// won the race dropped a read in progress. The private corpus holds the test,
-// because the workload oracle cannot see the fault: a lost frame keeps the
-// ledger exact while delivery is not.
+// won the race dropped a read in progress. A workload oracle cannot see the
+// fault: a lost frame keeps the ledger exact while delivery is not, so the
+// test has to watch the frames.
 #[cfg(all(test, celld_internal_tests))]
 mod socket_cancel_private {
     include!(env!("CELLD_CONFORMANCE_SOCKET_CANCEL_TESTS"));

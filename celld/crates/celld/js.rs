@@ -1230,8 +1230,7 @@ pub struct Worker {
 
 pub struct WorkerIsolate {
     /// Shared rather than owned: under D1 an isolate belongs to no thread,
-    /// and a worker enters it by taking its `v8::Locker`
-    /// (wiki/designs/isolate-threading.md).
+    /// and a worker enters it by taking its `v8::Locker`.
     ///
     /// Every `lock()` below blocks until the current holder releases. That is
     /// only safe because the pool takes an async permit for this isolate
@@ -1787,10 +1786,10 @@ fn set_cped(scope: &mut v8::PinScope, frame: v8::Local<v8::Value>, trace: v8::Lo
 /// reaction is registered and restores it while the reaction runs. That
 /// is the exactness `console.log` correlation needs: a continuation
 /// belonging to a *different* entry that runs during this turn's
-/// microtask checkpoint carries its own context, not this turn's
-/// (wiki/designs/otel.md). The layout is 16 trace-id bytes then 8
-/// span-id bytes in one 24-byte ArrayBuffer, fresh per turn — cheap at
-/// sampled rates, and nothing outlives V8's own snapshots.
+/// microtask checkpoint carries its own context, not this turn's. The
+/// layout is 16 trace-id bytes then 8 span-id bytes in one 24-byte
+/// ArrayBuffer, fresh per turn — cheap at sampled rates, and nothing
+/// outlives V8's own snapshots.
 ///
 /// Returns the previous slot value *only when something was installed*;
 /// the caller restores it before releasing the isolate. An untraced
@@ -1852,7 +1851,7 @@ pub(crate) fn current_trace_ids(scope: &mut v8::PinScope) -> Option<crate::telem
 /// The isolate, entered for one turn. Everything a request does to a shared
 /// isolate goes through one of these, and none of them may be held across an
 /// await: the caller takes the pool's async permit first, runs a turn, and
-/// leaves. See `wiki/designs/isolate-threading.md`.
+/// leaves.
 impl Worker {
     /// Run a request's first turn.
     ///
@@ -2309,7 +2308,7 @@ fn dispatcher<'s>(
 /// blocking loop ran each of these to completion inside one call — and
 /// serviced other cells' events inside *that* — each is now an entry a tokio
 /// task drives, so two events of one cell interleave by suspending rather
-/// than by nesting. See `wiki/designs/deleting-the-pump.md`.
+/// than by nesting.
 fn begin_cell(tc: &mut v8::PinScope, job: CellJob) -> Begun {
     match job {
         CellJob::Fetch {
