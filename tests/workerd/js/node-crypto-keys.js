@@ -19,7 +19,7 @@ import {
   sign,
   verify,
 } from "node:crypto";
-import { strictEqual, deepStrictEqual, throws } from "node:assert";
+import { strictEqual, deepStrictEqual, ok, throws } from "node:assert";
 const RSA = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDE5dOv04NiRVRL\nObJyVgIv7M3F50qyif+1uBPGjup4MYSemtjqilAgsgoU1ULPz1a3Rv+ving9FejK\n8jgD6Tziquo26S8NMJNbZ+CQb4t9Xhp5PWlANScS4cxphA9Kwdpl8ihH1ziXcB/X\nmF0nMDypLG8/DRC7eFFI81icUCAOaKliwBri3NJhpoFPZ7wQ3AmHIuE9dnrsb16U\nO7yIUOCO4Kn/AO+aRUwD/CYba+UV7UhdRxSOd8bFyIfJUr3GR6Zrv5a2B8x92UnJ\nVp6TdZ2s1NaQEo2S8PsymT3/HLgF9L9mllBSYyzMjU+vK/jQT4R7OijTm0GSxZ2w\nqVMfxskZAgMBAAECggEAA1Zu7eIThq9iyaRFgaTQNZnqydAtHki8kWOMWGw62Aep\n7sR+bg3UUKhWad9ggXqGbj5yoKZe3FVMvkyQ0eZOZl7FyLAyTME+z3KeQUXCyAW3\n4cfIQRyvZGpkrW5xpcM57tR3QMuUZYpQQlQYPuqVVUW53GqsvhbyCJA7I9ZDj+wq\nplOmgeIY9j00GPKFoei9SAzLrZTXYl4pMhASxS/r5Jppc7EdTFQXPKoY+YTbBOfH\n6VmXWy6Ruvn9hp7TBwTLRdCqSHYkedkb74p3F16MVeyYRtbZx5bcLBHkzFVYqfz/\nLgl3ssGxSpVq6103udkd8r4NsFpXTJ7AYukViVoWqQKBgQDgsy87dceyyTd/QkQk\nPvcLgjFIqjyeSVmsu5jrbAWpx6GqWB6Lc5mblaCT1knEZxfh3c4oLM1vnjvbeEFo\nHnKT6MGPmTUSp4bbTbneDDoDdVLLKZiKRyQu5neLVWUFgY/KFJULxxVaF3xY1XX5\nCsOIw0B6ras20lrlDBY7duTZlwKBgQDgUzb8kaLX+bYwdXlKAmnpYas3GeU6Tn6O\ncuo8/AzaVwppEAv2DwXooEAbszdGY2Jh8pf+dhFLxc0mstW/8R4bhJoZ2vYalpqO\nPXF2C8PgqGLM4wIl+SfJrB7x/8MYhkfUv+9Imt22WlKYJ6N9c73gPXzcNpfhuYcH\nP02uMgbozwKBgEnKTk6GhUgvUCxYhKwqiVKcNLcaQMHycKKLENLvLITu7CZWveEp\n213+qzchfiQjfvJLtvH2lJh9LEcMnN4mcZYlL7uKoqU3os/OHKXQ+hQ8qS3SwSdX\n6YgFY2i8aGqAe8nvLGsru9VUNR+vKgjZAhGdnUUsVzevqO3jJEHu74SNAoGBANQp\n4DfBBmN+qfHrKWv2HHW/ClBzDXq4Arp3tVM4kG9xI0d7BdUTIGOELR4FwqGwHbzF\n1Tu2L2WbDw0q1z9SrUcZgyYxEdLT3hnpwwYC2qAAonFlwwJnRFpZkGsRm1P2rLlr\nTsU8s7Vkd/mwg9CDR3JutUkR2VSERFF2beHzLtXBAoGBAI1ZLPNKR/5SOk7yBJ5h\nVgVVB/HIgOvec0s9gt2sZdNA5J0PPAr27rSG4jk6/Rraf22RA1vfK0cqJ5giwm2l\nu2u5UKQg8Gj79ZNail5f/uoKwgj8wxzpGmWaiuR8MNMo+hsYj3EJXj+adUEDQEju\n2HGY/sQeHVh3owyYr97tojqC\n-----END PRIVATE KEY-----\n";
 const RSA_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxOXTr9ODYkVUSzmyclYC\nL+zNxedKson/tbgTxo7qeDGEnprY6opQILIKFNVCz89Wt0b/r4p4PRXoyvI4A+k8\n4qrqNukvDTCTW2fgkG+LfV4aeT1pQDUnEuHMaYQPSsHaZfIoR9c4l3Af15hdJzA8\nqSxvPw0Qu3hRSPNYnFAgDmipYsAa4tzSYaaBT2e8ENwJhyLhPXZ67G9elDu8iFDg\njuCp/wDvmkVMA/wmG2vlFe1IXUcUjnfGxciHyVK9xkema7+WtgfMfdlJyVaek3Wd\nrNTWkBKNkvD7Mpk9/xy4BfS/ZpZQUmMszI1Pryv40E+Eezoo05tBksWdsKlTH8bJ\nGQIDAQAB\n-----END PUBLIC KEY-----\n";
 const EC = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPj3DaMmA23fdh3XK\nIUnIhRb+y/oZdpZouJCum4+b+iGhRANCAASVfyMYrYClzWFor1rPaYO44K2X2wyH\n5rVogt7gc6TS+EwoEO9+wtX3vJgu4mVU3HC/2/RIDNZdeFoJYbJfUghV\n-----END PRIVATE KEY-----\n";
@@ -221,6 +221,168 @@ export const encryptedPrivateKeys = {
     strictEqual(
       createPrivateKey({ key: ecSealed, passphrase: "pw" }).asymmetricKeyType,
       "ec");
+
+    // The cipher name is load-bearing too. celld used to ignore it and seal
+    // every key with scrypt over AES-256-CBC, which both lied about the
+    // cipher and cost seconds per export. The scheme now carries the
+    // requested cipher's OID and PBKDF2's, the way Node writes it.
+    // Every needle below carries its own DER header -- 0x06 and a length for
+    // an OID, 0x02 and a length for an integer -- so a match is a decoded
+    // field and not a run of ciphertext that happens to read like one.
+    const carries = (der, bytes) => {
+      const hay = Array.from(der);
+      return hay.some((_, at) =>
+        bytes.every((byte, step) => hay[at + step] === byte));
+    };
+    const oid = (der, body) => carries(der, [0x06, body.length, ...body]);
+    const PBKDF2 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c];
+    const AES_128_CBC = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02];
+    const AES_192_CBC = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x16];
+    const AES_256_CBC = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a];
+    // OpenSSL's iteration count, as an INTEGER: 2048 over two bytes.
+    const ITERATIONS = [0x02, 0x02, 0x08, 0x00];
+    const sealed128 = key.export({
+      format: "der",
+      type: "pkcs8",
+      cipher: "aes-128-cbc",
+      passphrase: "pw",
+    });
+    ok(oid(sealed128, PBKDF2), "expected a PBKDF2 key derivation");
+    ok(oid(sealed128, AES_128_CBC), "expected the AES-128-CBC cipher");
+    strictEqual(oid(sealed128, AES_256_CBC), false);
+    // The iteration count is what makes an export cheap. Pinning it keeps a
+    // later change from quietly restoring the cost this fix removed.
+    ok(carries(sealed128, ITERATIONS), "expected 2048 PBKDF2 iterations");
+
+    // AES-192 is the one cipher pkcs5 ships no helper for, so celld builds
+    // its parameters by hand. Exercise it rather than trust the arm.
+    const sealed192 = key.export({
+      format: "der",
+      type: "pkcs8",
+      cipher: "aes-192-cbc",
+      passphrase: "pw",
+    });
+    ok(oid(sealed192, AES_192_CBC), "expected the AES-192-CBC cipher");
+    strictEqual(
+      createPrivateKey({
+        key: sealed192, format: "der", type: "pkcs8", passphrase: "pw",
+      }).asymmetricKeyType,
+      "rsa");
+
+    // OpenSSL resolves a cipher name case-insensitively, so Node accepts the
+    // upper-case spelling and celld must reach the same scheme from it.
+    const shouty = key.export({
+      format: "der",
+      type: "pkcs8",
+      cipher: "AES-256-CBC",
+      passphrase: "pw",
+    });
+    ok(oid(shouty, AES_256_CBC), "expected the AES-256-CBC cipher");
+    // An encrypted key reads back from DER too, not only from PEM, and it
+    // reports a missing or wrong passphrase rather than a parse failure.
+    const opened = createPrivateKey({
+      key: sealed128,
+      format: "der",
+      type: "pkcs8",
+      passphrase: "pw",
+    });
+    strictEqual(opened.asymmetricKeyType, "rsa");
+    deepStrictEqual(
+      Array.from(opened.export({ format: "der", type: "pkcs8" })),
+      Array.from(key.export({ format: "der", type: "pkcs8" })),
+    );
+    throws(() => createPrivateKey(
+      { key: sealed128, format: "der", type: "pkcs8" }));
+    throws(() => createPrivateKey(
+      { key: sealed128, format: "der", type: "pkcs8", passphrase: "wrong" }));
+
+    // A cipher celld cannot write fails loudly. A silent fallback would seal
+    // the key under a cipher the caller did not ask for.
+    throws(() => key.export({
+      format: "pem",
+      type: "pkcs8",
+      cipher: "des-ede3-cbc",
+      passphrase: "pw",
+    }));
+    // A passphrase with no cipher names nothing to encrypt under, so it is
+    // refused. It must never fall through to a plaintext export.
+    throws(() => key.export({
+      format: "pem",
+      type: "pkcs8",
+      passphrase: "pw",
+    }));
+    // Encryption here is the PKCS#8 wrapper. Node seals a pkcs1 or sec1 key
+    // into a traditional PEM instead, which celld cannot write, so the two
+    // structures are refused rather than answered with a PKCS#8 body under a
+    // header the caller never asked for.
+    throws(() => key.export({
+      format: "pem",
+      type: "pkcs1",
+      cipher: "aes-256-cbc",
+      passphrase: "pw",
+    }));
+    // Unencrypted, the same structure still exports.
+    strictEqual(
+      key.export({ format: "pem", type: "pkcs1" })
+        .startsWith("-----BEGIN RSA PRIVATE KEY-----"),
+      true);
+  },
+};
+
+// A private key encoding carries its own cipher and passphrase, and
+// `generateKeyPairSync` must honour them. celld dropped both, so a caller
+// that asked for an encrypted key got a plaintext one back with no error.
+export const generatedKeyEncodingEncrypts = {
+  test() {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+      publicKeyEncoding: { format: "pem", type: "spki" },
+      privateKeyEncoding: {
+        format: "pem",
+        type: "pkcs8",
+        cipher: "aes-256-cbc",
+        passphrase: "generated",
+      },
+    });
+    strictEqual(publicKey.startsWith("-----BEGIN PUBLIC KEY-----"), true);
+    strictEqual(
+      privateKey.startsWith("-----BEGIN ENCRYPTED PRIVATE KEY-----"), true);
+    strictEqual(
+      createPrivateKey({ key: privateKey, passphrase: "generated" })
+        .asymmetricKeyType,
+      "ec");
+    throws(() => createPrivateKey(privateKey));
+
+    // Without a cipher the same encoding writes the key in the clear, which
+    // is what a caller who named no cipher asked for.
+    const plain = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+      privateKeyEncoding: { format: "pem", type: "pkcs8" },
+    }).privateKey;
+    strictEqual(plain.startsWith("-----BEGIN PRIVATE KEY-----"), true);
+
+    // A passphrase with no cipher is refused here as well.
+    throws(() => generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+      privateKeyEncoding: {
+        format: "pem",
+        type: "pkcs8",
+        passphrase: "generated",
+      },
+    }));
+
+    // And a sec1 encoding with a cipher, which Node writes as a traditional
+    // PEM. This path is what the dropped cipher used to hide: the encoding
+    // reached the host, which sealed a PKCS#8 key under a sec1 request.
+    throws(() => generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+      privateKeyEncoding: {
+        format: "pem",
+        type: "sec1",
+        cipher: "aes-256-cbc",
+        passphrase: "generated",
+      },
+    }));
   },
 };
 
