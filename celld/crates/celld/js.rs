@@ -340,11 +340,13 @@ fn spawn_arm_gate(cell: &str, at_ms: i64) {
     }
     asyncrt::op_handle().spawn(async move {
         let gate = ARM_GATE.get().unwrap();
-        // The core may have demanded this PUT because the tracked entry's
-        // consume-delete is already on the wire; the PUT must land after
-        // that delete, not race it (S3 orders concurrent same-key writes
-        // arbitrarily).
-        gate.flusher.await_no_inflight_delete(&cell_).await;
+        // A delete of this exact key may already be on the wire — the tracked
+        // entry's consume-delete, or the move-delete of a key this arm is
+        // about to re-PUT. Either way the PUT must land after that delete,
+        // not race it (S3 orders concurrent same-key writes arbitrarily).
+        // Deletes of the cell's OTHER keys cannot touch this PUT, and waiting
+        // on them would hold the response behind unrelated store latency.
+        gate.flusher.await_key_deletable(&cell_, &key).await;
         let body = format!("{{\"cell\":{cell_:?},\"due_ms\":{due_ms}}}");
         let result = gate
             .bucket

@@ -367,6 +367,36 @@ mod tests {
         );
     }
 
+    // The arm gate asks about its own key, not about the cell. Only a delete
+    // of the key an arm is about to PUT can race that PUT, so parking an arm
+    // behind the move-delete that every alarm-minute change performs would
+    // hold a response behind store latency for a key the arm never touches.
+    #[test]
+    fn the_gate_an_arm_waits_on_is_scoped_to_its_own_key() {
+        let mut core = WakeCore::new();
+        let _plan = hand_out_move_delete(&mut core);
+        let erased = entry_key(60_000, "alarm-cell");
+
+        assert!(
+            core.key_delete_in_flight("alarm-cell", &erased),
+            "an arm of the key being erased must wait for that delete"
+        );
+        assert!(
+            !core.key_delete_in_flight("alarm-cell", &entry_key(120_000, "alarm-cell")),
+            "the replacement key has no delete on the wire, so an arm of it \
+             must not wait"
+        );
+        assert!(
+            !core.key_delete_in_flight("alarm-cell", &entry_key(180_000, "alarm-cell")),
+            "an unrelated minute cannot be raced by this delete either"
+        );
+        assert!(
+            core.delete_in_flight("alarm-cell"),
+            "a fresh reconcile has not planned yet, so it cannot name its key \
+             and must still assume the whole cell"
+        );
+    }
+
     #[test]
     fn a_settled_move_delete_leaves_the_cell_armable_again() {
         let mut core = WakeCore::new();

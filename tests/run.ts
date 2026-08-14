@@ -19,6 +19,7 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_TUNNEL_CANCEL_TESTS: `${runtimeRoot}/p0/runtime/tunnel_cancel.rs`,
   CELLD_CONFORMANCE_SOCKET_CANCEL_TESTS: `${runtimeRoot}/p0/runtime/socket_cancel.rs`,
   CELLD_CONFORMANCE_PRESENCE_CANCEL_TESTS: `${runtimeRoot}/p0/runtime/presence_cancel.rs`,
+  CELLD_CONFORMANCE_WAKE_GATE_TESTS: `${runtimeRoot}/p0/runtime/wake_gate.rs`,
 };
 
 // The corpus gate is a private --cfg, not a Cargo feature, so the public

@@ -261,8 +261,19 @@ impl WakeCore {
     /// cell must be sequenced after it settles: the store gives concurrent
     /// same-key writes no order, so a PUT racing the DELETE can lose and
     /// leave a confirmed belief with no entry.
+    ///
+    /// A caller that already knows its key must ask `key_delete_in_flight`
+    /// instead. This question is the conservative one, and only a caller
+    /// that cannot yet name its key needs it.
     pub fn delete_in_flight(&self, cell: &str) -> bool {
         self.deleting.get(cell).is_some_and(|keys| !keys.is_empty())
+    }
+
+    /// Is a delete of this exact key on the wire for this cell? The precise
+    /// question an arm can ask: only a delete of the key it is about to PUT
+    /// can race that PUT, so an arm gated on this waits for nothing else.
+    pub fn key_delete_in_flight(&self, cell: &str, key: &str) -> bool {
+        self.deleting_key(cell, key)
     }
 
     /// Entries whose cells this node evicted and whose due time has arrived.

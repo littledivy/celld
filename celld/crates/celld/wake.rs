@@ -104,8 +104,8 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
 /// executor, and the shadow-pin log.
 pub struct WakeFlusher {
     core: Mutex<WakeCore>,
-    /// Signals each settled delete, so `await_no_inflight_delete` waiters
-    /// can re-check.
+    /// Signals each settled delete, so the `await_quiesce` waiters -- an arm
+    /// on its own key, a reconcile on the whole cell -- can re-check.
     quiesce: tokio::sync::Notify,
 }
 
@@ -206,26 +206,62 @@ impl WakeFlusher {
                             }
                         }
                     }
-                    plan.delete_done(&mut self.core.lock().unwrap(), &key);
-                    self.quiesce.notify_waiters();
+                    self.settle_delete(&mut plan, &key);
                 }
             }
         }
     }
 
-    /// Wait until no consume-delete for `cell` is on the wire. An arm-time
-    /// PUT — and any new reconcile — sequences behind it; see `reconcile`.
+    /// A delete left the wire -- it landed, or it failed past its retries.
+    /// Report it to the core and release the waits it held.
+    ///
+    /// One method rather than two calls at each site: a `delete_done` that
+    /// forgot the wakeup would park every later arm for the cell behind a
+    /// delete that is no longer on the wire, until some unrelated delete
+    /// happened to settle and released it.
+    fn settle_delete(&self, plan: &mut celld_logic::wake::Reconcile, key: &str) {
+        plan.delete_done(&mut self.core.lock().unwrap(), key);
+        self.quiesce.notify_waiters();
+    }
+
+    /// Wait until no delete for `cell` is on the wire. A reconcile could name
+    /// its key -- every PUT `decide` plans is at `entry_key(next_alarm_ms,
+    /// cell)`, and a consume plans no PUT at all -- so this wait is wider than
+    /// the same-key race needs. That is deliberate. A reconcile runs on the
+    /// sweep tick with no response waiting on it, so the wider wait costs
+    /// nothing here; the arm gate holds a reply, which is why that one is
+    /// scoped to its key. And it hands `decide` a settled `deleting`, so the
+    /// reconcile path never leans on `decide`'s in-flight guards to answer
+    /// about a delete that is landing as it reads. See `reconcile`.
     pub async fn await_no_inflight_delete(&self, cell: &str) {
+        self.await_quiesce(|core| core.delete_in_flight(cell)).await;
+    }
+
+    /// Wait until no delete of this exact key is on the wire. The arm gate
+    /// knows its key, and only a delete of THAT key can race its PUT, so it
+    /// waits on this and not on `await_no_inflight_delete`. Gating an arm on
+    /// the whole cell would park a response behind the routine move-delete
+    /// that every alarm-minute change performs, for a key it does not touch.
+    pub async fn await_key_deletable(&self, cell: &str, key: &str) {
+        self.await_quiesce(|core| core.key_delete_in_flight(cell, key))
+            .await;
+    }
+
+    /// Wait until `blocked` reads false, re-checking on each settled delete.
+    ///
+    /// The `Notified` is created BEFORE the check, because `notify_waiters`
+    /// reaches only the waiters that exist when it runs. A future created
+    /// after the check would miss a delete that settled during it, and the
+    /// wait would then hang until some unrelated delete settled — with the
+    /// arm gate holding the response behind it. Creation is enough: a
+    /// `Notified` records the `notify_waiters` count at that moment and
+    /// compares it on its first poll, so it needs no poll to observe one.
+    /// That caveat belongs to `notify_one`, which this type does not use, so
+    /// a switch of notifier would reintroduce it.
+    async fn await_quiesce(&self, blocked: impl Fn(&WakeCore) -> bool) {
         loop {
             let notified = self.quiesce.notified();
-            tokio::pin!(notified);
-            // Register the waiter BEFORE the check. `notified()` only enrolls
-            // when the future is first polled, so a delete settling between
-            // the check and the first poll would notify no one and this wait
-            // would hang until some unrelated delete settled — with the arm
-            // gate holding the response that waits on it.
-            notified.as_mut().enable();
-            if !self.core.lock().unwrap().delete_in_flight(cell) {
+            if !blocked(&self.core.lock().unwrap()) {
                 return;
             }
             notified.await;
@@ -261,4 +297,14 @@ impl WakeFlusher {
     pub fn forget(&self, cell: &str) {
         self.core.lock().unwrap().forget(cell);
     }
+}
+
+// The arm gate's executor half: which wait a caller gets, and what releases
+// it. The core's predicates are pinned separately; these cover the wiring
+// on top of them, where an arm that asks the wrong question still answers
+// correctly and only answers late.
+#[cfg(all(test, celld_internal_tests))]
+mod wake_gate_private {
+    use super::*;
+    include!(env!("CELLD_CONFORMANCE_WAKE_GATE_TESTS"));
 }
