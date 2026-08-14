@@ -312,6 +312,100 @@ mod tests {
         );
     }
 
+    // FIXED 2026-08-14 (denoland/celld#146, reported with a model + repro by
+    // mizchi): a move-delete is handed out AFTER the replacement PUT
+    // confirmed, so `flushed` already held the new key and the old per-entry
+    // `deleting` flag had nowhere to live — `delete_in_flight` answered
+    // false while DELETE(old key) was on the wire. An arm that tightened
+    // the alarm back onto that minute PUT the same key concurrently with
+    // its own delete; the store gives concurrent same-key writes no order,
+    // so the delete could land second and erase the acknowledged alarm's
+    // only entry. The fix tracks handed-out delete keys per cell.
+
+    /// Postpone EARLY -> LATE, taking the plan as far as the old-key delete.
+    fn hand_out_move_delete(core: &mut WakeCore) -> Reconcile {
+        const CELL: &str = "alarm-cell";
+        core.confirm_put(CELL, 60_000, entry_key(60_000, CELL));
+        let mut plan = core.reconcile_plan(CELL, 120_000, true);
+        let Some(Step::Put { key, due_ms, .. }) = plan.next(core) else {
+            panic!("the replacement put must precede the move delete")
+        };
+        plan.put_done(core, key, due_ms);
+        let Some(Step::Delete { key }) = plan.next(core) else {
+            panic!("the old key must be deleted")
+        };
+        assert_eq!(key, entry_key(60_000, CELL));
+        plan
+    }
+
+    #[test]
+    fn a_handed_out_move_delete_blocks_same_cell_puts() {
+        let mut core = WakeCore::new();
+        let mut plan = hand_out_move_delete(&mut core);
+
+        assert!(
+            core.delete_in_flight("alarm-cell"),
+            "a move delete is on the wire, so a same-key arm PUT must be \
+             sequenced after it"
+        );
+        // The alarm tightens back onto the minute being deleted: the arm
+        // pays a PUT, and the executor's gate holds it until the delete
+        // settles.
+        assert!(
+            core.arm("alarm-cell", 60_000).is_some(),
+            "an arm onto the deleted key cannot ride on the moved entry"
+        );
+
+        plan.delete_done(&mut core, &entry_key(60_000, "alarm-cell"));
+        assert!(
+            !core.delete_in_flight("alarm-cell"),
+            "the settled delete releases the gate"
+        );
+        assert!(
+            core.covered("alarm-cell", 120_000),
+            "retiring the old key must not drop belief in the replacement"
+        );
+    }
+
+    #[test]
+    fn a_settled_move_delete_leaves_the_cell_armable_again() {
+        let mut core = WakeCore::new();
+        let mut plan = hand_out_move_delete(&mut core);
+        plan.delete_done(&mut core, &entry_key(60_000, "alarm-cell"));
+
+        let op = core.arm("alarm-cell", 60_000);
+        assert!(op.is_some(), "tightening the alarm pays a PUT");
+        assert!(
+            !core.delete_in_flight("alarm-cell"),
+            "nothing is on the wire, so that PUT is not sequenced behind \
+             anything"
+        );
+    }
+
+    /// The consume path keeps its cancel-on-arm window: an arm that rides in
+    /// before the delete is handed out owns the entry, and the delete is
+    /// dropped.
+    #[test]
+    fn an_arm_still_cancels_a_pending_consume_delete() {
+        let mut core = WakeCore::new();
+        core.confirm_put("alarm-cell", 60_000, entry_key(60_000, "alarm-cell"));
+        let mut plan = core.reconcile_plan("alarm-cell", -1, true);
+
+        assert!(
+            core.arm("alarm-cell", 60_000).is_none(),
+            "the entry still covers"
+        );
+        assert!(
+            plan.next(&mut core).is_none(),
+            "the arm cancelled the consume delete"
+        );
+        assert!(
+            !core.delete_in_flight("alarm-cell"),
+            "a cancelled delete never reached the wire"
+        );
+        assert!(core.covered("alarm-cell", 60_000), "the arm owns the entry");
+    }
+
     // A consumed alarm's entry outlives the local commit until that commit is
     // replicated: deleting earlier and then losing the commit to the
     // replication lag would leave replicated truth armed with no entry — the
