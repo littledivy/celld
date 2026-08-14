@@ -130,15 +130,25 @@ printf '%s\n' "$notes" | awk '
     exit 1; }
 printf '%s\n' "$notes"
 
-# Co-authors are whoever actually touched the engine since the last
-# release, minus the release author. Carrying a fixed list forward
-# credits people for work they had no part in.
+# Co-authors are whoever contributed since the last release, minus the
+# release author. Carrying a fixed list forward credits people for work
+# they had no part in.
+#
+# Every path counts, not just celld/. A release carries the tests that
+# qualified it, the docs that describe it, and the landing page that
+# announces it; crediting the engine paths alone drops people whose work
+# ships in it all the same. Existing Co-authored-by trailers are
+# harvested for the same reason — a squashed PR would otherwise bury
+# whoever was credited inside it.
 if [ -n "$previous" ]; then
   # grep exits 1 when it filters everything out, which is the ordinary
   # case for a release the author wrote alone; pipefail would make that
   # an error.
-  authors=$(git log --format='%an <%ae>' "$previous"..HEAD \
-    -- celld/ | sort -u | { grep -vF "$release_author" || true; })
+  authors=$({ git log --format='%an <%ae>' "$previous"..HEAD
+              git log --format='%b' "$previous"..HEAD |
+                sed -n 's/^[Cc]o-[Aa]uthored-[Bb]y: *//p'; } |
+    sed 's/[[:space:]]*$//' | sort -u |
+    { grep -vF "$release_author" || true; })
   if [ -n "$authors" ]; then
     printf '\n'
     printf '%s\n' "$authors" | sed 's/^/Co-authored-by: /'
