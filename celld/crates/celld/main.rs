@@ -2289,12 +2289,30 @@ impl Actor {
         // Both numbers: a gap between them is memory the allocator kept, which
         // no eviction returns. One sample, so they cannot disagree.
         let memory = celld::memory::sample();
+        // `restoring` is a sum, and a node that refuses cells for a quarter of
+        // an hour needs its parts. `activating` holds a permit and is doing
+        // work; `activation_waiting` is queued behind the activation ceiling;
+        // `capacity_waiting` is queued behind residency. The census says where
+        // every cell is, which `occupied` cannot: it counts residency, so a
+        // node part-way through thousands of cold starts reports almost none.
+        // Issue #50 is open because none of this was recorded at the time.
+        let phases = self
+            .state
+            .phase_census()
+            .into_iter()
+            .map(|(phase, count)| format!("{phase:?}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "{{\"ownership\":{:?},\"occupied\":{},\"evicting\":{},\"restoring\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"occupied\":{},\"evicting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.occupied(),
             self.state.evicting(),
             self.state.activation_backlog(),
+            self.state.activating(),
+            self.state.activation_waiting().len(),
+            self.state.waiting().len(),
+            phases,
             self.state
                 .shed_reason()
                 .map_or_else(|| "null".to_string(), |reason| format!("{reason:?}")),

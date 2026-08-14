@@ -285,7 +285,15 @@ async function settledState(origin: string): Promise<Json> {
 /// never exceed RSS. The gap between the two is what keeps a node that has shed
 /// its working set from latching forever.
 function withoutMemory(body: Json): Json {
-  const { rss_bytes, in_use_bytes, ...rest } = body as Record<string, number>;
+  const {
+    rss_bytes,
+    in_use_bytes,
+    activating,
+    activation_waiting,
+    capacity_waiting,
+    phases,
+    ...rest
+  } = body as Record<string, number> & { phases: Record<string, number> };
   assert(
     typeof rss_bytes === "number" && typeof in_use_bytes === "number",
     "/state must report both memory numbers",
@@ -294,10 +302,31 @@ function withoutMemory(body: Json): Json {
     in_use_bytes <= rss_bytes,
     `in-use bytes ${in_use_bytes} exceed RSS ${rss_bytes}`,
   );
+  // `restoring` is the sum the diagnostic breaks apart. If they disagree, the
+  // breakdown is describing a different node than the total does, and the
+  // number an operator would act on is the wrong one.
+  const restoring = (rest as unknown as { restoring: number }).restoring;
+  assert(
+    activating + activation_waiting === restoring,
+    `restoring ${restoring} is not activating ${activating} plus activation_waiting ${activation_waiting}`,
+  );
+  assert(
+    typeof capacity_waiting === "number" && capacity_waiting >= 0,
+    "/state must report the capacity waiters",
+  );
+  // Every cell the node knows about is in exactly one phase, so the census
+  // must account for every resident.
+  const residents = (rest as unknown as { residents?: unknown[] }).residents ?? [];
+  assert(
+    (phases.resident ?? 0) === residents.length,
+    `the census reports ${
+      phases.resident ?? 0
+    } resident cells and the list has ${residents.length}`,
+  );
   return rest as Json;
 }
 
-/// The /state body with the memory numbers checked and removed.
+/// The /state body with the memory and diagnostic fields checked and removed.
 async function strictState(origin: string): Promise<Json> {
   return withoutMemory((await internalJson(origin, "/state")).body);
 }
@@ -3154,6 +3183,68 @@ Deno.test("celld streams the existing lab Worker response", async () => {
   } finally {
     await stop(child, origin);
     await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+Deno.test("celld reports where its queued cold starts are parked", async () => {
+  // Issue #50: a fleet held `restoring` at 5,944 for fifteen minutes while it
+  // served nothing, and the record could not say what those cells were doing.
+  // `restoring` is a sum of two very different states -- holding a permit and
+  // doing work, or queued behind the activation ceiling with no work started --
+  // and only the breakdown tells an operator which.
+  //
+  // One activation at a time, so everything after the first request queues.
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-queue-census-" });
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_ACTIVATIONS: "1",
+    CELLD_MAX_RESIDENT_CELLS: "1000",
+  });
+  const parked: AbortController[] = [];
+  try {
+    const flights: Promise<unknown>[] = [];
+    for (let i = 0; i < 60; i++) {
+      const control = new AbortController();
+      parked.push(control);
+      flights.push(
+        fetch(`${internal(origin)}/do/queued-${i}`, { signal: control.signal })
+          .then((response) => response.text(), () => "aborted"),
+      );
+    }
+
+    // Wait for a queue to exist, then read the breakdown.
+    let body: Record<string, number> & { phases: Record<string, number> };
+    const deadline = Date.now() + 10_000;
+    do {
+      body = (await internalJson(origin, "/state")).body as typeof body;
+      if (body.activation_waiting > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    } while (Date.now() < deadline);
+
+    assert(
+      body.activation_waiting > 0,
+      `no cold start queued behind an activation ceiling of 1: ${JSON.stringify(body)}`,
+    );
+    assertEquals(
+      body.activating + body.activation_waiting,
+      body.restoring,
+      "the parts must sum to the total an operator sees",
+    );
+    assertEquals(
+      body.phases.waiting_activation,
+      body.activation_waiting,
+      "the census must agree with the queue length",
+    );
+    for (const control of parked) control.abort();
+    await Promise.allSettled(flights);
+  } finally {
+    for (const control of parked) control.abort();
+    await stop(child, origin);
   }
 });
 

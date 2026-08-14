@@ -156,6 +156,30 @@ pub enum Phase {
     Fenced,
 }
 
+/// The reported name of a phase. Stable across internal renames, because
+/// `/state` and `celld diagnose` publish it.
+fn phase_name(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Inactive => "inactive",
+        Phase::WaitingActivation => "waiting_activation",
+        Phase::ReadingOwner { .. } => "reading_owner",
+        Phase::ReadingNodeLease { .. } => "reading_node_lease",
+        Phase::ReadingCapacity { .. } => "reading_capacity",
+        Phase::WaitingCapacity => "waiting_capacity",
+        Phase::Acquiring { .. } => "acquiring",
+        Phase::ReconcilingAcquire { .. } => "reconciling_acquire",
+        Phase::Restoring { .. } => "restoring",
+        Phase::Starting { .. } => "starting",
+        Phase::Publishing { .. } => "publishing",
+        Phase::EnsuringDurability { .. } => "ensuring_durability",
+        Phase::Cleaning { .. } => "cleaning",
+        Phase::Dormant { .. } => "dormant",
+        Phase::Resident { .. } => "resident",
+        Phase::Remote { .. } => "remote",
+        Phase::Fenced => "fenced",
+    }
+}
+
 /// One local write response held open by the output gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GatedWrite {
@@ -660,6 +684,25 @@ impl State {
     /// stop. During a drain this saturates at `max_releases`.
     pub fn evicting(&self) -> usize {
         self.eviction_permits.len()
+    }
+
+    /// How many cells sit in each phase, by a stable short name, omitting the
+    /// phases with no cells.
+    ///
+    /// A node that refuses cells is diagnosed by where its cells are, and
+    /// `occupied` cannot say: it counts residency, so a node holding thousands
+    /// of cells part-way through a cold start reports almost none. A fleet held
+    /// that state for fifteen minutes and the record could not say what the
+    /// cells were doing (issue #50).
+    ///
+    /// The names are part of the operator interface. A chart and a human read
+    /// them, so they do not change with an internal rename.
+    pub fn phase_census(&self) -> Vec<(&'static str, usize)> {
+        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for cell in self.cells.values() {
+            *counts.entry(phase_name(&cell.phase)).or_default() += 1;
+        }
+        counts.into_iter().collect()
     }
 
     /// Cold routes that have not finished: cells that hold an activation
