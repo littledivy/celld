@@ -450,12 +450,20 @@ storage_check() {
     return 1
   fi
   load_r2_credentials
+  # LAB_BUCKET may carry a key prefix (NAME/PREFIX): celld scopes every
+  # key under it, and the aws CLI needs the two halves split.
+  local bucket_name="${LAB_BUCKET%%/*}"
+  local key_prefix=""
+  if [[ "$LAB_BUCKET" == */* ]]; then
+    key_prefix="${LAB_BUCKET#*/}/"
+  fi
   local key_count empty
   key_count=$(aws \
     --endpoint-url "$LAB_ENDPOINT" \
     --region "$LAB_R2_REGION" \
     s3api list-objects-v2 \
-    --bucket "$LAB_BUCKET" \
+    --bucket "$bucket_name" \
+    ${key_prefix:+--prefix "$key_prefix"} \
     --max-keys 1 \
     --query KeyCount \
     --output text)
