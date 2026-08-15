@@ -1,0 +1,96 @@
+{
+  "collected": "2026-08-13T02:28:00Z",
+  "victim": "ry-celld-logtier-20260812-n3",
+  "nodes": [
+    "n1",
+    "n2",
+    "n3",
+    "n4"
+  ],
+  "attempted": 160,
+  "refused": 0,
+  "ackedCells": 20,
+  "lostCells": 0,
+  "survivors": {
+    "kill-a-1": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-2": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-3": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-4": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-5": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-6": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-7": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-8": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-9": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-10": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-11": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-12": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-13": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-14": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-15": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-16": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-17": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-18": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-19": {
+      "acked": 8,
+      "found": 8
+    },
+    "kill-a-20": {
+      "acked": 8,
+      "found": 8
+    }
+  }
+}

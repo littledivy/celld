@@ -113,6 +113,10 @@ async function start(
       ...Deno.env.toObject(),
       CELLD_ADDR: `127.0.0.1:${port}`,
       CELLD_MAX_RESIDENT_CELLS: "1",
+      // Bucket posture pinned (overridable via extraEnv): these
+      // conformance tests assert bucket-proof semantics, and fleet
+      // became the engine default 2026-08-14.
+      CELLD_DURABILITY: "bucket",
 
       // These are Litestream-backend conformance tests (the fake speaks the
       // control socket); the engine now defaults to the in-process ltx backend,
@@ -759,6 +763,11 @@ function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
   return {
     CELLD_TEST_BUCKET: "managed-test",
     CELLD_NODE: node,
+    // Bucket posture pinned: this harness asserts bucket-proof
+    // semantics (ack-time C1 reads, reset-on-unprovable); fleet became
+    // the engine default 2026-08-14 and proves durability differently.
+    // Fleet-posture coverage lives in the log-tier batteries.
+    CELLD_DURABILITY: "bucket",
     S3_ENDPOINT: s3.origin(),
     AWS_ACCESS_KEY_ID: "fixture-access",
     AWS_SECRET_ACCESS_KEY: "fixture-secret",

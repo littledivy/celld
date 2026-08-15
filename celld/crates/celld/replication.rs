@@ -69,6 +69,12 @@ pub struct ActivationOptions<'a> {
     /// Open the exact existing local epoch after a certified node-level
     /// handoff. This path performs no remote discovery or restore.
     pub resume_local: bool,
+    /// The owner a takeover displaced, from the record version the acquire
+    /// consumed. The node-log takeover interlock recovers that node's log
+    /// before the restore reads or seals anything; `None` means the record
+    /// was released or absent, which the release path already proved
+    /// durable.
+    pub prior: Option<String>,
 }
 
 pub struct ActivationResult {

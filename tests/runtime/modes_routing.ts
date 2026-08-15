@@ -115,6 +115,9 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
   const childLogs: Promise<string>[] = [];
   const commonEnvironment = {
     CELLD_TTL_MS: "10000",
+    // Bucket posture pinned: this suite asserts ack-time C1 reads,
+    // which the fleet default (2026-08-14) legitimately skips.
+    CELLD_DURABILITY: "bucket",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_ACCESS_KEY_ID: "standalone-access",
     AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -825,6 +828,9 @@ export async function unavailableNodeLookupIsNegativeCached(): Promise<void> {
     env: {
       TMPDIR: runtime,
       CELLD_TTL_MS: "10000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",

@@ -40,6 +40,21 @@ const ALLOWED: &[&str] = &[
     // mentions: production's only two "activating"s are prose ("without
     // claiming or activating it"). An accessor like the three above.
     "activating",
+    // The tier is wired (2026-08-13): production calls create_record,
+    // accept_append, seal, ack_fleet_allowed, start_recovery,
+    // finish_recovery, takeover_gate, and the v1 decisions (ShipLedger,
+    // bundle_credit_allowed, bundle_deletable, fragment_closed,
+    // may_reconfigure, self_activation_gate), so those names came OFF this
+    // list and the gate now catches any production copy of them. The two
+    // below are the offset-era functions the v0 executor deliberately does
+    // not use: v0 tiers per cell and keeps the record's tiered offset at
+    // zero, so its reconfigure/reopen builds the record inline (no
+    // tier_through to plan) and its recovery re-uploads per-cell keys (no
+    // offset cut to certify). The spec and the protocol sim drive both;
+    // they wire — and come off this list — when the record's tiered offset
+    // becomes real.
+    "plan_reconfigure",
+    "certify",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

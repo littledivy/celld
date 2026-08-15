@@ -328,6 +328,16 @@ pub enum Timer {
     },
 }
 
+/// Which mechanism proved a gated write durable. The fences differ: the
+/// fleet's follower ensemble arbitrates (a takeover seals a member first),
+/// the bucket only stores — so bucket proofs verify ownership before any
+/// reveal and fleet proofs need not (`tests/specs/CelldAckFence.tla`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofSource {
+    Fleet,
+    Bucket,
+}
+
 /// Whether a failed operation definitely did not commit or may have committed
 /// before its caller lost the response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +362,11 @@ pub enum WebSocketKind {
 pub enum Event {
     StartNodeLease {
         now_ms: u64,
+        /// The monotonic instant `now_ms` was sampled. The initial lease's
+        /// TTL is anchored here; without it the anchor is 0 and every
+        /// millisecond of pre-actor startup counts against the first
+        /// acquisition (a slow boot then discards a perfectly good lease).
+        now_mono_ms: u64,
         spec: NodeLeaseSpec,
     },
     SelfNodeLeaseRead {
@@ -433,9 +448,22 @@ pub enum Event {
     /// the core acknowledges only when it covers the gated write's position, so
     /// a replicator that proves less than it was asked to cannot force an early
     /// ack. `Err` failed the proof outright.
+    ///
+    /// `source` says which mechanism proved it, because the two carry
+    /// different ack fences (`CelldAckFence.tla`): a fleet proof is already
+    /// arbitrated — a takeover seals a follower before restoring, so a stale
+    /// owner's next ack-all fails closed — while a bucket proof needs C1's
+    /// ownership verification before anything is revealed.
     DurableReached {
         op: OpId,
         result: Result<u64, Failure>,
+        source: ProofSource,
+    },
+    /// C1's answer: the ownership record still names this node at this epoch
+    /// (`Ok`), or does not, or could not be read.
+    OwnershipVerified {
+        op: OpId,
+        result: Result<(), Failure>,
     },
     WebSocketOpened {
         cell: CellId,
@@ -687,6 +715,15 @@ pub enum Effect {
         cell: CellId,
         epoch: Epoch,
         position: u64,
+    },
+    /// C1 for bucket-proof acks: read `own.json` and answer whether it
+    /// still names this node at this epoch. The core holds the gated write
+    /// until `Event::OwnershipVerified` returns. Fleet-proof acks never
+    /// emit this — the ensemble seal is their fence.
+    VerifyOwnership {
+        op: OpId,
+        cell: CellId,
+        epoch: Epoch,
     },
     StopRuntime {
         op: OpId,

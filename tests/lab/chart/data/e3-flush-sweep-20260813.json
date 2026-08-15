@@ -1,0 +1,34 @@
+{
+  "collected": "2026-08-13",
+  "nodes": 4,
+  "workers": 24,
+  "phases": [
+    {
+      "flush_ms": 500,
+      "window_s": 181,
+      "acked": 94859,
+      "bundle_puts": 1429,
+      "compaction_puts": 360,
+      "p50_ms": 4.8,
+      "p99_ms": 6.1
+    },
+    {
+      "flush_ms": 2000,
+      "window_s": 181,
+      "acked": 93425,
+      "bundle_puts": 358,
+      "compaction_puts": 347,
+      "p50_ms": 5.2,
+      "p99_ms": 6.2
+    },
+    {
+      "flush_ms": 5000,
+      "window_s": 180,
+      "acked": 94694,
+      "bundle_puts": 142,
+      "compaction_puts": 346,
+      "p50_ms": 5.1,
+      "p99_ms": 5.9
+    }
+  ]
+}

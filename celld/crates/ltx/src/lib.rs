@@ -14,6 +14,7 @@
 //! Ported from litestream@v0.5.11 litestream.go:18-203 and
 //! ltx@v0.5.2 ltx.go:66-145.
 
+pub mod bundle;
 pub mod client;
 mod codec;
 pub mod compaction_level;
@@ -64,6 +65,12 @@ pub use ltx::FileInfo;
 /// A [`ReplicaClient`] that stores LTX files on the local filesystem.
 /// Re-exported from [`crate::client::file::FileReplicaClient`].
 pub use client::file::FileReplicaClient;
+
+/// The bundle overlay (celld-original, self-contained).
+/// Re-exported from [`crate::client::bundle`].
+pub use client::bundle::BundleFetcher;
+pub use client::bundle::BundleOverlayClient;
+pub use client::bundle::LocatedRow;
 
 /// The S3/R2/MinIO [`ReplicaClient`], behind the `s3` feature.
 /// Re-exported from [`crate::client::object_store::ObjectStoreClient`].

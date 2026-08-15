@@ -27,13 +27,16 @@ use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::anyhow;
+use anyhow::Context;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
 use celld_ltx::replica_compactor::ReplicaCompactor;
 use celld_ltx::Db;
 use celld_ltx::ObjectStoreClient;
 use celld_ltx::ObjectStoreConfig;
+use celld_ltx::Pos;
 use celld_ltx::Replica;
+use celld_ltx::ReplicaClient;
 use celld_ltx::TXID;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
@@ -68,6 +71,126 @@ const COMPACTION_MAX_FILES: usize = 256;
 /// input set until the client gains a streaming read and write surface.
 const COMPACTION_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// One captured-but-not-yet-uploaded L0 segment, the log tier's
+/// replication unit (`crate::node_log`).
+pub struct ShipEntry {
+    pub cell: String,
+    pub epoch: u64,
+    pub txid: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// The fleet shipper the log tier installs: one in-flight batch, all-member
+/// fsync confirmation. `false` means the batch is not fleet-durable and the
+/// gate must ride the bucket upload instead.
+pub trait Shipper: Send + Sync + 'static {
+    /// Ship one batch; `covered_seq` is the highest sequence whose frames
+    /// are all bucket-covered, which followers may truncate behind.
+    /// `Some(last_seq)` means every member confirmed the whole batch.
+    fn ship<'a>(
+        &'a self,
+        batch: &'a [ShipEntry],
+        covered_seq: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<u64>> + Send + 'a>>;
+
+    /// Called by the ship loop AFTER the shipped credits are applied: the
+    /// capture-to-credit interval must read as in-flight to the
+    /// reconfigure and seal barriers as one piece (fidelity audit,
+    /// DRIFTED #1). Default no-op for shippers with no such window.
+    fn batch_credited(&self) {}
+    /// A degraded shipper refuses instantly; the ship loop skips capture.
+    fn active(&self) -> bool;
+    /// The log epoch this shipper writes. Sequences restart at zero each
+    /// epoch, so the ship loop's truncation ledger must reset with it — a
+    /// stale covered watermark from the previous epoch would tell fresh
+    /// followers to delete entries they just fsync'd.
+    fn epoch(&self) -> u64;
+}
+
+/// The bundle sink (`crate::node_log`): one PUT per node per flush
+/// interval, carrying every dirty cell's captured L0 segments verbatim
+/// (`crate::bundle`). `true` means the bundle is durable in the bucket and
+/// every included frame may credit its cell's bucket coverage. Inactive
+/// (or absent) means the per-cell upload path owns tiering, exactly as
+/// before bundles existed.
+pub trait BundleSink: Send + Sync + 'static {
+    fn put_bundle<'a>(
+        &'a self,
+        entries: Vec<celld_ltx::bundle::BundleEntry>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+    fn active(&self) -> bool;
+    /// The un-drained rows for one cell-epoch, from the leader's own
+    /// index of the bundles it wrote. Empty when bundles are off.
+    fn rows_for(&self, cell: &str, epoch: u64) -> Vec<celld_ltx::LocatedRow>;
+    /// One bundle object's complete bytes, for slicing rows out of.
+    fn fetch_bundle<'a>(
+        &'a self,
+        source: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send + 'a>>;
+}
+
+/// The compactor-facing fetcher: one cell-epoch's view over whatever sink
+/// is currently installed. Reading the slot per call makes activation
+/// order irrelevant — a cell activated before the sink existed still sees
+/// bundles once it does.
+struct SinkFetcher {
+    slot: Arc<Mutex<Option<Arc<dyn BundleSink>>>>,
+    cell: String,
+    epoch: u64,
+}
+
+impl celld_ltx::BundleFetcher for SinkFetcher {
+    fn rows<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = celld_ltx::Result<Vec<celld_ltx::LocatedRow>>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let sink = self.slot.lock().unwrap().clone();
+            Ok(sink.map_or_else(Vec::new, |sink| sink.rows_for(&self.cell, self.epoch)))
+        })
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        located: &'a celld_ltx::LocatedRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = celld_ltx::Result<Vec<u8>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let sink = self.slot.lock().unwrap().clone();
+            let Some(sink) = sink else {
+                return Err(celld_ltx::Error::Other("no bundle sink".into()));
+            };
+            let bytes = sink
+                .fetch_bundle(&located.source)
+                .await
+                .map_err(|e| celld_ltx::Error::Other(e.to_string().into()))?;
+            Ok(celld_ltx::bundle::slice(&bytes, &located.row)?.to_vec())
+        })
+    }
+}
+
+/// The takeover interlock (`crate::node_log`): before a takeover's restore
+/// reads or seals anything, the dead prior owner's node log must be
+/// recovered into the bucket. Runs in every posture — a bucket-posture node
+/// can take over from a fleet-posture one.
+pub trait TakeoverInterlock: Send + Sync + 'static {
+    /// `prior` is the owner the takeover displaced, from the record version
+    /// the acquire consumed — carried through the decision core, so an
+    /// acquire confirmed by reconciliation names its prior exactly like one
+    /// confirmed by the CAS response. `None` means a released or absent
+    /// record, which proves the bucket complete.
+    fn ensure_recovered<'a>(
+        &'a self,
+        cell: &'a str,
+        prior: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CompactionConfig {
     min_txids: u64,
@@ -77,7 +200,7 @@ struct CompactionConfig {
 struct CellCompaction {
     cell: String,
     epoch: u64,
-    client: ObjectStoreClient,
+    client: celld_ltx::BundleOverlayClient<ObjectStoreClient>,
     local_path: PathBuf,
     queue: mpsc::UnboundedSender<CompactionWork>,
     min_txids: u64,
@@ -103,12 +226,26 @@ struct CompactionWork {
 /// started (which the sync's `db.sync` captures), never one it did not upload.
 struct Cell {
     replica: Mutex<Replica<ObjectStoreClient>>,
+    /// The same epoch-prefix client the replica holds, for uploads that run
+    /// off the replica mutex.
+    client: ObjectStoreClient,
     req_seq: AtomicU64,
     synced_seq: AtomicU64,
+    /// Highest ticket whose write is fsync'd on every ensemble member —
+    /// the log tier's proof. The gate accepts either proof, so this stays 0
+    /// forever when no shipper is installed.
+    shipped_seq: AtomicU64,
+    /// Highest TXID handed to the shipper; frames at or below it are on the
+    /// followers (or in the bucket, which restored them).
+    shipped_txid: AtomicU64,
     durable_txid: AtomicU64,
     /// Set while a sync for this cell is in flight, so the loop never runs two
     /// at once for one cell (they would serialize on the mutex and waste work).
     syncing: AtomicBool,
+    /// Wall-clock ms of the last completed sync, the pacing anchor: with a
+    /// healthy shipper the bucket runs at most one upload per flush interval
+    /// behind, which is the tier's stated lag budget.
+    last_sync_ms: AtomicU64,
     /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
     ready: Notify,
     compaction: Option<CellCompaction>,
@@ -135,6 +272,12 @@ pub struct LtxRepl {
     restore_slots: Arc<Semaphore>,
     compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
     compaction_min_txids: u64,
+    /// Woken when a gate ticket arrives, so the ship loop group-commits
+    /// without polling.
+    dirty_ship: Arc<Notify>,
+    shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>>,
+    bundle_sink: Arc<Mutex<Option<Arc<dyn BundleSink>>>>,
+    takeover_gate: Arc<Mutex<Option<Arc<dyn TakeoverInterlock>>>>,
 }
 
 impl LtxRepl {
@@ -145,7 +288,15 @@ impl LtxRepl {
         let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
         let dirty = Arc::new(Notify::new());
         let slots = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
-        tokio::spawn(sync_loop(cells.clone(), dirty.clone(), slots));
+        let shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>> = Arc::default();
+        tokio::spawn(sync_loop(
+            cells.clone(),
+            dirty.clone(),
+            slots,
+            shipper.clone(),
+            Arc::default(),
+            0,
+        ));
         Self {
             watch: watch.to_path_buf(),
             bucket: "test".into(),
@@ -159,6 +310,10 @@ impl LtxRepl {
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
             compaction_queue: None,
             compaction_min_txids: 0,
+            dirty_ship: Arc::new(Notify::new()),
+            shipper,
+            bundle_sink: Arc::default(),
+            takeover_gate: Arc::default(),
         }
     }
 
@@ -170,29 +325,20 @@ impl LtxRepl {
         min_txids: u64,
         concurrency: usize,
     ) -> Self {
-        let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
-        let dirty = Arc::new(Notify::new());
-        let sync_slots = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
-        tokio::spawn(sync_loop(cells.clone(), dirty.clone(), sync_slots));
-        let config = CompactionConfig {
-            min_txids,
-            concurrency,
-        };
-        let queue = start_compaction_loop(config);
-        Self {
-            watch: watch.to_path_buf(),
-            bucket: "test".into(),
-            prefix: String::new(),
-            endpoint: None,
-            region: "auto".into(),
-            credentials: None,
+        Self::assemble(
+            watch,
             store,
-            cells,
-            dirty,
-            restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
-            compaction_queue: Some(queue),
-            compaction_min_txids: min_txids,
-        }
+            "test".into(),
+            String::new(),
+            None,
+            "auto".into(),
+            None,
+            Some(CompactionConfig {
+                min_txids,
+                concurrency,
+            }),
+            0,
+        )
     }
 
     pub(crate) fn start(
@@ -215,14 +361,60 @@ impl LtxRepl {
                     .map_err(|error| anyhow!("build shared object store: {error}"))?
             }
         };
+        // The tiering flush interval: with a healthy shipper, at most one
+        // upload per cell per interval; it is simultaneously the bucket lag
+        // budget. 0 disables pacing.
+        let flush_ms = crate::env_vars::with_default("CELLD_LOG_FLUSH_MS", 2000)? as u64;
+        Ok(Self::assemble(
+            watch,
+            store,
+            bucket,
+            prefix,
+            endpoint,
+            region,
+            credentials,
+            compaction,
+            flush_ms,
+        ))
+    }
+
+    /// The one constructor body: every field and every background loop,
+    /// shared by production `start` and the test constructor so the two
+    /// can never drift.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        watch: &Path,
+        store: Arc<dyn ObjectStore>,
+        bucket: String,
+        prefix: String,
+        endpoint: Option<String>,
+        region: String,
+        credentials: Option<StorageCredentials>,
+        compaction: Option<CompactionConfig>,
+        flush_ms: u64,
+    ) -> Self {
         let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
         let dirty = Arc::new(Notify::new());
+        let dirty_ship = Arc::new(Notify::new());
+        let shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>> = Arc::default();
+        let bundle_sink: Arc<Mutex<Option<Arc<dyn BundleSink>>>> = Arc::default();
         // Bound how many cells upload at once so one slow cell cannot stall the
         // others and a thousand hot cells cannot open a thousand uploads.
-        let slots = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
-        tokio::spawn(sync_loop(cells.clone(), dirty.clone(), slots));
-        let compaction_queue = compaction.map(start_compaction_loop);
-        Ok(Self {
+        tokio::spawn(sync_loop(
+            cells.clone(),
+            dirty.clone(),
+            Arc::new(Semaphore::new(SYNC_CONCURRENCY)),
+            shipper.clone(),
+            bundle_sink.clone(),
+            flush_ms,
+        ));
+        tokio::spawn(ship_loop(
+            cells.clone(),
+            dirty_ship.clone(),
+            shipper.clone(),
+        ));
+        tokio::spawn(bundle_loop(cells.clone(), bundle_sink.clone(), flush_ms));
+        Self {
             watch: watch.to_path_buf(),
             bucket,
             prefix,
@@ -233,9 +425,114 @@ impl LtxRepl {
             cells,
             dirty,
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
-            compaction_queue,
+            compaction_queue: compaction.map(start_compaction_loop),
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
+            dirty_ship,
+            shipper,
+            bundle_sink,
+            takeover_gate: Arc::default(),
+        }
+    }
+
+    /// Install the fleet shipper. Fleet-durable proofs begin only after the
+    /// log record is open in the bucket — the caller guarantees the order.
+    pub fn set_shipper(&self, shipper: Arc<dyn Shipper>) {
+        *self.shipper.lock().unwrap() = Some(shipper);
+        self.dirty_ship.notify_one();
+    }
+
+    /// Install the bundle sink. Bundled tiering engages only while both
+    /// the shipper and the sink report active; every other state keeps the
+    /// per-cell upload path.
+    pub fn set_bundle_sink(&self, sink: Arc<dyn BundleSink>) {
+        *self.bundle_sink.lock().unwrap() = Some(sink);
+    }
+
+    /// Install the takeover interlock. Active in every posture.
+    pub fn set_takeover_interlock(&self, gate: Arc<dyn TakeoverInterlock>) {
+        *self.takeover_gate.lock().unwrap() = Some(gate);
+    }
+
+    /// The ensemble-change barrier: every frame ever handed to a shipper is
+    /// durable in the bucket. Old followers' fragments are abandonable
+    /// garbage exactly when this holds.
+    pub fn all_shipped_tiered(&self) -> bool {
+        self.cells.lock().unwrap().values().all(|cell| {
+            cell.durable_txid.load(Ordering::SeqCst) >= cell.shipped_txid.load(Ordering::SeqCst)
         })
+    }
+
+    /// Recovery's primitive: PUT one gathered L0 segment to the exact key
+    /// the dead leader's own upload would have used. Idempotent by key.
+    /// The highest TXID the cell's per-cell prefix already covers, over
+    /// every level. Recovery uses it to skip re-uploading rows the drain
+    /// points (compaction, eviction sync) have already folded in — one
+    /// LIST per cell instead of one PUT per historical row.
+    pub async fn covered_txid(&self, cell: &str, epoch: u64) -> u64 {
+        let client = self.client_for(cell, epoch);
+        let mut covered = 0_u64;
+        for level in 0..=1 {
+            if let Ok(files) = client.ltx_files(level, TXID(0)).await {
+                for file in files {
+                    covered = covered.max(file.max_txid.0);
+                }
+            }
+        }
+        covered
+    }
+
+    pub async fn upload_raw_l0(
+        &self,
+        cell: &str,
+        epoch: u64,
+        min_txid: u64,
+        max_txid: u64,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        self.client_for(cell, epoch)
+            .write_ltx_file(0, TXID(min_txid), TXID(max_txid), bytes)
+            .await
+            .map_err(|error| {
+                anyhow!("upload recovered l0 {cell} e{epoch} t{min_txid}-{max_txid}: {error}")
+            })?;
+        Ok(())
+    }
+
+    /// Merge contiguous single-transaction LTX segments into one segment
+    /// covering the whole range. Recovery uses it to upload each cell's
+    /// gathered tail as ONE object instead of one per row: the lab's chaos
+    /// soak measured per-kill outages growing 133 s -> 353 s because every
+    /// crash added hundreds of single-row L0 objects for the object
+    /// store's same-key throttling to fight and the next restore plan to
+    /// read. Returns None when the rows are not a contiguous ascending
+    /// chain — the caller falls back to per-row uploads, never guessing.
+    pub fn merge_l0_rows(rows: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
+        if rows.len() < 2 {
+            return None;
+        }
+        if rows.windows(2).any(|pair| pair[1].0 != pair[0].0 + 1) {
+            return None;
+        }
+        let readers: Vec<std::io::Cursor<&[u8]>> = rows
+            .iter()
+            .map(|(_, bytes)| std::io::Cursor::new(bytes.as_slice()))
+            .collect();
+        let mut compactor = celld_ltx::compactor::Compactor::new(Vec::new(), readers);
+        // The gathered frames are no-checksum WAL-segment files, so the
+        // merged header must be too — a checksummed output header fails
+        // encode validation against checksum-less inputs (the same flag
+        // ReplicaCompactor sets for the L0->L1 fold).
+        compactor.header_flags = celld_ltx::ltx::HEADER_FLAG_NO_CHECKSUM;
+        match compactor.compact() {
+            Ok(()) => Some(compactor.into_writer()),
+            Err(error) => {
+                // The fallback is safe (per-row uploads) but must never be
+                // silent again: a swallowed error here hid a dead merge
+                // through a full fleet round.
+                warn!(%error, rows = rows.len(), "recovery tail merge failed; per-row fallback");
+                None
+            }
+        }
     }
 
     fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
@@ -396,9 +693,28 @@ impl LtxRepl {
             fresh,
             took_over,
             resume_local,
+            prior,
         } = options;
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
+
+        // The takeover interlock, before anything reads or seals: a dead
+        // fleet-posture owner's acked tail may exist only on its followers,
+        // and `read_or_seal` below would otherwise fix a cut that excludes
+        // it forever. Recovery uploads the tail into the very prefixes the
+        // restore is about to consult. EVERY cold path is gated, not only
+        // takeovers: a rebooted leader whose lease returns fast reclaims
+        // its own cells through the named-me path (no takeover), and its
+        // own unrecovered log is exactly as incomplete a bucket as a dead
+        // peer's — the gate's self half covers that.
+        if !resume_local {
+            let gate = self.takeover_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.ensure_recovered(cell, took_over.then_some(prior).flatten().as_deref())
+                    .await
+                    .with_context(|| format!("node-log takeover interlock for {cell}"))?;
+            }
+        }
 
         // Reuse a preserved local eviction snapshot when it is safe to: the
         // same epoch always, the previous epoch only when we did not take the
@@ -494,15 +810,31 @@ impl LtxRepl {
         }
         let handle = Arc::new(Cell {
             replica: Mutex::new(replica),
+            client: self.client_for(cell, epoch),
             req_seq: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
+            shipped_seq: AtomicU64::new(0),
+            // Frames at or below the seed came from the bucket (or a proven
+            // snapshot); the followers only ever need what follows.
+            shipped_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
+            last_sync_ms: AtomicU64::new(epoch_ms()),
             durable_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
             compaction: self.compaction_queue.as_ref().map(|queue| CellCompaction {
                 cell: cell.to_string(),
                 epoch,
-                client: self.client_for(cell, epoch),
+                // The overlay lets compaction read bundle-resident frames
+                // beside the per-cell objects; its output stays pure
+                // per-cell L1s, which is the continuous drain.
+                client: celld_ltx::BundleOverlayClient::new(
+                    self.client_for(cell, epoch),
+                    Some(Arc::new(SinkFetcher {
+                        slot: self.bundle_sink.clone(),
+                        cell: cell.to_string(),
+                        epoch,
+                    })),
+                ),
                 local_path: Db::meta_path_for_path(&dst),
                 queue: queue.clone(),
                 min_txids: self.compaction_min_txids,
@@ -539,7 +871,7 @@ impl LtxRepl {
         cell: &str,
         epoch: u64,
         position: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, celld_logic::ProofSource)> {
         let Some(handle) = self
             .cells
             .lock()
@@ -551,13 +883,33 @@ impl LtxRepl {
         };
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dirty.notify_one();
+        self.dirty_ship.notify_one();
+        let started = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             // Register the waiter before checking, so a sync that completes
-            // between the check and the await is not missed.
+            // between the check and the await is not missed. Either proof
+            // releases the gate: the bucket upload, or every ensemble
+            // member's fsync — whichever lands first.
             let ready = handle.ready.notified();
-            if handle.synced_seq.load(Ordering::SeqCst) >= ticket {
-                return Ok(position);
+            // Prefer the fleet proof when both hold: it is the arbitrated
+            // one, and it spares the caller C1's ownership read.
+            let shipped = handle.shipped_seq.load(Ordering::SeqCst) >= ticket;
+            if handle.synced_seq.load(Ordering::SeqCst) >= ticket || shipped {
+                let source = if shipped {
+                    celld_logic::ProofSource::Fleet
+                } else {
+                    celld_logic::ProofSource::Bucket
+                };
+                tracing::debug!(
+                    target: "timing",
+                    event = "durable_wait",
+                    cell,
+                    wait_us = started.elapsed().as_micros() as u64,
+                    proof = if shipped { "fleet" } else { "bucket" },
+                    "durability proof reached"
+                );
+                return Ok((position, source));
             }
             if tokio::time::timeout_at(deadline, ready).await.is_err() {
                 anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
@@ -586,9 +938,25 @@ impl LtxRepl {
     }
 
     pub async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) {
-        // A final durability pass so no acknowledged write is stranded, then
-        // drop the managed Db (releasing the WAL) before touching the file.
-        let _ = self.sync_wait(cell, epoch, Duration::from_secs(10)).await;
+        // A final durability pass so no acknowledged write is stranded —
+        // and a FAILED pass refuses the eviction outright (fidelity
+        // audit, DRIFTED #3): removing the handle on failure hid a cell
+        // with shipped-but-unuploaded frames from all_shipped_tiered and
+        // the drain, and let a preserved snapshot later re-seed
+        // durable_txid past the truth. On refusal the handle stays
+        // registered (the barriers keep counting it, the sync loop keeps
+        // retrying) and the files stay put for a retried eviction or a
+        // local reactivation.
+        if matches!(
+            self.sync_wait(cell, epoch, Duration::from_secs(10)).await,
+            SyncWait::Failed
+        ) {
+            warn!(
+                cell,
+                epoch, "eviction refused: the final durability pass failed; the cell stays managed"
+            );
+            return;
+        }
         let removed = self
             .cells
             .lock()
@@ -761,42 +1129,91 @@ impl LtxRepl {
 
 /// One capture+upload for a cell: advance its durable position on success and
 /// wake its waiters. Everything committed before the capture is durable once
-/// uploaded, so the target is read before `db.sync`. The `rusqlite` handle is
-/// `!Sync`, so the whole pass runs on a blocking thread with `block_on` for the
-/// async upload. `Some(true)` means success, `Some(false)` means failure, and
-/// `None` means that the replica lost its database.
+/// uploaded, so the target is read before `db.sync`.
+///
+/// The capture runs under the replica mutex on a blocking thread; the upload
+/// runs OFF the mutex. A slow bucket PUT held the lock for its whole round
+/// trip, and the log tier's ship capture queued behind it — the lab measured
+/// 4-6 s ack spikes at every flush collision. Uploads are idempotent
+/// overwrites keyed by TXID, and `syncing` already guarantees one pass per
+/// cell, so staging then uploading lock-free is the same protocol
+/// `Replica::sync` runs, minus the contention.
+///
+/// `Some(true)` means success, `Some(false)` means failure, and `None` means
+/// that the replica lost its database.
 async fn sync_cell(handle: CellHandle) -> Option<bool> {
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        // Tickets taken before the capture: their writes committed before
-        // `db.sync` runs, so it captures them. Read before the capture so a
-        // ticket taken during the sync is credited by the next one, not this.
-        let captured = handle.req_seq.load(Ordering::SeqCst);
-        let mut replica = handle.replica.lock().unwrap();
+    // Tickets taken before the capture: their writes committed before
+    // `db.sync` runs, so it captures them. Read before the capture so a
+    // ticket taken during the sync is credited by the next one, not this.
+    type Staged = (u64, Vec<(u64, Vec<u8>)>);
+    let handle_ = handle.clone();
+    let staged: Option<Result<Staged, ()>> = tokio::task::spawn_blocking(move || {
+        let captured = handle_.req_seq.load(Ordering::SeqCst);
+        let mut replica = handle_.replica.lock().unwrap();
+        let from = replica.pos().txid.0 + 1;
         let db = replica.db_mut()?;
         if let Err(error) = db.sync() {
             warn!(%error, "ltx wal capture failed");
+            return Some(Err(()));
+        }
+        let dpos = match db.pos() {
+            Ok(pos) => pos,
+            Err(error) => {
+                warn!(%error, "ltx position read failed");
+                return Some(Err(()));
+            }
+        };
+        let mut files = Vec::new();
+        for txid in from..=dpos.txid.0 {
+            let path = db.ltx_path(0, TXID(txid), TXID(txid));
+            match std::fs::read(&path) {
+                Ok(bytes) => files.push((txid, bytes)),
+                Err(error) => {
+                    warn!(%error, txid, "read staged l0 failed");
+                    return Some(Err(()));
+                }
+            }
+        }
+        Some(Ok((captured, files)))
+    })
+    .await
+    .unwrap_or(Some(Err(())));
+    let (captured, files) = match staged {
+        None => return None,
+        Some(Err(())) => {
             handle.ready.notify_waiters();
             return Some(false);
         }
-        let durable_txid = match runtime.block_on(replica.sync()) {
-            Ok(()) => Some(replica.pos().txid.0),
-            Err(error) => {
-                warn!(%error, "ltx upload failed");
-                None
-            }
-        };
-        drop(replica);
-        if let Some(durable_txid) = durable_txid {
-            handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
-            handle.durable_txid.store(durable_txid, Ordering::SeqCst);
-            maybe_queue_compaction(&handle, durable_txid);
+        Some(Ok(staged)) => staged,
+    };
+    let last = files.last().map(|(txid, _)| *txid);
+    for (txid, bytes) in &files {
+        if let Err(error) = handle
+            .client
+            .write_ltx_file(0, TXID(*txid), TXID(*txid), bytes)
+            .await
+        {
+            warn!(%error, txid, "ltx upload failed");
+            handle.last_sync_ms.store(epoch_ms(), Ordering::SeqCst);
+            handle.ready.notify_waiters();
+            return Some(false);
         }
-        handle.ready.notify_waiters();
-        Some(durable_txid.is_some())
-    })
-    .await
-    .unwrap_or(Some(false))
+    }
+    if let Some(last) = last {
+        // Advance the replica's uploaded watermark; `syncing` serializes
+        // passes, so nothing else moved it meanwhile.
+        handle
+            .replica
+            .lock()
+            .unwrap()
+            .seed_pos(Pos::new(TXID(last), 0));
+        handle.durable_txid.fetch_max(last, Ordering::SeqCst);
+    }
+    handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
+    maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
+    handle.last_sync_ms.store(epoch_ms(), Ordering::SeqCst);
+    handle.ready.notify_waiters();
+    Some(true)
 }
 
 fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
@@ -1000,16 +1417,49 @@ async fn sync_loop(
     cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
     dirty: Arc<Notify>,
     slots: Arc<Semaphore>,
+    shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>>,
+    bundle_sink: Arc<Mutex<Option<Arc<dyn BundleSink>>>>,
+    flush_ms: u64,
 ) {
     loop {
         tokio::select! {
             _ = dirty.notified() => {}
             _ = tokio::time::sleep(Duration::from_millis(25)) => {}
         }
+        // The upload-cadence dial. With a healthy shipper installed, acks
+        // ride the followers, so uploads become tiering and are PACED: an
+        // immediate upload would hold the replica mutex for a bucket round
+        // trip and the ship capture would queue behind it, putting the
+        // bucket back on the ack path — the lab measured exactly that.
+        // Without a shipper (or degraded), uploads run immediately: they
+        // are the ack path again.
+        let paced = flush_ms > 0
+            && shipper
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|shipper| shipper.active());
+        // With an active bundle sink, the bundle loop owns paced tiering
+        // entirely — one PUT per node-flush instead of one per cell. This
+        // loop then serves only the unpaced (degraded) mode and the direct
+        // sync_wait callers, which are the drain points.
+        let bundling = paced
+            && bundle_sink
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|sink| sink.active());
+        let now = epoch_ms();
         let work: Vec<CellHandle> = {
             let map = cells.lock().unwrap();
             map.values()
-                .filter(|c| c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst))
+                .filter(|c| {
+                    c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
+                        && !bundling
+                        && (!paced
+                            || now.saturating_sub(c.last_sync_ms.load(Ordering::SeqCst))
+                                >= flush_ms)
+                })
                 .cloned()
                 .collect()
         };
@@ -1041,6 +1491,11 @@ async fn sync_loop(
                     {
                         break;
                     }
+                    // Under pacing, one upload per wake: the next round waits
+                    // for the flush interval instead of re-syncing here.
+                    if paced {
+                        break;
+                    }
                     if ok != Some(true) {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
@@ -1052,6 +1507,248 @@ async fn sync_loop(
                     dirty.notify_one();
                 }
             });
+        }
+    }
+}
+
+/// The bundle loop: paced like the per-cell tiering it replaces, but the
+/// unit is the node, not the cell. Every dirty cell's captured L0 segments
+/// go up as ONE object per flush interval — the Class A collapse — and the
+/// per-cell prefixes stay untouched until a drain point needs them. The
+/// crediting mirrors sync_cell: `durable_txid` means bucket-covered,
+/// whether by a per-cell object or a bundle row; the replica's own
+/// position deliberately does NOT advance, so the direct sync_wait drain
+/// still knows exactly which frames lack per-cell objects.
+async fn bundle_loop(
+    cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
+    sink: Arc<Mutex<Option<Arc<dyn BundleSink>>>>,
+    flush_ms: u64,
+) {
+    if flush_ms == 0 {
+        return;
+    }
+    let mut tick = tokio::time::interval(Duration::from_millis(flush_ms));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let installed = sink.lock().unwrap().clone();
+        let Some(active) = installed.filter(|sink| sink.active()) else {
+            continue;
+        };
+        let work: Vec<((String, u64), CellHandle)> = {
+            let map = cells.lock().unwrap();
+            map.iter()
+                .filter(|(_, cell)| {
+                    cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst)
+                })
+                .map(|(key, cell)| (key.clone(), cell.clone()))
+                .collect()
+        };
+        if work.is_empty() {
+            continue;
+        }
+        type Credits = Vec<(CellHandle, u64, u64)>;
+        let (entries, credits): (Vec<celld_ltx::bundle::BundleEntry>, Credits) =
+            tokio::task::spawn_blocking(move || {
+                let mut entries = Vec::new();
+                let mut credits = Vec::new();
+                for ((cell, epoch), handle) in work {
+                    let tickets = handle.req_seq.load(Ordering::SeqCst);
+                    let mut replica = handle.replica.lock().unwrap();
+                    let Some(db) = replica.db_mut() else { continue };
+                    if db.sync().is_err() {
+                        continue;
+                    }
+                    let Ok(pos) = db.pos() else { continue };
+                    let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
+                    let mut complete = true;
+                    for txid in from..=pos.txid.0 {
+                        let path = db.ltx_path(0, TXID(txid), TXID(txid));
+                        match std::fs::read(&path) {
+                            Ok(bytes) => entries.push(celld_ltx::bundle::BundleEntry {
+                                cell: cell.clone(),
+                                cell_epoch: epoch,
+                                txid,
+                                bytes,
+                            }),
+                            Err(error) => {
+                                warn!(%error, txid, "read staged l0 for bundle failed");
+                                complete = false;
+                                break;
+                            }
+                        }
+                    }
+                    drop(replica);
+                    if complete {
+                        credits.push((handle, tickets, pos.txid.0));
+                    }
+                }
+                (entries, credits)
+            })
+            .await
+            .unwrap_or_default();
+        if credits.is_empty() {
+            continue;
+        }
+        let count = entries.len();
+        if entries.is_empty() || active.put_bundle(entries).await {
+            if count > 0 {
+                info!(
+                    event = "log_bundle_flush",
+                    entries = count,
+                    cells = credits.len(),
+                    "flushed a bundle"
+                );
+            }
+            for (handle, tickets, position) in credits {
+                handle.durable_txid.fetch_max(position, Ordering::SeqCst);
+                handle.synced_seq.fetch_max(tickets, Ordering::SeqCst);
+                handle.last_sync_ms.store(epoch_ms(), Ordering::SeqCst);
+                // The compactor's overlay client sees bundle rows, so
+                // bundle credits queue compaction like per-cell uploads do
+                // — compaction is the continuous drain into pure layout.
+                maybe_queue_compaction(&handle, position);
+                handle.ready.notify_waiters();
+            }
+        }
+    }
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The log tier's group-commit loop, `sync_loop`'s fleet twin: wake on a
+/// gate ticket, capture every dirty cell's new L0 segments in one blocking
+/// pass, ship them as one batch, and credit the tickets the capture
+/// covered. One batch in flight is what keeps every follower's fragment
+/// contiguous, and nothing on this path waits for the bucket.
+async fn ship_loop(
+    cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
+    dirty_ship: Arc<Notify>,
+    shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>>,
+) {
+    // The truncation ledger is a core decision
+    // (celld_logic::log_tier::ShipLedger): outstanding batches carry the
+    // cells and top TXIDs, a batch is covered once every cell's durable
+    // position passes its top TXID — bundle credits do this within a
+    // flush interval — and the covered watermark rides the next append as
+    // the followers' truncate_to. This is what bounds follower disks, and
+    // the ledger's epoch reset is what keeps a stale watermark from
+    // truncating a fresh fragment.
+    let mut ledger: celld_logic::log_tier::ShipLedger<Vec<(CellHandle, u64)>> =
+        celld_logic::log_tier::ShipLedger::default();
+    loop {
+        tokio::select! {
+            _ = dirty_ship.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+        let installed = shipper.lock().unwrap().clone();
+        let Some(active) = installed.filter(|shipper| shipper.active()) else {
+            continue;
+        };
+        ledger.observe_epoch(active.epoch());
+        let work: Vec<((String, u64), CellHandle)> = {
+            let map = cells.lock().unwrap();
+            map.iter()
+                .filter(|(_, cell)| {
+                    let req = cell.req_seq.load(Ordering::SeqCst);
+                    req > cell.shipped_seq.load(Ordering::SeqCst)
+                        && req > cell.synced_seq.load(Ordering::SeqCst)
+                })
+                .map(|(key, cell)| (key.clone(), cell.clone()))
+                .collect()
+        };
+        if work.is_empty() {
+            continue;
+        }
+        let round = Instant::now();
+        type Credits = Vec<(CellHandle, u64, u64)>;
+        let (entries, credits): (Vec<ShipEntry>, Credits) =
+            tokio::task::spawn_blocking(move || {
+                let mut entries = Vec::new();
+                let mut credits = Vec::new();
+                for ((cell, epoch), handle) in work {
+                    // Tickets taken before the capture are covered by it —
+                    // the same discipline as sync_cell.
+                    let tickets = handle.req_seq.load(Ordering::SeqCst);
+                    let mut replica = handle.replica.lock().unwrap();
+                    let Some(db) = replica.db_mut() else { continue };
+                    if db.sync().is_err() {
+                        continue;
+                    }
+                    let Ok(pos) = db.pos() else { continue };
+                    let from = handle.shipped_txid.load(Ordering::SeqCst) + 1;
+                    let mut complete = true;
+                    for txid in from..=pos.txid.0 {
+                        let path = db.ltx_path(0, TXID(txid), TXID(txid));
+                        match std::fs::read(&path) {
+                            Ok(bytes) => entries.push(ShipEntry {
+                                cell: cell.clone(),
+                                epoch,
+                                txid,
+                                bytes,
+                            }),
+                            // A pruned L0 the bucket already holds is not a
+                            // gap the followers need filled; anything else
+                            // leaves the cell uncredited for this round.
+                            Err(_) if txid <= handle.durable_txid.load(Ordering::SeqCst) => {}
+                            Err(_) => {
+                                complete = false;
+                                break;
+                            }
+                        }
+                    }
+                    drop(replica);
+                    if complete {
+                        credits.push((handle, tickets, pos.txid.0));
+                    }
+                }
+                (entries, credits)
+            })
+            .await
+            .unwrap_or_default();
+        if credits.is_empty() {
+            continue;
+        }
+        ledger.advance(|cells| {
+            cells
+                .iter()
+                .all(|(handle, txid)| handle.durable_txid.load(Ordering::SeqCst) >= *txid)
+        });
+        let covered_seq = ledger.covered_seq();
+        let captured_ms = round.elapsed().as_millis() as u64;
+        let shipped = if entries.is_empty() {
+            Some(covered_seq)
+        } else {
+            active.ship(&entries, covered_seq).await
+        };
+        if let Some(last_seq) = shipped {
+            if last_seq > covered_seq {
+                ledger.shipped(
+                    last_seq,
+                    credits
+                        .iter()
+                        .map(|(handle, _, position)| (handle.clone(), *position))
+                        .collect(),
+                );
+            }
+            info!(
+                event = "log_ship_round",
+                entries = entries.len(),
+                cells = credits.len(),
+                capture_ms = captured_ms,
+                ship_ms = round.elapsed().as_millis() as u64 - captured_ms,
+                "shipped a log batch"
+            );
+            for (handle, tickets, position) in credits {
+                handle.shipped_txid.fetch_max(position, Ordering::SeqCst);
+                handle.shipped_seq.fetch_max(tickets, Ordering::SeqCst);
+                handle.ready.notify_waiters();
+            }
+            active.batch_credited();
         }
     }
 }

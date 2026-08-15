@@ -15,7 +15,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 JAR_URL=https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-JAR_SHA256=e22f8ffb4bacdea0a871f444dd94fe5fb0d8013b3388ae39e82e26f852c735d5
+# Upstream's v1.8.0 is a rolling pre-release whose assets get rebuilt; the
+# pin tracks the current asset (last verified 2026-08-13, asset updated
+# upstream 2026-08-11) and the pinned VERDICTS below are the real oracle —
+# a TLC that disagrees with them fails this script loudly.
+JAR_SHA256=ab323b79802aedc3203b3f9af37c6aca3ed43f4e0225b36f2aa77b26de46c05f
 
 if [ ! -f tla2tools.jar ]; then
   echo "fetching tla2tools.jar (v1.8.0)"
@@ -45,6 +49,24 @@ FAST_SET=(
   "BrokenPreviousEpochReuse.cfg  CelldPersistence.tla pass" # belt-and-braces: the took_over guard is redundant under epoch monotonicity (upstream README)
   "SealedRestore.cfg             CelldPersistence.tla pass" # the epoch seal: post-seal stale uploads never resurrect
   "UnsealedRestore.cfg           CelldPersistence.tla fail" # same protocol without the seal: the empty-epoch resurrection
+  "CelldAckFence.cfg             CelldAckFence.tla    pass" # PROPOSED ack fence: ensemble arbitrates fleet proofs, C1 keeps bucket proofs
+  "AckFenceV0.cfg                CelldAckFence.tla    fail" # v0 as shipped (history): the resume-vs-release race lost an acked write DESPITE C1
+  "BrokenResumeReusesEpoch.cfg   CelldAckFence.tla    fail" # the released fast path needs the resume fix
+  "BrokenBucketAckSkipsRead.cfg  CelldAckFence.tla    fail" # C1 stays load-bearing on the bucket path
+  "AckFenceBeltAndBraces.cfg     CelldAckFence.tla    pass" # alternative fix: released takeovers recover (needs released_by)
+  "CelldLogTier.cfg              CelldLogTier.tla     pass" # PROPOSED in-fleet log tier (wiki/designs/optimizing-writes.md)
+  "BrokenLogZombieAppend.cfg     CelldLogTier.tla     fail" # obligation #2: follower seal marks are load-bearing
+  "BrokenLogReconfigNoFlush.cfg  CelldLogTier.tla     fail" # the empty join requires the force-tier
+  "BrokenLogTakeoverBlind.cfg    CelldLogTier.tla     fail" # takeover must consult the log record
+  "BrokenLogAckLocal.cfg         CelldLogTier.tla     fail" # the E1 seal trap: gate-off without the tier
+  "BrokenLogCertifyUnsealed.cfg  CelldLogTier.tla     fail" # certify only from a sealed member
+  "BrokenLogReopenOpen.cfg       CelldLogTier.tla     fail" # a restart may only reopen past a SEALED record (owned_epoch recover-first)
+  "BrokenLogBundleCreditNoCheck.cfg CelldLogTier.tla  fail" # bundle credits require the post-PUT record check (bundle_credit_allowed)
+  "BrokenLogBundleGcBlind.cfg    CelldLogTier.tla     fail" # bundle GC deletes only per-cell-covered bundles (bundle_deletable)
+  "BrokenLogRecoveryEpochFilter.cfg CelldLogTier.tla  fail" # recovery gathers EVERY retained bundle, not one epoch's
+  "BrokenLogFragmentGcOpen.cfg   CelldLogTier.tla     fail" # fragment GC never collects the open current-epoch witness (fragment_closed)
+  "BrokenLogGracefulSealBundleOnly.cfg CelldLogTier.tla fail" # the graceful seal requires per-cell coverage; bundle credit is not enough
+  "BrokenLogSealAmnesiac.cfg     CelldLogTier.tla     fail" # the no-witness seal must consult the activation flag: loss is a record, never silent
 )
 FULL_SET=(
   "CelldLeaseFixed.cfg       CelldLease.tla          pass"

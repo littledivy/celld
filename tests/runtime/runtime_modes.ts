@@ -197,6 +197,9 @@ async function transientlyUnreachableOwnerIsRedispatched(): Promise<void> {
       ],
       env: {
         CELLD_TTL_MS: "10000",
+        // Bucket posture pinned: this suite asserts ack-time C1 reads,
+        // which the fleet default (2026-08-14) legitimately skips.
+        CELLD_DURABILITY: "bucket",
         CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
         AWS_ACCESS_KEY_ID: accessKey,
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -375,6 +378,9 @@ async function truncatedPeerBodyIsNotReportedAsSuccess(
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_NODE: `truncated-proxy-${mode}`,
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -524,6 +530,9 @@ async function nodeLeaseUsesDedicatedStorageTransport(): Promise<void> {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "dedicated-lease-transport",
       CELLD_TTL_MS: "1000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -662,6 +671,9 @@ async function cellsOfOneClassShareModuleScope(): Promise<void> {
       CELLD_NODE: "shared-scope",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -847,6 +859,9 @@ async function cellEventOrderingSurvivesConcurrency(): Promise<void> {
       CELLD_NODE: "event-order",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -953,6 +968,9 @@ async function concurrentBlockConcurrencyWhileStaysAtomic(): Promise<void> {
       CELLD_NODE: "input-gate",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -1072,6 +1090,9 @@ async function socketFramesStayOrderedPerSocket(): Promise<void> {
       CELLD_NODE: "ws-order",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -1196,6 +1217,9 @@ async function actorFetchCyclesRemainReentrant(): Promise<void> {
       CELLD_NODE: "reentrant-fetch",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -1308,6 +1332,9 @@ async function coldActivationsRespectDedicatedBudget(): Promise<void> {
       CELLD_NODE: "activation-budget",
       CELLD_ACTIVATIONS: "2",
       CELLD_TTL_MS: "10000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -1379,6 +1406,9 @@ async function cancelledColdRoutesReleaseActivationAdmission(): Promise<void> {
       CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}`,
       CELLD_ACTIVATIONS: "1",
       CELLD_TTL_MS: "10000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "60",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -1756,7 +1786,14 @@ async function plannedReloadRetiresColdRestore(): Promise<void> {
         CELLD_WATCH: directory,
         CELLD_NODE: node,
         ...(internalPort === undefined ? {} : { CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}` }),
-        CELLD_TTL_MS: "1000",
+        // 2s, not 1s: the final warm-resume assertion requires the
+        // predecessor's lease to outlive the replacement's boot, and a
+        // debug build's boot sits within ~10ms of a 1s window on a dev
+        // machine — the test flapped on binary size alone.
+        CELLD_TTL_MS: "2000",
+        // Bucket posture pinned: this suite asserts ack-time C1 reads,
+        // which the fleet default (2026-08-14) legitimately skips.
+        CELLD_DURABILITY: "bucket",
         CELLD_SHUTDOWN_DRAIN_MS: "2000",
         AWS_ACCESS_KEY_ID: "standalone-access",
         AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -1911,6 +1948,9 @@ async function activationWaitsForIsolateStartup(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_TTL_MS: "10000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       CELLD_TEST_CELL_STARTUP_BARRIER: barrier,
       AWS_ACCESS_KEY_ID: "standalone-access",
@@ -2090,6 +2130,9 @@ async function failedIsolateStartupDoesNotPoisonIngress(): Promise<void> {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "failed-isolate-startup",
       CELLD_TTL_MS: "10000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       CELLD_TEST_CELL_STARTUP_FAILURE: "1",
       AWS_ACCESS_KEY_ID: "standalone-access",
@@ -2166,6 +2209,9 @@ async function stalledLeaseRenewalStillSelfFences(): Promise<void> {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "stall-fence-node",
       CELLD_TTL_MS: "1000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "600",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -2246,6 +2292,9 @@ async function stalledStorageFailsRequestsInBoundedTime(): Promise<void> {
       // Long TTL: this test is about the REQUEST path's storage bound, not
       // about the lease watchdog fencing the process.
       CELLD_TTL_MS: "600000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "600",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -2344,6 +2393,9 @@ async function sameNodeWakeReusesLocalReplica(): Promise<void> {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "reuse-node",
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "3",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",
@@ -2445,6 +2497,9 @@ async function slowRestoreOutlivesOperationDeadline(): Promise<void> {
         CELLD_WATCH: directory,
         CELLD_NODE: node,
         CELLD_TTL_MS: "1000",
+        // Bucket posture pinned: this suite asserts ack-time C1 reads,
+        // which the fleet default (2026-08-14) legitimately skips.
+        CELLD_DURABILITY: "bucket",
         CELLD_SHUTDOWN_DRAIN_MS: "1000",
         CELLD_OPERATION_DEADLINE_MS: String(operationDeadlineMs),
         AWS_ACCESS_KEY_ID: "standalone-access",
@@ -2550,6 +2605,9 @@ async function localCacheStaysBoundedAndPrunedCellsStillWake(): Promise<void> {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "cache-node",
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "3",
       // One page-ish: every preserved replica exceeds it, so the cache is
       // driven to its floor and the prune path is exercised for real.
@@ -2654,6 +2712,9 @@ async function watchdogAloneFencesWithinTheModelledBound(): Promise<void> {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "watchdog-conformance-node",
       CELLD_TTL_MS: String(ttlMs),
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "600",
       // Only the watchdog may fence, so this test fails if it is removed.
       CELLD_TEST_DISABLE_RENEWAL_FENCE: "1",
@@ -2761,6 +2822,9 @@ async function dueAlarmsDispatchWhileMaintenanceIsLoaded(): Promise<void> {
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "dispatch-node",
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       // Hibernate quickly so the alarm fires through the WAKE path — the one
       // that must not queue behind maintenance — rather than resident polling.
       CELLD_IDLE_EVICT_S: "2",
@@ -2903,6 +2967,9 @@ async function replicationGateHoldsConsumeDelete(
       // replica cannot prove. The fault this test is named for is applied
       // after arming, the state whose behaviour it exists to observe.
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts ack-time C1 reads,
+      // which the fleet default (2026-08-14) legitimately skips.
+      CELLD_DURABILITY: "bucket",
       CELLD_ALARM_RESIDENT_MS: "2000",
       CELLD_IDLE_EVICT_S: "3",
       AWS_ACCESS_KEY_ID: "standalone-access",

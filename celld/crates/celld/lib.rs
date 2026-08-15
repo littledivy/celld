@@ -25,6 +25,7 @@ pub mod fleet;
 pub mod js;
 pub mod ltx_repl;
 pub mod memory;
+pub mod node_log;
 mod otlp;
 pub mod ownership_store;
 pub mod peer_auth;

@@ -2315,6 +2315,19 @@ configure() {
       if [[ -n "${LAB_MAX_RESIDENT_CELLS:-}" ]]; then
         printf '%s\n' "CELLD_MAX_RESIDENT_CELLS=$LAB_MAX_RESIDENT_CELLS"
       fi
+      # The log-tier durability posture (fleet | bucket). Unset keeps the
+      # binary's default (bucket).
+      if [[ -n "${LAB_DURABILITY:-}" ]]; then
+        printf '%s\n' "CELLD_DURABILITY=$LAB_DURABILITY"
+      fi
+      # Bundle the paced tiering (one PUT per node-flush).
+      if [[ -n "${LAB_LOG_BUNDLE:-}" ]]; then
+        printf '%s\n' "CELLD_LOG_BUNDLE=$LAB_LOG_BUNDLE"
+      fi
+      # The flush dial (ms between bundle PUTs); E3 sweeps it.
+      if [[ -n "${LAB_LOG_FLUSH_MS:-}" ]]; then
+        printf '%s\n' "CELLD_LOG_FLUSH_MS=$LAB_LOG_FLUSH_MS"
+      fi
       # Telemetry: wide events as Parquet into the fleet bucket, sampled
       # so the instrument never becomes the workload.
       if [[ "$LAB_OTEL" == 1 ]]; then
@@ -2967,7 +2980,7 @@ diagnose() {
     --bucket "s3://$LAB_BUCKET" \
     --endpoint "$LAB_ENDPOINT" \
     --region "$LAB_R2_REGION" \
-    "${peer_args[@]}"
+    ${peer_args[@]+"${peer_args[@]}"}
 }
 
 listener_backlog() {

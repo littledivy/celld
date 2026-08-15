@@ -151,6 +151,9 @@ export async function revokedControlCredentialDoesNotStopServing(): Promise<void
       CELLD_CONFIG_DIR: configDirectory,
       TMPDIR: runtimeDirectory,
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       AWS_EC2_METADATA_DISABLED: "true",
       RUST_LOG: "info",
@@ -239,6 +242,9 @@ export async function twoCachedManagedNodesStartWhileControlIsUnavailable(): Pro
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     CELLD_TTL_MS: "60000",
+    // Bucket posture pinned: this suite asserts pre-fleet-default
+    // semantics (idle I/O counts, ack-time C1 reads).
+    CELLD_DURABILITY: "bucket",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
@@ -350,6 +356,9 @@ export async function warmManagedRestartUsesSavedEnrollment(): Promise<void> {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     CELLD_TTL_MS: "60000",
+    // Bucket posture pinned: this suite asserts pre-fleet-default
+    // semantics (idle I/O counts, ack-time C1 reads).
+    CELLD_DURABILITY: "bucket",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_EC2_METADATA_DISABLED: "true",
     RUST_LOG: "error",
@@ -521,6 +530,9 @@ export async function twoBareManagedNodesProxyAndFailOver(): Promise<void> {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     CELLD_TTL_MS: "1000",
+    // Bucket posture pinned: this suite asserts pre-fleet-default
+    // semantics (idle I/O counts, ack-time C1 reads).
+    CELLD_DURABILITY: "bucket",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_EC2_METADATA_DISABLED: "true",
@@ -743,6 +755,9 @@ export async function alarmOnlyWritesAreDurablyReplicated(): Promise<void> {
     CELLD_CONFIG_DIR: configDirectory,
     TMPDIR: runtimeDirectory,
     CELLD_TTL_MS: "1000",
+    // Bucket posture pinned: this suite asserts pre-fleet-default
+    // semantics (idle I/O counts, ack-time C1 reads).
+    CELLD_DURABILITY: "bucket",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     // Alarms in this test are always due within 100 ms; keep their cell

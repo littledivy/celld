@@ -29,6 +29,7 @@ fn acquire_for_request(state: &mut State, request: u64, cell: &str) -> Vec<Effec
     assert!(on_event(
         state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec: spec(NodeLeaseMode::Lazy),
         },
@@ -148,6 +149,7 @@ fn idle_lazy_startup_is_io_free_and_failed_acquire_precedes_cell_ownership() {
     assert!(on_event(
         &mut state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec: spec(NodeLeaseMode::Lazy),
         },
@@ -247,6 +249,7 @@ fn shadow_release_is_recorded_once_per_active_lifecycle_without_releasing() {
     let read = only(on_event(
         &mut state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec: spec(NodeLeaseMode::Shadow),
         },

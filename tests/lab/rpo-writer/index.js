@@ -13,6 +13,13 @@ export class Writer {
       this.sql.exec("INSERT OR IGNORE INTO log(seq) VALUES (?)", seq);
       return new Response(String(seq));
     }
+    if (url.pathname.endsWith("/dump")) {
+      // The hole-proof audit read: every stored seq. A max-based check
+      // cannot see an interior hole once later writes rebuild the max;
+      // the ledger verifies acked ⊆ stored against this instead.
+      const rows = this.sql.exec("SELECT seq FROM log ORDER BY seq").toArray();
+      return new Response(rows.map((r) => r.seq).join(","));
+    }
     if (url.pathname.endsWith("/max")) {
       const row = this.sql
         .exec("SELECT COALESCE(MAX(seq), 0) AS m FROM log")

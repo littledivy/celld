@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 #[cfg(test)]
+mod ack_fence;
+#[cfg(test)]
 mod activation_budget;
 #[cfg(test)]
 #[cfg(test)]
@@ -27,6 +29,12 @@ mod lazy_node_lease;
 mod lease_safety;
 #[cfg(test)]
 mod lease_skew;
+#[cfg(test)]
+mod log_evict_units;
+#[cfg(test)]
+mod log_ship;
+#[cfg(test)]
+mod log_tier;
 #[cfg(test)]
 mod logic_predicates;
 #[cfg(test)]
@@ -59,7 +67,7 @@ mod websocket_close;
 mod worker_routing;
 
 use celld_logic::{
-    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
+    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord, ProofSource,
     RequestError, RestoreOutcome, Route, State,
 };
 #[cfg(test)]
@@ -192,6 +200,7 @@ fn establish_node_lease(state: &mut State, ttl_ms: u64) -> Vec<Effect> {
     let read = one(on_event(
         state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec: node_spec(ttl_ms),
         },
@@ -228,6 +237,7 @@ fn op(effect: &Effect) -> OpId {
         | Effect::ReadCapacityPeers { op, .. }
         | Effect::CasOwner { op, .. }
         | Effect::ReleaseOwner { op, .. }
+        | Effect::VerifyOwnership { op, .. }
         | Effect::Restore { op, .. }
         | Effect::StartRuntime { op, .. }
         | Effect::Publish { op, .. }
@@ -443,9 +453,10 @@ fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
                 fresh: false,
                 took_over: true,
                 resume_local: false,
+                ref prior,
             },
             ..
-        }
+        } if prior.as_deref() == Some("n2")
     ));
 }
 
@@ -592,9 +603,82 @@ fn ambiguous_cas_is_reconciled_without_advancing_the_epoch_twice() {
                 fresh: true,
                 took_over: false,
                 resume_local: false,
+                prior: None,
             },
             ..
         }
+    ));
+}
+
+/// The v0 ambiguous-CAS window, closed: a takeover whose acquire the store
+/// answered ambiguously and whose reconcile read confirmed it must name the
+/// displaced owner in its restore spec exactly like a directly-confirmed
+/// one — the node-log takeover interlock runs off that name, and losing it
+/// here skipped recovery of the dead owner's acked tail.
+#[test]
+fn reconcile_confirmed_takeover_names_the_prior_owner() {
+    let mut state = State::new("n1", config(1));
+    let read = begin(&mut state, 1, "a");
+    let lease = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            now_ms: 0,
+            result: Ok(Some(OwnerRecord {
+                node: Some("n2".into()),
+                epoch: 7,
+                etag: "foreign-etag".into(),
+            })),
+        },
+    ));
+    let claim = one(on_event(
+        &mut state,
+        Event::NodeLeaseRead {
+            op: op(&lease),
+            now_ms: 1_000,
+            result: Ok(None),
+        },
+    ));
+    assert!(matches!(
+        claim,
+        Effect::CasOwner {
+            epoch: 8,
+            takeover: true,
+            ..
+        }
+    ));
+    let reconcile = one(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&claim),
+            result: Err(Failure::Ambiguous),
+        },
+    ));
+    assert!(matches!(reconcile, Effect::ReadOwner { .. }));
+    let restore = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&reconcile),
+            now_ms: 0,
+            result: Ok(Some(OwnerRecord {
+                node: Some("n1".into()),
+                epoch: 8,
+                etag: "landed".into(),
+            })),
+        },
+    ));
+    assert!(matches!(
+        restore,
+        Effect::Restore {
+            spec: celld_logic::RestoreSpec {
+                epoch: 8,
+                fresh: false,
+                took_over: true,
+                resume_local: false,
+                ref prior,
+            },
+            ..
+        } if prior.as_deref() == Some("n2")
     ));
 }
 
@@ -1870,6 +1954,7 @@ fn a_configured_node_restart_replaces_its_prior_process_generation() {
     let read = one(on_event(
         &mut state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec: node_spec(90),
         },
@@ -1911,6 +1996,7 @@ fn a_clean_generation_handoff_resumes_local_epochs_without_owner_io() {
     let read = one(on_event(
         &mut state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec,
         },
@@ -2024,6 +2110,7 @@ fn an_expired_clean_generation_never_resumes_local_cells() {
     let read = one(on_event(
         &mut state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec,
         },
@@ -2119,6 +2206,7 @@ fn ambiguous_node_lease_create_is_reconciled_by_exact_generation() {
     let read = one(on_event(
         &mut state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec: node_spec(90),
         },
@@ -2437,6 +2525,7 @@ fn a_write_response_is_withheld_until_durable() {
         Event::DurableReached {
             op: gate_op,
             result: Ok(5),
+            source: ProofSource::Fleet,
         },
     ));
     assert_eq!(
@@ -2470,6 +2559,7 @@ fn a_failed_durability_proof_fails_the_write_and_resets_the_cell() {
         Event::DurableReached {
             op: op(&gate),
             result: Err(Failure::Ambiguous),
+            source: ProofSource::Fleet,
         },
     );
     assert_eq!(
@@ -2529,6 +2619,7 @@ fn a_short_durable_position_fails_the_write_rather_than_acking() {
         Event::DurableReached {
             op: op(&gate),
             result: Ok(4),
+            source: ProofSource::Fleet,
         },
     );
     assert_eq!(
@@ -2574,7 +2665,8 @@ fn fencing_fails_an_inflight_output_gate() {
         &mut state,
         Event::DurableReached {
             op: gate_op,
-            result: Ok(5)
+            result: Ok(5),
+            source: ProofSource::Fleet,
         }
     )
     .is_empty());
@@ -2636,6 +2728,7 @@ fn a_gated_write_blocks_eviction_until_released() {
         Event::DurableReached {
             op: op(&gate),
             result: Ok(5),
+            source: ProofSource::Fleet,
         },
     );
     let _ = on_event(&mut state, Event::ActivityFinished { request: 7 });
@@ -2701,6 +2794,7 @@ fn a_stale_durable_reached_is_ignored() {
         Event::DurableReached {
             op: op(&gate),
             result: Ok(5),
+            source: ProofSource::Fleet,
         },
     );
     // A duplicate answer for the same drained op produces nothing.
@@ -2708,7 +2802,8 @@ fn a_stale_durable_reached_is_ignored() {
         &mut state,
         Event::DurableReached {
             op: op(&gate),
-            result: Ok(5)
+            result: Ok(5),
+            source: ProofSource::Fleet,
         }
     )
     .is_empty());
@@ -2932,6 +3027,21 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     Err(Failure::Ambiguous)
                 } else {
                     Ok(position)
+                },
+                source: if rng.next().is_multiple_of(2) {
+                    ProofSource::Fleet
+                } else {
+                    ProofSource::Bucket
+                },
+            },
+            // C1's read for a bucket-proof gate; this schedule keeps
+            // ownership intact, so an honest store answers yes.
+            Effect::VerifyOwnership { op, .. } => Event::OwnershipVerified {
+                op,
+                result: if fail {
+                    Err(Failure::Ambiguous)
+                } else {
+                    Ok(())
                 },
             },
             // The gate's terminal signal. This lease-disabled schedule never

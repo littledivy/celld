@@ -265,6 +265,11 @@ impl Replication {
         })
     }
 
+    /// The log tier installs its shipper and takeover interlock here.
+    pub fn ltx(&self) -> Arc<LtxRepl> {
+        self.ltx.clone()
+    }
+
     async fn restore(
         &self,
         cell: &str,
@@ -276,6 +281,7 @@ impl Replication {
             fresh: spec.fresh,
             took_over: spec.took_over,
             resume_local: spec.resume_local,
+            prior: spec.prior.clone(),
         };
         let activated = self.ltx.activate(options).await?;
         Ok((activated.path, activated.restored))
@@ -355,10 +361,16 @@ impl Replication {
     }
 
     /// The output-gate durability wait: return the committed-write position the
-    /// replica has proved durable, at least covering `position`. The replicator
-    /// batches concurrent writes to one cell behind a background sync and
-    /// reports the real durable position.
-    async fn await_durable(&self, cell: &str, epoch: u64, position: u64) -> anyhow::Result<u64> {
+    /// replica has proved durable, at least covering `position`, and which
+    /// mechanism proved it (the fences differ; see `celld_logic::ProofSource`).
+    /// The replicator batches concurrent writes to one cell behind a
+    /// background sync and reports the real durable position.
+    async fn await_durable(
+        &self,
+        cell: &str,
+        epoch: u64,
+        position: u64,
+    ) -> anyhow::Result<(u64, celld_logic::ProofSource)> {
         self.ltx.await_durable(cell, epoch, position).await
     }
 
@@ -773,17 +785,18 @@ impl RuntimeManager {
     }
 
     /// The output-gate durability wait (see `Replication::await_durable`).
-    /// Returns the proved durable position; with no replicator every position is
-    /// trivially durable.
+    /// Returns the proved durable position and its proof source; with no
+    /// replicator every position is trivially durable, and the fleet source
+    /// keeps the gate read-free exactly like the old immediate release.
     pub async fn await_durable(
         &self,
         cell: &str,
         epoch: u64,
         position: u64,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, celld_logic::ProofSource)> {
         match &self.replication {
             Some(replication) => replication.await_durable(cell, epoch, position).await,
-            None => Ok(position),
+            None => Ok((position, celld_logic::ProofSource::Fleet)),
         }
     }
 

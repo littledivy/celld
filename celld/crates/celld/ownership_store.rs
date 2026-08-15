@@ -167,6 +167,19 @@ impl BucketOwnership {
         self
     }
 
+    pub fn lease_ttl_ms(&self) -> u64 {
+        self.lease_ttl_ms
+    }
+
+    /// The store's own transport, shared with the log tier. A fresh client
+    /// costs tens of milliseconds of rustls setup at boot, and boot speed is
+    /// load-bearing: the clean-reload resume window is the predecessor's
+    /// remaining lease TTL, and two extra client constructions were enough
+    /// to miss it under the private suite's one-second leases.
+    pub fn bucket_client(&self) -> Bucket {
+        self.bucket.clone()
+    }
+
     /// The counters this node publishes to its peers.
     pub fn live(&self) -> Arc<LiveLoad> {
         self.live.clone()
@@ -188,11 +201,12 @@ impl BucketOwnership {
         let Some((owner, etag)) = load_json::<OwnerWireOwned>(&self.bucket, &key).await? else {
             return Ok(None);
         };
-        Ok(Some(OwnerRecord {
+        let record = OwnerRecord {
             node: (!owner.node.is_empty()).then_some(owner.node),
             epoch: owner.epoch,
             etag,
-        }))
+        };
+        Ok(Some(record))
     }
 
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {

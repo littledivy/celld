@@ -488,6 +488,34 @@ impl Bucket {
         }
     }
 
+    /// Batched delete: the S3-family backends fold this into DeleteObjects
+    /// requests (up to 1,000 keys per class A operation) — the lab priced
+    /// bundle GC's one-key-at-a-time deletes at 9k operations an hour.
+    /// Returns the keys that are now gone; an absent key counts as gone,
+    /// and a key that fails stays listed for the next pass.
+    pub async fn delete_many(&self, keys: &[String]) -> Vec<String> {
+        let locations = futures_util::stream::iter(
+            keys.iter()
+                .map(|key| Ok(Path::from(self.key(key).as_str())))
+                .collect::<Vec<_>>(),
+        )
+        .boxed();
+        let mut gone = Vec::with_capacity(keys.len());
+        let mut results = self.store.delete_stream(locations);
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(path) => gone.push(self.unkey(path.as_ref()).to_string()),
+                Err(Error::NotFound { path, .. }) => {
+                    gone.push(self.unkey(&path).to_string());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "batched delete left a key for the next pass");
+                }
+            }
+        }
+        gone
+    }
+
     /// Every object under `prefix/`; the client paginates internally.
     /// Listed keys come back the way the caller wrote them, because the
     /// caller parses them and knows nothing of the fleet's prefix.

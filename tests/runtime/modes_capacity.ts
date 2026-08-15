@@ -92,6 +92,9 @@ export async function concurrentCapacityHandoffsReserveBeforeActivation(): Promi
         CELLD_NODE: node.name,
         CELLD_ACTIVATIONS: String(node.activations),
         CELLD_TTL_MS: "10000",
+        // Bucket posture pinned: this suite asserts pre-fleet-default
+        // semantics (idle I/O counts, ack-time C1 reads).
+        CELLD_DURABILITY: "bucket",
         CELLD_IDLE_EVICT_S: "3600",
         CELLD_MAX_RESIDENT_CELLS: String(node.max),
         CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
@@ -156,6 +159,27 @@ export async function concurrentCapacityHandoffsReserveBeforeActivation(): Promi
     }
     for (const node of nodes) assert.ok(bucket.readText(`nodes/${node.name}.json`));
 
+    // The stale-advisory forgeries below overwrite each target's lease
+    // record, which steals the etag its owner renews against; a renewal
+    // landing between the forgery and the burst is (correctly) rejected
+    // and the node self-fences. Renewals run every TTL/3, so anchor the
+    // forgery right AFTER each target's next renewal lands — the burst
+    // then always has a full renewal period of quiet, at any phase.
+    {
+      const putsTo = (key: string) =>
+        bucket.requests.filter((request) =>
+          request.method === "PUT" && request.pathname.endsWith(`/${key}`)
+        ).length;
+      for (const node of [nodes[1], nodes[2], nodes[3]]) {
+        const key = `nodes/${node.name}.json`;
+        const before = putsTo(key);
+        const renewalDeadline = Date.now() + 5_000;
+        while (putsTo(key) === before && Date.now() < renewalDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.ok(putsTo(key) > before, `${node.name} must renew before the forgery`);
+      }
+    }
     // Model the release-lab race: target A has one real slot left, but its
     // advisory record is stale and says zero residents. Full target B says
     // one, while spare target C says two, so both simultaneous handoffs first
@@ -255,6 +279,9 @@ export async function capacitySamplingOutrunsSlowMaintenanceSweep(): Promise<voi
   const environment = {
     TMPDIR: runtime,
     CELLD_TTL_MS: "3000",
+    // Bucket posture pinned: this suite asserts pre-fleet-default
+    // semantics (idle I/O counts, ack-time C1 reads).
+    CELLD_DURABILITY: "bucket",
     CELLD_IDLE_EVICT_S: "1",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_ACCESS_KEY_ID: "standalone-access",
@@ -384,6 +411,9 @@ export async function idleEvictionRechecksAfterSlowReplicaVerification(): Promis
     env: {
       TMPDIR: runtime,
       CELLD_TTL_MS: "3000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "4",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
       AWS_ACCESS_KEY_ID: "standalone-access",
@@ -493,6 +523,9 @@ export async function fullNodeDeclinesPlacementsToSpare(): Promise<void> {
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
     CELLD_TTL_MS: "3000",
+    // Bucket posture pinned: this suite asserts pre-fleet-default
+    // semantics (idle I/O counts, ack-time C1 reads).
+    CELLD_DURABILITY: "bucket",
     CELLD_IDLE_EVICT_S: "3600",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_ACCESS_KEY_ID: "standalone-access",
@@ -896,6 +929,9 @@ export async function rssLatchedNodeRefusesAdmissionToSpare(): Promise<void> {
   const children: Deno.ChildProcess[] = [];
   const commonEnvironment = {
     CELLD_TTL_MS: "3000",
+    // Bucket posture pinned: this suite asserts pre-fleet-default
+    // semantics (idle I/O counts, ack-time C1 reads).
+    CELLD_DURABILITY: "bucket",
     CELLD_IDLE_EVICT_S: "3600",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
     AWS_ACCESS_KEY_ID: "standalone-access",
@@ -1100,6 +1136,9 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
       CELLD_NODE: "transient-capacity",
       CELLD_ACTIVATIONS: "8",
       CELLD_TTL_MS: "3000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "8",
       CELLD_EVICTIONS: "4",
@@ -1205,6 +1244,9 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
         CELLD_NODE: "transient-capacity-ingress",
         CELLD_ACTIVATIONS: "4",
         CELLD_TTL_MS: "3000",
+        // Bucket posture pinned: this suite asserts pre-fleet-default
+        // semantics (idle I/O counts, ack-time C1 reads).
+        CELLD_DURABILITY: "bucket",
         CELLD_IDLE_EVICT_S: "3600",
         CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
         AWS_ACCESS_KEY_ID: "standalone-access",
@@ -1318,6 +1360,9 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       CELLD_NODE: "pressure-sticky",
       CELLD_ACTIVATIONS: "4",
       CELLD_TTL_MS: "3000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "8",
       CELLD_EVICTIONS: "4",
@@ -1562,6 +1607,9 @@ export async function abandonedCapacityWaitIsCancelledNotRetained(): Promise<voi
       CELLD_NODE: "cap-cancel-node",
       CELLD_INTERNAL_ADDR: `127.0.0.1:${internalPort}`,
       CELLD_TTL_MS: "10000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_IDLE_EVICT_S: "3600",
       CELLD_MAX_RESIDENT_CELLS: "1",
       CELLD_CLOUD_RESTART_ON_DEPLOY: "0",

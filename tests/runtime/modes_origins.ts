@@ -178,6 +178,9 @@ export async function sameWorkerServesAcrossRuntimeModes(
 
   const commonEnvironment = {
     CELLD_TTL_MS: "1000",
+    // Bucket posture pinned: this suite asserts pre-fleet-default
+    // semantics (idle I/O counts, ack-time C1 reads).
+    CELLD_DURABILITY: "bucket",
     CELLD_PRESENCE_HEARTBEAT_MS: "100",
     CELLD_PRESENCE_SHADOW: "1",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",

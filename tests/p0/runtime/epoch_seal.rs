@@ -46,6 +46,7 @@ async fn activate(
         fresh,
         took_over,
         resume_local: false,
+        prior: None,
     })
     .await
     .expect("activate")

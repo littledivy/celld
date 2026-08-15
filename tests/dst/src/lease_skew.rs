@@ -39,6 +39,7 @@ fn owner_node() -> State {
     let read = one(on_event(
         &mut a,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: ANCHOR_MS,
             spec: NodeLeaseSpec {
                 addr: "127.0.0.1:8787".into(),

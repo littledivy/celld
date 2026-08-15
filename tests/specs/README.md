@@ -39,9 +39,102 @@ these are the exhaustive-small-config complement.
   tooth that had already fallen out. `BrokenPreviousEpochReuse` now **passes**, demonstrating
   upstream's analysis that the `took_over` snapshot guard is belt and braces, not load-bearing.
 
-`check.sh` pins every config's expected verdict (20 fast configs in ~15 s; `--full` adds two
-exhaustive ones, minutes to much longer) and fails on any drift from the table. Heyang's original
-README follows.
+`check.sh` pins every config's expected verdict (36 fast configs in ~30 s; `--full` adds two
+exhaustive ones, minutes to much longer) and fails on any drift from the table.
+
+## CelldAckFence.tla — a design-stage spec (2026-08-13, ours)
+
+The cell-layer companion to CelldLogTier: which mechanism stops a stale owner from acknowledging a
+write once the log tier makes acks fast (`wiki/designs/optimizing-writes.md`, "The ack fence plan";
+`wiki/designs/write-ack-fencing.md` is the older record it resolves). One cell, its owner, one
+successor; the node log abstracted to the guarantee CelldLogTier proves. The rule under
+verification: a fleet-proof ack needs no ownership read — the ensemble arbitrates, because a
+takeover seals a member first — while a bucket-proof ack keeps C1's read verbatim
+(`BrokenBucketAckSkipsRead` is the tooth that keeps it there).
+
+`AckFenceV0.cfg` pins the 2026-08-13 research finding as an 8-state counterexample: with C1 on
+_every_ proof (v0 as first committed), the resume-vs-release race still loses an acked write — a
+dormant cell resumes at its old epoch while its `ReleaseOwner` CAS is in flight, fleet-acks a write,
+the release blanks the record, and the released-record takeover path (no liveness check, no
+interlock) restores without it. C1's argument assumed uploads precede the read; write-behind broke
+that. The fix under verification (`CelldAckFence.cfg`): a resume racing a release re-claims epoch+1
+by CAS. `AckFenceBeltAndBraces.cfg` records the alternative (released takeovers also recover,
+needing `released_by` on the record), which preserves durability while abandoning the
+released-means-complete contract.
+
+## CelldLogTier.tla — a design-stage spec (2026-08-12, ours)
+
+Unlike the modules above, this one models a **proposed** protocol, not shipped code: the in-fleet
+replicated log tier of `wiki/designs/optimizing-writes.md`. One node's log against candidate
+followers — append, write-all/ack-all, the tiering CAS, force-tiered reconfiguration with the empty
+join, seal-then-certify recovery, the record lifecycle (CAS-created before the first fleet-durable
+ack, never deleted), and the takeover rule. S3 is linearizable; cell-level mutual exclusion is
+CelldLease.tla's job and out of scope.
+
+Invariants map to the design's proof obligations: `AckedCovered` is obligation #3's budget verbatim
+(every acked frame is in the bucket or on _every_ member of the current ensemble), `SealedComplete`
+is obligation #1's endpoint (a sealed record means the bucket is complete through the cut),
+`RecordGate`/`TakeoverComplete` are the mixed-fleet rule (no record proves no fleet-durable acks).
+_The per-cell/bundle split_ (2026-08-13): **now modeled** — the module's `bucket` split into `pcell`
+(the keyed per-cell layout, the only coverage a takeover reads), `bep` (retained bundle objects with
+epoch tags), and `bcred` (the flush-credit latch, the gate's monotone durable counter). Bundle
+flushes are unconditional PUTs whose CREDIT requires the record still Open at the flushing leader's
+epoch; followers truncate behind credited coverage; bundle GC deletes only per-cell-covered bundles;
+fragment GC collects only closed-epoch fragments; recovery gathers every retained bundle.
+`SealedComplete` is tightened to per-cell coverage — the conflation this split removes is exactly
+what hid two acked-write-loss holes in the shipped tier. The set-typed layout grows the space, so
+the log-tier configs check exhaustively at Peers = 2, MaxOffset = 2, MaxEpoch = 2 (562k distinct
+states for the healthy config); eleven `BrokenLog*` configs are the teeth, including
+`BrokenLogAckLocal` (the gate-off seal trap, the doc's E1) and the four bundle-era rules
+(`BundleCreditNoCheck`, `BundleGcBlind`, `RecoveryEpochFilter`, `FragmentGcOpen`), each mirrored
+one-to-one by a DST tooth in `tests/dst/src/log_ship.rs` driving the same production decisions.
+
+_The graceful seal_ (2026-08-13, from the layer-correspondence audit): **now modeled** —
+`SealGraceful` is the shutdown's seal, the only seal producer besides recovery, and it demands the
+PER-CELL layout: credited bundle coverage must not satisfy it, because a sealed record tells every
+future recovery there is nothing to gather. `BrokenLogGracefulSealBundleOnly.cfg` accepts credited
+coverage and `SealedComplete` produces the orphaned-bundle-tail counterexample. The production guard
+is `celld_logic::log_tier::graceful_seal_allowed` (twin-gated), driven by the DST's
+`GracefulSealBundleCredit` tooth.
+
+_Follower amnesia, the activation fence, and the loss record_ (2026-08-14, from the same audit):
+**now modeled** — `WipeFollower` destroys a follower's disk (fragment and seal mark both), `ract` is
+the record's `active` flag (CAS'd TRUE before an epoch's first fleet ack credits, reset when a fresh
+epoch opens), and recovery gains the no-witness branch: an all-amnesiac ensemble at an INACTIVE
+epoch seals the gather it has, and at an ACTIVE epoch the seal must carry the loss declaration
+(`lost`) — loss is a record, never a silent gap. The environment's bookkeeping set `amn` tracks
+which acked frames physics destroyed, so `AckedCovered` charges the protocol only with what any
+protocol could hold (write-all makes ONE surviving member a complete witness), and `SealedComplete`
+accepts a destroyed frame only under a declared loss. `BrokenLogSealAmnesiac.cfg` drops the
+active-flag check from the no-witness branch and `SealedComplete` produces the silent-seal
+counterexample.
+
+_Restarted incarnation_ (2026-08-13): **now modeled** — `ReviveAndReopen` steps a Sealed record to
+Open at the next epoch with a fresh ensemble joining at the bucket's end, the executor's
+`maintain()` reopen. The guard is the tooth: `BrokenLogReopenOpen.cfg` reopens past a still-open
+predecessor record (the `owned_epoch` recover-first rule removed) and `AckedCovered` produces the
+orphaned-tail counterexample.
+
+Not yet modeled, delta-ledger style: divergent leader views (reconfiguration and reopen are
+leader-only here, so follower view changes and record changes are one atomic step — the
+implementation must preserve that by adopting views only from the record, never from the leader's
+stream; `FollowerStore::adopt` is that rule's enforcement point); the self half of the activation
+gate (`self_activation_gate` — cell-layer, reachable only through the reboot-reclaim composition the
+fleet battery exposed; a cell-layer model would live beside the resume/release race in
+CelldAckFence); **the recovery epoch pin** (`recovery_still_justified`: a recovery justified against
+one observed epoch abandons itself when the record moves past it — availability only, a live revived
+leader is never fenced; DST unit); **the maintain retry and the repair backoff** (a `Recovering`
+record found at startup retries the self-recovery; posture repair backs off 1s→10s — both
+availability, both invisible to a spec where `FinishRecovery` is always enabled for someone); **the
+eviction policy** (`log_evict` decides WHEN and WHICH member to swap; the spec's `Reconfigure` picks
+ensembles nondeterministically, so every eviction choice is subsumed — the policy is an availability
+layer with its own unit suite); **the bundle credit window** (the executor's `put_bundle` reads the
+record AFTER the unconditional PUT; spec and DST collapse PUT+check into one step, and the ordering
+argument — any recovery that fences later must LIST after the PUT completed — is prose in
+`node_log.rs`); S3 unavailability (a liveness/availability question, and this module checks safety
+only).
+
+Heyang's original README follows.
 
 ---
 

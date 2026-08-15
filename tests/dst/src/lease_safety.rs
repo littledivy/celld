@@ -50,6 +50,7 @@ fn acquire_with_round_trip(state: &mut State, round_trip_ms: u64) -> Vec<Effect>
     let read = one(on_event(
         state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec: spec(),
         },
@@ -253,6 +254,7 @@ fn a_failed_initial_acquisition_retries_instead_of_dying() {
     let read = one(on_event(
         &mut state,
         Event::StartNodeLease {
+            now_mono_ms: 0,
             now_ms: 1_000,
             spec: spec(),
         },

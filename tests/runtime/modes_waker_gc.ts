@@ -67,6 +67,9 @@ export async function wakeEntriesMirrorCommittedAlarms(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       // the alarm is ~8 s out; a 2 s residency window puts it on the
       // hibernate-behind-an-entry path instead of keeping the cell pinned,
       // and a 3 s idle threshold makes the cell REALLY hibernate so the
@@ -265,6 +268,9 @@ export async function completedDeathSweepRetiresOnlyExpiredNodeLeases(): Promise
         TMPDIR: runtimeDirectory,
         CELLD_NODE: `waker-gc-current-${index}`,
         CELLD_TTL_MS: "1000",
+        // Bucket posture pinned: this suite asserts pre-fleet-default
+        // semantics (idle I/O counts, ack-time C1 reads).
+        CELLD_DURABILITY: "bucket",
         CELLD_WAKER_TICK_MS: "100",
         CELLD_MAX_RESIDENT_CELLS: "1",
         AWS_ACCESS_KEY_ID: "standalone-access",
@@ -520,6 +526,9 @@ export async function markerGcRetiresOverlappingGenerationsWithoutOwnershipReads
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "waker-dedupe-current",
       CELLD_TTL_MS: "1000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_WAKER_TICK_MS: "100",
       CELLD_MAX_RESIDENT_CELLS: "10",
       AWS_ACCESS_KEY_ID: "standalone-access",
@@ -636,6 +645,9 @@ export async function incompleteDeadNodeReconciliationBacksOffWithoutLosingSigna
       TMPDIR: runtimeDirectory,
       CELLD_NODE: "waker-retry-current",
       CELLD_TTL_MS: "1000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_WAKER_TICK_MS: "100",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",

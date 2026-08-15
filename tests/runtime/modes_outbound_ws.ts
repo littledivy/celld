@@ -338,6 +338,9 @@ export async function outboundWebSocketClients(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_NODE: "outbound-ws",
       // Short enough to assert on, long enough not to race a local handshake.
       CELLD_OUTBOUND_WS_CONNECT_MS: "2000",
@@ -736,6 +739,9 @@ export async function outboundWebSocketsSurviveConcurrentLoad(): Promise<void> {
     env: {
       TMPDIR: runtimeDirectory,
       CELLD_TTL_MS: "60000",
+      // Bucket posture pinned: this suite asserts pre-fleet-default
+      // semantics (idle I/O counts, ack-time C1 reads).
+      CELLD_DURABILITY: "bucket",
       CELLD_NODE: "ws-stress",
       AWS_ACCESS_KEY_ID: "standalone-access",
       AWS_SECRET_ACCESS_KEY: "standalone-secret",

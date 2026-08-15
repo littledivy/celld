@@ -165,6 +165,7 @@ impl Sim {
             &mut sim.state,
             Event::StartNodeLease {
                 now_ms: sim.now_ms,
+                now_mono_ms: 0,
                 spec: node_spec(ttl_ms),
             },
         );

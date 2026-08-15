@@ -669,6 +669,9 @@ struct AppHandle {
     /// Set the instant a graceful shutdown begins, so `/__celld/health` reports
     /// unhealthy and a load balancer stops routing here before teardown.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// The log tier's follower store: this node holds peers' log fragments
+    /// whatever its own durability posture. `None` without a bucket.
+    follower: Option<Arc<celld::node_log::FollowerStore>>,
     /// Whether forwarded scheme and host headers can set `request.url`.
     /// The default is false because a direct client controls both headers.
     trust_forwarded_headers: bool,
@@ -773,6 +776,7 @@ impl AppHandle {
     /// fails it. Called before the activity guard drops, so the request stays
     /// pinned across the wait.
     async fn gate_write(&self, request: u64, position: u64) -> Result<(), RequestError> {
+        let started = std::time::Instant::now();
         let (reply, receive) = oneshot::channel();
         if self
             .tx
@@ -785,7 +789,15 @@ impl AppHandle {
         {
             return Err(RequestError::NodeFenced);
         }
-        receive.await.unwrap_or(Err(RequestError::NodeFenced))
+        let result = receive.await.unwrap_or(Err(RequestError::NodeFenced));
+        tracing::debug!(
+            target: "timing",
+            event = "gate_write_timing",
+            request,
+            total_us = started.elapsed().as_micros() as u64,
+            "output gate resolved"
+        );
+        result
     }
 
     /// Hand a finished `webSocketMessage`'s frames to the cell's output gate.
@@ -1129,6 +1141,7 @@ impl Actor {
         self.drive(
             Event::StartNodeLease {
                 now_ms: now_ms(),
+                now_mono_ms: self.started_at.elapsed().as_millis() as u64,
                 spec: self.lease_spec.clone(),
             },
             &mut in_flight,
@@ -2030,57 +2043,64 @@ impl Actor {
                 position,
             } => {
                 if let Some(runtime) = self.runtime.clone() {
-                    let ownership = self.ownership.clone();
-                    let node = self.state.node().to_string();
                     in_flight.push(Box::pin(async move {
-                        // The replicator reports the position it actually proved
-                        // durable; the core acks only if it covers this write.
-                        let result = match runtime.await_durable(&cell, epoch, position).await {
-                            // Durable in `e<epoch>/` is not the same as durable.
-                            // If the cell has been taken over, that prefix is
-                            // orphaned: the next owner restores a higher epoch
-                            // and this write is gone. Re-read the ownership
-                            // record before letting anything out.
-                            //
-                            // A read is enough, and is why this is one GET
-                            // rather than a compare-and-swap. If the record
-                            // still names us, no takeover linearised before
-                            // this read; the LTX went up before it; so any
-                            // later takeover restores from a lineage that
-                            // already contains this position.
-                            Ok(durable) => match ownership.read_owner(&cell).await {
-                                Ok(Some(record))
-                                    if record.node.as_deref() == Some(node.as_str())
-                                        && record.epoch == epoch =>
-                                {
-                                    Ok(durable)
-                                }
-                                Ok(record) => {
+                        // The replicator reports the position it actually
+                        // proved durable and which mechanism proved it; the
+                        // core acks only if the position covers this write,
+                        // and decides per source whether C1's ownership
+                        // verification must run first (Effect::VerifyOwnership).
+                        let (result, source) =
+                            match runtime.await_durable(&cell, epoch, position).await {
+                                Ok((durable, source)) => (Ok(durable), source),
+                                Err(error) => {
                                     eprintln!(
-                                        "celld output gate: {cell} epoch {epoch} is no longer \
-                                         ours (record: {record:?}); refusing to acknowledge a \
-                                         write in an orphaned epoch"
+                                        "celld output-gate durability proof failed for {cell} \
+                                         epoch {epoch}: {error:#}"
                                     );
-                                    Err(Failure::Definite)
+                                    (Err(Failure::Ambiguous), celld_logic::ProofSource::Bucket)
                                 }
-                                Err(failure) => Err(failure),
-                            },
-                            Err(error) => {
-                                eprintln!(
-                                    "celld output-gate durability proof failed for {cell} \
-                                     epoch {epoch}: {error:#}"
-                                );
-                                Err(Failure::Ambiguous)
-                            }
-                        };
-                        CompletedEffect::plain(Event::DurableReached { op, result })
+                            };
+                        CompletedEffect::plain(Event::DurableReached { op, result, source })
                     }));
                 } else {
                     immediate.push_back(Event::DurableReached {
                         op,
                         result: Ok(position),
+                        source: celld_logic::ProofSource::Fleet,
                     });
                 }
+            }
+            Effect::VerifyOwnership { op, cell, epoch } => {
+                // C1 for bucket-proof acks. Durable in `e<epoch>/` is not
+                // the same as durable: if the cell has been taken over, that
+                // prefix is orphaned — the next owner restores a higher
+                // epoch and this write is gone. A read is enough, and is why
+                // this is one GET rather than a compare-and-swap: if the
+                // record still names us, no takeover linearised before this
+                // read; the LTX went up before it; so any later takeover
+                // restores from a lineage that already contains the write.
+                let ownership = self.ownership.clone();
+                let node = self.state.node().to_string();
+                in_flight.push(Box::pin(async move {
+                    let result = match ownership.read_owner(&cell).await {
+                        Ok(Some(record))
+                            if record.node.as_deref() == Some(node.as_str())
+                                && record.epoch == epoch =>
+                        {
+                            Ok(())
+                        }
+                        Ok(record) => {
+                            eprintln!(
+                                "celld output gate: {cell} epoch {epoch} is no longer ours \
+                                 (record: {record:?}); refusing to acknowledge a write in an \
+                                 orphaned epoch"
+                            );
+                            Err(Failure::Definite)
+                        }
+                        Err(failure) => Err(failure),
+                    };
+                    CompletedEffect::plain(Event::OwnershipVerified { op, result })
+                }));
             }
             Effect::ReleaseResponse { request, result } => {
                 if self.ws_gated.contains_key(&request) {
@@ -2157,13 +2177,19 @@ impl Actor {
                         // holds and the entry stays discoverable.
                         if let Ok((_, _, Some(position))) = result {
                             let proven = match runtime.await_durable(&cell, epoch, position).await {
-                                Ok(_) => match ownership.read_owner(&cell).await {
-                                    Ok(Some(record)) => {
-                                        record.node.as_deref() == Some(node.as_str())
-                                            && record.epoch == epoch
+                                // A fleet proof needs no ownership read —
+                                // the ensemble arbitrated it, the same rule
+                                // the gate applies (CelldAckFence.tla).
+                                Ok((_, celld_logic::ProofSource::Fleet)) => true,
+                                Ok((_, celld_logic::ProofSource::Bucket)) => {
+                                    match ownership.read_owner(&cell).await {
+                                        Ok(Some(record)) => {
+                                            record.node.as_deref() == Some(node.as_str())
+                                                && record.epoch == epoch
+                                        }
+                                        _ => false,
                                     }
-                                    _ => false,
-                                },
+                                }
                                 Err(error) => {
                                     eprintln!(
                                         "celld alarm durability proof failed for \
@@ -3729,6 +3755,68 @@ async fn internal_probe(request: Request<Incoming>, app: AppHandle) -> HttpReply
     }
 }
 
+/// The log tier's follower endpoints (crate::node_log): append fsyncs
+/// entries and answers the ack-all vote, seal persists the fence mark
+/// before replying, tail hands recovery the held fragment. Fleet-HMAC
+/// verified like every internal peer surface.
+async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) -> HttpReply {
+    let Some(follower) = app.follower.clone() else {
+        return peer_response(response(StatusCode::NOT_FOUND, "no follower store"));
+    };
+    let (parts, body) = request.into_parts();
+    let body = match body.collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid log body: {error}"),
+            ));
+        }
+    };
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path().to_string(), ToString::to_string);
+    if let Err(error) = app.peer_auth.verify(
+        &parts.method,
+        &path_and_query,
+        &parts.headers,
+        &body,
+        app.peer_auth.source(),
+    ) {
+        return peer_response(response(error.status(), error.message()));
+    }
+    if parts.method != hyper::Method::POST {
+        return peer_response(response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+        ));
+    }
+    let result: anyhow::Result<Vec<u8>> = match path.as_str() {
+        // The append body and the tail response are binary — the entries
+        // dominate both — while every control message stays JSON.
+        "/__log/append" => match celld::node_log::decode_append(&body) {
+            Ok(req) => serde_json::to_vec(&follower.append(req).await).map_err(Into::into),
+            Err(error) => Err(error),
+        },
+        "/__log/seal" => match serde_json::from_slice::<celld::node_log::SealReq>(&body) {
+            Ok(req) => match follower.seal(&req).await {
+                Ok(resp) => serde_json::to_vec(&resp).map_err(Into::into),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error.into()),
+        },
+        "/__log/tail" => serde_json::from_slice::<celld::node_log::TailReq>(&body)
+            .map_err(anyhow::Error::from)
+            .map(|req| celld::node_log::encode_tail_resp(&follower.tail(&req))),
+        _ => Err(anyhow::anyhow!("unknown log endpoint")),
+    };
+    match result {
+        Ok(body) => peer_response(response(StatusCode::OK, body)),
+        Err(error) => peer_response(response(StatusCode::BAD_REQUEST, format!("{error:#}"))),
+    }
+}
+
 async fn handle_public(
     request: Request<Incoming>,
     app: AppHandle,
@@ -3806,6 +3894,7 @@ async fn handle_internal(
     }
     let result = match path.as_str() {
         "/__celld/probe" => internal_probe(request, app).await,
+        _ if path.starts_with("/__log/") => internal_log(request, app, path.clone()).await,
         "/state" => response(StatusCode::OK, app.snapshot().await),
         "/shutdown" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
@@ -3988,6 +4077,11 @@ fn serve_http_connection(
     mut connection_drain: watch::Receiver<bool>,
     connection_grace: std::time::Duration,
 ) -> ConnectionFuture {
+    // Nagle + delayed-ACK stalls small request/response exchanges by tens
+    // of milliseconds; the log tier's append acks measured it directly (a
+    // ~70 ms floor on a sub-millisecond VPC path). Responses must leave
+    // when written, on every surface.
+    let _ = stream.set_nodelay(true);
     Box::pin(async move {
         // Serve on the runtime, not on this task. `main` drives its loop with
         // `block_on`, so serving there put every connection on one core.
@@ -4599,6 +4693,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let explorer_replication = runtime.as_ref().and_then(RuntimeManager::replication);
     let local_cache_replication = explorer_replication.clone();
     let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
+    // The log tier's follower store (crate::node_log): fragments other
+    // leaders replicate here live under the node's data dir beside the cell
+    // databases.
+    let follower = match &actor.ownership {
+        Ownership::Bucket(bucket_ownership) if settings.bucket.is_some() => {
+            Some(Arc::new(celld::node_log::FollowerStore::new(
+                &data_dir,
+                Some(Arc::new(bucket_ownership.bucket_client())),
+                &node,
+            )))
+        }
+        _ => None,
+    };
+    if let Some(store) = &follower {
+        celld::node_log::spawn_fragment_gc(store.clone());
+    }
     let app = AppHandle {
         tx,
         runtime,
@@ -4624,7 +4734,71 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             "CELLD_MAX_OUTBOUND_WEBSOCKETS",
             DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
         )?,
+        follower,
     };
+
+    // The in-fleet log tier, v0. The takeover interlock is installed in
+    // every posture — a bucket-posture node can take over from a
+    // fleet-posture one and must find a complete bucket — while shipping
+    // requires the explicit fleet posture.
+    // Fleet is the DEFAULT (decided 2026-08-14): a single node behaves
+    // exactly like sync-to-bucket — no peers means no record, no shipper,
+    // and bucket-proven acks — and the moment peers appear the
+    // maintenance tick recruits them and fleet replication turns on. One
+    // value serves the hobbyist's first node and the fleet it grows into;
+    // CELLD_DURABILITY=bucket remains the explicit opt-out.
+    let durability = std::env::var("CELLD_DURABILITY").unwrap_or_else(|_| "fleet".into());
+    anyhow::ensure!(
+        matches!(durability.as_str(), "bucket" | "fleet"),
+        "CELLD_DURABILITY must be `bucket` or `fleet`"
+    );
+    let mut node_log_close: Option<Arc<celld::node_log::NodeLogManager>> = None;
+    if let Ownership::Bucket(bucket_ownership) = &actor.ownership {
+        if let (Some(replication), Some(spec)) = (
+            app.runtime.as_ref().and_then(RuntimeManager::replication),
+            settings.bucket.clone(),
+        ) {
+            let _ = spec;
+            let log_bucket = Arc::new(bucket_ownership.bucket_client());
+            let ltx = replication.ltx();
+            // Bundle the paced tiering: one PUT per node-flush instead of
+            // one per cell-transaction — the Class A collapse, measured at
+            // 208x against per-transaction PUTs. On by default; 0 is the
+            // opt-out.
+            let bundle_mode = celld::env_vars::flag("CELLD_LOG_BUNDLE", true)?;
+            let manager = Arc::new(celld::node_log::NodeLogManager::new(
+                &node,
+                log_bucket,
+                bucket_ownership.clone(),
+                ltx.clone(),
+                app.peer_auth.clone(),
+                bundle_mode,
+                celld::node_log::eviction_policy_from_env()?,
+            ));
+            ltx.set_takeover_interlock(manager.clone());
+            node_log_close = Some(manager.clone());
+            if durability == "fleet" {
+                // Self-recovery runs DETACHED: it can stall for minutes when
+                // a member's fate is inconclusive, and blocking startup on it
+                // once held the node's lease renewal hostage long enough that
+                // every survivor's sweep judged a live node 3x-TTL dead.
+                // Correctness never depended on the wait — the activation
+                // gate refuses cold restores and the maintenance loop
+                // refuses to open past an unrecovered predecessor.
+                let recovering = manager.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = recovering.recover_self().await {
+                        eprintln!("celld node-log self-recovery failed: {error:#}");
+                    }
+                });
+                ltx.set_shipper(manager.clone());
+                if bundle_mode {
+                    ltx.set_bundle_sink(manager.clone());
+                }
+                celld::node_log::spawn_maintenance(manager);
+            }
+        }
+    }
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);
     let (gate_tx, mut gate_rx) = mpsc::unbounded_channel();
@@ -5031,6 +5205,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             asset_calls.len(),
             websockets.len(),
         );
+    }
+    // The graceful-shutdown drain point: seal our node-log record so the
+    // next incarnation starts with no gather. Guarded inside — it seals
+    // only when every shipped frame is bucket-covered.
+    if let Some(manager) = &node_log_close {
+        manager.close_gracefully().await;
     }
     if drained && shutdown_mode == ShutdownMode::Preserve {
         let prepared = match (&app.runtime, app.presence().await) {

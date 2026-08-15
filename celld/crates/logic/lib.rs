@@ -14,6 +14,8 @@ pub mod cell;
 pub mod dead_node_reconciliation;
 pub mod gate;
 pub mod isolate;
+pub mod log_evict;
+pub mod log_tier;
 pub mod peer;
 pub mod pressure;
 pub mod restore;
@@ -51,6 +53,13 @@ pub struct RestoreSpec {
     /// The node-level lease handoff proved that this exact local epoch remains
     /// authoritative. The adapter must not consult the remote replica.
     pub resume_local: bool,
+    /// The owner the takeover displaced — the node named by the record
+    /// version the acquire consumed — for the node-log takeover interlock.
+    /// `None` when the record was released or absent, which the release
+    /// path already proved durable. Carried here rather than memoized in
+    /// the executor so an acquire confirmed by reconciliation names its
+    /// prior exactly like one confirmed by the CAS response.
+    pub prior: Option<NodeId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +67,10 @@ pub struct Claim {
     pub guard: CasGuard,
     pub epoch: Epoch,
     pub takeover: bool,
+    /// The node named by the record version `guard` matches — the prior
+    /// owner this claim displaces if it applies. `None` for a released or
+    /// absent record.
+    pub prior: Option<NodeId>,
     /// Ambiguous acquires already reconciled for this claim.
     ///
     /// An ambiguous compare-and-swap is re-read rather than retried blindly,
@@ -1351,6 +1364,7 @@ impl State {
                     fresh: false,
                     took_over: false,
                     resume_local: true,
+                    prior: None,
                 }),
                 effects,
             );
@@ -1900,7 +1914,9 @@ impl State {
         // Ambiguous is the only safe class: the write may or may not be
         // durable, so the client must not be told it succeeded.
         if self.gated_writes.contains_key(&op) {
-            self.durable_reached(op, Err(Failure::Ambiguous), effects);
+            // Source is irrelevant on a failed proof; Bucket is the
+            // conservative label.
+            self.durable_reached(op, Err(Failure::Ambiguous), ProofSource::Bucket, effects);
             return;
         }
         // A peek, not a take: each arm below re-enters the op's own
@@ -2236,17 +2252,24 @@ impl State {
             }
             Phase::Dormant { epoch } => {
                 cell.alarm_wake = true;
-                self.admit_or_queue_activation(
-                    id,
-                    &mut cell,
+                // A dormant cell with its release CAS still in flight must
+                // not resume at the same epoch: the release can land after
+                // the resume and hand the record to a successor that skips
+                // recovery (the resume-vs-release race, AckFenceV0.cfg).
+                // Going through ReadOwner re-claims epoch+1 by CAS, which
+                // wins or loses against the release deterministically.
+                let cold = if cell.releasing.is_some() {
+                    ColdStart::ReadOwner
+                } else {
                     ColdStart::Restore(RestoreSpec {
                         epoch,
                         fresh: false,
                         took_over: false,
                         resume_local: false,
-                    }),
-                    effects,
-                );
+                        prior: None,
+                    })
+                };
+                self.admit_or_queue_activation(id, &mut cell, cold, effects);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
@@ -2477,17 +2500,20 @@ impl State {
                     }
                     Phase::Dormant { epoch } => {
                         let epoch = *epoch;
-                        self.admit_or_queue_activation(
-                            &id,
-                            &mut cell,
+                        // See the alarm-timer arm: a release in flight
+                        // forbids the same-epoch resume (AckFenceV0.cfg).
+                        let cold = if cell.releasing.is_some() {
+                            ColdStart::ReadOwner
+                        } else {
                             ColdStart::Restore(RestoreSpec {
                                 epoch,
                                 fresh: false,
                                 took_over: false,
                                 resume_local: false,
-                            }),
-                            effects,
-                        );
+                                prior: None,
+                            })
+                        };
+                        self.admit_or_queue_activation(&id, &mut cell, cold, effects);
                     }
                     _ => {}
                 }
@@ -2519,17 +2545,22 @@ impl State {
             Phase::Inactive | Phase::Remote { .. } => {
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
-            Phase::Dormant { epoch } => self.admit_or_queue_activation(
-                &id,
-                &mut cell,
-                ColdStart::Restore(RestoreSpec {
-                    epoch,
-                    fresh: false,
-                    took_over: false,
-                    resume_local: false,
-                }),
-                effects,
-            ),
+            Phase::Dormant { epoch } => {
+                // See the alarm-timer arm: a release in flight forbids the
+                // same-epoch resume (AckFenceV0.cfg).
+                let cold = if cell.releasing.is_some() {
+                    ColdStart::ReadOwner
+                } else {
+                    ColdStart::Restore(RestoreSpec {
+                        epoch,
+                        fresh: false,
+                        took_over: false,
+                        resume_local: false,
+                        prior: None,
+                    })
+                };
+                self.admit_or_queue_activation(&id, &mut cell, cold, effects)
+            }
             _ => {}
         }
         self.cells.insert(id, cell);
@@ -2745,12 +2776,20 @@ impl State {
                         .as_ref()
                         .is_some_and(|claim| claim.takeover),
                     resume_local: false,
+                    // The ambiguous acquire applied after all, so the prior
+                    // owner it displaced is the one the claim carried — the
+                    // takeover interlock must see it exactly as if the CAS
+                    // response had confirmed directly.
+                    prior: reconciling_claim
+                        .as_ref()
+                        .and_then(|claim| claim.prior.clone()),
                 };
                 self.record_acquisition(&spec);
                 self.activate_or_wait(&id, &mut cell, Activation::Restore(spec), effects);
             }
             Ok(Some(record)) if record.node.as_deref() == Some(self.node.as_str()) => {
                 let epoch = record.epoch.saturating_add(1);
+                let prior = record.node.clone();
                 self.activate_or_wait(
                     &id,
                     &mut cell,
@@ -2758,6 +2797,7 @@ impl State {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: false,
+                        prior,
                         reconciles,
                     }),
                     effects,
@@ -2772,6 +2812,7 @@ impl State {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: true,
+                        prior: None,
                         reconciles,
                     },
                     effects,
@@ -2819,6 +2860,7 @@ impl State {
                         guard: CasGuard::Absent,
                         epoch: 1,
                         takeover: false,
+                        prior: None,
                         reconciles,
                     },
                     effects,
@@ -3027,6 +3069,7 @@ impl State {
             }
             Ok(_) => {
                 let epoch = record.epoch.saturating_add(1);
+                let prior = record.node.clone();
                 self.activate_or_wait(
                     id,
                     cell,
@@ -3034,6 +3077,7 @@ impl State {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: true,
+                        prior,
                         reconciles: 0,
                     }),
                     effects,
@@ -3071,6 +3115,7 @@ impl State {
                     fresh: matches!(claim.guard, CasGuard::Absent),
                     took_over: claim.takeover,
                     resume_local: false,
+                    prior: claim.prior.clone(),
                 };
                 self.record_acquisition(&spec);
                 set_phase(
@@ -3380,6 +3425,7 @@ impl State {
                         fresh: false,
                         took_over: false,
                         resume_local: false,
+                        prior: None,
                     }),
                     effects,
                 );
@@ -3862,12 +3908,47 @@ impl State {
         &mut self,
         op: OpId,
         result: Result<u64, Failure>,
+        source: ProofSource,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(gate) = self.gated_writes.remove(&op) else {
+        let Some(gate) = self.gated_writes.get(&op) else {
             return;
         };
         let proven = matches!(result, Ok(durable) if durable >= gate.position);
+        // A bucket proof reveals nothing until C1 confirms the record still
+        // names this node at this epoch: "durable in `e<epoch>/`" is not
+        // durable if the prefix was orphaned, and the bucket cannot refuse a
+        // stale writer. A fleet proof needs no read — the ensemble
+        // arbitrated it (a takeover seals a member before restoring, so a
+        // stale owner's ack-all fails closed; CelldAckFence.tla).
+        if proven && source == ProofSource::Bucket {
+            let (cell, epoch) = (gate.cell.clone(), gate.epoch);
+            effects.push(Effect::VerifyOwnership { op, cell, epoch });
+            return;
+        }
+        self.settle_gate(op, proven, effects);
+    }
+
+    /// C1's answer for a bucket-proof gate. A record that no longer names
+    /// this node at this epoch fails the write exactly like an unproven
+    /// durability result: refuse and reset, never acknowledge into an
+    /// orphaned lineage.
+    fn ownership_verified(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !self.gated_writes.contains_key(&op) {
+            return;
+        }
+        self.settle_gate(op, result.is_ok(), effects);
+    }
+
+    fn settle_gate(&mut self, op: OpId, proven: bool, effects: &mut Vec<Effect>) {
+        let Some(gate) = self.gated_writes.remove(&op) else {
+            return;
+        };
         let result = if proven {
             Ok(())
         } else {
@@ -4174,7 +4255,8 @@ fn event_now_ms(event: &Event) -> Option<u64> {
 
 fn event_mono_ms(event: &Event) -> Option<u64> {
     match event {
-        Event::SelfNodeLeaseRead { now_mono_ms, .. }
+        Event::StartNodeLease { now_mono_ms, .. }
+        | Event::SelfNodeLeaseRead { now_mono_ms, .. }
         | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
         | Event::RequestAt { now_mono_ms, .. }
         | Event::CapacityRequestAt { now_mono_ms, .. }
@@ -4196,7 +4278,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         state.now_ms = state.now_ms.max(now_ms);
     }
     match event {
-        Event::StartNodeLease { now_ms, spec } => {
+        Event::StartNodeLease { now_ms, spec, .. } => {
             state.start_node_lease(now_ms, spec, &mut effects)
         }
         Event::SelfNodeLeaseRead {
@@ -4234,7 +4316,12 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
         Event::Wrote { request, position } => state.wrote(request, position, &mut effects),
-        Event::DurableReached { op, result } => state.durable_reached(op, result, &mut effects),
+        Event::DurableReached { op, result, source } => {
+            state.durable_reached(op, result, source, &mut effects)
+        }
+        Event::OwnershipVerified { op, result } => {
+            state.ownership_verified(op, result, &mut effects)
+        }
         Event::WebSocketOpened {
             cell,
             websocket,
