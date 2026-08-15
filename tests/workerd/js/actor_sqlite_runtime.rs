@@ -192,7 +192,7 @@ impl PeerCell {
             ready_sender.send(()).unwrap();
             cell.drive(async move {
                 while let Some(job) = route_receiver.recv().await {
-                    tokio::spawn(crate::runtime::drive_cell(slot.clone(), job, None, None));
+                    tokio::spawn(crate::runtime::drive_cell(slot.affiliate(), job, None, None));
                 }
             });
         });
@@ -419,7 +419,7 @@ fn cell_event<T: Send + 'static>(
 ) -> anyhow::Result<T> {
     let slot = cell.slot();
     cell.drive(async move {
-        tokio::spawn(crate::runtime::drive_cell(slot, job, None, None));
+        tokio::spawn(crate::runtime::drive_cell(slot.affiliate(), job, None, None));
         receive
             .await
             .map_err(|_| anyhow::anyhow!("cell dropped the reply"))?
@@ -600,7 +600,7 @@ fn drive_rpc(
         let pump = routed.take().map(|mut routed| {
             tokio::spawn(async move {
                 while let Some(job) = routed.recv().await {
-                    tokio::spawn(crate::runtime::drive_cell(serving.clone(), job, None, None));
+                    tokio::spawn(crate::runtime::drive_cell(serving.affiliate(), job, None, None));
                 }
             })
         });
@@ -615,7 +615,7 @@ fn drive_rpc(
                     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                     let (reply, _outcome) = tokio::sync::oneshot::channel();
                     crate::runtime::drive_cell(
-                        watched.clone(),
+                        watched.affiliate(),
                         CellJob::Alarm {
                             scope: scope.clone(),
                             scheduled_ms: 0,
@@ -637,7 +637,7 @@ fn drive_rpc(
             args: super::RpcData::Json(args.to_string()),
             reply,
         };
-        tokio::spawn(crate::runtime::drive_cell(worker.clone(), job, None, None));
+        tokio::spawn(crate::runtime::drive_cell(worker.affiliate(), job, None, None));
         let outcome = receive.await.expect("cell dropped the RPC reply");
         if let Some(pump) = pump {
             pump.abort();

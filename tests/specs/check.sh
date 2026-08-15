@@ -67,6 +67,8 @@ FAST_SET=(
   "BrokenLogFragmentGcOpen.cfg   CelldLogTier.tla     fail" # fragment GC never collects the open current-epoch witness (fragment_closed)
   "BrokenLogGracefulSealBundleOnly.cfg CelldLogTier.tla fail" # the graceful seal requires per-cell coverage; bundle credit is not enough
   "BrokenLogSealAmnesiac.cfg     CelldLogTier.tla     fail" # the no-witness seal must consult the activation flag: loss is a record, never silent
+  "CelldIsolatePool.cfg           CelldIsolatePool.tla pass" # the slot lifecycle: dispatch takes the affiliation (denoland/celld#147)
+  "BrokenPoolNoAffiliation.cfg   CelldIsolatePool.tla fail" # #147 as filed: a suspended event with no claim resumes into a freed heap
 )
 FULL_SET=(
   "CelldLeaseFixed.cfg       CelldLease.tla          pass"

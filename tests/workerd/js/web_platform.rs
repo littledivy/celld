@@ -453,7 +453,7 @@ impl SuiteWorker {
         let pump = routed.map(|mut routed| {
             runtime.spawn(async move {
                 while let Some(job) = routed.recv().await {
-                    tokio::spawn(crate::runtime::drive_cell(serving.clone(), job, None, None));
+                    tokio::spawn(crate::runtime::drive_cell(serving.affiliate(), job, None, None));
                 }
             })
         });
@@ -472,7 +472,7 @@ impl SuiteWorker {
         self.runtime.block_on(async move {
             let (reply, receive) = tokio::sync::oneshot::channel();
             tokio::spawn(crate::runtime::drive_cell(
-                worker,
+                worker.affiliate(),
                 crate::js::CellJob::Rpc {
                     scope: job_scope,
                     name: None,
@@ -502,7 +502,7 @@ impl SuiteWorker {
         self.runtime.block_on(async move {
             let (reply, receive) = tokio::sync::oneshot::channel();
             tokio::spawn(crate::runtime::drive_cell(
-                worker,
+                worker.affiliate(),
                 crate::js::CellJob::Fetch {
                     request_id: None,
                     scope: job_scope,

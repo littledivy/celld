@@ -576,7 +576,9 @@ impl RuntimeManager {
             .published
             .get(&cell)
             .filter(|handle| handle.epoch == epoch)
-            .map(|handle| handle.residency.slot().clone())
+            // Affiliated under the registry lock for the driver's whole
+            // lifetime, exactly like cell_isolate (denoland/celld#147).
+            .map(|handle| handle.residency.slot().affiliate())
             .ok_or_else(|| anyhow!("cell runtime is not published at epoch {epoch}: {cell}"))?;
         // The Worker entry, run in the isolate that hosts the cell it will
         // route to, so `env.NS.get(ownScope)` resolves in-isolate instead of
@@ -1183,13 +1185,21 @@ impl RuntimeManager {
     }
 
     /// The isolate a published cell's events run in.
-    fn cell_isolate(&self, cell: &str) -> anyhow::Result<Arc<crate::pool::Slot>> {
+    fn cell_isolate(&self, cell: &str) -> anyhow::Result<crate::pool::Affiliation> {
+        // The affiliation is taken UNDER the registry lock, while the
+        // cell's Residency provably pins the slot, and it is held by the
+        // driver for the event's entire async lifetime — including while
+        // the event is suspended awaiting host I/O. Without it, a
+        // suspended event holds only a bare Arc<Slot>: stop_cell() drops
+        // the Residency, the pool reaps the "drained" isolate, and the
+        // resumed event enters a freed worker and aborts the process
+        // (denoland/celld#147).
         self.cells
             .lock()
             .expect("cell registry poisoned")
             .published
             .get(cell)
-            .map(|handle| handle.residency.slot().clone())
+            .map(|handle| handle.residency.slot().affiliate())
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
     }
 
@@ -1716,7 +1726,11 @@ fn load_cell_isolate(config: Arc<WorkerConfig>) -> anyhow::Result<Worker> {
 /// The stateless `drive` loop, with the isolate named rather than admitted:
 /// this request must run *here*, because the cell it will route to lives
 /// here and routing to it in-isolate is the point.
-async fn drive_worker_on_cell(slot: Arc<crate::pool::Slot>, job: crate::WorkerJob) {
+async fn drive_worker_on_cell(affiliation: crate::pool::Affiliation, job: crate::WorkerJob) {
+    // Held to the end of this function: the request's claim on the isolate
+    // outlives every suspension, so the pool cannot free the worker under
+    // a parked event (denoland/celld#147).
+    let slot = affiliation.slot().clone();
     let remote = inbound_parent(&job);
     let trace = crate::telemetry::start_trace_with_parent(remote.as_ref());
     let span_started = trace.map(|_| (Instant::now(), crate::telemetry::now_unix_us()));
@@ -1785,11 +1799,15 @@ fn report_alarm_moves(report: &Option<AlarmReporter>, moves: Vec<(String, i64)>)
 /// a handler awaiting I/O stops neither its own cell's next event nor any
 /// other cell sharing the isolate.
 pub(crate) async fn drive_cell(
-    slot: Arc<crate::pool::Slot>,
+    affiliation: crate::pool::Affiliation,
     mut job: CellJob,
     report: Option<AlarmReporter>,
     parent: Option<crate::telemetry::TraceIds>,
 ) {
+    // Held to the end of this function: the event's claim on the isolate
+    // outlives every suspension, so the pool cannot free the worker under
+    // a parked event (denoland/celld#147).
+    let slot = affiliation.slot().clone();
     // Two calls a caller made back-to-back reach the cell in that order.
     // This is the only place that can hold it: everything upstream is a
     // race, and everything downstream has already been delivered. Held

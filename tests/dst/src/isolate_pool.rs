@@ -428,3 +428,260 @@ mod tests {
         assert_eq!(retire(&load), None);
     }
 }
+
+/// The slot lifecycle under seeded schedules: dispatch, suspension,
+/// residency drop, retirement, freeing, and resumption — the interleaving
+/// space where denoland/celld#147 lived. The decisions driven are
+/// production's (`place_cell`, `retire`, `may_free`); this module supplies
+/// only the environment, and the one Bug variant models the executor that
+/// dispatched an event without taking its affiliation.
+///
+/// The oracle: a resumed event NEVER enters a freed worker. In production
+/// that entry is `Slot::turn`'s panic and, under panic=abort, the death of
+/// the whole process with every streaming response on it.
+#[cfg(test)]
+mod lifecycle {
+    use celld_logic::isolate::*;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Bug {
+        None,
+        /// The executor clones the slot for the driver but never takes an
+        /// affiliation — a suspended event holds no counter at all.
+        DispatchWithoutAffiliation,
+    }
+
+    #[derive(Default)]
+    struct SimSlot {
+        turns: usize,
+        requests: usize,
+        cells: usize,
+        retiring: bool,
+        freed: bool,
+    }
+
+    impl SimSlot {
+        fn load(&self) -> IsolateLoad {
+            IsolateLoad {
+                turns: self.turns,
+                requests: self.requests,
+                cells: self.cells,
+                retiring: self.retiring,
+            }
+        }
+    }
+
+    /// One dispatched cell event, suspended between turns awaiting host
+    /// I/O. `affiliated` mirrors whether dispatch took the claim.
+    struct Event {
+        slot: usize,
+        affiliated: bool,
+        turns_left: u8,
+    }
+
+    struct Sim {
+        bug: Bug,
+        slots: Vec<SimSlot>,
+        events: Vec<Event>,
+        limits: PoolLimits,
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    impl Sim {
+        fn new(bug: Bug) -> Self {
+            Sim {
+                bug,
+                slots: Vec::new(),
+                events: Vec::new(),
+                limits: PoolLimits {
+                    grow_at: 8,
+                    shrink_under: 4,
+                    max_stateless: 4,
+                    max_requests: None,
+                    max_cells: 4,
+                },
+            }
+        }
+
+        fn pool(&self) -> PoolLoad {
+            PoolLoad {
+                isolates: self.slots.iter().map(SimSlot::load).collect(),
+                limits: self.limits,
+            }
+        }
+
+        /// place_cell + house: the cell's residency pins the slot.
+        fn place_cell(&mut self) {
+            match place_cell(&self.pool()) {
+                Placement::Existing(id) => self.slots[id].cells += 1,
+                Placement::Grow => {
+                    // Reuse a freed slot index exactly as the pool does.
+                    if let Some(id) = self
+                        .slots
+                        .iter()
+                        .position(|slot| slot.freed && slot.cells == 0)
+                    {
+                        self.slots[id] = SimSlot {
+                            cells: 1,
+                            ..SimSlot::default()
+                        };
+                    } else {
+                        self.slots.push(SimSlot {
+                            cells: 1,
+                            ..SimSlot::default()
+                        });
+                    }
+                }
+            }
+        }
+
+        /// Dispatch one event against a housed cell: production takes the
+        /// affiliation under the registry lock; the bug takes nothing.
+        fn dispatch(&mut self, rng: &mut Rng) {
+            let housed: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.cells > 0 && !slot.freed)
+                .map(|(id, _)| id)
+                .collect();
+            if housed.is_empty() {
+                return;
+            }
+            let slot = housed[rng.below(housed.len() as u64) as usize];
+            let affiliated = self.bug != Bug::DispatchWithoutAffiliation;
+            if affiliated {
+                self.slots[slot].requests += 1;
+            }
+            self.events.push(Event {
+                slot,
+                affiliated,
+                turns_left: 1 + (rng.below(3) as u8),
+            });
+        }
+
+        /// A suspended event's host I/O completes and it takes its next
+        /// turn — the entry that must never find a freed worker.
+        fn resume(&mut self, rng: &mut Rng) -> Result<(), String> {
+            if self.events.is_empty() {
+                return Ok(());
+            }
+            let index = rng.below(self.events.len() as u64) as usize;
+            let slot = self.events[index].slot;
+            if self.slots[slot].freed {
+                return Err(format!(
+                    "entered isolate {slot} after it was freed (affiliated={})",
+                    self.events[index].affiliated
+                ));
+            }
+            self.events[index].turns_left -= 1;
+            if self.events[index].turns_left == 0 {
+                let done = self.events.swap_remove(index);
+                if done.affiliated {
+                    self.slots[done.slot].requests -= 1;
+                }
+            }
+            Ok(())
+        }
+
+        /// stop_cell: the residency drops while events may be suspended.
+        fn stop_cell(&mut self, rng: &mut Rng) {
+            let housed: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.cells > 0)
+                .map(|(id, _)| id)
+                .collect();
+            if housed.is_empty() {
+                return;
+            }
+            let slot = housed[rng.below(housed.len() as u64) as usize];
+            self.slots[slot].cells -= 1;
+        }
+
+        /// reap_empty: retire everything retirable, then free the drained.
+        fn reap(&mut self) {
+            while let Some(id) = retire(&self.pool()) {
+                if self.slots[id].retiring {
+                    break;
+                }
+                self.slots[id].retiring = true;
+            }
+            for slot in &mut self.slots {
+                if may_free(&slot.load()) {
+                    slot.freed = true;
+                }
+            }
+        }
+    }
+
+    fn run(seed: u64, bug: Bug) -> Result<(), String> {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+        let mut sim = Sim::new(bug);
+        for step in 0..200 {
+            match rng.below(10) {
+                0 | 1 => sim.place_cell(),
+                2..=4 => sim.dispatch(&mut rng),
+                5 | 6 => sim
+                    .resume(&mut rng)
+                    .map_err(|e| format!("step {step}: {e}"))?,
+                7 => sim.stop_cell(&mut rng),
+                _ => sim.reap(),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seeded_schedules_never_enter_a_freed_isolate() {
+        for seed in 0..4096 {
+            run(seed, Bug::None).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+        }
+    }
+
+    /// The issue's interleaving, generalized: without the dispatch-time
+    /// affiliation, some schedule suspends an event, drops the residency,
+    /// reaps, and resumes into a freed worker — the production panic.
+    #[test]
+    fn dispatch_must_take_the_affiliation() {
+        let caught = (0..4096).any(|seed| run(seed, Bug::DispatchWithoutAffiliation).is_err());
+        assert!(caught, "the freed-entry tooth fell out");
+    }
+
+    /// The deterministic five-step reproduction from denoland/celld#147.
+    #[test]
+    fn the_reported_interleaving_step_by_step() {
+        let mut sim = Sim::new(Bug::DispatchWithoutAffiliation);
+        let mut rng = Rng(1);
+        sim.place_cell(); // 1. a cell is housed
+        sim.dispatch(&mut rng); // 2. an event starts and suspends
+        sim.stop_cell(&mut rng); // 3. stop_cell drops the residency
+        sim.reap(); // 4. reap_empty retires and frees the slot
+        let entered_freed = sim.resume(&mut rng).is_err(); // 5. I/O completes
+        assert!(
+            entered_freed,
+            "the reported repro must reach the freed entry"
+        );
+        // And the fix, on the same steps:
+        let mut sim = Sim::new(Bug::None);
+        sim.place_cell();
+        sim.dispatch(&mut rng);
+        sim.stop_cell(&mut rng);
+        sim.reap(); // the affiliation keeps may_free false
+        assert!(
+            sim.resume(&mut rng).is_ok(),
+            "an affiliated event resumes safely"
+        );
+    }
+}

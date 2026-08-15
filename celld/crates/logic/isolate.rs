@@ -283,6 +283,19 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
 /// Cell and stateless pools both run this maintenance decision. The cell pool
 /// uses this filter to reclaim empty heaps after eviction while preserving
 /// every isolate that still holds a realm.
+/// May a RETIRING isolate's worker and heap be freed? Only when it is
+/// provably drained: no queued or running turn, and no live affiliation.
+/// An affiliation is any dispatched event's claim on the isolate, held
+/// across suspensions — a suspended event holds no turn, so `turns`
+/// alone is not drained-ness, and freeing on it re-enters a freed heap
+/// when the event's host I/O completes (denoland/celld#147). `cells` is
+/// deliberately NOT consulted: retirement already refused a housed
+/// isolate, and a cell whose residency dropped mid-event is exactly the
+/// case the affiliation covers.
+pub fn may_free(load: &IsolateLoad) -> bool {
+    load.retiring && load.turns == 0 && load.requests == 0
+}
+
 pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
     let live = load.live().count();
     if live == 0 {
