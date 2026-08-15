@@ -45,3 +45,8 @@ Technical English: short sentences (~20-25 words), one claim each, active voice,
 "can"/"must" (never "may"/"should"), an article on every noun, no idioms or metaphors, causation
 explicit. Join related claims with "so"/"therefore"/"and" and vary sentence subjects — simple must
 not read as staccato. Technical names pass through as-is. Edits must keep the register.
+
+A pull request description is two sentences in that same register: what the problem is, and what the
+change does. No headers, no bullet lists, no test plan, no measurements, and no restatement of the
+diff. The commit message carries the reasoning and the evidence, so the description must not repeat
+it. Hard-wrap the body at 80 columns and end with `Refs #N` or `Fixes #N`.

@@ -99,7 +99,23 @@ note about what you checked or left out, no file:line references. What you
 print is committed verbatim as the release commit message.
 EOF
 
-raw=$(timeout "$DEADLINE_S" claude -p "$prompt" \
+# `timeout` is GNU coreutils and is absent from a stock macOS, which is
+# where releases are cut. Prefer it, take Homebrew's `gtimeout` next, and
+# fall back to running unbounded rather than failing the release: the
+# budget flag below still bounds the agent, and a missing deadline is a
+# slower release, not a wrong one.
+deadline=()
+if command -v timeout > /dev/null 2>&1; then
+  deadline=(timeout "$DEADLINE_S")
+elif command -v gtimeout > /dev/null 2>&1; then
+  deadline=(gtimeout "$DEADLINE_S")
+else
+  echo "release-notes: no timeout(1); running the agent unbounded" >&2
+fi
+
+# The `+` form is required: macOS ships bash 3.2, where expanding an empty
+# array under `set -u` is itself an error.
+raw=$(${deadline[@]+"${deadline[@]}"} claude -p "$prompt" \
   --add-dir "$work" \
   --max-budget-usd "$BUDGET_USD" \
   --allowedTools Read Grep Glob "Bash(git:*)" "Bash(rg:*)")
