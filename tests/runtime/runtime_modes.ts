@@ -40,6 +40,7 @@ import {
   twoCachedManagedNodesStartWhileControlIsUnavailable,
   warmManagedRestartUsesSavedEnrollment,
 } from "./modes_managed.ts";
+import { bucketPostureTakeoverRecoversFleetTail } from "./modes_fleet.ts";
 import { sameWorkerServesAcrossRuntimeModes } from "./modes_origins.ts";
 import {
   liveOwnerRoutingDoesNotCauseTakeover,
@@ -96,6 +97,7 @@ if (
     "restore-lifetime",
     "local-reuse",
     "lazy",
+    "fleet",
     "dispatch",
     "peer-retry",
     "replication-gate",
@@ -107,7 +109,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|alarm-durability|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|lazy|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|alarm-durability|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|lazy|fleet|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 async function publicHelpListsConfigurationSurface(): Promise<void> {
@@ -3158,6 +3160,8 @@ if (selectedSuite === "pressure-sticky") {
   await plannedReloadRetiresColdRestore();
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
+} else if (selectedSuite === "fleet") {
+  await bucketPostureTakeoverRecoversFleetTail();
 } else if (selectedSuite === "lazy") {
   await lazyShadowOnlyObservesRelease();
   await lazyIdleNodeStopsAuthoritativeLeaseWrites();
@@ -3203,7 +3207,8 @@ if (
   selectedSuite !== "waker-gc" &&
   selectedSuite !== "restore-lifetime" &&
   selectedSuite !== "local-reuse" &&
-  selectedSuite !== "lazy"
+  selectedSuite !== "lazy" &&
+  selectedSuite !== "fleet"
 ) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
   await workerdCompatibilityRunsAcrossRuntimeModes("byo");
@@ -3249,6 +3254,7 @@ if (selectedSuite === "all") {
   await slowRestoreOutlivesOperationDeadline();
   await sameNodeWakeReusesLocalReplica();
   await localCacheStaysBoundedAndPrunedCellsStillWake();
+  await bucketPostureTakeoverRecoversFleetTail();
 }
 if (selectedSuite === "all" || selectedSuite === "origins") {
   await stalledLeaseRenewalStillSelfFences();
