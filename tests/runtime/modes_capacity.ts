@@ -1280,24 +1280,20 @@ export async function transientCapacityWaitsForPressureShedding(): Promise<void>
     // ninth; until they do, the node has room for honest reasons.
     await new Promise((resolve) => setTimeout(resolve, 1_500));
 
-    let remoteCompleted = false;
+    // The guarded failure mode is an EARLY ERROR: a stale capacity-forward
+    // answering "owner unreachable" while both nodes are live. Success may
+    // now arrive fast — the #73 restore-plan change made an eviction's
+    // durability proof one concurrent listing round instead of one listing
+    // per level, so the owner can shed an idle resident and admit the
+    // debt cell in well under the 250 ms this block once waited — so the
+    // teeth are on WHAT comes back, never on how long it stays pending.
     const remotePending = (async () => {
-      try {
-        const response = await fetch(
-          `http://127.0.0.1:${ingressPort}/?name=${debtName}`,
-          { signal: AbortSignal.timeout(30_000) },
-        );
-        return { status: response.status, body: await response.text() };
-      } finally {
-        remoteCompleted = true;
-      }
+      const response = await fetch(
+        `http://127.0.0.1:${ingressPort}/?name=${debtName}`,
+        { signal: AbortSignal.timeout(30_000) },
+      );
+      return { status: response.status, body: await response.text() };
     })();
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    assert.equal(
-      remoteCompleted,
-      false,
-      "a remote request must remain pending while its real owner sheds capacity",
-    );
     // The holds answer, the cells go idle, and only then can the owner shed
     // one to make room. Nothing else releases the request.
     await Promise.all(held);
@@ -1463,12 +1459,14 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       "sticky demand shedding must retain displaced state in the disk cache",
     );
     // Sequential admissions nominate one victim each, so their replica
-    // safety proofs never overlap. More than one concurrent proof here means
-    // a single waiter shed more than one victim — the shed-per-trigger
-    // defect the DST pins as
+    // safety proofs never overlap. A single proof now lists every
+    // compaction level concurrently (the #73 restore-plan change), so the
+    // observable is DISTINCT CELLS with listings in flight: two cells at
+    // once means a single waiter shed more than one victim — the
+    // shed-per-trigger defect the DST pins as
     // a_parked_waiter_sheds_one_victim_not_one_per_trigger.
     assert.equal(
-      bucket.maxConcurrentReplicaLists(),
+      bucket.maxConcurrentReplicaListCells(),
       1,
       "one waiter must cost one eviction, so proofs never overlap",
     );

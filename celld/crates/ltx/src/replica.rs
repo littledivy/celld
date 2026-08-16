@@ -518,8 +518,21 @@ pub async fn restore_with_download_slots<C: ReplicaClient>(
 pub async fn calc_restore_plan<C: ReplicaClient>(client: &C, txid: TXID) -> Result<Vec<FileInfo>> {
     let mut infos: Vec<FileInfo> = Vec::new();
 
-    // Start with the latest snapshot before the target TXID (replica.go:1430-1452).
-    let snapshot_files = client.ltx_files(SNAPSHOT_LEVEL, TXID(0)).await?;
+    // One listing per level, issued CONCURRENTLY: the plan consumes every
+    // level's listing regardless, and a serial walk costs one storage
+    // round trip per level — measured as the whole eviction durability
+    // proof and most of a cold restore's planning time on a real object
+    // store. The consumption order below is unchanged.
+    let level_lists = futures_util::future::join_all(
+        (0..=SNAPSHOT_LEVEL).map(|level| client.ltx_files(level, TXID(0))),
+    )
+    .await;
+    let mut level_lists: Vec<Vec<FileInfo>> = level_lists
+        .into_iter()
+        .collect::<Result<Vec<Vec<FileInfo>>>>()?;
+    let snapshot_files = level_lists
+        .pop()
+        .expect("SNAPSHOT_LEVEL listing is always requested");
     let mut snapshot: Option<FileInfo> = None;
     for info in snapshot_files {
         if txid != TXID(0) && info.max_txid > txid {
@@ -543,8 +556,8 @@ pub async fn calc_restore_plan<C: ReplicaClient>(client: &C, txid: TXID) -> Resu
 
     // Build a cursor per level, highest level first (replica.go:1463-1473).
     let mut cursors: Vec<RestoreLevelCursor> = Vec::with_capacity((max_level + 1) as usize);
-    for level in (0..=max_level).rev() {
-        let files = client.ltx_files(level, TXID(0)).await?;
+    for _ in (0..=max_level).rev() {
+        let files = level_lists.pop().expect("one listing per level");
         cursors.push(RestoreLevelCursor::new(files));
     }
 

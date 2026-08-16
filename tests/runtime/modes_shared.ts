@@ -91,6 +91,7 @@ export function managedBucket(
   accessKeys(): string[];
   maxConcurrentCellOwnershipRequests(): number;
   maxConcurrentReplicaLists(): number;
+  maxConcurrentReplicaListCells(): number;
   maxConcurrentReplicaGets(): number;
   setNodeLeaseWritesAvailable(available: boolean): void;
   setNodeLeaseWritesStalled(stalled: boolean): void;
@@ -121,6 +122,8 @@ export function managedBucket(
   let maxConcurrentCellOwnershipRequests = 0;
   let concurrentReplicaLists = 0;
   let maxConcurrentReplicaLists = 0;
+  const inFlightReplicaListCells = new Map<string, number>();
+  let maxConcurrentReplicaListCells = 0;
   let concurrentReplicaGets = 0;
   let maxConcurrentReplicaGets = 0;
   async function withCellOwnershipTracking<T>(
@@ -219,12 +222,30 @@ export function managedBucket(
     ) {
       const prefix = url.searchParams.get("prefix") ?? "";
       const replicaList = prefix.includes("/ltx/e");
+      // One durability proof lists every compaction level CONCURRENTLY
+      // (the #73 restore-plan change), so a raw concurrent-list count can
+      // no longer distinguish "one proof in flight" from "two proofs
+      // overlap". The cell the prefix names can: overlapping proofs are
+      // in-flight listings for two DISTINCT cells.
+      const replicaListCell = replicaList
+        ? prefix.replace(/^cells\//, "").replace(/\/ltx\/e.*$/, "")
+        : null;
       if (replicaList) {
         concurrentReplicaLists++;
         maxConcurrentReplicaLists = Math.max(
           maxConcurrentReplicaLists,
           concurrentReplicaLists,
         );
+        if (replicaListCell !== null) {
+          inFlightReplicaListCells.set(
+            replicaListCell,
+            (inFlightReplicaListCells.get(replicaListCell) ?? 0) + 1,
+          );
+          maxConcurrentReplicaListCells = Math.max(
+            maxConcurrentReplicaListCells,
+            inFlightReplicaListCells.size,
+          );
+        }
         if (options.replicaListDelayMs) {
           await new Promise((resolve) => setTimeout(resolve, options.replicaListDelayMs));
         }
@@ -280,7 +301,14 @@ export function managedBucket(
 </ListBucketResult>`,
         { headers: { "Content-Type": "application/xml" } },
       );
-      if (replicaList) concurrentReplicaLists--;
+      if (replicaList) {
+        concurrentReplicaLists--;
+        if (replicaListCell !== null) {
+          const left = (inFlightReplicaListCells.get(replicaListCell) ?? 1) - 1;
+          if (left <= 0) inFlightReplicaListCells.delete(replicaListCell);
+          else inFlightReplicaListCells.set(replicaListCell, left);
+        }
+      }
       return response;
     }
     const prefix = "/managed-test/";
@@ -468,6 +496,9 @@ export function managedBucket(
     },
     maxConcurrentReplicaLists(): number {
       return maxConcurrentReplicaLists;
+    },
+    maxConcurrentReplicaListCells(): number {
+      return maxConcurrentReplicaListCells;
     },
     maxConcurrentReplicaGets(): number {
       return maxConcurrentReplicaGets;

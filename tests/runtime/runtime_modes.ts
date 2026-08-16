@@ -2468,10 +2468,13 @@ async function slowRestoreOutlivesOperationDeadline(): Promise<void> {
           class_name: "Agent",
         }],
       },
-      // One delayed replica listing is enough to exceed the ordinary 1 s
-      // deadline below. Each object request remains bounded by the bucket
-      // client, but the complete reconstruction is not one object request.
-      replicaListDelayMs: 250,
+      // The slowness must sit on the object DOWNLOADS: the restore plan's
+      // per-level listings are issued concurrently since the #73 fix, so a
+      // listing delay no longer makes a restore slow — and the eviction
+      // durability proof at shutdown lists but never downloads, so this
+      // delay keeps the drain fast while the restore still outlives the
+      // 1 s operation deadline below.
+      replicaGetDelayMs: 2_500,
     },
   );
   const sourceDirectory = await Deno.makeTempDir({ prefix: "celld-restore-source-" });
