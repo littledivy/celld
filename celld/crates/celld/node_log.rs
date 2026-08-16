@@ -1905,6 +1905,7 @@ impl NodeLogManager {
                     .ok_or_else(|| anyhow!("empty ensemble"))?,
                 None,
             ),
+            (log_tier::MaintainStep::Wait, _) => return Ok(()),
             // v0 tiers per cell, so the record's tiered offset stays 0
             // and the drain barrier above is what makes the old
             // fragments abandonable — the same precondition
@@ -2195,19 +2196,17 @@ impl NodeLogManager {
             let Ok(Some((record, _, _))) = read_record(&self.bucket, &session).await else {
                 continue;
             };
-            if record.state == LogState::Sealed {
-                continue;
-            }
             // A session is provably dead the moment its node's lease
             // carries a DIFFERENT generation, or no lease outlives it:
             // recovering it can never fence the live session, whose
             // record sits under its own key. The 3x-TTL grace that
             // guarded rolling restarts is deleted with the rename — a
             // restarted node's blink changes its generation, so the
-            // sweep never contends with a returning leader. The one case
-            // that keeps a wait is a lease that still names THIS
-            // session's generation for another node's record: unreadable
-            // leases stay non-evidence.
+            // sweep never contends with a returning leader. Unreadable
+            // leases stay non-evidence. (Session parsing splits on '/',
+            // so a node NAME containing '.' is skipped by the record
+            // filter above — a pre-existing constraint of the flat
+            // layout, kept as-is.)
             let node = session.split('/').next().unwrap_or(&session);
             let generation = session.split('/').nth(1).unwrap_or("");
             let dead = match self.ownership.read_node_lease(node).await {
@@ -2215,6 +2214,25 @@ impl NodeLogManager {
                 Ok(None) => true, // lease retired: the session cannot return
                 Err(_) => false,  // unreadable is not evidence of death
             };
+            if record.state == LogState::Sealed {
+                // A dead session's sealed subtree is one GC unit: recovery
+                // folded every acked row per-cell before the seal, so the
+                // retained bundles are garbage, and deleting the record
+                // afterwards keeps the invariant — absence means complete,
+                // exactly as sealed did. Bundles go FIRST so a session
+                // record never vanishes while its subtree still holds
+                // objects; loss records are declarations and stay forever.
+                // Racing sweepers double-delete idempotently. Without this,
+                // log/ grows one record per restart for the fleet's
+                // lifetime, and every sweep and takeover LIST scales with
+                // restart history.
+                if dead {
+                    if let Err(error) = self.gc_sealed_session(&session).await {
+                        warn!(session, %error, "sealed-session GC failed");
+                    }
+                }
+                continue;
+            }
             if !dead {
                 continue;
             }
@@ -2223,6 +2241,37 @@ impl NodeLogManager {
                 warn!(session, %error, "eager node-log recovery failed");
             }
         }
+        Ok(())
+    }
+
+    /// Delete a dead, sealed session's bundles and then its record. The
+    /// bundles go through the batched delete — a session can retain
+    /// hundreds, and the lab priced one-key-at-a-time GC at 9k class A
+    /// operations an hour — and the record is deleted only once every
+    /// bundle key is confirmed gone, so the subtree never outlives its
+    /// record. A key that fails stays for the next sweep tick.
+    async fn gc_sealed_session(&self, session: &str) -> anyhow::Result<()> {
+        let keys: Vec<String> = self
+            .bucket
+            .list(&format!("log/{session}/bundle/"))
+            .await?
+            .into_iter()
+            .map(|meta| meta.location.as_ref().to_string())
+            .collect();
+        let count = keys.len();
+        let gone = self.bucket.delete_many(&keys).await;
+        if gone.len() != count {
+            anyhow::bail!(
+                "{} of {count} bundle objects survived the delete; retrying next tick",
+                count - gone.len()
+            );
+        }
+        self.bucket.delete(&log_key(session)).await?;
+        info!(
+            session,
+            bundles = count,
+            "sealed session retired: record and bundles deleted"
+        );
         Ok(())
     }
 }

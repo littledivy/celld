@@ -4782,9 +4782,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 // a member's fate is inconclusive, and blocking startup on it
                 // once held the node's lease renewal hostage long enough that
                 // every survivor's sweep judged a live node 3x-TTL dead.
-                // Correctness never depended on the wait — the activation
-                // gate refuses cold restores and the maintenance loop
-                // refuses to open past an unrecovered predecessor.
+                // Correctness never depended on the wait — the takeover
+                // interlock recovers every predecessor session before any
+                // cold restore may trust the bucket.
                 let recovering = manager.clone();
                 tokio::spawn(async move {
                     if let Err(error) = recovering.recover_self().await {

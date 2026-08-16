@@ -234,11 +234,19 @@ pub enum MaintainStep {
     /// Our open (or, after a failed close, sealed) record: step the epoch
     /// and reopen with a fresh ensemble.
     Reopen(Epoch),
+    /// Our own record is mid-recovery: a rival is fencing this session,
+    /// which can only mean our lease looks expired from where it stands.
+    /// Reopening would race its seal CAS — both outcomes are safe under
+    /// write-all plus the seal marks, but the churn buys nothing. Hold
+    /// this tick; the next pass finds Sealed and reopens, or our own
+    /// lease loss fences us first.
+    Wait,
 }
 
 pub fn maintain_step(record: Option<&LogRecord>) -> MaintainStep {
     match record {
         None => MaintainStep::CreateFresh,
+        Some(record) if record.state == LogState::Recovering => MaintainStep::Wait,
         Some(record) => MaintainStep::Reopen(record.epoch + 1),
     }
 }

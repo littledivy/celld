@@ -905,6 +905,8 @@ impl Sim {
             return;
         }
         match maintain_step(self.record.as_ref().map(|record| &record.rec)) {
+            // A rival is fencing this session: hold the tick.
+            MaintainStep::Wait => {}
             MaintainStep::CreateFresh => {
                 let members = Sim::pick_members(rng);
                 self.record = Some(Record {
@@ -1089,4 +1091,20 @@ fn a_session_never_recovers_or_reopens_past_its_own_key() {
         state: LogState::Open,
     };
     assert_eq!(maintain_step(Some(&record)), MaintainStep::Reopen(8));
+}
+
+/// A rival mid-recovery of OUR record means our lease looks expired from
+/// where it stands: reopening would race its seal CAS for nothing. The
+/// maintain decision holds the tick instead — the next pass finds Sealed
+/// and reopens, or our own lease loss fences us first.
+#[test]
+fn maintain_waits_out_a_rival_recovery_of_our_own_record() {
+    use celld_logic::log_tier::maintain_step;
+    let record = LogRecord {
+        epoch: 4,
+        ensemble: ensemble_of(&Sim::pick_members(&mut Rng(11))),
+        tiered: 0,
+        state: LogState::Recovering,
+    };
+    assert_eq!(maintain_step(Some(&record)), MaintainStep::Wait);
 }
