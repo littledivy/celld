@@ -34,6 +34,18 @@ blocks a lane (the cancellation-suite lesson). Mix N% slow requests
 slow-fraction. The most likely source of a "needs a fix" result — lane
 isolation or async entry dispatch.
 
+RESULT (2026-08-15, drill fleet n1, candidate b3dde444, W=4): the
+collapse does not exist. Sustained `/worker/slow?ms=500` streams at 2,
+10, and 40 rps — and a c=400 saturation stream, one hundred times the
+pool — left fast `/worker/noop` traffic at 26.8–27.3k rps with p99
+4.8–5.4 ms, while every waiter succeeded at ~500 ms. A waiting handler
+releases its lane; the isolate-threading redesign delivered. The
+CPU-bound variant (`/worker/cpu`, ~15 ms bursts at 200/s, ~3 of 4
+cores busy) degrades proportionally to 8.2k rps / p99 20 ms with no
+cliff and no errors — physics, not pathology. W=16/64 sweeps add
+nothing when the tightest pool shows no effect. Episode
+`upgrade-drill-20260815` in the lab records.
+
 **W3 — streaming payloads.** Bodies 1 KB to 10 MB through the
 stream-everywhere path: throughput, per-node memory under 200 concurrent
 10 MB responses, and whether a slow-reading client pins a worker lane.
