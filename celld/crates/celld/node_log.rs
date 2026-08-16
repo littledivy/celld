@@ -740,14 +740,34 @@ async fn signed_post(
     }
     let request = auth.sign(builder, "POST", path, &body, node)?;
     let response = request.body(body).send().await?;
+    // Status before response-auth: a peer that does not serve this route
+    // (a 0.2.x binary mid-roll) answers an unsigned error, and collapsing
+    // that into the auth failure hides the one signal the caller can
+    // classify on. An on-path forger of error statuses can already time
+    // out or drop the same traffic, so this reorders no threat.
+    if !response.status().is_success() {
+        let status = response.status();
+        return Err(anyhow::Error::new(PeerHttpError { status })
+            .context(format!("peer {node} answered {status}")));
+    }
     crate::peer_auth::validate_response(response.headers())?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "peer {node} answered {}",
-        response.status()
-    );
     Ok(response.bytes().await?)
 }
+
+/// A peer answered with an HTTP error status: typed so callers can tell
+/// "the route is not there" from transport silence.
+#[derive(Debug)]
+struct PeerHttpError {
+    status: reqwest::StatusCode,
+}
+
+impl std::fmt::Display for PeerHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "peer answered {}", self.status)
+    }
+}
+
+impl std::error::Error for PeerHttpError {}
 
 // ── The leader side ─────────────────────────────────────────────────────────
 
@@ -823,15 +843,25 @@ impl FleetShipper {
     }
 }
 
+/// One member's answer to one append POST, classified for the health
+/// ledger: a parsed response, a protocol-level incapability (route
+/// missing or body unparseable — quarantine), or a transient transport
+/// failure (retry).
+enum AppendSend {
+    Answered(AppendResp),
+    Incapable(anyhow::Error),
+    Failed(#[allow(dead_code)] anyhow::Error),
+}
+
 impl FleetShipper {
     /// The append POST: a binary body (the entries dominate it), a JSON
     /// response. Bounded by the eviction backstop, not the generic client
     /// timeout: an append slower than the backstop triggers the evict
     /// regardless, and a gray follower must not pin the in-flight batch
     /// (and with it the reconfigure barrier) for ten seconds.
-    async fn post_append(&self, member: &Member, req: &AppendReq) -> anyhow::Result<AppendResp> {
+    async fn post_append(&self, member: &Member, req: &AppendReq) -> AppendSend {
         let deadline = std::time::Duration::from_millis(self.policy.backstop_ms + 100);
-        let bytes = signed_post(
+        let bytes = match signed_post(
             &self.http,
             &self.auth,
             &member.node,
@@ -840,8 +870,28 @@ impl FleetShipper {
             encode_append(req),
             Some(deadline),
         )
-        .await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        .await
+        {
+            Ok(bytes) => bytes,
+            // A missing or unimplemented route is a binary that does not
+            // speak the log tier — the mixed-version seam. Everything
+            // else (timeouts, resets, 5xx) stays a transient failure.
+            Err(error) => {
+                let incapable = error
+                    .downcast_ref::<PeerHttpError>()
+                    .is_some_and(|http| matches!(http.status.as_u16(), 404 | 405 | 501));
+                return if incapable {
+                    AppendSend::Incapable(error)
+                } else {
+                    AppendSend::Failed(error)
+                };
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(resp) => AppendSend::Answered(resp),
+            // A 200 whose body is not an AppendResp is no celld follower.
+            Err(error) => AppendSend::Incapable(error.into()),
+        }
     }
 
     /// Ship one batch to every member. `Some(last_seq)` only when every
@@ -895,7 +945,7 @@ impl FleetShipper {
                 .lock()
                 .unwrap()
                 .append_started(&member.node, started);
-            let resp: anyhow::Result<AppendResp> = self.post_append(member, req).await;
+            let resp = self.post_append(member, req).await;
             let done = mono_ms();
             self.health.lock().unwrap().append_completed(
                 &member.node,
@@ -903,8 +953,26 @@ impl FleetShipper {
                 done.saturating_sub(started),
             );
             match resp {
-                Ok(AppendResp { ok: true, end }) => Some((member.node.clone(), end)),
-                _ => None,
+                AppendSend::Answered(AppendResp { ok: true, end }) => {
+                    Some((member.node.clone(), end))
+                }
+                AppendSend::Incapable(error) => {
+                    // Fast rejections read as healthy latency samples, so
+                    // the gray verdicts never fire on this member and the
+                    // rebuild re-picks it forever (#95): quarantine it
+                    // here and the next rebuild recruits around it.
+                    warn!(
+                        member = member.node,
+                        %error,
+                        "follower cannot serve log appends; quarantined from recruitment"
+                    );
+                    self.health
+                        .lock()
+                        .unwrap()
+                        .append_incapable(&self.policy, &member.node, done);
+                    None
+                }
+                AppendSend::Answered(AppendResp { ok: false, .. }) | AppendSend::Failed(_) => None,
             }
         });
         // Write-all, ack-all is the core's decision: every ensemble member
@@ -1212,11 +1280,29 @@ impl NodeLogManager {
                     .lock()
                     .unwrap()
                     .append_completed(&node, done, done.saturating_sub(started));
-                // ANY successful peer response — even an append refusal,
+                // ANY well-formed peer response — even an append refusal,
                 // which is still a signed HTTP 200 — proves connectivity
-                // and lifts self-suspicion.
-                if outcome.is_ok() {
-                    manager.suspect_self.store(false, Ordering::SeqCst);
+                // and lifts self-suspicion. An incapable answer proves
+                // the peer is the wrong binary, not that we are cut off,
+                // and it quarantines here exactly as a shipped batch
+                // would — an idle ensemble must not keep a 0.2.x member
+                // recruit-eligible just because no writes arrive.
+                match outcome {
+                    AppendSend::Answered(_) => {
+                        manager.suspect_self.store(false, Ordering::SeqCst);
+                    }
+                    AppendSend::Incapable(error) => {
+                        warn!(
+                            member = node,
+                            %error,
+                            "follower cannot serve log appends; quarantined from recruitment"
+                        );
+                        health
+                            .lock()
+                            .unwrap()
+                            .append_incapable(&shipper.policy, &node, done);
+                    }
+                    AppendSend::Failed(_) => {}
                 }
             });
         }

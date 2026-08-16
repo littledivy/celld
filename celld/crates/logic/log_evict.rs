@@ -187,6 +187,29 @@ impl FollowerHealth {
         self.last_swap_ms = Some(now_ms);
     }
 
+    /// The member answered an append with a protocol-level rejection a
+    /// healthy follower cannot produce: the route is missing, or the
+    /// response does not parse — a binary that does not speak the log
+    /// tier (the 0.2.x rolling-upgrade seam). The latency verdicts are
+    /// blind to this member, because its rejection is FAST and reads as
+    /// a healthy sample, so recruiting re-picks it forever and the
+    /// posture flaps once per repair tick. Incapability therefore feeds
+    /// the quarantine directly: the member sits out `quarantine_ms` and
+    /// the next rebuild recruits around it, or parks when no capable
+    /// peer remains. An epoch refusal (`ok: false` in a well-formed
+    /// response) is NOT incapability — a sealed or reconfigured
+    /// follower answers that way and recruits fine at the next epoch.
+    /// No `last_swap_ms` here: this is not an eviction-driven swap, and
+    /// the rebuild that follows must not be rate-limited away from the
+    /// capable peers that remain.
+    pub fn append_incapable(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
+        self.quarantined_until.insert(
+            member.to_string(),
+            now_ms.saturating_add(policy.quarantine_ms),
+        );
+        self.members.remove(member);
+    }
+
     /// May an eviction-driven swap happen now? A failed follower (a hard
     /// error, not a gray tail) bypasses this — that swap is v0's existing
     /// degrade path and correctness needs it regardless of cadence.

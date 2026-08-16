@@ -189,3 +189,61 @@ fn a_correlated_stall_blames_ourselves_not_the_members() {
     health.append_started("b", now);
     assert!(!health.correlated_stall(&policy, &["b".to_string()], now + policy.backstop_ms));
 }
+
+#[test]
+fn a_fast_rejection_reads_as_healthy_so_incapability_needs_its_own_verb() {
+    // The vacuity proof behind append_incapable (#95): a 0.2.x member
+    // rejects every append in ~1 ms, and the latency verdicts see only
+    // healthy samples — no Suspect, no Evict, no quarantine — so the
+    // rebuild re-picks it forever. If this test ever fails, the latency
+    // path has learned to see rejections and the special case can go.
+    let policy = policy();
+    let mut health = FollowerHealth::default();
+    let mut now = 0;
+    for _ in 0..200 {
+        health.append_started("b", now);
+        now += 1;
+        health.append_completed("b", now, 1);
+        now += 99;
+    }
+    assert_eq!(
+        health.verdict(&policy, "b", &siblings(), now),
+        Verdict::Healthy,
+        "fast rejections are indistinguishable from fast fsyncs here"
+    );
+    assert!(!health.quarantined("b", now));
+}
+
+#[test]
+fn an_incapable_member_is_quarantined_and_recruiting_waits_out_the_term() {
+    let policy = policy();
+    let mut health = FollowerHealth::default();
+    let now = feed(&mut health, "b", 0, 3, 1);
+    health.append_incapable(&policy, "b", now);
+    assert!(health.quarantined("b", now), "quarantined immediately");
+    assert!(
+        health.quarantined("b", now + policy.quarantine_ms - 1),
+        "still out one tick before the term ends"
+    );
+    assert!(
+        !health.quarantined("b", now + policy.quarantine_ms),
+        "recruit-eligible again after the term — an upgraded binary gets in"
+    );
+    assert!(
+        health.swap_allowed(&policy, now),
+        "incapability is not an eviction-driven swap; the rebuild that \
+         recruits around it must not be rate-limited"
+    );
+}
+
+#[test]
+fn the_incapability_quarantine_survives_the_ensemble_reset() {
+    let policy = policy();
+    let mut health = FollowerHealth::default();
+    health.append_incapable(&policy, "b", 0);
+    health.reset();
+    assert!(
+        health.quarantined("b", 1),
+        "reset drops the latency windows, never the flap memory"
+    );
+}
