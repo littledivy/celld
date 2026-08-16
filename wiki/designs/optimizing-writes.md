@@ -1574,3 +1574,65 @@ pre-fleet-default semantics, and the fleet posture has its own
 batteries. This branch targets 0.3.0 (0.2.1 shipped 2026-08-14);
 earlier "0.2.1" references in this section read as "the release after
 this branch".
+
+### The upgrade drill (2026-08-15, episode `upgrade-drill-20260815`)
+
+Option A met a real fleet: 3+1 lax nodes on the RELEASED v0.2.1
+binary (0147acb5), seeded rpo-writer data and ~40 writes/s of
+ledgered traffic, rolled node-by-node to the candidate (b3dde444,
+lab profile). Headline: **6,444 acked writes through the whole roll,
+zero missing** (54 unacked restart-window rejections, never
+acknowledged). Steady state after the roll: fleet acks p50 4.3 ms,
+every record Open/active. The candidate's dead-leader sweep also
+sealed the 20260812 fleet's four stale Open records (`active:false`,
+members long-dead) with no member contact and no loss declarations —
+the record lifecycle handled a dead predecessor fleet exactly as
+designed.
+
+Three findings, none a durability hole:
+
+1. **Mixed-version recruiting flaps (#95).** A 0.3.0 leader recruits
+   0.2.1 peers from their healthy capacity records, opens, fails the
+   first append, degrades to bucket acks — then immediately
+   re-recruits: 46 flaps/min at first, ~6/min at the 10 s backoff
+   ceiling, because a successful open resets the backoff before the
+   append fails. Epochs inflated 20→187 in ~15 minutes; one record
+   CAS per flap. Safe throughout, but a real roll would flap for its
+   whole duration, and post-roll convergence took minutes because
+   gray evictions during restart churn quarantined the capable peers.
+
+2. **A graceful stop under load may not seal (#96).** The 25 s
+   shutdown drain deadline fired with 13 cells still evicting; the
+   close refused the seal and left the record Open (loudly, and
+   correctly — the successor recovered and sealed `entries=0`). The
+   release-notes contract must therefore be "verify the seal", not
+   "stop seals".
+
+3. **The unsupported move, quantified.** A SIGKILL followed by a
+   downgrade to 0.2.1 over the Open record cost **1,434 of 1,435
+   acked writes** — not one flush window. The bundle tier (default
+   on) keeps acked data bundle-resident until the lazy per-cell
+   drain, and 0.2.1 cannot read bundle objects, so the loss window
+   is the whole undrained bundle window. The data was not destroyed:
+   restoring the 0.3.0 binary recovered all 1,484 entries from the
+   followers in 4.4 s and sealed. But the 0.2.1 stint had already
+   served and written on the stale base, which is a fork.
+
+Release-notes paragraph for the tag (STE register), drafted from the
+drill:
+
+> celld 0.3.0 changes the default durability from `bucket` to
+> `fleet`. A single node keeps the same behavior as 0.2.x, and a
+> fleet of two or more nodes turns on fleet replication
+> automatically. To upgrade a fleet, replace the binary on every
+> node and restart the nodes one at a time; the fleet stays
+> available, and every acknowledged write stays durable through the
+> roll. A mixed fleet is safe but noisy: a 0.3.0 node cannot
+> replicate to a 0.2.x peer, so it acknowledges writes through the
+> bucket and retries until its peers upgrade. Do not start a 0.2.x
+> binary on a node after it has run 0.3.0 unless the node's log
+> record is sealed: a graceful stop tries to seal and logs the
+> result, and a stop under load can leave the record open. A 0.2.x
+> binary cannot see writes that wait in the replicated log or in
+> bundle objects, so a downgrade over an open record loses
+> acknowledged writes.
