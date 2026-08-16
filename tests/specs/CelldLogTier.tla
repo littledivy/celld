@@ -38,12 +38,14 @@
 (* may therefore delete a bundle only once the per-cell layout covers it,  *)
 (* and recovery must gather EVERY retained bundle, not one epoch's.        *)
 (*                                                                         *)
-(* Frames are offsets 1..MaxOffset of one contiguous per-node log.  A      *)
-(* follower holds the half-open fragment (fbase, fend] of its current      *)
-(* fragment epoch.  One epoch counter, bumped by reconfiguration and by a  *)
-(* restarted incarnation reopening its record past a seal                  *)
-(* (ReviveAndReopen).  Recovery fences by CASing open -> recovering and    *)
-(* then sealing followers at the current epoch.                            *)
+(* Frames are offsets 1..MaxOffset of one contiguous per-SESSION log.     *)
+(* The record is keyed by (node, generation), so a restarted process is a  *)
+(* new leader with a new record and no reopen-past-a-predecessor exists    *)
+(* to model (finding 1 of wiki/designs/spec-driven-simplification.md).     *)
+(* A follower holds the half-open fragment (fbase, fend] of its current    *)
+(* fragment epoch.  One epoch counter, bumped by reconfiguration only.     *)
+(* Recovery fences by CASing open -> recovering and then sealing           *)
+(* followers at the current epoch.                                         *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -70,11 +72,6 @@ CONSTANTS
     BreakCertifyUnsealed,     \* certify the tail from a follower that was
                               \* never sealed: seal-before-certify ordering
                               \* removed, acks land after the cut
-    BreakReopenSkipsRecovery, \* a restarted incarnation reopens its record
-                              \* at the next epoch while the predecessor's
-                              \* record is still open: the old followers'
-                              \* acked tail is orphaned -- the executor's
-                              \* owned_epoch recover-first guard removed
     BreakBundleCreditNoCheck, \* a bundle flush credits durability without
                               \* the post-PUT record check: a healed zombie
                               \* acks rows behind an already-sealed record
@@ -500,40 +497,6 @@ FinishRecovery ==
                     fbase, fend, fsealed, acked, proceeded, takenAcked,
                     ract, amn >>
 
-(***************************************************************************)
-(* The restarted incarnation.  A leader that comes back (or a live leader   *)
-(* whose record a racing recoverer sealed) reopens its record at the next   *)
-(* epoch with a fresh ensemble joining at the bucket's end -- the           *)
-(* executor's maintain() stepping a Sealed record.  The guard is            *)
-(* load-bearing: only a SEALED record may be stepped past, because an open  *)
-(* record belongs to a previous incarnation whose acked tail may exist      *)
-(* only on the old followers, and self-recovery must seal it first (the     *)
-(* executor's owned_epoch recover-first rule, and the self half of the      *)
-(* activation gate).  The follower view changes in the same step as the     *)
-(* record, never from the leader's stream alone.                            *)
-(* BreakReopenSkipsRecovery drops the guard: the reopen orphans the old     *)
-(* tail behind a record that no longer names its holders.                   *)
-(***************************************************************************)
-ReviveAndReopen ==
-    /\ rec.present
-    /\ IF BreakReopenSkipsRecovery THEN rec.state \in {"open", "sealed"}
-       ELSE rec.state = "sealed"
-    /\ rec.epoch < MaxEpoch
-    /\ \E ens \in Ensembles :
-        /\ rec' = [present |-> TRUE, state |-> "open",
-                   epoch |-> rec.epoch + 1, ens |-> ens,
-                   tiered |-> PcellPrefix]
-        /\ ldrAlive' = TRUE
-        /\ ldrEpoch' = rec.epoch + 1
-        /\ ldrEns' = ens
-        /\ fep' = [p \in Peers |->
-                      IF p \in ens THEN rec.epoch + 1 ELSE fep[p]]
-        /\ fbase' = [p \in Peers |-> IF p \in ens THEN PcellPrefix ELSE fbase[p]]
-        /\ fend' = [p \in Peers |-> IF p \in ens THEN PcellPrefix ELSE fend[p]]
-    /\ ract' = FALSE
-    /\ UNCHANGED << pcell, bep, bcred, ldrLog, fsealed, acked, proceeded,
-                    takenAcked, amn, lost >>
-
 \* Amnesia: a follower loses its disk -- fragment, entries, and the seal
 \* mark, all gone.  Unguarded: any peer can lose a disk at any moment.
 \* `amn` is the ENVIRONMENT's bookkeeping, not protocol state: it records
@@ -580,7 +543,7 @@ TakeoverProceed ==
 
 Next ==
     \/ CreateRecord \/ Append \/ AckBucket \/ AckFleet
-    \/ TierPerCell \/ BundleFlush \/ BundleGC \/ Reconfigure \/ ReviveAndReopen
+    \/ TierPerCell \/ BundleFlush \/ BundleGC \/ Reconfigure
     \/ SealGraceful
     \/ CrashLeader \/ StartRecovery \/ FinishRecovery \/ TakeoverProceed
     \/ \E p \in Peers :
@@ -641,9 +604,9 @@ RecordGate ==
 
 \* A cell takeover that was allowed to proceed found a complete per-cell
 \* layout AT THAT INSTANT.  Judged against the takeover's own acked
-\* watermark: a revived incarnation (ReviveAndReopen) legitimately
-\* acknowledges new writes afterwards, and those are the new epoch's
-\* business, not the old takeover's.
+\* watermark: the node's NEXT session legitimately acknowledges new
+\* writes afterwards, and those are the new session's business, not
+\* the old takeover's.
 TakeoverComplete ==
     proceeded => \A k \in 1..takenAcked : k \in pcell \/ (k \in amn /\ lost)
 

@@ -106,7 +106,11 @@ export async function bucketPostureTakeoverRecoversFleetTail(): Promise<void> {
     logs.push(new Response(child.stderr).text());
     return child;
   };
-  const recordKey = () => bucket.keys().find((key) => key.endsWith("log/seam-leader.json"));
+  // Per-session identity: the record lives at log/<node>/<generation>.json
+  // and the generation is minted at boot, so the test matches the node's
+  // session directory rather than a literal key.
+  const recordKey = () =>
+    bucket.keys().find((key) => /(^|\/)log\/seam-leader\/[^/]+\.json$/.test(key));
   const record = () => {
     const key = recordKey();
     const body = key ? bucket.readText(key) : undefined;

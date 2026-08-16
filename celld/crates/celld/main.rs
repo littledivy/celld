@@ -4767,7 +4767,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // opt-out.
             let bundle_mode = celld::env_vars::flag("CELLD_LOG_BUNDLE", true)?;
             let manager = Arc::new(celld::node_log::NodeLogManager::new(
-                &node,
+                &format!("{node}/{process_generation}"),
                 log_bucket,
                 bucket_ownership.clone(),
                 ltx.clone(),

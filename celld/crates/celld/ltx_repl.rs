@@ -576,102 +576,6 @@ impl LtxRepl {
         Ok(best)
     }
 
-    /// The seal for a restore-source epoch: a file *beside* the epoch
-    /// directories (`cells/<cell>/ltx/e<from>.seal.json`), so nothing that
-    /// lists an epoch's LTX contents parses it, and `highest_nonempty_epoch`'s
-    /// prefix listing never mistakes it for an epoch.
-    fn seal_key(&self, cell: &str, epoch: u64) -> String {
-        format!("{}cells/{cell}/ltx/e{epoch}.seal.json", self.prefix)
-    }
-
-    /// Read the source epoch's seal, writing it first if this activation is
-    /// the first to restore from `from` (Cellarium §5.6).
-    ///
-    /// Restore's rule is "highest non-empty epoch", so if a takeover's new
-    /// epoch stays empty (it dies before its first sync) while the fenced old
-    /// owner keeps uploading into the old prefix — its PUTs are unconditional
-    /// and the bucket checks nothing — the *next* activation restores the old prefix
-    /// again, now including the zombie's tail: writes no client was ever
-    /// acknowledged (the ownership re-read refuses the zombie's acks), and
-    /// possibly writes a client was told had definitively failed, resurrect.
-    ///
-    /// The seal closes this by fixing, before the first restore reads a byte,
-    /// the TXID every restore of this epoch may read through. Ordering makes
-    /// it safe for acknowledged writes: an ack requires the ownership record
-    /// to still name the writer, the takeover's record CAS precedes this seal,
-    /// and the acked write's upload preceded its ownership read — so every
-    /// acked write is at or below the sealed TXID. Conversely a fenced owner's
-    /// later uploads land above the seal and are never restored again.
-    /// First-writer-wins (conditional create) keeps every later restorer on
-    /// the same cut. A seal-write failure fails the activation: restoring an
-    /// unsealed prefix reopens the hole.
-    async fn read_or_seal(
-        &self,
-        cell: &str,
-        from: u64,
-        by_epoch: u64,
-        client: &ObjectStoreClient,
-    ) -> anyhow::Result<u64> {
-        use celld_ltx::object_store::path::Path as ObjPath;
-        use celld_ltx::object_store::PutMode;
-        use celld_ltx::object_store::PutOptions;
-        use celld_ltx::object_store::PutPayload;
-
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct EpochSeal {
-            max_txid: u64,
-            sealed_by_epoch: u64,
-        }
-
-        let key = ObjPath::from(self.seal_key(cell, from));
-        let existing = |bytes: Vec<u8>| -> anyhow::Result<u64> {
-            let seal: EpochSeal = serde_json::from_slice(&bytes)?;
-            Ok(seal.max_txid)
-        };
-        match self.store.get(&key).await {
-            Ok(get) => return existing(get.bytes().await?.to_vec()),
-            Err(celld_ltx::object_store::Error::NotFound { .. }) => {}
-            Err(error) => return Err(anyhow!("read seal for {cell} e{from}: {error}")),
-        }
-        let plan = replica::calc_restore_plan(client, TXID(0))
-            .await
-            .map_err(|error| anyhow!("plan seal for {cell} e{from}: {error}"))?;
-        let cap = plan
-            .iter()
-            .map(|info| info.max_txid.0)
-            .max()
-            .ok_or_else(|| anyhow!("seal target {cell} e{from} is empty"))?;
-        let seal = EpochSeal {
-            max_txid: cap,
-            sealed_by_epoch: by_epoch,
-        };
-        let put = PutOptions {
-            mode: PutMode::Create,
-            ..Default::default()
-        };
-        match self
-            .store
-            .put_opts(&key, PutPayload::from(serde_json::to_vec(&seal)?), put)
-            .await
-        {
-            Ok(_) => {
-                info!(cell, from, to = by_epoch, cap, "sealed restore source");
-                Ok(cap)
-            }
-            Err(celld_ltx::object_store::Error::AlreadyExists { .. }) => {
-                // A racing claimant sealed first; its cut is the one every
-                // restore must share.
-                let get = self
-                    .store
-                    .get(&key)
-                    .await
-                    .map_err(|error| anyhow!("reread seal for {cell} e{from}: {error}"))?;
-                existing(get.bytes().await?.to_vec())
-            }
-            Err(error) => Err(anyhow!("seal {cell} e{from}: {error}")),
-        }
-    }
-
     /// Does the bucket hold any LTX for this cell at this epoch? The fail-closed
     /// eviction gate: never delete the last local copy of state the bucket
     /// cannot restore.
@@ -698,10 +602,10 @@ impl LtxRepl {
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
 
-        // The takeover interlock, before anything reads or seals: a dead
+        // The takeover interlock, before anything reads: a dead
         // fleet-posture owner's acked tail may exist only on its followers,
-        // and `read_or_seal` below would otherwise fix a cut that excludes
-        // it forever. Recovery uploads the tail into the very prefixes the
+        // and the restore below would otherwise serve a state that excludes
+        // it. Recovery uploads the tail into the very prefixes the
         // restore is about to consult. EVERY cold path is gated, not only
         // takeovers: a rebooted leader whose lease returns fast reclaims
         // its own cells through the named-me path (no takeover), and its
@@ -752,22 +656,26 @@ impl LtxRepl {
             info!(cell, epoch, "reused local eviction snapshot");
             restored = true;
         } else if !fresh {
-            // Restore the newest durable epoch into this epoch's path — up to
-            // its seal, never past it. Sealing before reading fixes the cut
-            // every later restore of this prefix shares, so a fenced owner's
-            // late uploads into it can never resurrect (see `read_or_seal`).
+            // Restore the newest durable epoch's full contiguous chain. The
+            // epoch seal that once capped this read is deleted
+            // (wiki/designs/spec-driven-simplification.md, finding 2): the
+            // cut it fixed defended only never-acked resurrection — not a
+            // promise anyone holds — and under the log tier late arrival of
+            // ACKED rows into a per-cell prefix is normal (recovery gathers,
+            // the drain folds, the healing pass repairs), so a permanent cap
+            // turned ordering slips into permanent loss. Without it the
+            // healed rows are simply picked up here.
             if let Some(from) = self.highest_nonempty_epoch(cell).await? {
                 let client = self.client_for(cell, from);
-                let cap = self.read_or_seal(cell, from, epoch, &client).await?;
                 let _ = std::fs::remove_file(&dst);
                 let stats = replica::restore_with_download_slots(
                     &client,
                     &dst,
-                    TXID(cap),
+                    TXID(0),
                     self.restore_slots.clone(),
                 )
                 .await
-                .map_err(|error| anyhow!("restore {cell} e{from}@{cap}: {error}"))?;
+                .map_err(|error| anyhow!("restore {cell} e{from}: {error}"))?;
                 let levels = stats
                     .by_level
                     .iter()
@@ -783,7 +691,7 @@ impl LtxRepl {
                     %levels,
                     "computed restore plan"
                 );
-                info!(cell, from, to = epoch, cap, "restored remote replica");
+                info!(cell, from, to = epoch, "restored remote replica");
                 restored = true;
             }
         }

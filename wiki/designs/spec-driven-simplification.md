@@ -1,6 +1,14 @@
 # Spec-driven simplification: what the TLA+ verdicts say is not load-bearing
 
-**Design record, open. Author: Claude for ry, 2026-08-16.** A reading of `tests/specs/` against
+**Design record, EXECUTED 2026-08-16 (PR #101) and drilled on hardware. Author: Claude for ry,
+2026-08-16.** Findings 2 and 1 are implemented on `spec-driven-simplification`; finding 3 and the
+lease-fold are recorded ([write-ack-fencing.md](write-ack-fencing.md) decision,
+[lease-fold.md](lease-fold.md)). Definition-of-done drills, episode
+`simplification-drills-20260816`: a released-v0.2.1 fleet rolled node-by-node to the candidate
+with 6,113 ledgered acked writes and zero missing; a SIGKILL restart recovered its predecessor
+session's record as an ordinary dead session in 406 ms and opened a fresh generation; the mixed
+window degraded safely (the #95 quarantine, PR #99, layers separately). All 37 remaining pinned
+verdicts hold; the full private gate is green. A reading of `tests/specs/` against
 `celld/crates/logic`, `celld/crates/celld/node_log.rs`, `ltx_repl.rs`, and `tests/dst/`, asking one
 question: which mechanisms could be deleted or restructured so that the system — and therefore
 the specs — gets smaller without weakening a claim anyone relies on. Verified 2026-08-16: all 40

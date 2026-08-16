@@ -892,17 +892,19 @@ impl Sim {
     }
 
     /// The maintenance loop's opening half on a node with no shipper
-    /// installed — a rebooted incarnation, owned_epoch 0. maintain_step
-    /// (production's decision) picks: create the first record, recover a
-    /// predecessor's un-sealed log before anything may open, or reopen
-    /// past a Sealed record at the next epoch — the spec's
-    /// ReviveAndReopen. A fresh epoch always opens INACTIVE; the
+    /// installed. Under per-session log identity
+    /// (wiki/designs/spec-driven-simplification.md, finding 1) the only
+    /// record this decision ever sees is the session's own: absent on
+    /// first open, present for a within-session reconfiguration. A
+    /// predecessor's record lives under another key and is recovered by
+    /// the sweep or the interlock, which this sim drives as ordinary
+    /// dead-session recovery. A fresh epoch always opens INACTIVE; the
     /// activation CAS happens at the first fleet credit.
     fn maintain(&mut self, rng: &mut Rng) {
         if self.shipper.is_some() {
             return;
         }
-        match maintain_step(self.record.as_ref().map(|record| &record.rec), 0) {
+        match maintain_step(self.record.as_ref().map(|record| &record.rec)) {
             MaintainStep::CreateFresh => {
                 let members = Sim::pick_members(rng);
                 self.record = Some(Record {
@@ -922,7 +924,6 @@ impl Sim {
                     activated: false,
                 });
             }
-            MaintainStep::RecoverFirst => self.recover(rng),
             MaintainStep::Reopen(epoch) => {
                 let members = Sim::pick_members(rng);
                 let record = self.record.as_mut().unwrap();
@@ -1070,26 +1071,22 @@ fn the_seal_must_quiesce_the_bundle_sink_before_its_scan() {
     tooth(Bug::SealScanStale);
 }
 
-/// The sweep-vs-revive race the lab caught: a recovery justified against
-/// one epoch must abandon itself when the record moves past it — a higher
-/// epoch means the "dead" leader revived (or a rival finished), and
-/// fencing the new epoch seals a live leader's fresh ensemble.
+/// The sweep-vs-revive race the lab caught is deleted structurally, not
+/// guarded: log records are keyed per (node, generation) session, so a
+/// revived process opens a NEW key and no recovery of a dead session can
+/// ever fence a live leader's ensemble. maintain_step consequently has
+/// no recover-own arm to mis-take — this pin is what remains of the old
+/// recovery_still_justified epoch pin, and it fails if the recover-own
+/// shape ever returns.
 #[test]
-fn recovery_abandons_itself_when_the_record_moves_past_its_justification() {
-    use celld_logic::log_tier::recovery_still_justified;
-    let record = |epoch| LogRecord {
-        epoch,
+fn a_session_never_recovers_or_reopens_past_its_own_key() {
+    use celld_logic::log_tier::maintain_step;
+    assert_eq!(maintain_step(None), MaintainStep::CreateFresh);
+    let record = LogRecord {
+        epoch: 7,
         ensemble: ensemble_of(&Sim::pick_members(&mut Rng(7))),
         tiered: 0,
         state: LogState::Open,
     };
-    assert!(recovery_still_justified(7, &record(7)), "the judged epoch");
-    assert!(
-        recovery_still_justified(7, &record(6)),
-        "an older epoch is still the judged incarnation's past"
-    );
-    assert!(
-        !recovery_still_justified(7, &record(9)),
-        "a revived incarnation's fresh epoch is not ours to fence"
-    );
+    assert_eq!(maintain_step(Some(&record)), MaintainStep::Reopen(8));
 }

@@ -87,8 +87,17 @@ pub fn eviction_policy_from_env() -> anyhow::Result<celld_logic::log_evict::Evic
     })
 }
 
-fn log_key(node: &str) -> String {
-    format!("log/{node}.json")
+/// A log identity is one process session: `<node>/<generation>`, the
+/// generation taken from the node lease record
+/// (wiki/designs/spec-driven-simplification.md, finding 1). A restarted
+/// process is a NEW leader with a new record; its predecessor's record is
+/// a dead session's record like any other, so no session ever steps or
+/// recovers its own key concurrently with a rival — the whole
+/// restarted-incarnation cluster (owned_epoch, the self activation gate,
+/// reopen-past-recovery, the recovery epoch pin, the sweep's 3xTTL grace)
+/// is deleted with the rename.
+fn log_key(session: &str) -> String {
+    format!("log/{session}.json")
 }
 
 // ── The record ──────────────────────────────────────────────────────────────
@@ -1034,6 +1043,10 @@ impl FleetShipper {
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
     node: String,
+    /// This process session's log identity: `<node>/<generation>`, the
+    /// generation from the node lease record. Every self record, bundle,
+    /// fragment, and loss key hangs off it.
+    session: String,
     bucket: Arc<Bucket>,
     ownership: Arc<crate::ownership_store::BucketOwnership>,
     ltx: Arc<crate::ltx_repl::LtxRepl>,
@@ -1046,7 +1059,6 @@ pub struct NodeLogManager {
     /// record at any other epoch belongs to a previous incarnation and must
     /// be recovered — its acked tail may exist only on the old followers —
     /// before the maintenance loop may step past it.
-    owned_epoch: std::sync::atomic::AtomicU64,
     /// Bundle the paced tiering (`CELLD_LOG_BUNDLE`): one PUT per node per
     /// flush interval instead of one per cell-transaction.
     bundle_mode: bool,
@@ -1076,13 +1088,9 @@ pub struct NodeLogManager {
     /// A bundle flush between its PUT and its credit; the graceful seal
     /// waits this out after latching `closing`.
     flush_in_flight: std::sync::atomic::AtomicBool,
-    /// Our own log is proven recovered: the record is absent, sealed, or
-    /// owned by this incarnation. Until this holds, no cold activation on
-    /// this node may treat the bucket as complete — a rebooted leader
-    /// whose lease returns fast can otherwise reclaim its own cells
-    /// through the named-me path and seal cuts that exclude the acked
-    /// tail still sitting on its followers.
-    self_clean: std::sync::atomic::AtomicBool,
+    /// Every predecessor session's log is proven recovered; see
+    /// `ensure_predecessors_recovered` for why this can latch.
+    predecessors_clean: std::sync::atomic::AtomicBool,
 }
 
 impl crate::ltx_repl::Shipper for NodeLogManager {
@@ -1131,8 +1139,10 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
 }
 
 impl NodeLogManager {
+    /// `session` is the process's full log identity, `<node>/<generation>`,
+    /// with the generation taken from the node lease record.
     pub fn new(
-        node: &str,
+        session: &str,
         bucket: Arc<Bucket>,
         ownership: Arc<crate::ownership_store::BucketOwnership>,
         ltx: Arc<crate::ltx_repl::LtxRepl>,
@@ -1141,7 +1151,8 @@ impl NodeLogManager {
         policy: celld_logic::log_evict::EvictionPolicy,
     ) -> Self {
         Self {
-            node: node.to_string(),
+            node: session.split('/').next().unwrap_or(session).to_string(),
+            session: session.to_string(),
             bucket,
             ownership,
             ltx,
@@ -1152,7 +1163,6 @@ impl NodeLogManager {
                 .build()
                 .expect("build log peer client"),
             inner: Mutex::new(None),
-            owned_epoch: std::sync::atomic::AtomicU64::new(0),
             bundle_mode,
             bundle_seq: std::sync::atomic::AtomicU64::new(0),
             bundle_index: Mutex::new(std::collections::VecDeque::new()),
@@ -1162,32 +1172,62 @@ impl NodeLogManager {
             suspect_self: std::sync::atomic::AtomicBool::new(false),
             closing: std::sync::atomic::AtomicBool::new(false),
             flush_in_flight: std::sync::atomic::AtomicBool::new(false),
-            self_clean: std::sync::atomic::AtomicBool::new(false),
+            predecessors_clean: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// The self half of the activation gate: this node's OWN log must be
-    /// recovered before any cold restore on it may trust the bucket. A
-    /// SIGKILL restart leaves the staged files on disk, but a reboot
-    /// loses the page cache, and then the fsync'd copies on our old
-    /// followers are the acked tail — serving a cell before they are
-    /// gathered fixes a cut that seals them out forever. Fast paths: an
-    /// incarnation that opened its record (owned_epoch) proved itself on
-    /// the way, and a clean verdict is sticky.
-    async fn ensure_self_recovered(&self) -> anyhow::Result<()> {
-        if self.owned_epoch.load(Ordering::SeqCst) != 0 || self.self_clean.load(Ordering::SeqCst) {
+    /// Recover every non-sealed record of this NODE's other sessions —
+    /// the predecessors. A SIGKILL restart leaves their staged files on
+    /// disk; a reboot loses the page cache and the fsync'd copies on the
+    /// old followers are the acked tail. Under per-session keys this is
+    /// ordinary dead-session recovery of the sessions one LIST discovers.
+    ///
+    /// The verdict is DONE-ONCE per process: a predecessor is a session
+    /// of this node with another generation, and one can only appear
+    /// while we run if another process holds this node's name — which
+    /// means our lease was superseded and we are fenced regardless. So a
+    /// clean pass latches, and every later cold activation pays nothing,
+    /// matching the sticky fast path the old self gate had. The latch
+    /// sets only on success; a failed pass retries on the next cold path.
+    async fn ensure_predecessors_recovered(&self) -> anyhow::Result<()> {
+        if self.predecessors_clean.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let record = read_record(&self.bucket, &self.node).await?;
-        let owned = self.owned_epoch.load(Ordering::SeqCst);
-        if log_tier::self_activation_gate(record.as_ref().map(|(record, _, _)| record), owned)
-            == log_tier::TakeoverGate::RecoverFirst
-        {
-            info!("cold activation gated on our own unrecovered node log");
-            self.recover(&self.node).await?;
+        for session in self.sessions_of(&self.node).await? {
+            if session == self.session {
+                continue;
+            }
+            let record = read_record(&self.bucket, &session).await?;
+            if log_tier::takeover_gate(record.as_ref().map(|(record, _, _)| record))
+                == log_tier::TakeoverGate::RecoverFirst
+            {
+                info!(session, "recovering a predecessor session's node log");
+                self.recover(&session).await?;
+            }
         }
-        self.self_clean.store(true, Ordering::SeqCst);
+        self.predecessors_clean.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Every session of `node` with a record in the bucket: one delimited
+    /// LIST of `log/<node>/`, returning `<node>/<generation>` strings.
+    async fn sessions_of(&self, node: &str) -> anyhow::Result<Vec<String>> {
+        let mut sessions = Vec::new();
+        for meta in self.bucket.list(&format!("log/{node}/")).await? {
+            let key = meta.location.as_ref();
+            // Records only: log/<node>/<generation>.json. Bundles and loss
+            // records live under deeper or dotted keys and never match.
+            let Some(rest) = key.strip_prefix("log/") else {
+                continue;
+            };
+            let Some(session) = rest.strip_suffix(".json") else {
+                continue;
+            };
+            if session.matches('/').count() == 1 && !session.contains(".e") {
+                sessions.push(session.to_string());
+            }
+        }
+        Ok(sessions)
     }
 
     /// The fast eviction watch, one poll: any member the policy says to
@@ -1432,27 +1472,17 @@ impl NodeLogManager {
         Ok(count)
     }
 
+    /// Recover one dead SESSION's log: `dead` is `<node>/<generation>`.
     pub async fn recover(&self, dead: &str) -> anyhow::Result<()> {
-        let mut observed_epoch: Option<u64> = None;
         for _attempt in 0..5 {
             let Some((record, active, token)) = read_record(&self.bucket, dead).await? else {
                 return Ok(());
             };
-            // The justification pin: this call was warranted against the
-            // epoch it first observed. A higher epoch means the record
-            // moved past that judgment — a revived incarnation or a rival
-            // recoverer — and fencing it would seal a LIVE leader's fresh
-            // ensemble (the sweep-vs-revive race the lab caught).
-            let pinned = *observed_epoch.get_or_insert(record.epoch);
-            if !log_tier::recovery_still_justified(pinned, &record) {
-                info!(
-                    dead,
-                    pinned,
-                    epoch = record.epoch,
-                    "recovery abandoned: the record moved past the epoch                      that justified it"
-                );
-                return Ok(());
-            }
+            // No justification pin: the record is keyed by session, so a
+            // revived process writes a NEW key and can never step this one.
+            // The only concurrent writer is a rival recoverer, and every
+            // recovery step is a CAS or an idempotent upload — a lost CAS
+            // re-reads and converges on the rival's outcome.
             match record.state {
                 LogState::Sealed => return Ok(()),
                 LogState::Open => {
@@ -1472,10 +1502,6 @@ impl NodeLogManager {
                 return Ok(());
             };
             if record.state == LogState::Sealed {
-                return Ok(());
-            }
-            if !log_tier::recovery_still_justified(observed_epoch.unwrap_or(record.epoch), &record)
-            {
                 return Ok(());
             }
 
@@ -1687,22 +1713,30 @@ impl NodeLogManager {
     /// node never acked past the bucket); a sealed record means recovery
     /// already ran; anything else runs it now.
     pub async fn ensure_recovered(&self, prior: Option<&str>) -> anyhow::Result<()> {
-        self.ensure_self_recovered().await?;
+        self.ensure_predecessors_recovered().await?;
         let Some(prior) = prior else {
             return Ok(());
         };
         if prior == self.node {
             return Ok(());
         }
-        match log_tier::takeover_gate(
-            read_record(&self.bucket, prior)
-                .await?
-                .as_ref()
-                .map(|(record, _, _)| record),
-        ) {
-            log_tier::TakeoverGate::BucketComplete => Ok(()),
-            log_tier::TakeoverGate::RecoverFirst => self.recover(prior).await,
+        // ONE rule for every cold path: before restoring a cell last owned
+        // by node X, every log record of X's sessions must be sealed or
+        // absent. The enumeration is one LIST of log/<X>/; absence of any
+        // session record keeps its old meaning — X never acked past the
+        // bucket.
+        for session in self.sessions_of(prior).await? {
+            match log_tier::takeover_gate(
+                read_record(&self.bucket, &session)
+                    .await?
+                    .as_ref()
+                    .map(|(record, _, _)| record),
+            ) {
+                log_tier::TakeoverGate::BucketComplete => {}
+                log_tier::TakeoverGate::RecoverFirst => self.recover(&session).await?,
+            }
         }
+        Ok(())
     }
 
     fn shipper_batch_in_flight(shipper: &FleetShipper) -> bool {
@@ -1728,7 +1762,8 @@ impl NodeLogManager {
         }
         // eprintln, not tracing: this runs on the way out of the process,
         // and buffered stdout may never flush before exit.
-        let Ok(Some((record, active, token))) = read_record(&self.bucket, &self.node).await else {
+        let Ok(Some((record, active, token))) = read_record(&self.bucket, &self.session).await
+        else {
             eprintln!("node-log close: record unreadable; left as is");
             return;
         };
@@ -1775,25 +1810,20 @@ impl NodeLogManager {
             state: LogState::Sealed,
             ..record
         };
-        match write_record(&self.bucket, &self.node, &sealed, active, Some(&token)).await {
+        match write_record(&self.bucket, &self.session, &sealed, active, Some(&token)).await {
             Ok(Some(_)) => eprintln!("node-log close: sealed epoch {}", sealed.epoch),
             Ok(None) => eprintln!("node-log close: seal CAS lost; record left open"),
             Err(error) => eprintln!("node-log close: seal failed: {error:#}"),
         }
     }
 
-    /// Startup, fleet posture: recover our own previous incarnation's log
-    /// if one is open — its acked tail may sit on our old followers, and
-    /// nothing may ack against a fresh ensemble until that tail is in the
-    /// bucket.
+    /// Startup: recover every predecessor session's open log — their
+    /// acked tails may sit on our old followers or our own staged files,
+    /// and nothing may ack against a fresh ensemble until those tails are
+    /// in the bucket. Our own session's record cannot exist yet, so this
+    /// is ordinary dead-session recovery under other keys.
     pub async fn recover_self(&self) -> anyhow::Result<()> {
-        if let Some((record, _, _)) = read_record(&self.bucket, &self.node).await? {
-            if record.state != LogState::Sealed {
-                info!("recovering our previous incarnation's node log");
-                self.recover(&self.node).await?;
-            }
-        }
-        Ok(())
+        self.ensure_predecessors_recovered().await
     }
 
     pub fn healthy(&self) -> bool {
@@ -1867,20 +1897,9 @@ impl NodeLogManager {
             return Ok(()); // re-checked: the drain may regress between locks
         }
         let ensemble: BTreeSet<String> = members.iter().map(|member| member.node.clone()).collect();
-        let prior = read_record(&self.bucket, &self.node).await?;
-        let step = log_tier::maintain_step(
-            prior.as_ref().map(|(record, _, _)| record),
-            self.owned_epoch.load(Ordering::SeqCst),
-        );
+        let prior = read_record(&self.bucket, &self.session).await?;
+        let step = log_tier::maintain_step(prior.as_ref().map(|(record, _, _)| record));
         let (record, token) = match (step, prior) {
-            (log_tier::MaintainStep::RecoverFirst, _) => {
-                info!(
-                    "log/{} needs recovery before reopening; recovering",
-                    self.node
-                );
-                self.recover(&self.node).await?;
-                return Ok(());
-            }
             (log_tier::MaintainStep::CreateFresh, _) => (
                 log_tier::create_record(ensemble.clone(), 0)
                     .ok_or_else(|| anyhow!("empty ensemble"))?,
@@ -1889,38 +1908,33 @@ impl NodeLogManager {
             // v0 tiers per cell, so the record's tiered offset stays 0
             // and the drain barrier above is what makes the old
             // fragments abandonable — the same precondition
-            // plan_reconfigure encodes for the bundle tier. Before the
-            // reopen, the HEALING PASS: any retained bundle row above its
-            // per-cell watermark is folded per-cell now — a sealed record
-            // that orphaned rows (the epoch-156 P0, or any future seam)
-            // is repaired here instead of trusted forever.
-            (log_tier::MaintainStep::Reopen(epoch), Some((_, _, token))) => {
-                let orphaned = self.uncovered_bundle_rows().await?;
-                if !orphaned.is_empty() {
-                    let rows = orphaned.len();
-                    let healed = self.upload_gathered(orphaned).await?;
-                    warn!(
-                        rows,
-                        healed,
-                        "reopen healing pass folded orphaned bundle rows into the per-cell layout"
-                    );
-                }
-                (
-                    log_tier::LogRecord {
-                        epoch,
-                        ensemble: ensemble.clone(),
-                        tiered: 0,
-                        state: LogState::Open,
-                    },
-                    Some(token),
-                )
-            }
+            // plan_reconfigure encodes for the bundle tier. The reopen
+            // healing pass is deleted with the per-session key: a
+            // within-session reopen sits behind the drain barrier (every
+            // shipped row tiered), and a new session recovers its
+            // predecessors before its first open, so no reopen can strand
+            // bundle rows behind a record it never owned.
+            (log_tier::MaintainStep::Reopen(epoch), Some((_, _, token))) => (
+                log_tier::LogRecord {
+                    epoch,
+                    ensemble: ensemble.clone(),
+                    tiered: 0,
+                    state: LogState::Open,
+                },
+                Some(token),
+            ),
             (log_tier::MaintainStep::Reopen(_), None) => return Ok(()), // unreachable
         };
         // A fresh epoch always opens inactive: `active` flips by CAS before
         // the first fleet ack of the epoch is credited.
-        let Some(token) =
-            write_record(&self.bucket, &self.node, &record, false, token.as_deref()).await?
+        let Some(token) = write_record(
+            &self.bucket,
+            &self.session,
+            &record,
+            false,
+            token.as_deref(),
+        )
+        .await?
         else {
             return Ok(()); // lost the CAS; re-read next pass
         };
@@ -1929,10 +1943,12 @@ impl NodeLogManager {
             members = ?record.ensemble,
             "log ensemble open; fleet acks enabled"
         );
-        self.owned_epoch.store(record.epoch, Ordering::SeqCst);
         self.health.lock().unwrap().reset();
         *self.inner.lock().unwrap() = Some(Arc::new(FleetShipper {
-            node: self.node.clone(),
+            // The wire leader identity IS the session string: followers key
+            // fragments and seal marks by it, so a restarted process's
+            // appends can never collide with its predecessor's fragments.
+            node: self.session.clone(),
             auth: self.auth.clone(),
             http: self.http.clone(),
             bucket: self.bucket.clone(),
@@ -1970,7 +1986,7 @@ impl NodeLogManager {
     pub async fn uncovered_bundle_rows(
         &self,
     ) -> anyhow::Result<BTreeMap<(String, u64, u64), Vec<u8>>> {
-        let prefix = format!("log/{}/bundle/", self.node);
+        let prefix = format!("log/{}/bundle/", self.session);
         let mut covered: HashMap<(String, u64), u64> = HashMap::new();
         let mut uncovered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
         // The index first, GETs only for the misses, and those
@@ -2070,7 +2086,7 @@ impl NodeLogManager {
         const EXAMINED_PER_TICK: usize = 512;
         const TICK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
         let started = std::time::Instant::now();
-        let prefix = format!("log/{}/bundle/", self.node);
+        let prefix = format!("log/{}/bundle/", self.session);
         let mut covered: HashMap<(String, u64), u64> = HashMap::new();
         let mut deletable: Vec<(String, usize)> = Vec::new();
         for meta in self
@@ -2156,49 +2172,55 @@ impl NodeLogManager {
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
         let now = crate::ownership_store::now_ms();
         for meta in self.bucket.list("log/").await? {
-            let Some(leader) = meta
+            let Some(session) = meta
                 .location
                 .as_ref()
                 .strip_prefix("log/")
                 .and_then(|name| name.strip_suffix(".json"))
-                // Exactly `log/<node>.json`: bundle objects live deeper and
-                // loss records carry an `.e<epoch>.loss` infix — either one
-                // aborting the sweep would silently retire eager recovery
-                // fleet-wide the moment the first loss is ever declared.
-                .filter(|name| !name.contains('.') && !name.contains('/'))
+                // Exactly `log/<node>/<generation>.json`: bundle objects
+                // live deeper and loss records carry an `.e<epoch>.loss`
+                // infix — either one aborting the sweep would silently
+                // retire eager recovery fleet-wide the moment the first
+                // loss is ever declared.
+                .filter(|name| !name.contains('.') && name.matches('/').count() == 1)
                 .map(str::to_string)
             else {
                 continue;
             };
-            if leader == self.node {
+            if session == self.session {
                 continue;
             }
             // One unreadable record must not end the sweep for every node
             // sorted after it.
-            let Ok(Some((record, _, _))) = read_record(&self.bucket, &leader).await else {
+            let Ok(Some((record, _, _))) = read_record(&self.bucket, &session).await else {
                 continue;
             };
             if record.state == LogState::Sealed {
                 continue;
             }
-            // Grace: recover only a leader whose lease has been expired for
-            // several TTLs. A rolling restart lapses each node's lease for
-            // a few seconds, and a sweep firing inside that blink fenced a
-            // LIVE node's log mid-return — the first fleet run of this
-            // sweep did exactly that. A blink is not death; the exposure
-            // budget grows by the grace, still seconds.
-            let grace_ms = self.ownership.lease_ttl_ms().saturating_mul(3).max(20_000);
-            let long_dead = match self.ownership.read_node_lease(&leader).await {
-                Ok(Some(lease)) => lease.expires_ms.saturating_add(grace_ms) <= now,
-                Ok(None) => true, // record retired: long dead
+            // A session is provably dead the moment its node's lease
+            // carries a DIFFERENT generation, or no lease outlives it:
+            // recovering it can never fence the live session, whose
+            // record sits under its own key. The 3x-TTL grace that
+            // guarded rolling restarts is deleted with the rename — a
+            // restarted node's blink changes its generation, so the
+            // sweep never contends with a returning leader. The one case
+            // that keeps a wait is a lease that still names THIS
+            // session's generation for another node's record: unreadable
+            // leases stay non-evidence.
+            let node = session.split('/').next().unwrap_or(&session);
+            let generation = session.split('/').nth(1).unwrap_or("");
+            let dead = match self.ownership.read_node_lease(node).await {
+                Ok(Some(lease)) => lease.generation != generation || lease.expires_ms <= now,
+                Ok(None) => true, // lease retired: the session cannot return
                 Err(_) => false,  // unreadable is not evidence of death
             };
-            if !long_dead {
+            if !dead {
                 continue;
             }
-            info!(leader, "eager recovery: dead leader with an open log");
-            if let Err(error) = self.recover(&leader).await {
-                warn!(leader, %error, "eager node-log recovery failed");
+            info!(session, "eager recovery: dead session with an open log");
+            if let Err(error) = self.recover(&session).await {
+                warn!(session, %error, "eager node-log recovery failed");
             }
         }
         Ok(())
@@ -2338,7 +2360,7 @@ impl crate::ltx_repl::BundleSink for NodeLogManager {
                     return false;
                 }
             };
-            let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.node);
+            let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
             match self.bucket.put(&key, body).await {
                 Ok(()) => {
                     // The credit check: the PUT is unconditional, so by
@@ -2352,7 +2374,7 @@ impl crate::ltx_repl::BundleSink for NodeLogManager {
                     // the PUT: any recovery that fences later must list
                     // after this PUT completed and therefore gathers it.
                     let credit = log_tier::bundle_credit_allowed(
-                        read_record(&self.bucket, &self.node)
+                        read_record(&self.bucket, &self.session)
                             .await
                             .ok()
                             .flatten()

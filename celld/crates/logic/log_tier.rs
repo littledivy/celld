@@ -210,18 +210,6 @@ pub enum TakeoverGate {
     RecoverFirst,
 }
 
-/// A recovery attempt stays justified only for the record it was judged
-/// against: the epoch first observed when death (or a takeover's need) was
-/// established. A record at a HIGHER epoch means an incarnation progressed
-/// past that judgment — the "dead" leader revived and reopened, or a rival
-/// recoverer finished and the owner moved on — and fencing the new epoch
-/// would seal a live leader's fresh ensemble out from under it. The lab
-/// found exactly that: a sweep justified against epoch 7 fenced and sealed
-/// the revived leader's epoch 9 on its retry loop.
-pub fn recovery_still_justified(observed_epoch: Epoch, record: &LogRecord) -> bool {
-    record.epoch <= observed_epoch
-}
-
 pub fn takeover_gate(record: Option<&LogRecord>) -> TakeoverGate {
     match record {
         None => TakeoverGate::BucketComplete,
@@ -230,51 +218,27 @@ pub fn takeover_gate(record: Option<&LogRecord>) -> TakeoverGate {
     }
 }
 
-/// The self half of the activation gate: may cold activations on this node
-/// trust the bucket? An open record owned by the CURRENT incarnation is
-/// proof (the maintenance loop recovers a predecessor's log before it may
-/// open one); anything else is judged exactly like a takeover of a peer.
-/// Without this gate a rebooted leader whose lease returns fast serves its
-/// own cells through the named-me path and seals cuts that exclude the
-/// acked tail still sitting on its followers.
-pub fn self_activation_gate(record: Option<&LogRecord>, owned_epoch: Epoch) -> TakeoverGate {
-    match record {
-        Some(record) if owned_epoch != 0 && record.epoch == owned_epoch => {
-            TakeoverGate::BucketComplete
-        }
-        other => takeover_gate(other),
-    }
-}
-
-/// What the maintenance loop must do with the record it read before it
-/// may open a fleet ensemble — the spec's `ReviveAndReopen` guard, as a
-/// decision production runs (it was an inline executor match; the lab's
-/// wedged-idle-node episode is why `Recovering` retries here at all).
+/// What the maintenance loop must do with its OWN session's record before
+/// it may open a fleet ensemble. The record is keyed by (node, generation)
+/// — wiki/designs/spec-driven-simplification.md, finding 1 — so the only
+/// record this session can ever read here is one it wrote itself: absent
+/// on the session's first open, present for a within-session
+/// reconfiguration. A predecessor session's record is a dead session's
+/// record like any other, recovered by the sweep or the takeover
+/// interlock, never stepped past here — which is what deleted the
+/// RecoverFirst arm, the revive/reopen guard, and the recovery epoch pin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaintainStep {
-    /// No record: create one before the first fleet-durable ack.
+    /// No record yet: create one before the first fleet-durable ack.
     CreateFresh,
-    /// The record is mid-recovery, or Open from an incarnation we do not
-    /// own: its acked tail may exist only on old followers. Recover it
-    /// into the bucket first; a later pass finds it Sealed and reopens.
-    /// Every recovery step is a CAS or an idempotent upload and the epoch
-    /// pin keeps a racing recoverer honest, so the retry is free.
-    RecoverFirst,
-    /// Ours-open or sealed: step the epoch and reopen with a fresh
-    /// ensemble. A restart may only reopen PAST a record it owns or one
-    /// that is sealed — never past another incarnation's open record.
+    /// Our open (or, after a failed close, sealed) record: step the epoch
+    /// and reopen with a fresh ensemble.
     Reopen(Epoch),
 }
 
-pub fn maintain_step(record: Option<&LogRecord>, owned_epoch: Epoch) -> MaintainStep {
+pub fn maintain_step(record: Option<&LogRecord>) -> MaintainStep {
     match record {
         None => MaintainStep::CreateFresh,
-        Some(record)
-            if record.state == LogState::Recovering
-                || (record.state == LogState::Open && record.epoch != owned_epoch) =>
-        {
-            MaintainStep::RecoverFirst
-        }
         Some(record) => MaintainStep::Reopen(record.epoch + 1),
     }
 }

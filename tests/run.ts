@@ -11,7 +11,6 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_WEB_PLATFORM_TESTS: `${runtimeRoot}/workerd/js/web_platform.rs`,
   CELLD_CONFORMANCE_STARTUP_TESTS: `${runtimeRoot}/p0/perf/listen_backlog.rs`,
   CELLD_CONFORMANCE_MAIN_TESTS: `${runtimeRoot}/p0/perf/pressure_hysteresis.rs`,
-  CELLD_CONFORMANCE_REPLICATION_TESTS: `${runtimeRoot}/p0/runtime/epoch_seal.rs`,
   CELLD_CONFORMANCE_BUCKET_TESTS: `${runtimeRoot}/p0/runtime/bucket_backend.rs`,
   CELLD_CONFORMANCE_OWNERSHIP_TESTS: `${runtimeRoot}/p0/perf/capacity_lookup.rs`,
   CELLD_CONFORMANCE_WEBSOCKET_REGISTRY_TESTS: `${runtimeRoot}/p0/runtime/websocket_registration.rs`,

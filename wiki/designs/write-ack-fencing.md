@@ -92,3 +92,20 @@ writes survive any single takeover under no clock assumption (C1);
 reads and continuous outputs remain bounded by fence-timer
 timeliness; phantom resurrection behind empty epochs remains open as
 item 1.**
+
+## Decision (2026-08-16): the head CAS is not taken
+
+Closed by finding 3 of
+[spec-driven-simplification.md](spec-driven-simplification.md). Since
+this page's recommendation, the fleet ack made C1 a
+bucket-posture-only read, and the seal-on-restore deletion (finding 2
+of the same page) removed the mechanism item 1 would have paired
+with. What a per-cell head CAS would still buy is one GET per
+bucket-proof ack on a ~90 ms path and the `highest_nonempty_epoch`
+listing; what it would cost is a serial conditional PUT per sync
+batch, a new object family, and a rewritten restore rule. Not worth
+it. The shipped guarantee stands as stated above, with "phantom
+resurrection behind empty epochs" now accepted and documented rather
+than open: a never-acked write reappearing is the outcome every
+object-store-backed system permits, and the pinned verdicts show no
+checkable promise depends on preventing it.

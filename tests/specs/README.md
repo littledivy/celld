@@ -16,14 +16,12 @@ these are the exhaustive-small-config complement.
 
 **Delta ledger — protocol changes the specs do not yet model:**
 
-- _Epoch seals_ (2026-08-06): **now modeled** — `CelldPersistence` gained `SealOnRestore`,
-  `sealHas`/`sealCut`, and the `NoResurrectionPastSeal` invariant, a local extension past
-  `a5443ef8`. `SealedRestore.cfg` passes exhaustively; `UnsealedRestore.cfg` reproduces the
-  empty-epoch resurrection as its counterexample. The invariant states exactly what the seal claims:
-  a fenced owner's never-acked uploads landing _past_ an already-sealed cut never reach a resident.
-  It deliberately claims nothing about stale uploads landing _before_ the first restore seals the
-  prefix — those are indistinguishable inside the prefix, and closing them is the head CAS
-  (`wiki/designs/write-ack-fencing.md`), not the seal.
+- _Epoch seals_ (2026-08-06, DELETED 2026-08-16): the seal and its model (`SealOnRestore`,
+  `sealHas`/`sealCut`, `NoResurrectionPastSeal`, `SealedRestore.cfg`/`UnsealedRestore.cfg`) are gone
+  — finding 2 of `wiki/designs/spec-driven-simplification.md`. The verdicts showed the seal defended
+  only never-acked resurrection, which is not a promise celld makes, and under the log tier its
+  permanent cut turned late-healed acked rows into permanent loss. Stale-upload closing remains the
+  head CAS (`wiki/designs/write-ack-fencing.md`), not the seal.
 - _Authority freshness_ (2026-08-06): `node_authoritative` compares the monotonic clock against the
   lease anchor at ask time; the model keeps serving decisions tied to the fence timer alone. The
   model's `ServingWithinPublishedLease` is the property the predicate enforces, so the model is

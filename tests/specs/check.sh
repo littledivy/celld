@@ -47,8 +47,6 @@ FAST_SET=(
   "BrokenRestorePicksLowest.cfg  CelldPersistence.tla fail" #   each isolates its own break
   "BrokenReuseAnySnapshot.cfg    CelldPersistence.tla fail"
   "BrokenPreviousEpochReuse.cfg  CelldPersistence.tla pass" # belt-and-braces: the took_over guard is redundant under epoch monotonicity (upstream README)
-  "SealedRestore.cfg             CelldPersistence.tla pass" # the epoch seal: post-seal stale uploads never resurrect
-  "UnsealedRestore.cfg           CelldPersistence.tla fail" # same protocol without the seal: the empty-epoch resurrection
   "CelldAckFence.cfg             CelldAckFence.tla    pass" # PROPOSED ack fence: ensemble arbitrates fleet proofs, C1 keeps bucket proofs
   "AckFenceV0.cfg                CelldAckFence.tla    fail" # v0 as shipped (history): the resume-vs-release race lost an acked write DESPITE C1
   "BrokenResumeReusesEpoch.cfg   CelldAckFence.tla    fail" # the released fast path needs the resume fix
@@ -60,7 +58,6 @@ FAST_SET=(
   "BrokenLogTakeoverBlind.cfg    CelldLogTier.tla     fail" # takeover must consult the log record
   "BrokenLogAckLocal.cfg         CelldLogTier.tla     fail" # the E1 seal trap: gate-off without the tier
   "BrokenLogCertifyUnsealed.cfg  CelldLogTier.tla     fail" # certify only from a sealed member
-  "BrokenLogReopenOpen.cfg       CelldLogTier.tla     fail" # a restart may only reopen past a SEALED record (owned_epoch recover-first)
   "BrokenLogBundleCreditNoCheck.cfg CelldLogTier.tla  fail" # bundle credits require the post-PUT record check (bundle_credit_allowed)
   "BrokenLogBundleGcBlind.cfg    CelldLogTier.tla     fail" # bundle GC deletes only per-cell-covered bundles (bundle_deletable)
   "BrokenLogRecoveryEpochFilter.cfg CelldLogTier.tla  fail" # recovery gathers EVERY retained bundle, not one epoch's

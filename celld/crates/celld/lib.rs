@@ -45,11 +45,6 @@ mod conformance_main_tests {
     include!(env!("CELLD_CONFORMANCE_MAIN_TESTS"));
 }
 
-#[cfg(all(test, celld_internal_tests))]
-mod conformance_replication_tests {
-    include!(env!("CELLD_CONFORMANCE_REPLICATION_TESTS"));
-}
-
 /// Completion token for a resident-isolate reservation made by the decision
 /// core. Dropping the queued/running job reports that the cell is idle again;
 /// the token contains no selection or lifecycle policy of its own.
