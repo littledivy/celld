@@ -101,7 +101,9 @@ door, certificates, and rollout are deleted mechanisms),
 [`pressure-reads-memory-in-use.md`](designs/pressure-reads-memory-in-use.md)
 (why the shedding latch reads the memory cells hold and not RSS),
 [`storage-conformance.md`](designs/storage-conformance.md) (proving the bucket
-can fence, and what the probe deliberately skips).
+can fence, and what the probe deliberately skips),
+[`cron-triggers.md`](designs/cron-triggers.md) (the `scheduled` handler on a
+reserved cell's alarm, and why single firing needed nothing new).
 
 Implemented but not yet validated live:
 [`azure-support.md`](designs/azure-support.md) (the `az://` backend — the

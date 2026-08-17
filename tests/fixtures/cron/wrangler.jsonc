@@ -1,0 +1,11 @@
+{
+  "name": "cron",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  // Plain ESM already, so there is nothing for a bundler to do and the test
+  // does not need esbuild on PATH.
+  "no_bundle": true,
+  // Every minute, so a test can observe a real occurrence without waiting
+  // longer than one cron period.
+  "triggers": { "crons": ["* * * * *"] }
+}

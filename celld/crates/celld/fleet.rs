@@ -549,6 +549,7 @@ async fn load_worker_from_pointer(
         .and_then(crate::assets::AssetResolver::binding_name)
         .map(str::to_string);
     let script_name = manifest.script_name.clone();
+    let crons = manifest.crons.clone();
     Ok(LoadedDeployment {
         options: WorkerConfigOptions {
             src,
@@ -566,6 +567,7 @@ async fn load_worker_from_pointer(
         asset_binding,
         assets,
         services,
+        crons,
     })
 }
 
@@ -582,6 +584,8 @@ pub struct LoadedDeployment {
     pub asset_binding: Option<String>,
     pub assets: Option<crate::assets::AssetResolver>,
     pub services: Vec<(String, String, Option<String>)>,
+    /// `triggers.crons` from the manifest, driving the reserved cron cell.
+    pub crons: Vec<String>,
 }
 
 fn bindings<'a>(

@@ -14,6 +14,10 @@ mod cache_units;
 #[cfg(test)]
 mod capacity;
 #[cfg(test)]
+mod cron_oracle;
+#[cfg(test)]
+mod cron_units;
+#[cfg(test)]
 mod dead_node;
 #[cfg(test)]
 mod dead_node_reconciliation;

@@ -19,7 +19,7 @@ gaps have marks below.
 
 | service | notes |
 | --- | --- |
-| **Workers** | Module Workers: `fetch`, JS RPC, service bindings, Durable Object bindings, `vars`. |
+| **Workers** | Module Workers: `fetch`, JS RPC, service bindings, Durable Object bindings, `vars`. Cron triggers run the `scheduled` handler on celld's own alarms, one time for each occurrence in the whole fleet; see [Cron triggers](#cron-triggers). |
 | **Durable Objects** | The stateful core. SQLite storage, alarms, inbound hibernatable WebSockets, outbound `ws:`/`wss:` WebSocket clients (constructor and `fetch()` upgrade), one writer for each cell, names as addresses, RPC methods on stubs. |
 | **Static assets** | Immutable files, served from the fleet bucket: `assets.directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, plus `_headers` and `_redirects`. An asset-only project deploys without a Worker. |
 | **Worker Loader (Code Mode)** | Experimental. Bind a loader with `CELLD_WORKER_LOADER`. A Worker can then start sandboxed isolates at runtime. See [Dynamic Worker loading](#dynamic-worker-loading-code-mode). |
@@ -42,12 +42,11 @@ Not planned: **KV** (a different consistency model), **R2** (celld runs
 `r2_buckets` bindings load, but each method throws), **Cache API**,
 **Workers AI, Vectorize, Hyperdrive, Browser Rendering, Email** (managed
 platform services; an experimental HTTP adapter for an AI binding exists
-behind `CELLD_AI_URL`), **cron triggers, custom domains, TLS
-termination** (platform surface; celld has its own durable alarms; put
-TLS in your ingress proxy), **Python Workers** (workerd supplies the
-Pyodide runtime and the Python module shim; that layer is platform
-surface, not a function on Durable Objects; celld can add support if
-demand appears).
+behind `CELLD_AI_URL`), **custom domains, TLS termination** (platform
+surface; put TLS in your ingress proxy), **Python Workers** (workerd
+supplies the Pyodide runtime and the Python module shim; that layer is
+platform surface, not a function on Durable Objects; celld can add
+support if demand appears).
 
 ## Runtime APIs
 
@@ -60,7 +59,7 @@ by category:
 | Fetch, Request, Response, Headers | **Yes.** Gaps: `Response.redirect()`, `Response.error()`, and the `cache` request option are missing. |
 | Bindings (`env`) | **Yes** for Durable Objects, service bindings, `vars`, assets. Other binding types are out of scope (see Services). |
 | Context (`ctx`) | **Yes**: `waitUntil`, `props`, `exports`. `passThroughOnException()` is accepted but has no effect. There is no CDN behind it. `ctx.facets` is absent (see Facets). |
-| Handlers | `fetch`, `alarm`, `webSocketMessage`/`Close`/`Error`, RPC methods. **No** `scheduled` (cron), `queue`, `tail`, or `email` handlers. |
+| Handlers | `fetch`, `alarm`, `scheduled` (cron), `webSocketMessage`/`Close`/`Error`, RPC methods. **No** `queue`, `tail`, or `email` handlers. See [cron triggers](#cron-triggers). |
 | RPC | **Yes**, for most of the surface. See [RPC](#rpc). |
 | Streams | **Yes.** This includes byte streams, BYOB readers, `tee`/`pipeTo`/`pipeThrough`, `IdentityTransformStream`, `FixedLengthStream`, and `CompressionStream`/`DecompressionStream`. Gap: `ReadableStream.from()`. |
 | Encoding | **Yes**: `TextEncoder`/`TextDecoder` (legacy encodings included), encoder and decoder streams, `atob`/`btoa`. |
@@ -172,6 +171,66 @@ and lifts the refusal when the heap drains. A restart of the process is
 not necessary. The [README](../README.md#operate-a-fleet) gives the
 thresholds.
 
+## Cron triggers
+
+celld runs the `scheduled` handler on a cron schedule. Put the
+expressions in `triggers.crons` in the Wrangler configuration, and export
+`scheduled(controller, env, ctx)` from the default entrypoint. The
+`controller` gives `scheduledTime`, `cron`, and `noRetry()`, as on
+Cloudflare.
+
+An expression has the five standard fields: minute, hour, day of month,
+month, and day of week. A field accepts `*`, a value, an `a-b` range, an
+`a,b` list, and a `/n` step. The month and day-of-week fields also accept
+the three-letter names. The day-of-month field accepts `L`, `L-<n>`, `LW`,
+`L-<n>W`, and `<day>W`. The day-of-week field accepts `<day>L` and
+`<day>#<n>`. If the day-of-month field and the day-of-week field are both
+not `*`, a day matches when one of them matches.
+
+The day-of-week numbers are Cloudflare's: 1 is Sunday and 7 is Saturday.
+Other cron systems number the same days 0 to 6 from Sunday, so `1-5` is
+Sunday to Thursday here and not Monday to Friday. celld refuses 0. Use
+the names to avoid the question.
+
+A step must be smaller than the width of its field, so `*/60` in the
+minute field is an error and not a spelling of "every hour". Cloudflare
+applies the same bound.
+
+celld refuses two expressions that Cloudflare accepts, and both refusals
+stop the deploy with an error:
+
+- A descending range, such as `SAT-SUN` or `NOV-FEB`. Cloudflare wraps a
+  descending range around the end of the field and includes one value too
+  many: `SAT-SUN` matches Friday there. celld does not copy that result
+  and does not silently correct it.
+- A `*` inside a list, such as `1,*`. Cloudflare reads this `*` as the
+  lowest value of the field, so `1,*` is minute 0 and minute 1.
+
+celld also refuses `?`, as Cloudflare does.
+
+A cron runs on one node in the fleet, and celld gives these guarantees:
+
+- The resolution is one minute, and the zone is UTC.
+- The handler runs one time for each occurrence that the fleet is up for,
+  in the whole fleet.
+- Only one handler runs at a time for a script. A slow handler therefore
+  delays the next occurrence.
+- The handler can run late, but it never runs early. If the fleet is
+  down, celld runs the missed occurrence one time and does not run the
+  other missed occurrences. `controller.scheduledTime` is always the
+  occurrence, and not the moment the handler started.
+- celld retries a handler that throws, with an increasing delay, and it
+  retries only the expression that threw. A retry that is still owed when
+  the next occurrence comes is cancelled, so a retry can never delay or
+  cancel a scheduled run. `controller.noRetry()` also cancels the retry.
+
+celld builds this on its alarms, so a cron schedule is durable. celld also
+uses the schedule from the deployment it runs under. A new deployment with
+different expressions therefore takes effect without a migration. A node
+runs the schedule of its own deployment only. If a script that a service
+binding points to declares `triggers.crons`, celld writes a warning and
+does not run them.
+
 ## Compatibility flags
 
 `compatibility_date` and `compatibility_flags` are honored for the
@@ -189,10 +248,10 @@ rather than reported as enabled, and celld accepts it without effect.
 and accepts `wrangler.jsonc` or `wrangler.json`, not `wrangler.toml`.
 The available config keys are `name`, `main`,
 `compatibility_date`, `compatibility_flags`, `durable_objects`,
-`migrations`, `assets`, `services`, and `vars`. An asset-only project can
-omit `main`. celld refuses symlinks and special files in the asset
-directory, and `.assetsignore` still needs Wrangler. Each other key —
-`routes`, `kv_namespaces`, `triggers`, and the rest — stops the deploy
+`migrations`, `assets`, `services`, `triggers`, and `vars`. An asset-only
+project can omit `main`. celld refuses symlinks and special files in the
+asset directory, and `.assetsignore` still needs Wrangler. Each other key —
+`routes`, `kv_namespaces`, and the rest — stops the deploy
 with an error that names the key: remove the key, or deploy that project
 with Wrangler.
 

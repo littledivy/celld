@@ -212,6 +212,28 @@ pub(super) fn inject_namespace_keys(
     Ok(())
 }
 
+/// `__cell.crons`: the deployment's cron trigger expressions, verbatim as the
+/// developer wrote them. The reserved cron cell reads them at each activation,
+/// so a schedule change arrives with the deployment and needs no migration of
+/// an alarm the previous deployment armed. Absent `triggers.crons`, the list
+/// is empty and the cron cell retires itself.
+pub(super) fn inject_crons(scope: &mut v8::PinScope, crons: &[String]) -> Result<()> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let cell = global
+        .get(scope, v8::String::new(scope, "__cell").unwrap().into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell runtime state"))?;
+    let list = v8::Array::new(scope, crons.len() as i32);
+    for (index, cron) in crons.iter().enumerate() {
+        let value = v8::String::new(scope, cron).ok_or_else(|| anyhow!("cron expression"))?;
+        list.set_index(scope, index as u32, value.into());
+    }
+    let key = v8::String::new(scope, "crons").unwrap();
+    cell.set(scope, key.into(), list.into());
+    Ok(())
+}
+
 /// `globalThis.Cloudflare.compatibilityFlags`. Only flags Cells actually
 /// honours are listed; a flag Cells does not model is absent (falsy) rather
 /// than reported as enabled.

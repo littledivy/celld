@@ -221,6 +221,8 @@ pub struct RuntimeOptions {
     pub alarm_observer: AlarmObserver,
     pub node: String,
     pub region: String,
+    /// `triggers.crons` from the deployment, driving the reserved cron cell.
+    pub crons: Vec<String>,
 }
 
 /// Owned HTTP request crossing from the async shell into a V8 executor.
@@ -399,6 +401,17 @@ impl RuntimeManager {
         !self.cell_configs.is_empty()
     }
 
+    /// The reserved cell carrying this deployment's cron schedule, or `None`
+    /// when the deployment declares no `triggers.crons`. Asked at boot so the
+    /// schedule is armed without a request; the answer is derived from the
+    /// registered class rather than plumbed separately, so it cannot disagree
+    /// with what `start_cell` will accept.
+    pub fn cron_cell(&self) -> Option<String> {
+        self.cell_configs
+            .get(celld_logic::cron::RESERVED_CLASS)
+            .map(|config| celld_logic::cron::reserved_cell(&config.script_name))
+    }
+
     pub fn start(options: RuntimeOptions) -> anyhow::Result<Self> {
         let RuntimeOptions {
             worker,
@@ -412,6 +425,7 @@ impl RuntimeManager {
             alarm_observer,
             node,
             region,
+            crons,
         } = options;
         init_v8();
 
@@ -425,7 +439,8 @@ impl RuntimeManager {
             WorkerConfig::new(worker)
                 .with_services(services)
                 .with_asset_binding(asset_binding)
-                .with_loader(loader_binding),
+                .with_loader(loader_binding)
+                .with_crons(crons),
         );
         let stateless = StatelessRuntime::start(config.clone(), node.clone(), region.clone())?;
         let mut service_pools = HashMap::from([(primary_script, stateless.clone())]);
@@ -434,6 +449,16 @@ impl RuntimeManager {
             if cell_configs.insert(class.clone(), config.clone()).is_some() {
                 return Err(anyhow!("duplicate Durable Object class {class}"));
             }
+        }
+        // The reserved cron cell is not a user class, so it is registered here
+        // rather than arriving in the manifest's `do_classes`. It shares the
+        // primary Worker's config because its alarm's only job is to call that
+        // script's `scheduled` handler.
+        if !config.crons.is_empty() {
+            cell_configs.insert(
+                celld_logic::cron::RESERVED_CLASS.to_string(),
+                config.clone(),
+            );
         }
         for target in cohosted {
             let script = target.options.script_name.clone();

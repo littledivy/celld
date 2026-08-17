@@ -9,8 +9,8 @@
 use crate::bucket::Bucket;
 use crate::protocol::{
     asset_blob_key, AssetConfig, AssetEntry, AssetIndex, AssetManifestRef, DeployPointer, Manifest,
-    ModuleKind, ModuleRef, Rollout, RunWorkerFirst, FEATURE_ASSETS_V1, FEATURE_SQLITE_VEC_V1,
-    FEATURE_WASM_V1,
+    ModuleKind, ModuleRef, Rollout, RunWorkerFirst, FEATURE_ASSETS_V1, FEATURE_CRON_V1,
+    FEATURE_SQLITE_VEC_V1, FEATURE_WASM_V1,
 };
 use anyhow::{anyhow, bail, Context};
 use flate2::write::GzEncoder;
@@ -37,6 +37,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "migrations",
     "assets",
     "services",
+    "triggers",
     "vars",
     "no_bundle",
 ];
@@ -128,6 +129,7 @@ struct Project {
     metadata: Value,
     do_classes: Vec<String>,
     sqlite_classes: Vec<String>,
+    crons: Vec<String>,
 }
 
 struct ProjectAssets {
@@ -346,6 +348,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             })
             .collect(),
         assets: asset_reference,
+        crons: project.crons.clone(),
         // Each capability the manifest depends on is named here, so a node
         // that predates it rejects the deployment up front instead of
         // partially deserializing the manifest and failing at worker load.
@@ -353,6 +356,9 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             let mut features = Vec::new();
             if built_assets.is_some() {
                 features.push(FEATURE_ASSETS_V1.to_string());
+            }
+            if !project.crons.is_empty() {
+                features.push(FEATURE_CRON_V1.to_string());
             }
             if sqlite_vec {
                 features.push(FEATURE_SQLITE_VEC_V1.to_string());
@@ -553,6 +559,10 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
     }
 
     let sqlite_classes = read_sqlite_classes(object)?;
+    let crons = read_crons(object)?;
+    if !crons.is_empty() && main.is_none() {
+        bail!("config sets `triggers.crons` without `main`; a cron trigger needs a `scheduled` handler to call");
+    }
 
     // Wrangler-shaped upload metadata, so a manifest written here and one
     // written by the control plane describe a deployment the same way.
@@ -683,7 +693,35 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
         metadata: Value::Object(metadata),
         do_classes,
         sqlite_classes,
+        crons,
     })
+}
+
+/// `triggers.crons`, validated here so a malformed expression stops the deploy
+/// the developer is watching instead of an activation an hour later. Wrangler
+/// accepts `triggers` with other keys we do not model; only `crons` is read.
+fn read_crons(project: &Map<String, Value>) -> anyhow::Result<Vec<String>> {
+    let Some(value) = project.get("triggers") else {
+        return Ok(Vec::new());
+    };
+    let triggers = value
+        .as_object()
+        .ok_or_else(|| anyhow!("config `triggers` must be an object"))?;
+    let Some(value) = triggers.get("crons") else {
+        return Ok(Vec::new());
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| anyhow!("config `triggers.crons` must be an array of strings"))?;
+    let mut crons = Vec::new();
+    for entry in entries {
+        let expression = entry
+            .as_str()
+            .ok_or_else(|| anyhow!("config `triggers.crons` must be an array of strings"))?;
+        celld_logic::cron::parse(expression).map_err(|error| anyhow!("{error}"))?;
+        crons.push(expression.trim().to_string());
+    }
+    Ok(crons)
 }
 
 fn read_sqlite_classes(project: &Map<String, Value>) -> anyhow::Result<Vec<String>> {

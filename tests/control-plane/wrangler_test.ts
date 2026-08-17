@@ -1048,3 +1048,113 @@ Deno.test("an unclaimed deployment fails fast rather than inviting retries", asy
     await miniflare.dispose();
   }
 });
+
+// Wrangler sets cron triggers with its own request after the script upload,
+// because a schedule belongs to the script rather than to a code version.
+// `wranglerUnknown` used to answer it with a success envelope, so a cron
+// trigger reported as deployed and was then dropped.
+Deno.test("cron triggers reach the manifest a node reads", async () => {
+  const miniflare = await testDatabase();
+  try {
+    const db = await miniflare.getD1Database("DB");
+    const token = await mintDeployToken(
+      "user-wrangler",
+      "fleet-wrangler",
+      1,
+      "wrangler-test-secret",
+    );
+    const notifiedAs: string[] = [];
+    const env = {
+      DB: db,
+      SESSION_SECRET: "wrangler-test-secret",
+      DEPLOY_APPLY_TIMEOUT_MS: "50",
+      ARTIFACTS: {
+        put: (_key: string, bytes: Uint8Array) =>
+          Promise.resolve({ size: bytes.byteLength } as R2Object),
+        delete: () => Promise.resolve(),
+      },
+      FLEET_PRESENCE: {
+        idFromName: () => ({}) as DurableObjectId,
+        get: () => ({
+          async fetch(_input: RequestInfo | URL, init?: RequestInit) {
+            const body = JSON.parse(String(init?.body)) as { deployment_id: string };
+            // The status the agent's command feed would see, recorded before
+            // this stand-in applies the deployment.
+            const row = await db.prepare(
+              `SELECT status FROM deployments WHERE id = ?`,
+            ).bind(body.deployment_id).first<{ status: string }>();
+            notifiedAs.push(row!.status);
+            await db.prepare(
+              `UPDATE deployments SET status = 'deployed', completed_at = ? WHERE id = ?`,
+            ).bind(Date.now(), body.deployment_id).run();
+            return Response.json({ ok: true });
+          },
+        }),
+      },
+    } as unknown as Env;
+
+    await handleWranglerRequest(deploymentRequest(token), env);
+
+    const schedules = (script: string, body: unknown, method = "PUT") =>
+      new Request(
+        `https://celld.dev/client/v4/accounts/environment-wrangler/workers/scripts/${script}/schedules`,
+        {
+          method,
+          headers: { Authorization: `Bearer ${token}` },
+          ...(method === "GET" ? {} : { body: JSON.stringify(body) }),
+        },
+      );
+
+    const set = await handleWranglerRequest(
+      schedules("hello", [{ cron: "*/5 * * * *" }, { cron: "0 0 * * MON" }]),
+      env,
+    );
+    assert.equal(set?.status, 200);
+
+    const manifest = async () => {
+      const row = await db.prepare(
+        `SELECT manifest_json FROM deployments
+          WHERE script_name = 'hello' ORDER BY created_at DESC LIMIT 1`,
+      ).first<{ manifest_json: string }>();
+      return JSON.parse(row!.manifest_json) as {
+        crons?: string[];
+        required_features?: string[];
+      };
+    };
+
+    const armed = await manifest();
+    assert.deepEqual(armed.crons, ["*/5 * * * *", "0 0 * * MON"]);
+    // The manifest a node reads lives in the fleet bucket, and only applying
+    // the deployment puts it there. Wrangler PUTs schedules after the upload
+    // was applied, so a row left `deployed` serves the agent no command and
+    // the triggers never leave D1. The status at notify time is the proof.
+    assert.deepEqual(notifiedAs, ["queued", "queued"]);
+    // Without the gate an older node loads the manifest, ignores `crons`, and
+    // silently never fires.
+    assert.ok(armed.required_features?.includes("cron-v1"));
+
+    const read = await handleWranglerRequest(schedules("hello", null, "GET"), env);
+    assert.deepEqual(
+      (await read!.json<{ result: Array<{ cron: string }> }>()).result,
+      [{ cron: "*/5 * * * *" }, { cron: "0 0 * * MON" }],
+    );
+
+    // Removing every trigger has to retract the gate too, or the deployment
+    // keeps demanding a capability it no longer uses.
+    assert.equal((await handleWranglerRequest(schedules("hello", []), env))?.status, 200);
+    const cleared = await manifest();
+    assert.equal(cleared.crons, undefined);
+    assert.ok(!(cleared.required_features ?? []).includes("cron-v1"));
+
+    // The control plane checks the field count and nothing else, on purpose: a
+    // second cron parser is a second set of answers. That catches the shape a
+    // developer is most likely to get wrong, while the engine owns semantics.
+    const bad = await handleWranglerRequest(
+      schedules("hello", [{ cron: "not a cron" }]),
+      env,
+    );
+    assert.equal(bad?.status, 400);
+  } finally {
+    await miniflare.dispose();
+  }
+});

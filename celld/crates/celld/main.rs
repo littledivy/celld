@@ -2744,6 +2744,36 @@ async fn dispatch_gate(app: AppHandle, req: celld::js::GateReq) {
     let _ = req.reply.send(result);
 }
 
+/// Call the reserved cron cell's arm endpoint, through the ordinary Durable
+/// Object routing path so ownership resolution and remote forwarding are the
+/// ones every other call gets.
+async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    dispatch_do_call(
+        app,
+        DoCallReq {
+            request_id: None,
+            cancel: None,
+            deliver_abort_to_handler: false,
+            scope: cell,
+            name: None,
+            url: "https://cron.celld.internal/arm".to_string(),
+            method: "POST".to_string(),
+            body: Vec::new(),
+            headers: Vec::new(),
+            reply,
+            order: None,
+            parent: None,
+        },
+    )
+    .await;
+    let response = receive.await.context("cron arm dispatch dropped")??;
+    if !(200..300).contains(&response.status) {
+        anyhow::bail!("cron arm returned status {}", response.status);
+    }
+    Ok(())
+}
+
 async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
     let DoCallReq {
         request_id,
@@ -4456,243 +4486,268 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld-{}", std::process::id())));
     let mut deploy_agent = None;
-    let (runtime, ownership, peer_key, wake_scan, assets, asset_script) =
-        if let Some(bucket) = settings.bucket.clone().filter(|_| settings.load_deployment) {
-            let client = fleet::bucket_client_with_credentials(
-                &bucket,
-                settings.endpoint.as_deref(),
-                &settings.region,
-                managed_storage.as_ref(),
-            )?;
-            if settings.control_plane {
-                fleet::validate_managed_bucket(&client).await?;
-            } else {
-                fleet::validate_bucket(&client).await?;
+    let (runtime, ownership, peer_key, wake_scan, assets, asset_script) = if let Some(bucket) =
+        settings.bucket.clone().filter(|_| settings.load_deployment)
+    {
+        let client = fleet::bucket_client_with_credentials(
+            &bucket,
+            settings.endpoint.as_deref(),
+            &settings.region,
+            managed_storage.as_ref(),
+        )?;
+        if settings.control_plane {
+            fleet::validate_managed_bucket(&client).await?;
+        } else {
+            fleet::validate_bucket(&client).await?;
+        }
+        // The list above proves the bucket answers; it does not prove
+        // the store enforces the conditional write this node fences
+        // with. A store that ignores it makes the node self-fence in
+        // a restart loop, so test it once, here, before serving.
+        if settings.storage_probe {
+            fleet::probe_storage_before_serving(&client, settings.control_plane).await?;
+        }
+        let lease_client = fleet::lease_bucket_client_with_credentials(
+            &bucket,
+            settings.endpoint.as_deref(),
+            &settings.region,
+            managed_storage.as_ref(),
+        )?;
+        if settings.control_plane {
+            celld::control_plane::wait_for_initial_deployment(&client).await?;
+            deploy_agent = Some(client.clone());
+        }
+        let peer_key = peer_auth::load_or_create(&client).await?;
+        let mut deployment = fleet::load_current_worker(&client, node.clone()).await?;
+        let primary_script = deployment.script_name.clone();
+        let mut asset_resolvers = HashMap::new();
+        if let Some(resolver) = deployment.assets.take() {
+            asset_resolvers.insert(primary_script.clone(), resolver);
+        }
+        let mut visited = BTreeSet::from([primary_script.clone()]);
+        let mut queue = deployment
+            .services
+            .iter()
+            .map(|(_, script, _)| script.clone())
+            .collect::<VecDeque<_>>();
+        let mut cohosted = Vec::new();
+        while let Some(target) = queue.pop_front() {
+            if target == primary_script || !visited.insert(target.clone()) {
+                continue;
             }
-            // The list above proves the bucket answers; it does not prove
-            // the store enforces the conditional write this node fences
-            // with. A store that ignores it makes the node self-fence in
-            // a restart loop, so test it once, here, before serving.
-            if settings.storage_probe {
-                fleet::probe_storage_before_serving(&client, settings.control_plane).await?;
+            let mut loaded = fleet::load_named_worker(&client, &target, node.clone())
+                .await
+                .with_context(|| format!("load service binding target {target}"))?;
+            if loaded.script_name != target {
+                anyhow::bail!(
+                    "service pointer {target} resolved script {}",
+                    loaded.script_name
+                );
             }
-            let lease_client = fleet::lease_bucket_client_with_credentials(
-                &bucket,
-                settings.endpoint.as_deref(),
-                &settings.region,
-                managed_storage.as_ref(),
-            )?;
-            if settings.control_plane {
-                celld::control_plane::wait_for_initial_deployment(&client).await?;
-                deploy_agent = Some(client.clone());
+            queue.extend(loaded.services.iter().map(|(_, script, _)| script.clone()));
+            // A node runs the schedule of the deployment it was given and
+            // of no other. The reserved class is one key, so a second
+            // script's cron cell would resolve to the first script's
+            // config and run the wrong `scheduled` handler. Dropping the
+            // schedule is the safe half of that trade and this says so out
+            // loud, because a trigger that never fires and says nothing is
+            // the failure the whole feature is built to avoid. Deploy the
+            // script as a node's own deployment to run its crons.
+            if !loaded.crons.is_empty() {
+                tracing::warn!(
+                    script = %target,
+                    crons = %loaded.crons.join(", "),
+                    "a service binding target declares cron triggers; a node fires only its own deployment's schedule, so these never run here"
+                );
             }
-            let peer_key = peer_auth::load_or_create(&client).await?;
-            let mut deployment = fleet::load_current_worker(&client, node.clone()).await?;
-            let primary_script = deployment.script_name.clone();
-            let mut asset_resolvers = HashMap::new();
-            if let Some(resolver) = deployment.assets.take() {
-                asset_resolvers.insert(primary_script.clone(), resolver);
+            if let Some(resolver) = loaded.assets.take() {
+                asset_resolvers.insert(target, resolver);
             }
-            let mut visited = BTreeSet::from([primary_script.clone()]);
-            let mut queue = deployment
-                .services
-                .iter()
-                .map(|(_, script, _)| script.clone())
-                .collect::<VecDeque<_>>();
-            let mut cohosted = Vec::new();
-            while let Some(target) = queue.pop_front() {
-                if target == primary_script || !visited.insert(target.clone()) {
-                    continue;
-                }
-                let mut loaded = fleet::load_named_worker(&client, &target, node.clone())
-                    .await
-                    .with_context(|| format!("load service binding target {target}"))?;
-                if loaded.script_name != target {
-                    anyhow::bail!(
-                        "service pointer {target} resolved script {}",
-                        loaded.script_name
-                    );
-                }
-                queue.extend(loaded.services.iter().map(|(_, script, _)| script.clone()));
-                if let Some(resolver) = loaded.assets.take() {
-                    asset_resolvers.insert(target, resolver);
-                }
-                cohosted.push(CohostedWorker {
-                    options: loaded.options,
-                    services: loaded.services,
-                    asset_binding: loaded.asset_binding,
-                });
-            }
-            let wake = Arc::new(celld::wake::WakeFlusher::new());
-            celld::js::set_arm_gate(ArmGate {
-                bucket: client.clone(),
-                flusher: wake.clone(),
+            cohosted.push(CohostedWorker {
+                options: loaded.options,
+                services: loaded.services,
+                asset_binding: loaded.asset_binding,
             });
-            // celld treats replication as a node service, not as a property
-            // of today's manifest. Start it even for a stateless deployment
-            // so a later deployment can introduce cells without changing the
-            // durability contract underneath the node.
-            let replication = Some(Replication::start(
-                client.clone(),
-                &data_dir,
-                settings.endpoint.clone(),
-                settings.region.clone(),
-                storage_credentials.clone(),
-            )?);
-            let asset_script = Some(Arc::<str>::from(primary_script));
-            let assets = Arc::new(asset_resolvers);
-            let runtime = RuntimeManager::start(RuntimeOptions {
-                worker: deployment.options,
-                services: deployment.services,
-                asset_binding: deployment.asset_binding,
+        }
+        let wake = Arc::new(celld::wake::WakeFlusher::new());
+        celld::js::set_arm_gate(ArmGate {
+            bucket: client.clone(),
+            flusher: wake.clone(),
+        });
+        // celld treats replication as a node service, not as a property
+        // of today's manifest. Start it even for a stateless deployment
+        // so a later deployment can introduce cells without changing the
+        // durability contract underneath the node.
+        let replication = Some(Replication::start(
+            client.clone(),
+            &data_dir,
+            settings.endpoint.clone(),
+            settings.region.clone(),
+            storage_credentials.clone(),
+        )?);
+        let asset_script = Some(Arc::<str>::from(primary_script));
+        let assets = Arc::new(asset_resolvers);
+        let runtime = RuntimeManager::start(RuntimeOptions {
+            worker: deployment.options,
+            crons: deployment.crons,
+            services: deployment.services,
+            asset_binding: deployment.asset_binding,
+            loader_binding: worker_loader_binding(),
+            cohosted,
+            data_dir: data_dir.clone(),
+            replication,
+            wake: Some(wake.clone()),
+            alarm_observer: alarm_observer.clone(),
+            node: node.clone(),
+            region: settings.region.clone(),
+        })?;
+        let wake_scan = Some((client.clone(), wake.clone()));
+        let ownership = Ownership::Bucket(Arc::new(
+            BucketOwnership::new(client, lease_client, node.clone(), probe_public_key.clone())
+                .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
+        ));
+        (
+            Some(runtime),
+            Some(ownership),
+            peer_key,
+            wake_scan,
+            assets,
+            asset_script,
+        )
+    } else if let Ok(script_path) = std::env::var("CELLD_TEST_SCRIPT_PATH") {
+        let source = std::fs::read_to_string(&script_path)?;
+        let do_classes = std::env::var("CELLD_TEST_DO_CLASSES")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        let bindings = std::env::var("CELLD_TEST_DO_BINDINGS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|value| value.split_once('='))
+            .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
+            .filter(|(name, class)| !name.is_empty() && !class.is_empty())
+            .collect();
+        let crons: Vec<String> = std::env::var("CELLD_TEST_CRONS")
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        let options = WorkerConfigOptions {
+            src: source,
+            script_name: "celld-local".to_string(),
+            do_classes,
+            bindings,
+            r2_bindings: Vec::new(),
+            ai_binding: fleet::configured_ai_binding(None),
+            vars: Vec::new(),
+            node: node.clone(),
+            modules: Vec::new(),
+            compat: Compat::default(),
+        };
+        let (ownership, peer_key, wake, wake_scan) = match settings.bucket.clone() {
+            Some(bucket) => {
+                let client = fleet::bucket_client_with_credentials(
+                    &bucket,
+                    settings.endpoint.as_deref(),
+                    &settings.region,
+                    managed_storage.as_ref(),
+                )?;
+                let lease_client = fleet::lease_bucket_client_with_credentials(
+                    &bucket,
+                    settings.endpoint.as_deref(),
+                    &settings.region,
+                    managed_storage.as_ref(),
+                )?;
+                let peer_key = peer_auth::load_or_create(&client).await?;
+                let wake = Arc::new(celld::wake::WakeFlusher::new());
+                celld::js::set_arm_gate(ArmGate {
+                    bucket: client.clone(),
+                    flusher: wake.clone(),
+                });
+                let wake_scan = Some((client.clone(), wake.clone()));
+                (
+                    Some(Ownership::Bucket(Arc::new(
+                        BucketOwnership::new(
+                            client,
+                            lease_client,
+                            node.clone(),
+                            probe_public_key.clone(),
+                        )
+                        .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
+                    ))),
+                    peer_key,
+                    Some(wake),
+                    wake_scan,
+                )
+            }
+            None => (None, random_peer_key(), None, None),
+        };
+        (
+            Some(RuntimeManager::start(RuntimeOptions {
+                worker: options,
+                crons,
+                services: Vec::new(),
+                asset_binding: None,
                 loader_binding: worker_loader_binding(),
-                cohosted,
+                cohosted: Vec::new(),
                 data_dir: data_dir.clone(),
-                replication,
-                wake: Some(wake.clone()),
+                replication: None,
+                wake: wake.clone(),
                 alarm_observer: alarm_observer.clone(),
                 node: node.clone(),
                 region: settings.region.clone(),
-            })?;
-            let wake_scan = Some((client.clone(), wake.clone()));
-            let ownership = Ownership::Bucket(Arc::new(
-                BucketOwnership::new(client, lease_client, node.clone(), probe_public_key.clone())
-                    .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
-            ));
-            (
-                Some(runtime),
-                Some(ownership),
-                peer_key,
-                wake_scan,
-                assets,
-                asset_script,
-            )
-        } else if let Ok(script_path) = std::env::var("CELLD_TEST_SCRIPT_PATH") {
-            let source = std::fs::read_to_string(&script_path)?;
-            let do_classes = std::env::var("CELLD_TEST_DO_CLASSES")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .collect();
-            let bindings = std::env::var("CELLD_TEST_DO_BINDINGS")
-                .unwrap_or_default()
-                .split(',')
-                .filter_map(|value| value.split_once('='))
-                .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
-                .filter(|(name, class)| !name.is_empty() && !class.is_empty())
-                .collect();
-            let options = WorkerConfigOptions {
-                src: source,
-                script_name: "celld-local".to_string(),
-                do_classes,
-                bindings,
-                r2_bindings: Vec::new(),
-                ai_binding: fleet::configured_ai_binding(None),
-                vars: Vec::new(),
-                node: node.clone(),
-                modules: Vec::new(),
-                compat: Compat::default(),
-            };
-            let (ownership, peer_key, wake, wake_scan) = match settings.bucket.clone() {
-                Some(bucket) => {
-                    let client = fleet::bucket_client_with_credentials(
-                        &bucket,
-                        settings.endpoint.as_deref(),
-                        &settings.region,
-                        managed_storage.as_ref(),
-                    )?;
-                    let lease_client = fleet::lease_bucket_client_with_credentials(
-                        &bucket,
-                        settings.endpoint.as_deref(),
-                        &settings.region,
-                        managed_storage.as_ref(),
-                    )?;
-                    let peer_key = peer_auth::load_or_create(&client).await?;
-                    let wake = Arc::new(celld::wake::WakeFlusher::new());
-                    celld::js::set_arm_gate(ArmGate {
-                        bucket: client.clone(),
-                        flusher: wake.clone(),
-                    });
-                    let wake_scan = Some((client.clone(), wake.clone()));
-                    (
-                        Some(Ownership::Bucket(Arc::new(
-                            BucketOwnership::new(
-                                client,
-                                lease_client,
-                                node.clone(),
-                                probe_public_key.clone(),
-                            )
-                            .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
-                        ))),
-                        peer_key,
-                        Some(wake),
-                        wake_scan,
-                    )
-                }
-                None => (None, random_peer_key(), None, None),
-            };
-            (
-                Some(RuntimeManager::start(RuntimeOptions {
-                    worker: options,
-                    services: Vec::new(),
-                    asset_binding: None,
-                    loader_binding: worker_loader_binding(),
-                    cohosted: Vec::new(),
-                    data_dir: data_dir.clone(),
-                    replication: None,
-                    wake: wake.clone(),
-                    alarm_observer: alarm_observer.clone(),
-                    node: node.clone(),
-                    region: settings.region.clone(),
-                })?),
-                ownership,
-                peer_key,
-                wake_scan,
-                Arc::new(HashMap::new()),
-                None,
-            )
-        } else {
-            let (ownership, peer_key) = match settings.bucket.clone() {
-                Some(bucket) => {
-                    let client = fleet::bucket_client_with_credentials(
-                        &bucket,
-                        settings.endpoint.as_deref(),
-                        &settings.region,
-                        managed_storage.as_ref(),
-                    )?;
-                    let lease_client = fleet::lease_bucket_client_with_credentials(
-                        &bucket,
-                        settings.endpoint.as_deref(),
-                        &settings.region,
-                        managed_storage.as_ref(),
-                    )?;
-                    let peer_key = peer_auth::load_or_create(&client).await?;
-                    (
-                        Some(Ownership::Bucket(Arc::new(
-                            BucketOwnership::new(
-                                client,
-                                lease_client,
-                                node.clone(),
-                                probe_public_key.clone(),
-                            )
-                            .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
-                        ))),
-                        peer_key,
-                    )
-                }
-                None => (None, random_peer_key()),
-            };
-            (
-                None,
-                ownership,
-                peer_key,
-                None,
-                Arc::new(HashMap::new()),
-                None,
-            )
+            })?),
+            ownership,
+            peer_key,
+            wake_scan,
+            Arc::new(HashMap::new()),
+            None,
+        )
+    } else {
+        let (ownership, peer_key) = match settings.bucket.clone() {
+            Some(bucket) => {
+                let client = fleet::bucket_client_with_credentials(
+                    &bucket,
+                    settings.endpoint.as_deref(),
+                    &settings.region,
+                    managed_storage.as_ref(),
+                )?;
+                let lease_client = fleet::lease_bucket_client_with_credentials(
+                    &bucket,
+                    settings.endpoint.as_deref(),
+                    &settings.region,
+                    managed_storage.as_ref(),
+                )?;
+                let peer_key = peer_auth::load_or_create(&client).await?;
+                (
+                    Some(Ownership::Bucket(Arc::new(
+                        BucketOwnership::new(
+                            client,
+                            lease_client,
+                            node.clone(),
+                            probe_public_key.clone(),
+                        )
+                        .with_lease_ttl_ms(lease_ttl_ms_from_environment()),
+                    ))),
+                    peer_key,
+                )
+            }
+            None => (None, random_peer_key()),
         };
+        (
+            None,
+            ownership,
+            peer_key,
+            None,
+            Arc::new(HashMap::new()),
+            None,
+        )
+    };
     if let Some(config) = &telemetry_config {
         let sink_bucket = match config.sink {
             celld::telemetry::SinkChoice::Bucket => {
@@ -4984,6 +5039,47 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     wake.adopt(&cell, due_ms);
                     if scan_app.tx.send(Message::WakeHint { cell }).is_err() {
                         return;
+                    }
+                }
+            }
+        });
+    }
+
+    // Arm this deployment's cron schedule. A cron cell has no client to wake
+    // it, so somebody has to make the first call; every node makes it, and
+    // ownership CAS decides which one keeps the cell while the others route to
+    // that owner. No new election, no reserved node -- the same arbiter that
+    // makes an alarm fire once per fleet makes a cron trigger fire once too.
+    //
+    // Nothing re-arms after this. Once the schedule is in the cell's alarm row
+    // it is durable, its wake entry is in the bucket, and losing the owner is
+    // the ordinary alarm-recovery path: the fleet waker finds the due entry
+    // and another node takes the cell over.
+    if let Some(cell) = app.runtime.as_ref().and_then(|runtime| runtime.cron_cell()) {
+        let arm_app = app.clone();
+        tokio::spawn(async move {
+            // Routing needs node authority, exactly as the wake scan does.
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            while !arm_app.healthy().await {
+                if Instant::now() >= deadline {
+                    tracing::warn!(cell, "cron schedule not armed: no node authority");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // A failed arm leaves the schedule silent until the next restart,
+            // so retry rather than log once. The backoff is bounded because a
+            // fleet that cannot route for a minute has a larger problem.
+            for attempt in 0..5 {
+                match arm_cron_schedule(arm_app.clone(), cell.clone()).await {
+                    Ok(()) => return,
+                    Err(error) if attempt == 4 => {
+                        tracing::error!(cell, %error, "cron schedule not armed");
+                    }
+                    Err(error) => {
+                        tracing::warn!(cell, %error, attempt, "cron arm failed, retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(5)))
+                            .await;
                     }
                 }
             }

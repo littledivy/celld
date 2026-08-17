@@ -35,6 +35,18 @@ The supported Durable Objects semantics are:
 - pending alarms do not prevent eviction; and
 - an alarm may fire late, but never before its scheduled time.
 
+Cron triggers are a consumer of this contract and not a second mechanism
+beside it (`designs/cron-triggers.md`). One reserved cell for each script
+holds that script's whole schedule in an ordinary alarm, so single firing
+across the fleet is the ownership CAS doing what it already did. Two
+consequences point back at this page. The retry backoff a `scheduled`
+handler gets is `alarm::alarm_retry`'s, capped by the next occurrence, so
+changing the backoff or `RETRY_CEILING` changes how a failing cron behaves
+— the ceiling counts failures within one occurrence there, not across a
+schedule. And "an alarm may fire late, but never before its scheduled
+time" is what lets a cron promise the occurrence rather than the moment
+the handler ran.
+
 Ordinary writes and alarms share one durability contract now: the output gate
 holds a write's response until it is replicated, so an acknowledged SQLite write
 is durable (RPO=0), and an acked `setAlarm()` is durable the same way — both its

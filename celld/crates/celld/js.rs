@@ -1149,6 +1149,9 @@ pub struct WorkerConfig {
     /// Extra `env` values a loaded worker was handed, as a JSON object string
     /// merged onto its `env`. Loader-only; empty for normal workers.
     loader_env: Option<String>,
+    /// `triggers.crons` from the deployment. Empty for a loaded worker and for
+    /// any script without cron triggers.
+    pub crons: Vec<String>,
 }
 
 pub struct WorkerConfigOptions {
@@ -1194,7 +1197,14 @@ impl WorkerConfig {
             loader_binding: None,
             egress: EgressPolicy::Allow,
             loader_env: None,
+            crons: Vec::new(),
         }
+    }
+
+    /// Give this Worker the deployment's cron trigger expressions.
+    pub fn with_crons(mut self, crons: Vec<String>) -> Self {
+        self.crons = crons;
+        self
     }
 
     /// Grant this Worker a Worker Loader binding at `env` name `binding`.
@@ -2913,6 +2923,7 @@ impl Worker {
                 register_class(scope, cn, cls)?;
             }
             inject_namespace_keys(scope, script_name, do_classes)?;
+            inject_crons(scope, &config.crons)?;
             populate_cf_exports(scope, ns, do_classes)?;
             register_entrypoints(scope, ns)?;
             // build env from bindings and stash it in the harness
@@ -3222,6 +3233,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__storage_flush_pending_puts" => storage_ops::op_storage_flush_pending_puts,
         "__storage_cancel_pending_puts" => storage_ops::op_storage_cancel_pending_puts,
         "__actor_abort" => op_actor_abort,
+        "__cron_plan" => op_cron_plan,
         "__process_exit" => op_process_exit,
         "__storage_delete" => storage_ops::op_storage_delete,
         "__storage_delete_many" => storage_ops::op_storage_delete_many,
@@ -5535,6 +5547,91 @@ fn op_alarm_delete(
     }
 }
 
+/// The reserved cron cell's whole schedule decision, in one call so the policy
+/// has one home in `celld_logic::cron` rather than a JavaScript copy that can
+/// drift from it.
+///
+/// `firedMs` is the occurrence being handled, or negative when the cell is
+/// only arming. Returns `{ matching, armAt, armIsRetry }`: which expressions
+/// the occurrence belongs to, by index into the list passed in, when to arm
+/// next — `null` when the schedule is exhausted and the cell should retire —
+/// and whether that deadline is the failure backoff rather than the next
+/// occurrence.
+fn op_cron_plan(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(list) = v8::Local::<v8::Array>::try_from(args.get(0)) else {
+        return;
+    };
+    let mut crons = Vec::with_capacity(list.length() as usize);
+    // Where each parsed expression sits in the list the caller passed. A
+    // malformed expression is already refused by `celld deploy`, but the
+    // control plane checks only the field count, so one can still arrive here.
+    // Skipping it keeps one bad entry from silencing a script's other crons,
+    // and this map is what keeps the skip from renumbering them: the caller
+    // reports `controller.cron` by index, so a shifted index names the wrong
+    // expression for every entry after the bad one.
+    let mut positions = Vec::with_capacity(list.length() as usize);
+    for index in 0..list.length() {
+        let Some(value) = list.get_index(scope, index) else {
+            continue;
+        };
+        if let Ok(cron) = celld_logic::cron::parse(&value.to_rust_string_lossy(scope)) {
+            crons.push(cron);
+            positions.push(index as usize);
+        }
+    }
+    let fired_ms = args.get(1).number_value(scope).unwrap_or(-1.0) as i64;
+    let now_ms = args.get(2).number_value(scope).unwrap_or(0.0) as i64;
+    let retry = args.get(3).number_value(scope).unwrap_or(0.0) as i64;
+    let failed = args.get(4).boolean_value(scope);
+
+    let matching = if fired_ms >= 0 {
+        celld_logic::cron::matching(&crons, fired_ms)
+    } else {
+        Vec::new()
+    };
+    let next = celld_logic::cron::next_across(&crons, now_ms);
+    // The retry backoff is `alarm::alarm_retry`'s, not a second schedule:
+    // a cron that fails behaves like any other failing alarm, except that
+    // `cron_rearm` never lets the backoff outlast the next occurrence.
+    let retry_at = failed
+        .then(|| celld_logic::alarm::alarm_retry(now_ms, retry, retry, true))
+        .flatten();
+    let arm_at = celld_logic::cron::cron_rearm(next, retry_at);
+    // Which of the two the deadline belongs to. `cron_rearm` takes the earlier
+    // and gives a tie to the occurrence, so `armAt` alone cannot say — and the
+    // caller has to know, because a retry owes the expressions of the
+    // occurrence that failed, while a deadline that is an occurrence owes the
+    // expressions that match it.
+    let arm_is_retry = match (arm_at, next) {
+        (Some(at), Some(occurrence)) => at < occurrence,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+
+    let indices = v8::Array::new(scope, matching.len() as i32);
+    for (slot, index) in matching.iter().enumerate() {
+        let value = v8::Number::new(scope, positions[*index] as f64);
+        indices.set_index(scope, slot as u32, value.into());
+    }
+    let result = v8::Object::new(scope);
+    let key = v8::String::new(scope, "matching").unwrap();
+    result.set(scope, key.into(), indices.into());
+    let key = v8::String::new(scope, "armAt").unwrap();
+    let value: v8::Local<v8::Value> = match arm_at {
+        Some(at) => v8::Number::new(scope, at as f64).into(),
+        None => v8::null(scope).into(),
+    };
+    result.set(scope, key.into(), value);
+    let key = v8::String::new(scope, "armIsRetry").unwrap();
+    let value = v8::Boolean::new(scope, arm_is_retry);
+    result.set(scope, key.into(), value.into());
+    rv.set(result.into());
+}
+
 fn op_btoa(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -5674,7 +5771,7 @@ mod bootstrap;
 mod modules;
 use bootstrap::{
     adopt_cell, begin_event_context, build_env, end_event_context, harness_env,
-    inject_compatibility_flags, inject_namespace_keys, inject_routing,
+    inject_compatibility_flags, inject_crons, inject_namespace_keys, inject_routing,
     inject_storage_compatibility, install_harness, install_prelude, populate_cf_exports,
     register_class, register_entrypoints,
 };

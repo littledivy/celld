@@ -13,6 +13,7 @@ Durable Object surface supported by `celld`:
 - `wsecho/` — WebSocket echo with hibernation
 - `wsclient/` — outbound WebSocket client from a Durable Object
 - `alarm/` — a Durable Object alarm handler
+- `cron/` — a cron trigger that writes each tick into a Durable Object
 - `rpc/` — JS RPC: Durable Object methods, a named entrypoint, callbacks,
   `RpcTarget`, and promise pipelining
 - `wasm/` — a Durable Object counter in Rust, compiled to Wasm with

@@ -102,6 +102,20 @@ export async function handleWranglerRequest(
     );
   }
 
+  const schedulesMatch = suffix.match(/^\/workers\/scripts\/([^/]+)\/schedules$/);
+  if (schedulesMatch && (request.method === "PUT" || request.method === "POST")) {
+    return putSchedules(
+      request,
+      env,
+      principal,
+      environment,
+      decodeURIComponent(schedulesMatch[1]),
+    );
+  }
+  if (schedulesMatch && request.method === "GET") {
+    return getSchedules(env, environment.id, decodeURIComponent(schedulesMatch[1]));
+  }
+
   const scriptMatch = suffix.match(/^\/workers\/scripts\/([^/]+)$/);
   if (scriptMatch && request.method === "GET") {
     return getScript(env, environment.id, decodeURIComponent(scriptMatch[1]));
@@ -741,6 +755,130 @@ async function listDeployments(
       annotations: { "cells/status": row.status },
     })),
   });
+}
+
+// Cron triggers arrive on their own request, after the script upload, because
+// that is how Wrangler models them: schedules belong to the script, not to a
+// code version. Before this route existed `wranglerUnknown` answered it with a
+// success envelope, so `wrangler deploy` reported cron triggers as deployed
+// and celld never saw them.
+//
+// The schedule is written into the newest deployment's manifest, which is what
+// a node reads. It does not mint a new version: the code is unchanged, and a
+// version names the code.
+async function putSchedules(
+  request: Request,
+  env: Env,
+  principal: DeployPrincipal,
+  environment: EnvironmentRow,
+  scriptName: string,
+): Promise<Response> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return cloudflareError(1013, "Schedules body is not JSON", 400);
+  }
+  if (!Array.isArray(body)) {
+    return cloudflareError(1013, "Schedules body must be an array", 400);
+  }
+  // Wrangler sends `[{ "cron": "..." }]`; accept a bare string array too.
+  const entries = body;
+  const crons: string[] = [];
+  for (const entry of entries) {
+    const cron = typeof entry === "string"
+      ? entry
+      : typeof (entry as { cron?: unknown })?.cron === "string"
+      ? (entry as { cron: string }).cron
+      : null;
+    if (cron === null) {
+      return cloudflareError(1013, "Each schedule needs a `cron` string", 400);
+    }
+    // A shape check only. The engine owns cron semantics (celld_logic::cron)
+    // and refusing to duplicate the parser here is deliberate: a second
+    // implementation is a second set of answers.
+    const trimmed = cron.trim();
+    if (trimmed.split(/\s+/).length !== 5) {
+      return cloudflareError(
+        1013,
+        `Cron expression ${JSON.stringify(cron)} must have 5 fields`,
+        400,
+      );
+    }
+    crons.push(trimmed);
+  }
+
+  const deployment = await env.DB.prepare(
+    `SELECT id, script_name, version, status, created_at, manifest_json
+       FROM deployments
+      WHERE environment_id = ? AND script_name = ?
+      ORDER BY created_at DESC
+      LIMIT 1`,
+  ).bind(environment.id, scriptName).first<DeploymentRow & { manifest_json: string }>();
+  if (!deployment) {
+    return cloudflareError(1001, "Script not found", 404);
+  }
+
+  const manifest = JSON.parse(deployment.manifest_json) as Record<string, unknown>;
+  const features = new Set<string>(
+    Array.isArray(manifest.required_features) ? manifest.required_features as string[] : [],
+  );
+  if (crons.length) {
+    manifest.crons = crons;
+    // Without the gate an older node loads the manifest, ignores `crons`, and
+    // silently never fires — the quiet failure the feature list exists for.
+    features.add("cron-v1");
+  } else {
+    delete manifest.crons;
+    features.delete("cron-v1");
+  }
+  if (features.size) manifest.required_features = [...features].sort();
+  else delete manifest.required_features;
+
+  // Queued, not just rewritten. A node reads its schedule from the manifest in
+  // the fleet bucket, and only applying the deployment puts it there. Wrangler
+  // PUTs schedules after the upload has already been applied, so leaving the
+  // row `deployed` leaves the agent's command feed empty and the crons in D1
+  // alone: `wrangler deploy` reports the triggers and nothing ever fires them.
+  // Requeuing also settles the race with an agent that is mid-`applying` and
+  // holds the manifest without them.
+  await env.DB.prepare(
+    `UPDATE deployments
+        SET manifest_json = ?, status = 'queued', claimed_by_instance_id = NULL,
+            started_at = NULL, completed_at = NULL, lease_expires_at = NULL, error = NULL
+      WHERE id = ?`,
+  ).bind(JSON.stringify(manifest), deployment.id).run();
+
+  logEvent("wrangler_schedules_set", {
+    script_name: scriptName,
+    deployment_id: deployment.id,
+    cron_count: crons.length,
+  });
+  await notifyDeployment(
+    env,
+    principal.fleetId,
+    deployment.id,
+    environment.id,
+    scriptName,
+    deployment.version,
+  );
+  return envelope(crons.map((cron) => ({ cron })));
+}
+
+async function getSchedules(
+  env: Env,
+  environmentId: string,
+  scriptName: string,
+): Promise<Response> {
+  const deployment = await env.DB.prepare(
+    `SELECT manifest_json FROM deployments
+      WHERE environment_id = ? AND script_name = ?
+      ORDER BY created_at DESC
+      LIMIT 1`,
+  ).bind(environmentId, scriptName).first<{ manifest_json: string }>();
+  if (!deployment) return cloudflareError(1001, "Script not found", 404);
+  const manifest = JSON.parse(deployment.manifest_json) as { crons?: string[] };
+  return envelope((manifest.crons ?? []).map((cron) => ({ cron })));
 }
 
 async function currentDeployment(

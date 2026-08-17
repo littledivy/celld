@@ -72,9 +72,12 @@ differential tests say **v0.5.11** in five places.
   narrower on purpose: it says the APIs celld implements are Cloudflare's
   rather than a dialect, not that it implements all of them. That is
   defensible. The reply to prepare for is still someone naming KV, R2,
-  cron triggers, the Cache API or `wrangler.toml` —
+  the Cache API or `wrangler.toml` —
   `celld/docs/cloudflare-compat.md` lists them as out of scope, so have
-  that link ready rather than argue the wording.
+  that link ready rather than argue the wording. Cron triggers left that
+  list on 2026-08-17 (#88) and are now implemented over celld's own
+  alarms, so do not name them as a gap: the same page documents them,
+  including the two expressions celld refuses that Cloudflare accepts.
 - **"~4 MB memory per cell instance overhead"** is measured (3.7 MB
   settled, 4.2 MB at a replication peak, linear to 1,000 cells) but the
   condition is not in the tweet. The chart image carries its footnotes;

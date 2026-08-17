@@ -1124,7 +1124,7 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
     // enforces them, so this string moves whenever a feature lands.
     assertEquals(
       presence.capabilities,
-      "assets-v1,sqlite-vec-v1,wasm-v1,sqlite-explorer-v1,sqlite-explorer-v2",
+      "assets-v1,cron-v1,sqlite-vec-v1,wasm-v1,sqlite-explorer-v1,sqlite-explorer-v2",
     );
     assert(presence.hostname);
 
@@ -5658,5 +5658,246 @@ Deno.test("celld self-fences while an S3 lease renewal remains hung", async () =
     if (!exited) child.kill("SIGKILL");
     s3.releaseStalledNodeLeaseWrites();
     await s3.server.shutdown();
+  }
+});
+
+// A cron cell has no client to wake it, so celld makes the first call itself
+// after a deployment loads. Without that the schedule would sit unarmed until
+// something happened to address the cell, which for a cron is never.
+Deno.test("celld arms a cron schedule with no request, and creates no cell without one", async () => {
+  const script = decodeURIComponent(
+    new URL("../fixtures/cron/index.js", import.meta.url).pathname,
+  );
+  const armedData = await Deno.makeTempDir({ prefix: "celld-cron-armed-" });
+  const bareData = await Deno.makeTempDir({ prefix: "celld-cron-bare-" });
+  const armed = await start({
+    CELLD_TEST_SCRIPT_PATH: script,
+    CELLD_TEST_CRONS: "*/5 * * * *",
+    CELLD_TEST_DATA_DIR: armedData,
+    CELLD_ALARM_RESIDENT_MS: "600000",
+  });
+  try {
+    const deadline = Date.now() + 10_000;
+    let residents: string[] = [];
+    while (Date.now() < deadline) {
+      residents = (await internalJson(armed.origin, "/state")).body.residents;
+      if (residents.includes(".cron:celld-local")) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    // The reserved class is punctuated because `.` cannot start a JavaScript
+    // identifier, so no exported class can ever collide with it.
+    assert(
+      residents.includes(".cron:celld-local"),
+      `cron cell was never armed; residents: ${JSON.stringify(residents)}`,
+    );
+  } finally {
+    await stop(armed.child, armed.origin);
+  }
+
+  // The same worker with no `triggers.crons` must not mint the cell at all.
+  const bare = await start({
+    CELLD_TEST_SCRIPT_PATH: script,
+    CELLD_TEST_DATA_DIR: bareData,
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    const residents: string[] = (await internalJson(bare.origin, "/state")).body.residents;
+    assertEquals(residents.filter((cell) => cell.startsWith(".cron")), []);
+  } finally {
+    await stop(bare.child, bare.origin);
+    await Deno.remove(armedData, { recursive: true });
+    await Deno.remove(bareData, { recursive: true });
+  }
+});
+
+// The load-bearing claim of the whole feature: a cron fires once per fleet,
+// not once per node. Nothing new enforces it. Both nodes try to arm the same
+// reserved cell, one wins the ownership CAS, and the loser routes to the
+// winner -- the same arbiter that already makes an alarm fire once.
+//
+// This test costs up to a minute of wall clock because a cron's resolution is
+// one minute and there is no way to observe a real occurrence sooner.
+Deno.test("a cron fires once per fleet, not once per node", async () => {
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(new URL("../fixtures/cron", import.meta.url).pathname);
+  const firstData = await Deno.makeTempDir({ prefix: "celld-cron-fleet-a-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-cron-fleet-b-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  // Start close enough to a minute boundary that one occurrence lands while
+  // both nodes are up, without waiting out a whole extra period.
+  const lead = 12_000;
+  let target = Math.ceil(Date.now() / 60_000) * 60_000;
+  if (target - Date.now() < lead) target += 60_000;
+  await new Promise((resolve) => setTimeout(resolve, target - Date.now() - lead));
+
+  const first = await start({
+    ...credentials,
+    CELLD_NODE: "node-a",
+    CELLD_TEST_DATA_DIR: firstData,
+    CELLD_ALARM_RESIDENT_MS: "600000",
+  }, args);
+  const second = await start({
+    ...credentials,
+    CELLD_NODE: "node-b",
+    CELLD_TEST_DATA_DIR: secondData,
+    CELLD_ALARM_RESIDENT_MS: "600000",
+  }, args);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, target - Date.now() + 3_000));
+    // A committed cron alarm is mirrored into the wake index like any other,
+    // so a node that dies between occurrences leaves the schedule
+    // discoverable rather than lost. The cron cell needs no separate recovery
+    // path because it never had a separate arming path.
+    const wakeWrites = s3.requests.filter(({ method, key }) =>
+      method === "PUT" && key.startsWith("wake/") && key.endsWith("/.cron:cron")
+    );
+    assert(
+      wakeWrites.length > 0,
+      "the cron cell's alarm left no wake entry in the bucket",
+    );
+  } finally {
+    await stop(first.child, first.origin);
+    await stop(second.child, second.origin);
+  }
+  const ticks = (log: string) =>
+    log.split("\n").filter((line) => line.includes("CRON TICK")).map((line) =>
+      line.slice(line.indexOf("CRON TICK"))
+    );
+  const firstTicks = ticks(await childStdout.get(first.child) ?? "");
+  const secondTicks = ticks(await childStdout.get(second.child) ?? "");
+  try {
+    assertEquals(
+      firstTicks.length + secondTicks.length,
+      1,
+      `expected one tick across the fleet, got ${JSON.stringify([firstTicks, secondTicks])}`,
+    );
+    // The controller carries the expression the developer wrote and the
+    // occurrence it belongs to, not the moment the handler happened to run.
+    assertEquals([...firstTicks, ...secondTicks][0], `CRON TICK * * * * * ${target}`);
+  } finally {
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
+// A retry deadline is a backoff instant and not an occurrence, so a cell that
+// reads what to run out of the deadline it woke on gets both halves wrong: it
+// repeats the expressions that already succeeded, and it tells the handler the
+// backoff instant is its `scheduledTime`. Once the backoff crosses the minute
+// the same read matches nothing at all and the failed tick disappears with no
+// log line. What the cell owes therefore comes from the failure, not the wake.
+//
+// This test costs up to two minutes of wall clock: a cron's resolution is one
+// minute, so a real occurrence cannot be observed sooner, and two expressions
+// only overlap on an even one.
+Deno.test("a retried cron repeats the expression that failed, for the occurrence it failed", async () => {
+  const script = decodeURIComponent(
+    new URL("../fixtures/cron/retry.js", import.meta.url).pathname,
+  );
+  const data = await Deno.makeTempDir({ prefix: "celld-cron-retry-" });
+  const node = await start({
+    CELLD_TEST_SCRIPT_PATH: script,
+    CELLD_TEST_CRONS: "* * * * *;*/2 * * * *",
+    CELLD_TEST_DATA_DIR: data,
+    CELLD_ALARM_RESIDENT_MS: "600000",
+  });
+  // The occurrence to watch is chosen after the node is up, not before it
+  // starts: both expressions only share an even minute, and a startup that
+  // overran a fixed lead would hand the test an odd one and a schedule that
+  // never fails.
+  let target = Math.ceil(Date.now() / 120_000) * 120_000;
+  if (target - Date.now() < 5_000) target += 120_000;
+  try {
+    // The occurrence, then the 4s backoff `alarm::alarm_retry` gives the first
+    // failure, and slack for both.
+    await new Promise((resolve) => setTimeout(resolve, target - Date.now() + 10_000));
+  } finally {
+    await stop(node.child, node.origin);
+  }
+  const attempts = (await childStdout.get(node.child) ?? "").split("\n")
+    .filter((line) => line.includes("CRON ATTEMPT"))
+    .map((line) => line.slice(line.indexOf("CRON ATTEMPT")));
+  try {
+    // Both expressions run for the shared occurrence, and only the one that
+    // threw runs again. Every line carries the occurrence, so a retry that
+    // reported its own deadline instead would fail on the timestamp.
+    assertEquals(attempts, [
+      `CRON ATTEMPT * * * * * ${target}`,
+      `CRON ATTEMPT */2 * * * * ${target}`,
+      `CRON ATTEMPT */2 * * * * ${target}`,
+    ]);
+  } finally {
+    await Deno.remove(data, { recursive: true });
+  }
+});
+
+// `alarm_retry`'s ceiling of six counts failures within one occurrence, so a
+// failing cron backs off inside its minute and starts again at the next one. A
+// count that carried across occurrences would make the ceiling a budget for the
+// whole schedule instead: one bad minute spends it, and every occurrence after
+// that gets its single attempt and no retry, in silence, until a handler
+// succeeds. The occurrence itself always fires, which is why nothing else in
+// this suite notices.
+//
+// This test costs about two and a half minutes of wall clock: it needs two
+// whole occurrences of a one-minute schedule and the backoff that follows the
+// second. It runs in `full-tests.yml` with the rest of this file, and not in
+// the per-push gate.
+Deno.test("a failing cron gets its retries back at the next occurrence", async () => {
+  const script = decodeURIComponent(
+    new URL("../fixtures/cron/always-fails.js", import.meta.url).pathname,
+  );
+  const data = await Deno.makeTempDir({ prefix: "celld-cron-budget-" });
+  const node = await start({
+    CELLD_TEST_SCRIPT_PATH: script,
+    CELLD_TEST_CRONS: "* * * * *",
+    CELLD_TEST_DATA_DIR: data,
+    CELLD_ALARM_RESIDENT_MS: "600000",
+  });
+  try {
+    // Two occurrences, and long enough past the second for the 4s backoff that
+    // only a reset count can produce.
+    const second = Math.ceil(Date.now() / 60_000) * 60_000 + 60_000;
+    await new Promise((resolve) => setTimeout(resolve, second - Date.now() + 20_000));
+  } finally {
+    await stop(node.child, node.origin);
+  }
+  const byOccurrence = new Map<string, number>();
+  for (const line of (await childStdout.get(node.child) ?? "").split("\n")) {
+    const found = line.match(/CRON FAILING (\d+)/);
+    if (found) byOccurrence.set(found[1], (byOccurrence.get(found[1]) ?? 0) + 1);
+  }
+  try {
+    const occurrences = [...byOccurrence.entries()];
+    assert(
+      occurrences.length >= 2,
+      `expected two occurrences, got ${JSON.stringify(occurrences)}`,
+    );
+    // The first occurrence spends most of the ceiling. What matters is the
+    // second: a carried count leaves it with exactly one attempt and no retry.
+    const [, attempts] = occurrences[1];
+    assert(
+      attempts >= 2,
+      `the second occurrence got ${attempts} attempt(s) and so never retried; ` +
+        `all occurrences: ${JSON.stringify(occurrences)}`,
+    );
+  } finally {
+    await Deno.remove(data, { recursive: true });
   }
 });

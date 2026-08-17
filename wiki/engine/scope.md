@@ -73,13 +73,17 @@ no-op or a per-node LRU), but a real edge cache is not our product. Treat a
 
 ### Platform features — out (unchanged)
 
-Independent static hosting/CDN, custom domains/TLS, and cron beyond our own
-alarms remain Workers-_platform_ surface and permanently out
-([[design-principles]] #11, [[runtime-choice]]). A script may include immutable
-Wrangler `assets.directory` files in its versioned deployment; this has no
-independent bucket, domain, or lifecycle ([[static-assets]],
-2026-07-27). workerd owns general self-hosted Workers; we own durable state and
-the complete bundles that run against it.
+Independent static hosting/CDN and custom domains/TLS remain
+Workers-_platform_ surface and permanently out ([[design-principles]] #11,
+[[runtime-choice]]). Cron was on that list until 2026-08-15, and the standup of
+2026-08-11 narrowed it rather than reversing it: the cron trigger _API over our
+own alarms_ is in, because a schedule reduced to one reserved cell's alarm is
+DO-shaped by construction — see [[cron-triggers]]. Independent platform
+scheduling, with its own clock and its own fanout, stays out. A script may
+include immutable Wrangler `assets.directory` files in its versioned
+deployment; this has no independent bucket, domain, or lifecycle
+([[static-assets]], 2026-07-27). workerd owns general self-hosted Workers; we
+own durable state and the complete bundles that run against it.
 
 ## The refined scope, stated once
 
@@ -92,7 +96,8 @@ the complete bundles that run against it.
 | **KV**                                        | no (edge cache)   | out (or degenerate single-region)        |
 | **R2**                                        | no (blob storage) | **out, definitively**                    |
 | co-deployed immutable script assets           | deployment       | **in** — same version and fleet bucket   |
-| independent static hosting / TLS / cron       | no (platform)     | out                                      |
+| cron triggers over our alarms                 | yes               | **in** — a reserved cell's alarm         |
+| independent static hosting / TLS              | no (platform)     | out                                      |
 
 ⇒ The coherent runtime scope remains **"DOs and what's built on DOs"**, plus
 the immutable code-and-assets bundle required to deploy them — wider than "DOs

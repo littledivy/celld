@@ -6,3 +6,11 @@ publish = false
 
 [dependencies]
 celld-logic = { path = "../../celld/crates/logic" }
+
+# The parser behind Cloudflare's Cron Triggers, and the calendar type its API
+# takes. Test-only, and deliberately so: `celld_logic::cron` reimplements this
+# dialect and `cron_oracle.rs` is the differential that keeps the two answers
+# the same. Nothing in `celld/` depends on either crate, so neither ships.
+[dev-dependencies]
+saffron = "0.1"
+chrono = "0.4"
