@@ -153,6 +153,11 @@ pub struct NodeLeaseRecord {
     /// Per-process generation; production stores this in
     /// `ownership_index_generation`.
     pub generation: String,
+    /// The folded node-log state (wiki/designs/lease-fold.md): `None`
+    /// means this session never opened a fleet log — it never acked past
+    /// the bucket. Anything not sealed gates a takeover of this node's
+    /// cells behind node-log recovery.
+    pub log_state: Option<crate::log_tier::LogState>,
     /// Object version observed by the read. Empty only in synthetic events.
     pub etag: String,
 }
@@ -387,6 +392,13 @@ pub enum Event {
         op: OpId,
         now_mono_ms: u64,
         result: Result<LeaseCasOutcome, Failure>,
+        /// The folded log state the shell serialized into THIS attempt's
+        /// body. The shell stamps the body from its own slot at
+        /// serialization time — after the core chose `desired` — so the
+        /// core's readback comparisons must use this value, never its
+        /// pre-attempt belief. `None` means the body carried no log
+        /// object (bucket posture, or a backend that does not fold).
+        stamped_log_state: Option<crate::log_tier::LogState>,
     },
     /// The executor scanned the local paths after an exact node-generation
     /// handoff. These cells retain their existing ownership epochs, so the
@@ -510,6 +522,17 @@ pub enum Event {
         /// read a clock itself.
         now_ms: u64,
         result: Result<Option<OwnerRecord>, Failure>,
+    },
+    NodeLogRecovered {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
+    /// The log tier changed the folded log object the next lease write
+    /// must carry (lease-fold): renew NOW so the change is durable before
+    /// the caller proceeds. A no-op unless the lease is held.
+    NudgeNodeLease {
+        now_ms: u64,
+        now_mono_ms: u64,
     },
     NodeLeaseRead {
         op: OpId,
@@ -661,6 +684,16 @@ pub enum Effect {
         cell: CellId,
     },
     ReadNodeLease {
+        op: OpId,
+        cell: CellId,
+        owner: NodeId,
+    },
+    /// The takeover interlock, as a core decision (lease-fold): the dead
+    /// owner's folded log state was not sealed, so its acked tail may
+    /// exist only on its followers. The executor recovers every
+    /// non-sealed session of `owner` into the bucket and reports
+    /// `NodeLogRecovered`; only then does the claim proceed.
+    RecoverNodeLog {
         op: OpId,
         cell: CellId,
         owner: NodeId,

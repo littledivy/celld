@@ -63,6 +63,7 @@ fn acquire_for_request(state: &mut State, request: u64, cell: &str) -> Vec<Effec
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "lease-1".into(),
             }),
+            stamped_log_state: None,
         },
     )
 }
@@ -181,6 +182,7 @@ fn idle_lazy_startup_is_io_free_and_failed_acquire_precedes_cell_ownership() {
             op: op(&write),
             now_mono_ms: 1_001,
             result: Err(Failure::Definite),
+            stamped_log_state: None,
         },
     ));
     assert!(matches!(
@@ -227,6 +229,7 @@ fn lazy_lease_renews_while_resident_then_releases_after_eviction() {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "lease-2".into(),
             }),
+            stamped_log_state: None,
         },
     );
     assert_eq!(timers.len(), 2);
@@ -273,6 +276,7 @@ fn shadow_release_is_recorded_once_per_active_lifecycle_without_releasing() {
                 result: Ok(LeaseCasOutcome::Applied {
                     etag: "shadow-1".into(),
                 }),
+                stamped_log_state: None,
             },
         )
         .len(),
@@ -300,6 +304,7 @@ fn shadow_release_is_recorded_once_per_active_lifecycle_without_releasing() {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "shadow-2".into(),
             }),
+            stamped_log_state: None,
         },
     );
 
@@ -326,6 +331,7 @@ fn shadow_release_is_recorded_once_per_active_lifecycle_without_releasing() {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "shadow-3".into(),
             }),
+            stamped_log_state: None,
         },
     );
 

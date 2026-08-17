@@ -222,6 +222,7 @@ fn establish_node_lease(state: &mut State, ttl_ms: u64) -> Vec<Effect> {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "lease-e1".into(),
             }),
+            stamped_log_state: None,
         },
     )
 }
@@ -234,6 +235,7 @@ fn op(effect: &Effect) -> OpId {
         | Effect::CasNodeLease { op, .. }
         | Effect::ReadOwner { op, .. }
         | Effect::ReadNodeLease { op, .. }
+        | Effect::RecoverNodeLog { op, .. }
         | Effect::ReadCapacityPeers { op, .. }
         | Effect::CasOwner { op, .. }
         | Effect::ReleaseOwner { op, .. }
@@ -399,6 +401,7 @@ fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
                 expires_ms: 2_000,
                 peer_protocol: 2,
                 generation: String::new(),
+                log_state: None,
                 etag: String::new(),
             })),
         },
@@ -437,6 +440,7 @@ fn foreign_ownership_is_routed_when_live_and_taken_over_when_dead() {
                 expires_ms: 1_000,
                 peer_protocol: 2,
                 generation: String::new(),
+                log_state: None,
                 etag: String::new(),
             })),
         },
@@ -499,6 +503,7 @@ fn a_live_incompatible_peer_is_not_mistaken_for_a_dead_owner() {
                 expires_ms: 2_000,
                 peer_protocol: 1,
                 generation: String::new(),
+                log_state: None,
                 etag: String::new(),
             })),
         },
@@ -540,6 +545,7 @@ fn remote_route_invalidation_is_scoped_to_the_observed_owner_generation() {
                 expires_ms: 2_000,
                 peer_protocol: 2,
                 generation: String::new(),
+                log_state: None,
                 etag: String::new(),
             })),
         },
@@ -1986,6 +1992,7 @@ fn a_configured_node_restart_replaces_its_prior_process_generation() {
                 expires_ms: 10_000,
                 peer_protocol: 2,
                 generation: "prior-process".into(),
+                log_state: None,
                 etag: "prior-etag".into(),
             })),
         },
@@ -2028,6 +2035,7 @@ fn a_clean_generation_handoff_resumes_local_epochs_without_owner_io() {
                 expires_ms: 1_090,
                 peer_protocol: 2,
                 generation: "prior-process".into(),
+                log_state: None,
                 etag: "prior-etag".into(),
             })),
         },
@@ -2040,6 +2048,7 @@ fn a_clean_generation_handoff_resumes_local_epochs_without_owner_io() {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "new-etag".into(),
             }),
+            stamped_log_state: None,
         },
     );
     assert!(acquired.contains(&Effect::ReadLocalCells));
@@ -2143,6 +2152,7 @@ fn an_expired_clean_generation_never_resumes_local_cells() {
                 expires_ms: 1_000,
                 peer_protocol: 2,
                 generation: "prior-process".into(),
+                log_state: None,
                 etag: "prior-etag".into(),
             })),
         },
@@ -2155,6 +2165,7 @@ fn an_expired_clean_generation_never_resumes_local_cells() {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "new-etag".into(),
             }),
+            stamped_log_state: None,
         },
     );
     assert!(!acquired.contains(&Effect::ReadLocalCells));
@@ -2211,6 +2222,7 @@ fn hung_renewal_cannot_block_the_monotonic_fence() {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "late".into()
             }),
+            stamped_log_state: None,
         },
     )
     .is_empty());
@@ -2247,6 +2259,7 @@ fn ambiguous_node_lease_create_is_reconciled_by_exact_generation() {
             op: op(&write),
             now_mono_ms: 5,
             result: Err(Failure::Ambiguous),
+            stamped_log_state: None,
         },
     ));
     let timers = on_event(
@@ -2292,6 +2305,7 @@ fn ambiguous_renewal_that_did_not_land_keeps_the_original_fence_deadline() {
             op: op(&renew),
             now_mono_ms: 31,
             result: Err(Failure::Ambiguous),
+            stamped_log_state: None,
         },
     ));
     let retry = one(on_event(
@@ -2306,6 +2320,7 @@ fn ambiguous_renewal_that_did_not_land_keeps_the_original_fence_deadline() {
                 expires_ms: 1_090,
                 peer_protocol: 2,
                 generation: "generation-1".into(),
+                log_state: None,
                 etag: "lease-e1".into(),
             })),
         },
@@ -2913,6 +2928,16 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     Err(Failure::Definite)
                 } else {
                     Ok(None)
+                },
+            },
+            // The takeover interlock's recovery leg: the sim's recovery is
+            // instantaneous and can fail like any storage-backed effect.
+            Effect::RecoverNodeLog { op, .. } => Event::NodeLogRecovered {
+                op,
+                result: if fail {
+                    Err(Failure::Ambiguous)
+                } else {
+                    Ok(())
                 },
             },
             Effect::ReadCapacityPeers { op, .. } => Event::CapacityPeersRead {

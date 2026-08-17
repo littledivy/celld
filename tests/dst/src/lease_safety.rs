@@ -72,6 +72,7 @@ fn acquire_with_round_trip(state: &mut State, round_trip_ms: u64) -> Vec<Effect>
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "lease-e1".into(),
             }),
+            stamped_log_state: None,
         },
     )
 }
@@ -167,6 +168,7 @@ fn a_renewal_landing_after_the_expiry_fences_instead_of_resurrecting() {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "lease-e2".into(),
             }),
+            stamped_log_state: None,
         },
     );
     assert!(
@@ -274,6 +276,7 @@ fn a_failed_initial_acquisition_retries_instead_of_dying() {
             op: op(&write),
             now_mono_ms: 1,
             result: Err(Failure::Definite),
+            stamped_log_state: None,
         },
     );
     let retry_at = effects
@@ -320,4 +323,286 @@ fn a_failed_initial_acquisition_retries_instead_of_dying() {
             result: Err(RequestError::NodeUnavailable),
         }
     ));
+}
+
+#[cfg(test)]
+mod folded_readback_tests {
+    use celld_logic::{
+        on_event, Effect, Event, LeaseCasOutcome, NodeLeaseMode, NodeLeaseRecord, NodeLeaseSpec,
+        State, Timer,
+    };
+
+    use crate::{node_config, one, op};
+
+    /// The ambiguous-renewal readback must see a recovery fence (cold
+    /// review, S2): write_dead_record preserves node, addr, expires,
+    /// protocol, and generation, so the ONLY field that distinguishes
+    /// "our record, untouched" from "our record, CASed to recovering by
+    /// a peer" is the folded log state. A readback that ignored it
+    /// adopted recovery's etag, resumed authority, and the next renewal
+    /// un-fenced the recovery. Any log-state difference is authority
+    /// loss.
+    #[test]
+    fn an_ambiguous_renewal_readback_treats_a_recovery_fence_as_authority_loss() {
+        let mut state = State::new("n1", node_config(4));
+        let read = one(on_event(
+            &mut state,
+            Event::StartNodeLease {
+                now_mono_ms: 0,
+                now_ms: 1_000,
+                spec: NodeLeaseSpec {
+                    addr: "127.0.0.1:8787".into(),
+                    peer_protocol: 2,
+                    generation: "generation-1".into(),
+                    resume_generation: None,
+                    ttl_ms: 90,
+                    mode: NodeLeaseMode::Continuous,
+                    linger_ms: 0,
+                },
+            },
+        ));
+        let write = one(on_event(
+            &mut state,
+            Event::SelfNodeLeaseRead {
+                op: op(&read),
+                now_ms: 1_000,
+                now_mono_ms: 0,
+                result: Ok(None),
+            },
+        ));
+        let held = on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op: op(&write),
+                now_mono_ms: 0,
+                result: Ok(LeaseCasOutcome::Applied {
+                    etag: "lease-e1".into(),
+                }),
+                stamped_log_state: None,
+            },
+        );
+        assert!(state.node_authoritative());
+        let renew_generation = held
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ScheduleTimer {
+                    timer: Timer::NodeLeaseRenew { generation },
+                    ..
+                } => Some(*generation),
+                _ => None,
+            })
+            .expect("a held lease schedules its renewal");
+
+        // The renewal fires and its CAS comes back ambiguous.
+        let renew = on_event(
+            &mut state,
+            Event::TimerFired {
+                timer: Timer::NodeLeaseRenew {
+                    generation: renew_generation,
+                },
+                now_ms: 1_030,
+                now_mono_ms: 30,
+            },
+        );
+        let cas = renew
+            .iter()
+            .find(|effect| matches!(effect, Effect::CasNodeLease { .. }))
+            .expect("the renewal issues a CAS");
+        let readback = one(on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op: op(cas),
+                now_mono_ms: 31,
+                result: Err(celld_logic::Failure::Ambiguous),
+                stamped_log_state: None,
+            },
+        ));
+        assert!(
+            matches!(readback, Effect::ReadSelfNodeLease { .. }),
+            "an ambiguous CAS reads its own record back: {readback:?}"
+        );
+
+        // The readback finds OUR record — same node, addr, expiry,
+        // protocol, generation — but a peer's recovery has fenced the
+        // folded log to `recovering` and bumped the etag.
+        on_event(
+            &mut state,
+            Event::SelfNodeLeaseRead {
+                op: op(&readback),
+                now_ms: 1_032,
+                now_mono_ms: 32,
+                result: Ok(Some(NodeLeaseRecord {
+                    node: "n1".into(),
+                    addr: "127.0.0.1:8787".into(),
+                    expires_ms: 1_000 + 90,
+                    peer_protocol: 2,
+                    generation: "generation-1".into(),
+                    log_state: Some(celld_logic::log_tier::LogState::Recovering),
+                    etag: "lease-e2-recovery".into(),
+                })),
+            },
+        );
+        assert!(
+            !state.node_authoritative(),
+            "a recovery fence on the folded log must read as authority loss"
+        );
+    }
+
+    /// The complement of the fence test (second cold review, finding 3):
+    /// the shell stamps the folded log into the body at serialization,
+    /// AFTER the core chose `desired`, so in steady-state fleet posture
+    /// the bucket body carries `open` while a core that never learned it
+    /// would still believe `None`. An ambiguous renewal whose readback
+    /// shows exactly what this node's own attempt wrote must RESUME —
+    /// a core comparing against its stale belief instead fences a
+    /// healthy node on the first network blip.
+    #[test]
+    fn an_ambiguous_renewal_over_an_open_log_resumes_when_the_readback_is_our_own_write() {
+        let open = Some(celld_logic::log_tier::LogState::Open);
+        let mut state = State::new("n1", node_config(4));
+        let read = one(on_event(
+            &mut state,
+            Event::StartNodeLease {
+                now_mono_ms: 0,
+                now_ms: 1_000,
+                spec: NodeLeaseSpec {
+                    addr: "127.0.0.1:8787".into(),
+                    peer_protocol: 2,
+                    generation: "generation-1".into(),
+                    resume_generation: None,
+                    ttl_ms: 90,
+                    mode: NodeLeaseMode::Continuous,
+                    linger_ms: 0,
+                },
+            },
+        ));
+        let write = one(on_event(
+            &mut state,
+            Event::SelfNodeLeaseRead {
+                op: op(&read),
+                now_ms: 1_000,
+                now_mono_ms: 0,
+                result: Ok(None),
+            },
+        ));
+        let held = on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op: op(&write),
+                now_mono_ms: 0,
+                result: Ok(LeaseCasOutcome::Applied {
+                    etag: "lease-e1".into(),
+                }),
+                stamped_log_state: None,
+            },
+        );
+        let renew_generation = held
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ScheduleTimer {
+                    timer: Timer::NodeLeaseRenew { generation },
+                    ..
+                } => Some(*generation),
+                _ => None,
+            })
+            .expect("a held lease schedules its renewal");
+
+        // The log tier opens between renewals; the next renewal's body is
+        // stamped `open` by the shell and it lands.
+        let renew = on_event(
+            &mut state,
+            Event::TimerFired {
+                timer: Timer::NodeLeaseRenew {
+                    generation: renew_generation,
+                },
+                now_ms: 1_030,
+                now_mono_ms: 30,
+            },
+        );
+        let cas = renew
+            .iter()
+            .find(|effect| matches!(effect, Effect::CasNodeLease { .. }))
+            .expect("the renewal issues a CAS");
+        let applied = on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op: op(cas),
+                now_mono_ms: 31,
+                result: Ok(LeaseCasOutcome::Applied {
+                    etag: "lease-e2".into(),
+                }),
+                stamped_log_state: open,
+            },
+        );
+        assert!(state.node_authoritative());
+        let renew_generation = applied
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ScheduleTimer {
+                    timer: Timer::NodeLeaseRenew { generation },
+                    ..
+                } => Some(*generation),
+                _ => None,
+            })
+            .expect("a renewed lease schedules the next renewal");
+
+        // The next renewal goes ambiguous; the readback finds precisely
+        // the body this attempt serialized — new expiry, new etag, the
+        // same `open` stamp.
+        let renew = on_event(
+            &mut state,
+            Event::TimerFired {
+                timer: Timer::NodeLeaseRenew {
+                    generation: renew_generation,
+                },
+                now_ms: 1_060,
+                now_mono_ms: 60,
+            },
+        );
+        let cas = renew
+            .iter()
+            .find(|effect| matches!(effect, Effect::CasNodeLease { .. }))
+            .expect("the renewal issues a CAS");
+        let readback = one(on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op: op(cas),
+                now_mono_ms: 61,
+                result: Err(celld_logic::Failure::Ambiguous),
+                stamped_log_state: open,
+            },
+        ));
+        assert!(matches!(readback, Effect::ReadSelfNodeLease { .. }));
+        let effects = on_event(
+            &mut state,
+            Event::SelfNodeLeaseRead {
+                op: op(&readback),
+                now_ms: 1_062,
+                now_mono_ms: 62,
+                result: Ok(Some(NodeLeaseRecord {
+                    node: "n1".into(),
+                    addr: "127.0.0.1:8787".into(),
+                    expires_ms: 1_060 + 90,
+                    peer_protocol: 2,
+                    generation: "generation-1".into(),
+                    log_state: open,
+                    etag: "lease-e3".into(),
+                })),
+            },
+        );
+        assert!(
+            state.node_authoritative(),
+            "our own landed write, read back verbatim, must resume authority"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::ScheduleTimer {
+                    timer: Timer::NodeLeaseRenew { .. },
+                    ..
+                }
+            )),
+            "a resumed lease keeps renewing: {effects:?}"
+        );
+    }
 }

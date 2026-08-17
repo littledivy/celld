@@ -69,6 +69,7 @@ fn owner_node() -> State {
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "lease-e1".into(),
             }),
+            stamped_log_state: None,
         },
     );
     assert!(a.node_authoritative());
@@ -83,6 +84,7 @@ fn a_lease() -> NodeLeaseRecord {
         expires_ms: ANCHOR_MS + TTL_MS,
         peer_protocol: 2,
         generation: "generation-1".into(),
+        log_state: None,
         etag: "lease-e1".into(),
     }
 }

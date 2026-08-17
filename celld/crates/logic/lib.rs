@@ -114,6 +114,13 @@ pub enum Phase {
         op: OpId,
         owner: OwnerRecord,
     },
+    /// The takeover interlock (lease-fold): the dead owner's folded log
+    /// state was not sealed, so the executor is recovering its sessions
+    /// before this cell may claim.
+    RecoveringOwnerLog {
+        op: OpId,
+        owner: OwnerRecord,
+    },
     ReadingCapacity {
         op: OpId,
         claim: Claim,
@@ -177,6 +184,7 @@ fn phase_name(phase: &Phase) -> &'static str {
         Phase::WaitingActivation => "waiting_activation",
         Phase::ReadingOwner { .. } => "reading_owner",
         Phase::ReadingNodeLease { .. } => "reading_node_lease",
+        Phase::RecoveringOwnerLog { .. } => "recovering_owner_log",
         Phase::ReadingCapacity { .. } => "reading_capacity",
         Phase::WaitingCapacity => "waiting_capacity",
         Phase::Acquiring { .. } => "acquiring",
@@ -438,6 +446,11 @@ pub struct State {
     /// total cell count rather than the answer.
     occupied: usize,
     node_authority: NodeAuthority,
+    /// A NudgeNodeLease arrived while a lease write was already in flight
+    /// (cold review, B1): that write's body was serialized BEFORE the
+    /// nudge's publish, so it cannot carry it. Drain the flag by renewing
+    /// again the moment the in-flight write settles into Held.
+    nudge_pending: bool,
     /// Requests admitted while a lazy node is inactive. They are not entered
     /// into per-cell routing state until the node lease is authoritative, so
     /// a failed lease acquisition cannot create cell ownership.
@@ -525,6 +538,7 @@ impl State {
             cell_ops: BTreeMap::new(),
             occupied: 0,
             node_authority: NodeAuthority::Unstarted,
+            nudge_pending: false,
             node_lease_waiters: BTreeMap::new(),
             node_wake_waiters: BTreeSet::new(),
             lazy_lease_shadow: LeaseLifecycleShadowBatch::default(),
@@ -1537,6 +1551,10 @@ impl State {
             expires_ms: now_ms.saturating_add(spec.ttl_ms),
             peer_protocol: spec.peer_protocol,
             generation: spec.generation.clone(),
+            // A fresh session has not opened a log; the predecessor's
+            // state was recovered before this install (the engine's
+            // startup order), so None is the truth, not a reset.
+            log_state: None,
             etag: String::new(),
         };
         let pending = PendingNodeLease {
@@ -1659,7 +1677,13 @@ impl State {
             .next_timer_generation
             .checked_add(1)
             .expect("timer generation exhausted");
-        let renew_after = (spec.ttl_ms / 3).max(1);
+        // A nudge that arrived mid-write could not ride the write that
+        // just landed (its body predates the publish): renew again NOW.
+        let renew_after = if std::mem::take(&mut self.nudge_pending) {
+            1
+        } else {
+            (spec.ttl_ms / 3).max(1)
+        };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
             at_mono_ms: anchor_mono_ms.saturating_add(renew_after),
@@ -1701,7 +1725,14 @@ impl State {
         now_mono_ms: u64,
         effects: &mut Vec<Effect>,
     ) {
-        let retry_after = (prior.spec.ttl_ms / 3).max(1);
+        // A publish that arrived mid-write must not wait a full ttl/3
+        // behind a transient failure (second review, finding 6): the
+        // OwnLog waiter's deadline is shorter than that.
+        let retry_after = if std::mem::take(&mut self.nudge_pending) {
+            1
+        } else {
+            (prior.spec.ttl_ms / 3).max(1)
+        };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew {
                 generation: prior.timer_generation,
@@ -1796,6 +1827,23 @@ impl State {
                 self.fail_initial_node_lease(pending.spec, effects);
             }
             Ok(Some(record)) => {
+                // The install belt (cold review, B2): the record we are
+                // about to replace carries the predecessor's folded log
+                // state, and our install writes a fresh one — so a
+                // not-sealed predecessor log here means recovery has NOT
+                // run, and installing would erase the only evidence it
+                // was needed. The engine's boot order makes this
+                // unreachable; the guard keeps it structurally so.
+                let predecessor_unrecovered = pending.prior.is_none()
+                    && record.generation != pending.desired.generation
+                    && !matches!(
+                        record.log_state,
+                        None | Some(crate::log_tier::LogState::Sealed)
+                    );
+                if predecessor_unrecovered {
+                    self.fail_initial_node_lease(pending.spec, effects);
+                    return;
+                }
                 // A configured node id is a singleton key: restarting that
                 // node replaces its prior process generation immediately. The
                 // ETag still serializes competing replacements, and a process
@@ -1817,6 +1865,7 @@ impl State {
         op: OpId,
         now_mono_ms: u64,
         result: Result<LeaseCasOutcome, Failure>,
+        stamped_log_state: Option<crate::log_tier::LogState>,
         effects: &mut Vec<Effect>,
     ) {
         let authority = std::mem::replace(&mut self.node_authority, NodeAuthority::Failed);
@@ -1839,6 +1888,13 @@ impl State {
             Ok(LeaseCasOutcome::Applied { etag }) => {
                 let mut record = pending.desired.clone();
                 record.etag = etag;
+                // The shell stamps the folded log into the body at
+                // serialization, after the core chose `desired` (second
+                // cold review, finding 3): the held record must track the
+                // body that actually landed, or the next ambiguous
+                // readback compares the bucket's truth against a stale
+                // belief and self-fences a healthy node.
+                record.log_state = stamped_log_state;
                 self.complete_node_lease_write(pending, record, now_mono_ms, effects);
             }
             Ok(LeaseCasOutcome::Rejected) if pending.prior.is_some() => {
@@ -1853,6 +1909,10 @@ impl State {
                 let read = self.op();
                 let mut pending = pending;
                 pending.readback_only = true;
+                // The readback compares against what the shell actually
+                // serialized into this attempt, never the core's
+                // pre-attempt belief (second cold review, finding 3).
+                pending.desired.log_state = stamped_log_state;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
                 effects.push(Effect::ReadSelfNodeLease { op: read });
             }
@@ -2099,6 +2159,11 @@ impl State {
                     expires_ms: now_ms.saturating_add(spec.ttl_ms),
                     peer_protocol: spec.peer_protocol,
                     generation: spec.generation.clone(),
+                    // The write discipline the fold's safety rests on
+                    // (BrokenLeaseRenewalDropsLog is the spec tooth): a
+                    // renewal carries the folded log state through
+                    // unchanged.
+                    log_state: prior.record.log_state,
                     etag: String::new(),
                 };
                 let guard = CasGuard::Match(prior.record.etag.clone());
@@ -3097,7 +3162,38 @@ impl State {
                     effects,
                 );
             }
-            Ok(_) => {
+            Ok(lease) => {
+                // The takeover interlock, decided HERE on the lease the
+                // core just read (lease-fold): a dead owner whose folded
+                // log state is not sealed may hold acked writes only on
+                // its followers, and claiming before recovery fixes a
+                // bucket state that excludes them. Absence of a lease —
+                // or a lease that never opened a log — keeps its meaning
+                // as a proof: nothing was acked past the bucket.
+                let unrecovered = lease.as_ref().is_some_and(|lease| {
+                    !matches!(
+                        lease.log_state,
+                        None | Some(crate::log_tier::LogState::Sealed)
+                    )
+                });
+                if unrecovered {
+                    let owner = record.node.clone().unwrap_or_default();
+                    let next = self.cell_op(id);
+                    set_phase(
+                        &mut self.occupied,
+                        cell,
+                        Phase::RecoveringOwnerLog {
+                            op: next,
+                            owner: record,
+                        },
+                    );
+                    effects.push(Effect::RecoverNodeLog {
+                        op: next,
+                        cell: id.to_string(),
+                        owner,
+                    });
+                    return;
+                }
                 let epoch = record.epoch.saturating_add(1);
                 let prior = record.node.clone();
                 self.activate_or_wait(
@@ -3118,6 +3214,52 @@ impl State {
                 self.finish_requests(id, cell, Err(RequestError::ResolveFailed), effects);
             }
         }
+    }
+
+    /// The interlock's completion: recovery sealed (or proved absent)
+    /// every session of the dead owner, so the claim the gate deferred
+    /// proceeds against the SAME owner record the decision was made on —
+    /// the CAS guard still carries its etag, so a record that moved in
+    /// the meantime rejects the claim and resolution restarts.
+    fn node_log_recovered(
+        &mut self,
+        op: OpId,
+        result: Result<(), Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.take_cell_op(
+            op,
+            |cell| matches!(cell.phase, Phase::RecoveringOwnerLog { op: p, .. } if p == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::RecoveringOwnerLog { owner, .. } = cell.phase.clone() else {
+            unreachable!()
+        };
+        match result {
+            Ok(()) => {
+                let epoch = owner.epoch.saturating_add(1);
+                let prior = owner.node.clone();
+                self.activate_or_wait(
+                    &id,
+                    &mut cell,
+                    Activation::Claim(Claim {
+                        guard: CasGuard::Match(owner.etag),
+                        epoch,
+                        takeover: true,
+                        prior,
+                        reconciles: 0,
+                    }),
+                    effects,
+                );
+            }
+            Err(_) => {
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
+                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
+            }
+        }
+        self.cells.insert(id, cell);
     }
 
     fn owner_cas_completed(
@@ -4455,6 +4597,30 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::StartNodeLease { now_ms, spec, .. } => {
             state.start_node_lease(now_ms, spec, &mut effects)
         }
+        Event::NodeLogRecovered { op, result } => {
+            state.node_log_recovered(op, result, &mut effects)
+        }
+        Event::NudgeNodeLease {
+            now_ms,
+            now_mono_ms,
+        } => match &state.node_authority {
+            NodeAuthority::Held(held) => {
+                let generation = held.timer_generation;
+                state.timer_fired(
+                    Timer::NodeLeaseRenew { generation },
+                    now_ms,
+                    now_mono_ms,
+                    &mut effects,
+                );
+            }
+            // A write is in flight (or a read preceding one): its body was
+            // serialized before this nudge's publish, so it cannot confirm
+            // it. Remember, and hold_node_lease renews again on arrival.
+            NodeAuthority::Writing { .. } | NodeAuthority::Reading { .. } => {
+                state.nudge_pending = true;
+            }
+            _ => {}
+        },
         Event::SelfNodeLeaseRead {
             op,
             now_ms,
@@ -4465,7 +4631,10 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             op,
             now_mono_ms,
             result,
-        } => state.node_lease_cas_completed(op, now_mono_ms, result, &mut effects),
+            stamped_log_state,
+        } => {
+            state.node_lease_cas_completed(op, now_mono_ms, result, stamped_log_state, &mut effects)
+        }
         Event::LocalCellsRead { result } => state.local_cells_read(result, &mut effects),
         Event::TimerFired {
             timer,
@@ -4569,6 +4738,12 @@ fn same_node_lease(left: &NodeLeaseRecord, right: &NodeLeaseRecord) -> bool {
         && left.expires_ms == right.expires_ms
         && left.peer_protocol == right.peer_protocol
         && left.generation == right.generation
+        // The folded log state distinguishes "our record, untouched" from
+        // "our record, fenced to recovering by a peer" (cold review, S2):
+        // ignoring it let an ambiguous renewal's readback adopt recovery's
+        // etag and the NEXT renewal un-fenced the recovery. Any difference
+        // here is authority loss.
+        && left.log_state == right.log_state
 }
 
 fn phase_occupies_capacity(phase: &Phase) -> bool {

@@ -27,7 +27,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::anyhow;
-use anyhow::Context;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
 use celld_ltx::replica_compactor::ReplicaCompactor;
@@ -174,23 +173,6 @@ impl celld_ltx::BundleFetcher for SinkFetcher {
     }
 }
 
-/// The takeover interlock (`crate::node_log`): before a takeover's restore
-/// reads or seals anything, the dead prior owner's node log must be
-/// recovered into the bucket. Runs in every posture — a bucket-posture node
-/// can take over from a fleet-posture one.
-pub trait TakeoverInterlock: Send + Sync + 'static {
-    /// `prior` is the owner the takeover displaced, from the record version
-    /// the acquire consumed — carried through the decision core, so an
-    /// acquire confirmed by reconciliation names its prior exactly like one
-    /// confirmed by the CAS response. `None` means a released or absent
-    /// record, which proves the bucket complete.
-    fn ensure_recovered<'a>(
-        &'a self,
-        cell: &'a str,
-        prior: Option<&'a str>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
-}
-
 #[derive(Debug, Clone, Copy)]
 struct CompactionConfig {
     min_txids: u64,
@@ -277,7 +259,6 @@ pub struct LtxRepl {
     dirty_ship: Arc<Notify>,
     shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>>,
     bundle_sink: Arc<Mutex<Option<Arc<dyn BundleSink>>>>,
-    takeover_gate: Arc<Mutex<Option<Arc<dyn TakeoverInterlock>>>>,
 }
 
 impl LtxRepl {
@@ -313,7 +294,6 @@ impl LtxRepl {
             dirty_ship: Arc::new(Notify::new()),
             shipper,
             bundle_sink: Arc::default(),
-            takeover_gate: Arc::default(),
         }
     }
 
@@ -430,7 +410,6 @@ impl LtxRepl {
             dirty_ship,
             shipper,
             bundle_sink,
-            takeover_gate: Arc::default(),
         }
     }
 
@@ -446,11 +425,6 @@ impl LtxRepl {
     /// per-cell upload path.
     pub fn set_bundle_sink(&self, sink: Arc<dyn BundleSink>) {
         *self.bundle_sink.lock().unwrap() = Some(sink);
-    }
-
-    /// Install the takeover interlock. Active in every posture.
-    pub fn set_takeover_interlock(&self, gate: Arc<dyn TakeoverInterlock>) {
-        *self.takeover_gate.lock().unwrap() = Some(gate);
     }
 
     /// The ensemble-change barrier: every frame ever handed to a shipper is
@@ -597,28 +571,19 @@ impl LtxRepl {
             fresh,
             took_over,
             resume_local,
-            prior,
+            // Consumed by the interlock before the fold; the field stays
+            // on the options because the core's claim still names it.
+            prior: _,
         } = options;
         let dst = self.db_path(cell, epoch);
         std::fs::create_dir_all(dst.parent().unwrap())?;
 
-        // The takeover interlock, before anything reads: a dead
-        // fleet-posture owner's acked tail may exist only on its followers,
-        // and the restore below would otherwise serve a state that excludes
-        // it. Recovery uploads the tail into the very prefixes the
-        // restore is about to consult. EVERY cold path is gated, not only
-        // takeovers: a rebooted leader whose lease returns fast reclaims
-        // its own cells through the named-me path (no takeover), and its
-        // own unrecovered log is exactly as incomplete a bucket as a dead
-        // peer's — the gate's self half covers that.
-        if !resume_local {
-            let gate = self.takeover_gate.lock().unwrap().clone();
-            if let Some(gate) = gate {
-                gate.ensure_recovered(cell, took_over.then_some(prior).flatten().as_deref())
-                    .await
-                    .with_context(|| format!("node-log takeover interlock for {cell}"))?;
-            }
-        }
+        // The takeover interlock moved OUT of this path (lease-fold): the
+        // decision core gates foreign takeovers on the folded lease state
+        // it already reads (Effect::RecoverNodeLog), and the boot order
+        // recovers this node's own predecessor before the lease installs,
+        // so by the time any activation reaches here the bucket is
+        // provably complete for both the takeover and the named-me path.
 
         // Reuse a preserved local eviction snapshot when it is safe to: the
         // same epoch always, the previous epoch only when we did not take the

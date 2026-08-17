@@ -250,6 +250,7 @@ impl Ownership {
         &self,
         guard: CasGuard,
         mut record: NodeLeaseRecord,
+        stamped: &mut Option<celld_logic::log_tier::LogState>,
     ) -> Result<LeaseCasOutcome, Failure> {
         match self {
             Self::Memory(memory) => {
@@ -267,11 +268,12 @@ impl Ownership {
                 let etag = format!("e{}", memory.next_etag);
                 memory.next_etag += 1;
                 record.etag = etag.clone();
+                *stamped = record.log_state;
                 memory.leases.insert(record.node.clone(), record);
                 Ok(LeaseCasOutcome::Applied { etag })
             }
             Self::Bucket(bucket) => bucket
-                .cas_node_lease(guard, &record)
+                .cas_node_lease(guard, &record, stamped)
                 .await
                 .map_err(|error| {
                     eprintln!("celld node-lease CAS ambiguous: {error:#}");
@@ -292,6 +294,9 @@ enum Message {
     /// A periodic resource sample. The measuring is the shell's job; every
     /// decision that follows belongs to the core.
     SampleLoad,
+    /// The log tier changed the folded log object the next lease write
+    /// must carry (lease-fold): renew now so the change becomes durable.
+    NudgeNodeLease,
     /// Stop new internal routing while a clean same-node reload drains. The
     /// request shell has already stopped admission; this closes wake and
     /// service paths that do not pass through the HTTP gate.
@@ -949,6 +954,9 @@ struct Actor {
     state: State,
     ownership: Ownership,
     runtime: Option<RuntimeManager>,
+    /// The node-log manager, filled at boot once the log tier exists:
+    /// the executor's RecoverNodeLog effect runs through it directly.
+    node_log: Arc<std::sync::Mutex<Option<Arc<celld::node_log::NodeLogManager>>>>,
     region: String,
     pending: BTreeMap<u64, oneshot::Sender<Result<Routed, RequestError>>>,
     request_cells: BTreeMap<u64, String>,
@@ -1081,6 +1089,7 @@ impl Actor {
             linger_ms: lease_linger_ms,
         };
         Ok(Self {
+            node_log: Arc::new(std::sync::Mutex::new(None)),
             state: State::new(
                 node,
                 Config {
@@ -1483,6 +1492,15 @@ impl Actor {
                     }
                 }
             }
+            Message::NudgeNodeLease => {
+                self.drive(
+                    Event::NudgeNodeLease {
+                        now_ms: now_ms(),
+                        now_mono_ms: self.started_at.elapsed().as_millis() as u64,
+                    },
+                    in_flight,
+                );
+            }
             Message::WakeHint { .. } if self.preserving => {}
             Message::WakeHint { cell } => {
                 self.drive(
@@ -1710,6 +1728,12 @@ impl Actor {
                     // remaining authority (capped, floored) and map timeout
                     // to Ambiguous — the same conservative outcome a lost
                     // response already produces, so safety is unchanged.
+                    // The stamp survives a timed-out attempt: the backend
+                    // writes it through the out-parameter synchronously at
+                    // serialization, before the transport await, so even a
+                    // dropped future has reported what the possibly-landed
+                    // body carried.
+                    let mut stamped_log_state = None;
                     let result = match authority_expires_ms {
                         Some(expires_ms) => {
                             let remaining = expires_ms.saturating_sub(now_ms());
@@ -1717,7 +1741,7 @@ impl Actor {
                                 std::time::Duration::from_millis((remaining / 2).clamp(250, 2_500));
                             match tokio::time::timeout(
                                 bound,
-                                ownership.cas_node_lease(guard, record),
+                                ownership.cas_node_lease(guard, record, &mut stamped_log_state),
                             )
                             .await
                             {
@@ -1725,7 +1749,11 @@ impl Actor {
                                 Err(_) => Err(Failure::Ambiguous),
                             }
                         }
-                        None => ownership.cas_node_lease(guard, record).await,
+                        None => {
+                            ownership
+                                .cas_node_lease(guard, record, &mut stamped_log_state)
+                                .await
+                        }
                     };
                     let completed_ms = now_ms();
                     let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
@@ -1771,6 +1799,7 @@ impl Actor {
                         op,
                         now_mono_ms: started_at.elapsed().as_millis() as u64,
                         result,
+                        stamped_log_state,
                     })
                 }));
             }
@@ -1841,6 +1870,34 @@ impl Actor {
                             now_ms: now_ms(),
                             result,
                         },
+                        timing_cell,
+                        RouteStage::NodeLeaseLookup,
+                        started,
+                    )
+                }));
+            }
+            Effect::RecoverNodeLog { op, cell, owner } => {
+                self.route_effect_started(&cell);
+                let interlock = self.node_log.lock().unwrap().clone();
+                let timing_cell = cell.clone();
+                in_flight.push(Box::pin(async move {
+                    let started = Instant::now();
+                    let result = match interlock {
+                        // No log tier on this node (no bucket): nothing to
+                        // recover, and the claim proceeds as before.
+                        None => Ok(()),
+                        Some(interlock) => interlock
+                            .ensure_recovered(Some(&owner))
+                            .await
+                            .map_err(|error| {
+                                eprintln!(
+                                    "celld node-log recovery for takeover of {cell}                                      failed: {error:#}"
+                                );
+                                Failure::Ambiguous
+                            }),
+                    };
+                    CompletedEffect::timed(
+                        Event::NodeLogRecovered { op, result },
                         timing_cell,
                         RouteStage::NodeLeaseLookup,
                         started,
@@ -4780,6 +4837,20 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         matches!(durability.as_str(), "bucket" | "fleet"),
         "CELLD_DURABILITY must be `bucket` or `fleet`"
     );
+    // Lazy lease mode releases the record's only writer while the fleet
+    // log rides that same record (lease-fold): a lapsed lease drops
+    // nudges, every folded-log write eats its full timeout, and a
+    // re-acquisition installs a stale slot object. Refuse the pair.
+    if durability == "fleet" {
+        anyhow::ensure!(
+            !matches!(
+                std::env::var("CELLD_LAZY_NODE_LEASE").as_deref(),
+                Ok("lazy")
+            ),
+            "CELLD_LAZY_NODE_LEASE=lazy is not supported with CELLD_DURABILITY=fleet: \
+             the folded node log needs a continuously held lease"
+        );
+    }
     let mut node_log_close: Option<Arc<celld::node_log::NodeLogManager>> = None;
     if let Ownership::Bucket(bucket_ownership) = &actor.ownership {
         if let (Some(replication), Some(spec)) = (
@@ -4794,31 +4865,70 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // 208x against per-transaction PUTs. On by default; 0 is the
             // opt-out.
             let bundle_mode = celld::env_vars::flag("CELLD_LOG_BUNDLE", true)?;
+            let nudge_tx = app.tx.clone();
+            let own_log = Arc::new(celld::node_log::OwnLog {
+                ownership: bucket_ownership.clone(),
+                nudge: Box::new(move || {
+                    let _ = nudge_tx.send(Message::NudgeNodeLease);
+                }),
+                write_lock: tokio::sync::Mutex::new(()),
+            });
             let manager = Arc::new(celld::node_log::NodeLogManager::new(
                 &format!("{node}/{process_generation}"),
                 log_bucket,
-                bucket_ownership.clone(),
+                own_log,
                 ltx.clone(),
                 app.peer_auth.clone(),
                 bundle_mode,
                 celld::node_log::eviction_policy_from_env()?,
             ));
-            ltx.set_takeover_interlock(manager.clone());
+            *actor.node_log.lock().unwrap() = Some(manager.clone());
             node_log_close = Some(manager.clone());
-            if durability == "fleet" {
-                // Self-recovery runs DETACHED: it can stall for minutes when
-                // a member's fate is inconclusive, and blocking startup on it
-                // once held the node's lease renewal hostage long enough that
-                // every survivor's sweep judged a live node 3x-TTL dead.
-                // Correctness never depended on the wait — the takeover
-                // interlock recovers every predecessor session before any
-                // cold restore may trust the bucket.
-                let recovering = manager.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = recovering.recover_self().await {
-                        eprintln!("celld node-log self-recovery failed: {error:#}");
+            // Recovery-before-install, EVERY posture, FATAL on failure
+            // (cold reviews, B2/B3 and the second pass's finding 2): the
+            // predecessor's folded state lives in the lease record this
+            // session is about to replace, and the install writes a fresh
+            // log — so an unrecovered predecessor must stop the boot, or
+            // the install erases the only evidence recovery was needed.
+            // The ladder waits out the predecessor's own lease (the S1
+            // fence recheck refuses a live lease), retries with backoff,
+            // and exits on exhaustion; systemd restarts while peers'
+            // follower stores come back. No hostage problem — this node
+            // has no lease yet, and peers may race the same
+            // CAS-idempotent recovery.
+            {
+                let ttl_backoff =
+                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(1_000));
+                let mut recovered = Ok(());
+                for attempt in 1..=4u32 {
+                    recovered = match tokio::time::timeout(
+                        std::time::Duration::from_secs(180),
+                        manager.recover_self(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(anyhow::anyhow!("predecessor recovery timed out")),
+                    };
+                    if recovered.is_ok() || attempt == 4 {
+                        break;
                     }
-                });
+                    if let Err(error) = recovered.as_ref() {
+                        eprintln!("celld predecessor recovery attempt {attempt} failed: {error:#}");
+                    }
+                    // At least one full TTL between attempts, so a
+                    // refused-because-live predecessor lease has expired
+                    // by the retry.
+                    tokio::time::sleep(ttl_backoff.saturating_mul(attempt)).await;
+                }
+                recovered.map_err(|error| {
+                    anyhow::anyhow!(
+                        "refusing to install a lease over an unrecovered \
+                         predecessor log: {error:#}"
+                    )
+                })?;
+            }
+            if durability == "fleet" {
                 ltx.set_shipper(manager.clone());
                 if bundle_mode {
                     ltx.set_bundle_sink(manager.clone());

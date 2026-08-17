@@ -37,9 +37,32 @@ CONSTANTS
                               \* expiry has not preserved authority: fence
                               \* instead of holding
     MaxWrites,                \* bound on lease writes per node (model checking)
-    RefuseExpiredInstall      \* a lease write whose own published deadline has
+    RefuseExpiredInstall,     \* a lease write whose own published deadline has
                               \* already passed when it lands must not be
                               \* installed at all
+
+    (* Lease-fold switches (wiki/designs/lease-fold.md). FALSE is shipped. *)
+    BreakTakeoverIgnoresLogGate, \* seize a cell over an expired lease whose
+                              \* folded log state is still open — the
+                              \* interlock the fold moves into this layer
+    BreakRenewalDropsLogState, \* a renewal that fails to carry the folded log
+                              \* fields through unchanged — the write
+                              \* discipline the fold's safety rests on
+    BreakInstallOverOpen,     \* an initial install replaces a predecessor's
+                              \* open log state with a fresh empty one
+                              \* instead of refusing until recovery sealed
+                              \* it — erasing the only evidence recovery
+                              \* was needed (cold review, B2)
+    ModelRestarts,            \* explore process restarts (the Restart
+                              \* action). TRUE wherever tractable; the
+                              \* three-node config turns it off — its
+                              \* value is multi-peer recovery races, and
+                              \* the restart dimension is checked
+                              \* exhaustively at two nodes
+    BreakGcDeletesOpenLog     \* dead-lease GC deletes an expired record
+                              \* outright, folded log and all — the
+                              \* pre-fold retirement the fold forbids
+                              \* (second cold review, finding 1)
 
 ASSUME NoNode \notin Nodes
 
@@ -47,7 +70,10 @@ VARIABLES
     clock,          \* global time; wall == monotonic (perfect clocks)
 
     (* ---- bucket state (S3, assumed linearizable) ---- *)
-    lease,          \* [Nodes -> [present, expires, ver]]  nodes/<n>.json
+    lease,          \* [Nodes -> [present, expires, ver, log]] nodes/<n>.json;
+                    \* log \in {"none","open","sealed"} is the FOLDED node-log
+                    \* state (recovering collapsed into the recovery step —
+                    \* the fine protocol stays in CelldLogTier)
     own,            \* [present, node, epoch, ver]         cells/c/own.json
 
     (* ---- per-node authority state (NodeAuthority in lib.rs) ---- *)
@@ -67,18 +93,29 @@ VARIABLES
     claimGuard,     \* CAS guard version for the ownership write (0 = Absent)
     cepoch,         \* epoch this node is serving at, when resident
 
+    (* ---- ground truth the record is supposed to mirror ---- *)
+    logOpen,        \* [Nodes -> BOOLEAN] an undrained fleet tail EXISTS —
+                    \* set when a node opens its log, cleared only by
+                    \* recovery. The record's log field is the CLAIM; this
+                    \* is the truth the write discipline must preserve.
+    tailLost,       \* set once if a takeover proceeds while the dead
+                    \* owner's tail exists — the 1,304-writes seam
+
     (* ---- history, for the epoch-uniqueness proof ---- *)
     epochOwner,     \* [1..MaxEpoch -> Nodes \cup {NoNode}] who ever claimed it
     epochConflict   \* set once if two different nodes ever claim one epoch
 
 vars == << clock, lease, own, auth, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer, fenceAt,
-           cst, cobs, claimEpoch, claimGuard, cepoch, epochOwner, epochConflict >>
+           cst, cobs, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
 NullOwn == [present |-> FALSE, node |-> NoNode, epoch |-> 0, ver |-> 0]
 
 Init ==
     /\ clock = 0
-    /\ lease = [n \in Nodes |-> [present |-> FALSE, expires |-> 0, ver |-> 0]]
+    /\ lease = [n \in Nodes |-> [present |-> FALSE, expires |-> 0, ver |-> 0,
+                                 log |-> "none"]]
+    /\ logOpen = [n \in Nodes |-> FALSE]
+    /\ tailLost = FALSE
     /\ own = NullOwn
     /\ auth = [n \in Nodes |-> "none"]
     /\ pendExp = [n \in Nodes |-> 0]
@@ -103,7 +140,7 @@ Tick ==
     /\ clock < MaxClock
     /\ clock' = clock + 1
     /\ UNCHANGED << lease, own, auth, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer, fenceAt,
-                    cst, cobs, claimEpoch, claimGuard, cepoch, epochOwner, epochConflict >>
+                    cst, cobs, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
 (***************************************************************************)
 (* Node lease lifecycle                                                     *)
@@ -114,6 +151,13 @@ Tick ==
 (***************************************************************************)
 LeaseWriteStart(n) ==
     /\ auth[n] \in {"none", "held"}
+    \* Recovery-before-install (lease-fold): a fresh acquisition may not
+    \* begin over a predecessor's un-sealed log state — the install would
+    \* replace the record, and with it the only claim that a tail exists.
+    /\ \/ auth[n] = "held"
+       \/ ~lease[n].present
+       \/ lease[n].log \in {"none", "sealed"}
+       \/ BreakInstallOverOpen
     /\ nWrites[n] < MaxWrites
     /\ nWrites' = [nWrites EXCEPT ![n] = nWrites[n] + 1]
     /\ auth' = [auth EXCEPT ![n] = "writing"]
@@ -125,7 +169,7 @@ LeaseWriteStart(n) ==
                         IF auth[n] = "held" THEN heldVer[n]
                         ELSE IF lease[n].present THEN lease[n].ver ELSE 0]
     /\ UNCHANGED << clock, lease, own, heldVer, fenceAt,
-                    cst, cobs, claimEpoch, claimGuard, cepoch, epochOwner, epochConflict >>
+                    cst, cobs, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
 LeaseGuardMatches(n) ==
     IF pendGuard[n] = 0 THEN ~lease[n].present
@@ -152,7 +196,15 @@ LeaseWriteApplied(n) ==
     /\ LeaseGuardMatches(n)
     /\ lease' = [lease EXCEPT ![n] = [present |-> TRUE,
                                       expires |-> pendExp[n],
-                                      ver |-> lease[n].ver + 1]]
+                                      ver |-> lease[n].ver + 1,
+                                      log |-> IF BreakRenewalDropsLogState
+                                              THEN "none"
+                                              ELSE IF pendPrior[n]
+                                              THEN lease[n].log
+                                              \* a fresh session's install:
+                                              \* empty log, safe only past
+                                              \* the gate at write start
+                                              ELSE "none"]]
     /\ heldVer' = [heldVer EXCEPT ![n] = lease[n].ver + 1]
     /\ IF RenewalPreservedAuthority(n)
        THEN /\ auth' = [auth EXCEPT ![n] = "held"]
@@ -165,7 +217,7 @@ LeaseWriteApplied(n) ==
             /\ cst' = [cst EXCEPT ![n] = "idle"]
             /\ UNCHANGED fenceAt
     /\ UNCHANGED << clock, own, pendExp, pendAnchor, pendPrior, nWrites, pendGuard,
-                    claimEpoch, claimGuard, cepoch, cobs, epochOwner,
+                    claimEpoch, claimGuard, cepoch, cobs, logOpen, tailLost, epochOwner,
                     epochConflict >>
 
 \* CAS rejected: another process replaced our record.  With a prior lease this
@@ -176,7 +228,7 @@ LeaseWriteRejected(n) ==
     /\ auth' = [auth EXCEPT ![n] = "fenced"]
     /\ cst' = [cst EXCEPT ![n] = "idle"]
     /\ UNCHANGED << clock, lease, own, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer, fenceAt,
-                    cobs, claimEpoch, claimGuard, cepoch, epochOwner, epochConflict >>
+                    cobs, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
 \* The NodeLeaseFence timer (lib.rs:2186): fires once now_mono - last_ok > ttl.
 \* Modelled as firing PROMPTLY: past the deadline the node does nothing but
@@ -191,7 +243,113 @@ NodeFence(n) ==
     /\ auth' = [auth EXCEPT ![n] = "fenced"]
     /\ cst' = [cst EXCEPT ![n] = "idle"]        \* fence() stops every runtime
     /\ UNCHANGED << clock, lease, own, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer, fenceAt,
-                    cobs, claimEpoch, claimGuard, cepoch, epochOwner, epochConflict >>
+                    cobs, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
+
+(***************************************************************************)
+(* The folded node log (wiki/designs/lease-fold.md).  Two writers join the  *)
+(* lease CAS chain.  OpenLog is the held owner opening its fleet log: the   *)
+(* same process that renews, serialized with renewals by auth = "held"     *)
+(* (never while a write is in flight), so it can bump ver and heldVer      *)
+(* together.  RecoverLog is ANY live peer recovering a dead session's      *)
+(* log: enabled only past the lease's published expiry, it bumps ver       *)
+(* WITHOUT extending expiry, so a zombie's in-flight renewal loses its     *)
+(* guard and fences — "recovered while alive" halts by construction.       *)
+(***************************************************************************)
+\* REFINEMENT NOTE (cold review, B1): the engine implements this atomic
+\* action as publish -> immediate renewal -> confirmation. The atomicity
+\* modeled here is justified because (a) an OwnLog write lock permits one
+\* outstanding publish, (b) the lease writer snapshots the publish ONCE
+\* when serializing the CAS body and the applied notification carries
+\* that snapshot's sequence — a confirmation names the body that landed,
+\* so confirming a body it did not write is unrepresentable — and (c) a
+\* nudge arriving mid-write queues a follow-up renewal rather than being
+\* swallowed. Any change to that protocol voids this note and must be
+\* modeled here instead.
+OpenLog(n) ==
+    /\ auth[n] = "held" /\ ~Expired(n)
+    /\ lease[n].present /\ lease[n].log = "none"
+    /\ lease' = [lease EXCEPT ![n] = [@ EXCEPT !.log = "open",
+                                              !.ver = @ + 1]]
+    /\ heldVer' = [heldVer EXCEPT ![n] = lease[n].ver + 1]
+    /\ logOpen' = [logOpen EXCEPT ![n] = TRUE]
+    /\ UNCHANGED << clock, own, auth, pendExp, pendAnchor, pendPrior, nWrites,
+                    pendGuard, fenceAt, cst, cobs, claimEpoch, claimGuard,
+                    cepoch, tailLost, epochOwner, epochConflict >>
+
+\* A process death and replacement on the SAME node name: systemd
+\* restarts the fenced process, the lease record (and the ghost truth
+\* about its followers' tail) persists, and the new process boots with
+\* no authority and no residency. Without this action "fenced" is
+\* terminal, no node can ever install over its own predecessor's
+\* record, and both the recovery-before-install gate and its
+\* BreakInstallOverOpen tooth are vacuous — the model would conflate
+\* the process with the node.
+Restart(n) ==
+    /\ ModelRestarts
+    /\ auth[n] = "fenced"
+    \* A restart CONSUMES one write-budget slot: it bounds the restart
+    \* dimension without a new variable, and a restarted process that
+    \* could never write again explores nothing the fenced state did
+    \* not. (A budget-free Restart diverged CelldLeaseFixed past 1.7
+    \* billion states.) Configs that exercise install-over-predecessor
+    \* need MaxWrites >= 3: install, restart, reinstall.
+    /\ nWrites[n] < MaxWrites
+    /\ nWrites' = [nWrites EXCEPT ![n] = nWrites[n] + 1]
+    /\ auth' = [auth EXCEPT ![n] = "none"]
+    /\ cst' = [cst EXCEPT ![n] = "idle"]
+    /\ UNCHANGED << clock, lease, own, pendExp, pendAnchor, pendPrior,
+                    pendGuard, heldVer, fenceAt, cobs, claimEpoch,
+                    claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
+
+RecoverLog(n) ==
+    /\ \E m \in Nodes :
+        \* Either a live peer recovers a dead session, or a booting
+        \* process recovers its own expired record before installing —
+        \* the engine's recover_self ladder, which runs before the
+        \* process's first lease write in every posture. "auth = none"
+        \* IS boot in this model: only the window between Restart (or
+        \* Init) and the next install has no authority.
+        /\ \/ (m # n /\ auth[n] = "held" /\ ~Expired(n))
+           \/ (m = n /\ auth[n] = "none")
+        /\ lease[m].present /\ lease[m].expires <= clock
+        /\ lease[m].log = "open"
+        /\ lease' = [lease EXCEPT ![m] = [@ EXCEPT !.log = "sealed",
+                                                  !.ver = @ + 1]]
+        /\ logOpen' = [logOpen EXCEPT ![m] = FALSE]
+    /\ UNCHANGED << clock, own, auth, pendExp, pendAnchor, pendPrior, nWrites,
+                    pendGuard, heldVer, fenceAt, cst, cobs, claimEpoch,
+                    claimGuard, cepoch, tailLost, epochOwner, epochConflict >>
+
+(***************************************************************************)
+(* Dead-lease GC (dead_node_gc.rs).  The shipped engine TOMBSTONES an      *)
+(* expired folded record — an etag-guarded CAS that zeroes the expiry      *)
+(* and bumps the version, carrying every other field (the log object)     *)
+(* through — and NEVER deletes it: object_store has no conditional        *)
+(* delete, so a delete could land after a successor generation            *)
+(* reinstalled the key.  REFINEMENT NOTE: the shipped tombstone needs     *)
+(* no action here.  At this spec's granularity its only observable is     *)
+(* a version bump on an expired record — the record stays present,        *)
+(* stays expired, and keeps its log — so its whole effect is that some    *)
+(* concurrent CAS whose guard named the old version now REJECTS.          *)
+(* RecoverLog already exhibits exactly that bump-on-expired               *)
+(* interference, and a rejection can only narrow behavior; a safety       *)
+(* violation cannot hide behind a write that did not happen.  (An         *)
+(* explicit GcTombstone action was tried and grew CelldLeaseFixed         *)
+(* past two billion states for no new distinguishable behavior.)          *)
+(* GcDelete is the PRE-FIX behavior and exists only as the vacuity        *)
+(* tooth behind BreakGcDeletesOpenLog: deleting the record erases the     *)
+(* open-log claim while the tail (logOpen) persists, the takeover gate    *)
+(* passes on absence, and NoTailLoss fails.                               *)
+(***************************************************************************)
+GcDelete(m) ==
+    /\ BreakGcDeletesOpenLog
+    /\ lease[m].present
+    /\ lease[m].expires <= clock
+    /\ lease' = [lease EXCEPT ![m] = [present |-> FALSE, expires |-> 0,
+                                      ver |-> lease[m].ver, log |-> "none"]]
+    /\ UNCHANGED << clock, own, auth, pendExp, pendAnchor, pendPrior, nWrites,
+                    pendGuard, heldVer, fenceAt, cst, cobs, claimEpoch,
+                    claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
 (***************************************************************************)
 (* Cell ownership resolution.  Every step requires live node authority:     *)
@@ -206,7 +364,7 @@ ReadOwner(n) ==
     /\ cst' = [cst EXCEPT ![n] = "decide"]
     /\ cobs' = [cobs EXCEPT ![n] = own]
     /\ UNCHANGED << clock, lease, own, auth, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer,
-                    fenceAt, claimEpoch, claimGuard, cepoch, epochOwner, epochConflict >>
+                    fenceAt, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
 \* owner_read (lib.rs:2762)
 DecideOwner(n) ==
@@ -227,7 +385,7 @@ DecideOwner(n) ==
             /\ cst' = [cst EXCEPT ![n] = "leaseread"]
             /\ UNCHANGED << claimEpoch, claimGuard >>
     /\ UNCHANGED << clock, lease, own, auth, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer,
-                    fenceAt, cobs, cepoch, epochOwner, epochConflict >>
+                    fenceAt, cobs, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
 \* apply_node_lease_result (lib.rs:3023): a lease that has not expired routes
 \* the request to its owner; anything else authorizes takeover.
@@ -238,13 +396,21 @@ ReadForeignLease(n) ==
        IF lease[m].present /\ lease[m].expires > clock
        THEN \* live owner: route remote, do not take over
             /\ cst' = [cst EXCEPT ![n] = "idle"]
-            /\ UNCHANGED << claimEpoch, claimGuard >>
-       ELSE \* expired / absent lease: seize the cell
+            /\ UNCHANGED << claimEpoch, claimGuard, tailLost >>
+       ELSE \* expired / absent lease: seize — GATED on the folded log
+            \* state. An Open log means the dead owner's acked tail may
+            \* exist only on its followers; RecoverLog must seal it first.
+            \* The gate is the takeover interlock, now a decision on the
+            \* lease read this action already performs.
+            /\ \/ ~lease[m].present
+               \/ lease[m].log \in {"none", "sealed"}
+               \/ BreakTakeoverIgnoresLogGate
             /\ claimEpoch' = [claimEpoch EXCEPT ![n] = cobs[n].epoch + 1]
             /\ claimGuard' = [claimGuard EXCEPT ![n] = cobs[n].ver]
             /\ cst' = [cst EXCEPT ![n] = "cas"]
+            /\ tailLost' = tailLost \/ logOpen[m]
     /\ UNCHANGED << clock, lease, own, auth, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer,
-                    fenceAt, cobs, cepoch, epochOwner, epochConflict >>
+                    fenceAt, cobs, cepoch, logOpen, epochOwner, epochConflict >>
 
 OwnGuardMatches(n) ==
     IF claimGuard[n] = 0 THEN ~own.present
@@ -268,7 +434,7 @@ CasOwner(n) ==
             /\ cst' = [cst EXCEPT ![n] = "idle"]
             /\ UNCHANGED << own, cepoch, epochOwner, epochConflict >>
     /\ UNCHANGED << clock, lease, auth, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer, fenceAt,
-                    cobs, claimEpoch, claimGuard >>
+                    cobs, claimEpoch, claimGuard, logOpen, tailLost >>
 
 \* owner_cas_completed, Err(Failure::Ambiguous) (lib.rs:3134): the write may or
 \* may not have landed and the answer was lost. The claim is re-read rather
@@ -287,7 +453,7 @@ CasOwnerAmbiguous(n) ==
     /\ cst' = [cst EXCEPT ![n] = "reconcile"]
     /\ UNCHANGED << clock, lease, auth, pendExp, pendAnchor, pendPrior, nWrites,
                     pendGuard, heldVer, fenceAt, cobs, claimEpoch, claimGuard,
-                    cepoch >>
+                    cepoch, logOpen, tailLost >>
 
 \* owner_read's reconciling branch (lib.rs:2792): a record naming us at exactly
 \* the claimed epoch proves the ambiguous acquire applied.
@@ -303,20 +469,21 @@ ReconcileOwner(n) ==
             /\ UNCHANGED cepoch
     /\ UNCHANGED << clock, lease, own, auth, pendExp, pendAnchor, pendPrior,
                     nWrites, pendGuard, heldVer, fenceAt, claimEpoch, claimGuard,
-                    epochOwner, epochConflict >>
+                    logOpen, tailLost, epochOwner, epochConflict >>
 
 \* Ordinary voluntary hibernation/eviction.
 StopServing(n) ==
     /\ cst[n] = "resident"
     /\ cst' = [cst EXCEPT ![n] = "idle"]
     /\ UNCHANGED << clock, lease, own, auth, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer,
-                    fenceAt, cobs, claimEpoch, claimGuard, cepoch, epochOwner, epochConflict >>
+                    fenceAt, cobs, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
 Next ==
     \/ Tick
     \/ \E n \in Nodes :
         \/ LeaseWriteStart(n) \/ LeaseWriteApplied(n) \/ LeaseWriteRejected(n)
-        \/ NodeFence(n)
+        \/ NodeFence(n) \/ Restart(n)
+        \/ OpenLog(n) \/ RecoverLog(n) \/ GcDelete(n)
         \/ ReadOwner(n) \/ DecideOwner(n) \/ ReadForeignLease(n)
         \/ CasOwner(n) \/ CasOwnerAmbiguous(n) \/ ReconcileOwner(n)
         \/ StopServing(n)
@@ -326,6 +493,15 @@ Spec == Init /\ [][Next]_vars
 (***************************************************************************)
 (* Safety                                                                   *)
 (***************************************************************************)
+
+\* The fold's own guarantee: no takeover proceeds while the dead owner's
+\* fleet tail exists un-recovered. Vacuity teeth: with
+\* BreakTakeoverIgnoresLogGate the seize skips the gate and this fails;
+\* with BreakRenewalDropsLogState a renewal erases the open claim while
+\* the truth (logOpen) persists, the gate passes on a lie, and this
+\* fails — the write-discipline half of the fold.
+NoTailLoss == ~tailLost
+
 
 \* The headline guarantee: "object-storage compare-and-swap ensures that
 \* exactly one node owns a cell at a time".

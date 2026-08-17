@@ -305,12 +305,13 @@ impl Sim {
                     result: Err(Failure::Definite),
                 },
             ),
-            Pending::Cas { op, .. } => celld_logic::on_event(
+            Pending::Cas { op, record, .. } => celld_logic::on_event(
                 &mut self.state,
                 Event::NodeLeaseCasCompleted {
                     op,
                     now_mono_ms: self.now_mono_ms,
                     result: Err(Failure::Definite),
+                    stamped_log_state: record.log_state,
                 },
             ),
         }
@@ -341,6 +342,9 @@ impl Sim {
                     (CasGuard::Match(want), Some(have)) => want == have,
                     _ => false,
                 };
+                // The simulated shell stamps what it actually wrote, like
+                // the engine's serialization-time snapshot does.
+                let stamped_log_state = record.log_state;
                 let outcome = if accepted {
                     let etag = format!("lease-e{}", self.store.next_etag);
                     self.store.next_etag += 1;
@@ -357,6 +361,7 @@ impl Sim {
                         op,
                         now_mono_ms: self.now_mono_ms,
                         result: Ok(outcome),
+                        stamped_log_state,
                     },
                 )
             }

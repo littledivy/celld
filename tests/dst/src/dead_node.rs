@@ -32,6 +32,7 @@ fn live_lease() -> NodeLeaseRecord {
         expires_ms: 9_000,
         peer_protocol: 2,
         generation: "n2-generation".into(),
+        log_state: None,
         etag: "lease-n2".into(),
     }
 }
@@ -161,6 +162,148 @@ mod tests {
         assert!(
             effects.is_empty(),
             "a resident cell needs no resolution: {effects:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod interlock_tests {
+    use super::*;
+
+    /// The takeover interlock as a core decision (lease-fold): a dead
+    /// owner whose folded log state is not sealed holds acked writes only
+    /// on its followers, and the core must order recovery BEFORE the
+    /// claim — the seam the hole-proof audit measured at 1,304 lost acked
+    /// writes, finally visible to this sim.
+    #[test]
+    fn a_takeover_over_an_open_log_recovers_before_it_claims() {
+        let mut state = State::new("n1", config(4));
+        let read = one(on_event(
+            &mut state,
+            Event::WakeHint {
+                cell: "alarm-cell".into(),
+            },
+        ));
+        let lease = one(on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: op(&read),
+                now_ms: 8_000,
+                result: Ok(Some(owned_by_n2())),
+            },
+        ));
+        let recover = one(on_event(
+            &mut state,
+            Event::NodeLeaseRead {
+                op: op(&lease),
+                now_ms: 8_000,
+                result: Ok(Some(NodeLeaseRecord {
+                    expires_ms: 2_000,
+                    log_state: Some(celld_logic::log_tier::LogState::Open),
+                    ..live_lease()
+                })),
+            },
+        ));
+        assert!(
+            matches!(recover, Effect::RecoverNodeLog { ref owner, .. } if owner == "n2"),
+            "an unsealed log must be recovered before any claim: {recover:?}"
+        );
+        let acquire = one(on_event(
+            &mut state,
+            Event::NodeLogRecovered {
+                op: op(&recover),
+                result: Ok(()),
+            },
+        ));
+        assert!(
+            matches!(
+                acquire,
+                Effect::CasOwner { ref cell, epoch: 5, .. } if cell == "alarm-cell"
+            ),
+            "the deferred claim proceeds against the same owner record: {acquire:?}"
+        );
+    }
+
+    /// A sealed (or never-opened) log is a proof the bucket is complete:
+    /// the claim proceeds with no recovery leg at all.
+    #[test]
+    fn a_sealed_log_takes_over_without_a_recovery_leg() {
+        let mut state = State::new("n1", config(4));
+        let read = one(on_event(
+            &mut state,
+            Event::WakeHint {
+                cell: "alarm-cell".into(),
+            },
+        ));
+        let lease = one(on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: op(&read),
+                now_ms: 8_000,
+                result: Ok(Some(owned_by_n2())),
+            },
+        ));
+        let acquire = one(on_event(
+            &mut state,
+            Event::NodeLeaseRead {
+                op: op(&lease),
+                now_ms: 8_000,
+                result: Ok(Some(NodeLeaseRecord {
+                    expires_ms: 2_000,
+                    log_state: Some(celld_logic::log_tier::LogState::Sealed),
+                    ..live_lease()
+                })),
+            },
+        ));
+        assert!(
+            matches!(acquire, Effect::CasOwner { .. }),
+            "sealed means complete; no recovery leg: {acquire:?}"
+        );
+    }
+
+    /// A failed recovery must not claim: the cell resolves failed and a
+    /// later resolution retries the whole ladder.
+    #[test]
+    fn a_failed_recovery_refuses_the_claim() {
+        let mut state = State::new("n1", config(4));
+        let read = one(on_event(
+            &mut state,
+            Event::WakeHint {
+                cell: "alarm-cell".into(),
+            },
+        ));
+        let lease = one(on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: op(&read),
+                now_ms: 8_000,
+                result: Ok(Some(owned_by_n2())),
+            },
+        ));
+        let recover = one(on_event(
+            &mut state,
+            Event::NodeLeaseRead {
+                op: op(&lease),
+                now_ms: 8_000,
+                result: Ok(Some(NodeLeaseRecord {
+                    expires_ms: 2_000,
+                    log_state: Some(celld_logic::log_tier::LogState::Recovering),
+                    ..live_lease()
+                })),
+            },
+        ));
+        let effects = on_event(
+            &mut state,
+            Event::NodeLogRecovered {
+                op: op(&recover),
+                result: Err(celld_logic::Failure::Ambiguous),
+            },
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CasOwner { .. })),
+            "an unproven recovery must never claim: {effects:?}"
         );
     }
 }

@@ -17,6 +17,7 @@ fn lease(expires_ms: u64) -> NodeLeaseRecord {
         expires_ms,
         peer_protocol: 2,
         generation: "peer-generation".into(),
+        log_state: None,
         etag: "lease-e1".into(),
     }
 }

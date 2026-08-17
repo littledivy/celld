@@ -157,6 +157,7 @@ fn lifecycle_activity_is_a_replayable_projection_of_core_decisions() {
                     expires_ms: 200,
                     peer_protocol: 2,
                     generation: "peer-generation".into(),
+                    log_state: None,
                     etag: "lease-1".into(),
                 })),
             },

@@ -23,6 +23,16 @@ struct NodeWire {
     expires_ms: u64,
     #[serde(default, rename = "ownership_index_generation")]
     generation: String,
+    /// The folded node log (wiki/designs/lease-fold.md): this record IS
+    /// the fleet log's root of truth, so retirement must respect its
+    /// state and the tombstone must carry it through unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<serde_json::Value>,
+    /// Every other lease field, preserved verbatim: a crash between the
+    /// tombstone and the delete must never publish a record poorer than
+    /// the one it fences.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -185,9 +195,10 @@ impl DeadNodeGc {
                 self.swept.insert(node.clone());
             }
             match retire_dead_node(bucket, &node, observed_ms).await {
-                Ok(_) => {
+                Ok(true) => {
                     self.swept.remove(&node);
                 }
+                Ok(false) => {}
                 Err(error) => warn!(%node, %error, "dead-node lease retirement failed"),
             }
         }
@@ -302,6 +313,34 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
         record.expires_ms,
         now_ms,
     ) {
+        return Ok(false);
+    }
+    // A folded record is never deleted (lease-fold, second cold review,
+    // finding 1). Two reasons compose. An unsealed log is the fleet's
+    // only pointer to an unrecovered tail, so the record must outlive
+    // recovery — the dead-leader sweep seals it, and a later pass
+    // retires it here. And object_store has no conditional delete, so
+    // an unconditional delete can land arbitrarily late — after the
+    // node's successor generation reinstalled the key and activated its
+    // log — and erase an acked tail. So a dead folded record's terminal
+    // state is the tombstone: still dead, still sealed, expiry zero.
+    // Node keys are stable across restarts, so retained tombstones
+    // number the decommissioned nodes, not the restarts, and the
+    // dead-leader sweep can always find a sealed session to GC its
+    // bundles. `Ok(false)` keeps the marker latch held: the record
+    // remains listed, and only true deletion clears the latch.
+    if let Some(log) = record.log.as_ref() {
+        if log.get("state").and_then(|state| state.as_str()) != Some("sealed") {
+            return Ok(false);
+        }
+        if record.expires_ms == 0 {
+            return Ok(false);
+        }
+        let tombstone = serde_json::to_vec(&NodeWire {
+            expires_ms: 0,
+            ..record
+        })?;
+        bucket.put_cas(&key, tombstone, Some(&etag)).await?;
         return Ok(false);
     }
     // No conditional delete in object_store: fence with a CAS tombstone

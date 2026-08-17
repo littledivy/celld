@@ -36,6 +36,10 @@ FAST_SET=(
   "CelldNodeLifecycle.cfg    CelldNodeLifecycle.tla  pass"
   "LifecycleLazy.cfg         CelldNodeLifecycle.tla  pass"
   "ZombieNode.cfg            CelldNodeLifecycle.tla  fail"  # BUG-4: dead-forever node
+  "BrokenLeaseTakeoverSkipsGate.cfg CelldLease.tla      fail" # the folded takeover gate: a seize over an open log loses the tail
+  "BrokenLeaseRenewalDropsLog.cfg CelldLease.tla        fail" # renewals must carry the folded log fields through unchanged
+  "BrokenLeaseInstallOverOpen.cfg CelldLease.tla        fail" # recovery-before-install: an install may not erase an open predecessor log
+  "BrokenLeaseGcDeletesOpenLog.cfg CelldLease.tla       fail" # dead-lease GC must tombstone a folded record, never delete it
   "Proposed.cfg              CelldPersistence.tla    pass"  # C1+C2+C3 (shipped 2026-08-06)
   "ProposedSplitBrain.cfg    CelldPersistence.tla    pass"  # ... even under split brain
   "CelldPersistence.cfg      CelldPersistence.tla    fail"  # pre-C1/C2/C3 defaults: FailedIsNotServed
@@ -81,6 +85,7 @@ failures=0
 for entry in "${set_name[@]}"; do
   read -r config module expected <<<"$entry"
   start=$(date +%s)
+  rm -rf states 2>/dev/null || true
   if java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto \
     -deadlock -config "$config" "$module" >/tmp/tlc-check.txt 2>&1; then
     got=pass
@@ -102,3 +107,7 @@ if [ "$failures" -ne 0 ]; then
   exit 1
 fi
 echo "all verdicts as expected"
+
+# TLC state dirs are append-only and filled a 228GB disk once (2026-08-17):
+# they are pure scratch, deleted after every full run.
+rm -rf states */states 2>/dev/null || true

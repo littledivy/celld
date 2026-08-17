@@ -106,15 +106,13 @@ export async function bucketPostureTakeoverRecoversFleetTail(): Promise<void> {
     logs.push(new Response(child.stderr).text());
     return child;
   };
-  // Per-session identity: the record lives at log/<node>/<generation>.json
-  // and the generation is minted at boot, so the test matches the node's
-  // session directory rather than a literal key.
-  const recordKey = () =>
-    bucket.keys().find((key) => /(^|\/)log\/seam-leader\/[^/]+\.json$/.test(key));
+  // The lease-fold: the log record is the folded `log` object on the
+  // node lease record itself.
+  const recordKey = () => bucket.keys().find((key) => key.endsWith("nodes/seam-leader.json"));
   const record = () => {
     const key = recordKey();
     const body = key ? bucket.readText(key) : undefined;
-    return body ? JSON.parse(body) : undefined;
+    return body ? JSON.parse(body).log : undefined;
   };
   try {
     // Followers first: the leader's recruit pass runs on its first

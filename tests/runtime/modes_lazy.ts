@@ -616,9 +616,20 @@ export async function lazyIdleNodeStopsAuthoritativeLeaseWrites(): Promise<void>
       0,
       "an idle lazy node must not acquire an authoritative node lease",
     );
+    // Recovery-before-install (lease-fold): every boot reads the node's
+    // own lease record once, in every posture, to check for an
+    // unrecovered predecessor fleet log — a fleet-durability predecessor
+    // must block the boot even when this boot is bucket-lazy. That one
+    // boot-time read is not idle cost; idle must still add nothing.
+    const bootReads = nodeLeaseOperations();
+    assert.ok(
+      bootReads <= 1,
+      `boot performs at most the single recovery-before-install read, saw ${bootReads}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
     assert.equal(
       nodeLeaseOperations(),
-      0,
+      bootReads,
       "managed lazy mode must default to zero-linger without idle lease reads or writes",
     );
 
