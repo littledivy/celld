@@ -845,6 +845,31 @@ impl LtxRepl {
         }
     }
 
+    /// Drop this cell's replication handle, leaving every file in place.
+    ///
+    /// The handle owns the replica, and the replica holds two open SQLite
+    /// connections -- one of them inside a long-running read transaction that
+    /// pins pages -- so a stop that does not release it keeps that memory for
+    /// the life of the process. Every stop has to reach this, because a stop
+    /// is where the activation ends.
+    ///
+    /// No durability pass here, deliberately. This runs on the stops that are
+    /// not an orderly handoff, and a fenced node has lost the authority that
+    /// would make writing more of this cell's history safe. `evict` below
+    /// still syncs, and still refuses to drop a handle whose final pass
+    /// failed, because that is the path where the node keeps the cell and is
+    /// giving it up on purpose.
+    pub fn release(&self, cell: &str, epoch: u64) {
+        let removed = self
+            .cells
+            .lock()
+            .unwrap()
+            .remove(&(cell.to_string(), epoch));
+        if let Some(handle) = removed {
+            cancel_compaction(&handle);
+        }
+    }
+
     pub async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) {
         // A final durability pass so no acknowledged write is stranded —
         // and a FAILED pass refuses the eviction outright (fidelity
@@ -865,14 +890,7 @@ impl LtxRepl {
             );
             return;
         }
-        let removed = self
-            .cells
-            .lock()
-            .unwrap()
-            .remove(&(cell.to_string(), epoch));
-        if let Some(handle) = removed {
-            cancel_compaction(&handle);
-        }
+        self.release(cell, epoch);
         let db = self.db_path(cell, epoch);
         if preserve_local {
             let preserved = db.with_extension("evicted");

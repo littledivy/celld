@@ -227,6 +227,13 @@ struct Cell {
     /// cells that have not just failed, while still coming back to them when
     /// they are all that is left.
     eviction_refused_mono_ms: Option<u64>,
+    /// The isolate holding this cell's realm. Eviction order reads it: taking
+    /// an isolate's last cell returns the whole heap, taking one of thirty-two
+    /// returns a cell record.
+    isolate: Option<isolate::IsolateId>,
+    /// The queue deadline now watching this cell, if it is parked. A timer
+    /// carrying any other generation has been outlived and expires nothing.
+    queued_generation: Option<u64>,
     /// When this cell last did something, on the remembered monotonic clock.
     ///
     /// Eviction order is the whole reason this exists. Without it the shed
@@ -333,6 +340,8 @@ impl Default for Cell {
             alarm: None,
             alarm_wake: false,
             resume_demand: false,
+            isolate: None,
+            queued_generation: None,
             eviction_refused_mono_ms: None,
             last_used_mono_ms: 0,
         }
@@ -679,6 +688,17 @@ impl State {
             activity: self.activity,
             lazy_lease_shadow: self.lazy_lease_shadow.clone(),
         }
+    }
+
+    /// The isolate each resident cell sits in. A node holds one V8 heap per
+    /// distinct value here, so the spread of this is the memory a walk down
+    /// can still return.
+    pub fn resident_isolates(&self) -> Vec<isolate::IsolateId> {
+        self.cells
+            .values()
+            .filter(|cell| matches!(cell.phase, Phase::Resident { .. }))
+            .filter_map(|cell| cell.isolate)
+            .collect()
     }
 
     pub fn waiting(&self) -> Vec<CellId> {
@@ -1287,6 +1307,7 @@ impl State {
             set_phase(&mut self.occupied, cell, Phase::WaitingActivation);
             cell.waiting_activation = Some(start);
             self.activation_waiters.push_back(id.to_string());
+            self.watch_queued(id, cell, effects);
         }
     }
 
@@ -1452,6 +1473,7 @@ impl State {
             set_phase(&mut self.occupied, cell, Phase::WaitingCapacity);
             cell.waiting_for = Some(activation);
             self.capacity_waiters.push_back(id.to_string());
+            self.watch_queued(id, cell, effects);
             self.shed_one(effects);
         }
     }
@@ -1960,7 +1982,7 @@ impl State {
             // op so a late success cannot be discarded and duplicated.
             Some(Phase::Restoring { .. }) => {}
             Some(Phase::Starting { .. }) => {
-                self.runtime_started(op, Err(Failure::Ambiguous), effects)
+                self.runtime_started(op, None, Err(Failure::Ambiguous), effects)
             }
             Some(Phase::Publishing { .. }) => self.published(op, Err(Failure::Ambiguous), effects),
             // An unprovable snapshot leaves the cell resident. Evicting on a
@@ -1990,6 +2012,14 @@ impl State {
             // whatever the lease is doing.
             Timer::OperationDeadline { op } => {
                 self.expire_operation(op, now_ms, effects);
+                return;
+            }
+            // Also unconditional on node authority: a cell parked behind the
+            // gate is waiting on this node's own capacity, not on its lease.
+            Timer::QueuedActivation { cell, generation } => {
+                self.expire_queued(&cell, generation, effects);
+                self.pump_activations(effects);
+                self.pump_capacity(effects);
                 return;
             }
             timer => timer,
@@ -3251,6 +3281,7 @@ impl State {
     fn runtime_started(
         &mut self,
         op: OpId,
+        isolate: Option<isolate::IsolateId>,
         result: Result<(), Failure>,
         effects: &mut Vec<Effect>,
     ) {
@@ -3268,6 +3299,7 @@ impl State {
         let mut resume_failed = false;
         match result {
             Ok(()) => {
+                cell.isolate = isolate;
                 let next = self.cell_op(&id);
                 set_phase(
                     &mut self.occupied,
@@ -3369,6 +3401,10 @@ impl State {
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
+        // The realm went with the runtime. Leaving the isolate recorded here
+        // would keep counting this cell against that heap, so the walk down
+        // would never see an isolate empty and would never aim at one.
+        cell.isolate = None;
         let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
             unreachable!()
         };
@@ -3646,22 +3682,125 @@ impl State {
     /// node still owes, and the least recently used of those. Demand shedding
     /// and pressure shedding both come through here, so they cannot disagree
     /// about what is safe to take or which one to take first.
+    /// Bound the time a cell can sit behind the admission gate.
+    ///
+    /// Every other stall in a cold route is bounded by `operation_deadline_ms`
+    /// through `watch_operations`, which arms per emitted effect. A parked
+    /// cell has emitted none, so it is the one stall nothing expires, and a
+    /// gate that closes on memory the queue itself holds can never reopen.
+    fn watch_queued(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
+        let Some(deadline_ms) = self.config.operation_deadline_ms else {
+            return;
+        };
+        let generation = self.next_timer_generation;
+        self.next_timer_generation = self
+            .next_timer_generation
+            .checked_add(1)
+            .expect("timer generation exhausted");
+        cell.queued_generation = Some(generation);
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::QueuedActivation {
+                cell: id.to_string(),
+                generation,
+            },
+            at_mono_ms: self.now_mono_ms.saturating_add(deadline_ms),
+        });
+    }
+
+    /// A cell that has waited out its deadline behind the gate.
+    ///
+    /// Answering `CapacityExhausted` is the existing refusal for "not here,
+    /// not now": it already carries the stale-route header, so the caller
+    /// re-resolves instead of retrying a node that cannot take it.
+    fn expire_queued(&mut self, cell: &str, generation: u64, effects: &mut Vec<Effect>) {
+        let Some(queued) = self.cells.get(cell) else {
+            return;
+        };
+        if queued.queued_generation != Some(generation) {
+            return;
+        }
+        if !matches!(
+            queued.phase,
+            Phase::WaitingActivation | Phase::WaitingCapacity
+        ) {
+            return;
+        }
+        for request in queued.requests.iter().copied().collect::<Vec<_>>() {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::CapacityExhausted),
+            });
+            self.request_cells.remove(&request);
+            self.capacity_requests.remove(&request);
+            if let Some(queued) = self.cells.get_mut(cell) {
+                queued.requests.remove(&request);
+            }
+        }
+        self.activation_waiters.retain(|queued| queued != cell);
+        self.capacity_waiters.retain(|queued| queued != cell);
+        let Some(queued) = self.cells.get_mut(cell) else {
+            return;
+        };
+        queued.queued_generation = None;
+        // An alarm wake is not a client waiting, so it keeps the cell queued
+        // rather than being refused with the requests.
+        if queued.alarm_wake {
+            return;
+        }
+        let start = queued.waiting_activation.take();
+        let activation = queued.waiting_for.take();
+        let dormant = match (start, activation) {
+            (Some(ColdStart::Restore(spec)), _) => Some(spec.epoch),
+            (_, Some(Activation::Restore(spec))) => Some(spec.epoch),
+            _ => None,
+        };
+        set_phase(
+            &mut self.occupied,
+            queued,
+            match dormant {
+                Some(epoch) => Phase::Dormant { epoch },
+                None => Phase::Inactive,
+            },
+        );
+    }
+
     fn shed_candidate(&self) -> Option<CellId> {
+        let evictable = |id: &CellId, cell: &Cell| {
+            self.is_hibernatable(id)
+                && cell
+                    .alarm
+                    .as_ref()
+                    .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
+        };
+        // How many cells each isolate still holds. The victim comes from the
+        // one closest to empty, because only the cut that takes an isolate's
+        // last cell gives the heap back -- and the heap is where the memory
+        // is. Evicting by recency alone spreads the cuts over every isolate,
+        // so the node gives up its working set and frees nothing.
+        let mut occupancy: BTreeMap<isolate::IsolateId, usize> = BTreeMap::new();
+        for cell in self.cells.values() {
+            if let Some(isolate) = cell.isolate {
+                *occupancy.entry(isolate).or_default() += 1;
+            }
+        }
         self.cells
             .iter()
-            .filter(|(id, cell)| {
-                self.is_hibernatable(id)
-                    && cell.alarm.as_ref().is_none_or(|alarm| {
-                        matches!(alarm, AlarmState::Armed { covered: true, .. })
-                    })
-            })
-            // Cells that have never been refused first, then by how long ago
-            // the refusal was, then least recently used, with the id as a
-            // tiebreak so the choice stays a function of the state and not of
-            // map iteration order. A refused cell is still reachable -- it
-            // just stops being the answer every time.
+            .filter(|(id, cell)| evictable(id, cell))
+            // Within an isolate the order is unchanged: never-refused first,
+            // then by how long ago the refusal was, then least recently used,
+            // with the id as a tiebreak so the choice is a function of the
+            // state and not of map iteration order.
+            //
+            // A cell the shell never placed sorts last rather than first. It
+            // has no heap to give back, so preferring it would reintroduce the
+            // scatter this ordering exists to remove.
             .min_by_key(|(id, cell)| {
+                let emptiest = cell
+                    .isolate
+                    .and_then(|isolate| occupancy.get(&isolate).copied())
+                    .unwrap_or(usize::MAX);
                 (
+                    emptiest,
                     cell.eviction_refused_mono_ms,
                     cell.last_used_mono_ms,
                     (*id).clone(),
@@ -3772,6 +3911,32 @@ impl State {
     /// working set is the right answer there. A lagging sample under-reports it
     /// for a sample or two, which the `removed == 0` arm below absorbs -- that
     /// arm is load-bearing, not defensive.
+    /// Is there a heap this walk down can still take back whole?
+    ///
+    /// True when some isolate holds only evictable cells and it is not the
+    /// last one. The last one is excluded deliberately: emptying it means
+    /// walking the node to zero, which is the case the stopping condition
+    /// exists to prevent, and the node keeps one heap's worth of working set
+    /// instead.
+    ///
+    /// A cell the shell never placed counts against nothing here, so a node
+    /// with no placement reported falls through to the projection unchanged.
+    fn can_empty_an_isolate(&self) -> bool {
+        let mut evictable: BTreeMap<isolate::IsolateId, bool> = BTreeMap::new();
+        for (id, cell) in &self.cells {
+            let Some(isolate) = cell.isolate else {
+                continue;
+            };
+            let can_go = self.is_hibernatable(id)
+                && cell
+                    .alarm
+                    .as_ref()
+                    .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }));
+            *evictable.entry(isolate).or_insert(true) &= can_go;
+        }
+        evictable.len() > 1 && evictable.values().any(|all_evictable| *all_evictable)
+    }
+
     fn shedding_can_reach_resume_line(
         &self,
         metric: pressure::Metric,
@@ -3785,6 +3950,15 @@ impl State {
             // buys nothing, so the caller keeps the working set.
             return false;
         };
+        // The projection below prices the next cut from the last one, which
+        // only holds while every cut is worth the same. It is not: a cut that
+        // takes an isolate's last cell returns that heap, and the heap is
+        // most of what a cell costs. So while a heap can still be emptied,
+        // the last cut does not describe the next one and the projection has
+        // nothing to say.
+        if self.can_empty_an_isolate() {
+            return true;
+        }
         let removed = cut_cells.saturating_sub(self.occupied());
         if removed == 0 {
             // The cut vacated nothing, so it measured nothing. There is no
@@ -4359,7 +4533,11 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::OwnerReleased { op, result } => state.owner_released(op, result),
         Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
-        Event::RuntimeStarted { op, result } => state.runtime_started(op, result, &mut effects),
+        Event::RuntimeStarted {
+            op,
+            isolate,
+            result,
+        } => state.runtime_started(op, isolate, result, &mut effects),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => {
             state.durability_checked(op, result, &mut effects)

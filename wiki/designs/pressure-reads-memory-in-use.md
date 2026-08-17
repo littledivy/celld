@@ -227,10 +227,20 @@ cells and then holds, with `restoring` at 5,944 and the in-use figure at 3,278 M
 against a resume line of 3,200 MB.
 
 The allocator is not the cause: the gap is 87 MB, or 2.6%. The queued cold
-activations are. They hold about 3.2 GB, they need residency the shedding node
-refuses, and they are neither cancelled when their client disconnects nor expired
-by the 15-second operation deadline. So the queue holds the node above its own
+activations look like it. They hold residency the shedding node refuses, and
+they are neither cancelled when their client disconnects nor expired by the
+15-second operation deadline. So the queue holds part of the node above its own
 resume line, and the node keeps refusing the queue.
+
+**The attribution above is wrong about the quantity, and a re-run measured it
+(2026-08-15).** The queue is a real defect and it is not where the memory is. A
+parked activation costs about 22 KB, near the dormant cell record of #76, and
+not the hundreds of kilobytes this section assumed. On a re-run at
+`CELLD_MAX_RSS_MB=800` a node shed to 93 cells and held 751 MB against a resume
+line of 640 MB; its 93 cells and 1,181 parked activations come to about 108 MB
+of that. The other 640 MB is retained V8 isolate heaps, because 93 scattered
+cells hold 49 of them open. `wiki/engine/pathological-load.md` carries the
+derivation and the two shipped decisions that produce it.
 
 Every health signal stayed green throughout, which is #43 again.
 
@@ -299,6 +309,20 @@ larger per-cell yield and keeps walking.
 
 Cost per sample is unchanged: 19–21 ns quiet, and 209–212 ns on the latched path
 that runs the condition, against 201–213 ns for the band it replaced.
+
+**Why a rule on the sample cannot finish this, 2026-08-15.** The stopping
+condition projects the next cut's yield from the last cut's. The re-run above
+shows that yield is bimodal, not lagging: an eviction returns a cell record of
+about 26 KB, or a whole isolate heap of about 13 MB when it happens to empty
+one. Placement fills the emptiest heap and the walk down evicts by recency, so
+which of the two a cut returns is uncorrelated with anything the core can read.
+A 5% band, a 1% band, and a projection all read one number for a quantity with
+two values. So the change went into what the walk down evicts rather than into
+how it measures. `shed_candidate` now drains the isolate closest to empty, and
+the stopping condition suspends its projection while any heap can still be
+taken whole. The queue gained the deadline it never had: a parked activation
+expires like every other stalled operation and answers `CapacityExhausted`, so
+a gate that closed on the queue's own memory can open again.
 
 Three related findings stay open. [#43](https://github.com/denoland/celld.dev/issues/43)
 is the reporting gap — a node that refuses cells keeps every health signal

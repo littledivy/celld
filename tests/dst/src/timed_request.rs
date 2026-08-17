@@ -191,7 +191,11 @@ impl Sim {
             ),
             Stall::StartRuntime => celld_logic::on_event(
                 &mut self.state,
-                Event::RuntimeStarted { op, result: Ok(()) },
+                Event::RuntimeStarted {
+                    op,
+                    isolate: None,
+                    result: Ok(()),
+                },
             ),
             Stall::Publish => {
                 celld_logic::on_event(&mut self.state, Event::Published { op, result: Ok(()) })

@@ -124,21 +124,36 @@ mod tests {
     // -- placing a cell ------------------------------------------------------
 
     /// The difference from `place`, and the reason this is its own function:
-    /// a cell's realm is a permanent assignment, so it balances what stays
+    /// a cell's realm is a permanent assignment, so it reads what stays
     /// (cells) rather than what passes through (turns).
+    ///
+    /// It packs rather than spreads, and that is what makes a heap
+    /// reclaimable. The walk down evicts from the isolate closest to empty,
+    /// because only the cut that takes an isolate's last cell returns its
+    /// heap. Placing new cells there instead would refill the heap that
+    /// eviction is draining, so the node would pay an eviction and a cold
+    /// start for every cell and get no memory back.
     #[test]
-    fn a_cell_goes_to_the_isolate_hosting_fewest_cells() {
+    fn a_cell_goes_to_the_fullest_isolate_with_room() {
         let load = pool(&[hosting(3), hosting(1), hosting(2)]);
+        assert_eq!(place_cell(&load), Placement::Existing(0));
+    }
+
+    /// The emptiest isolate is the one the walk down is trying to empty, so
+    /// it is the last place a new cell should go.
+    #[test]
+    fn a_cell_avoids_the_isolate_a_walk_down_is_draining() {
+        let load = pool(&[hosting(1), hosting(3)]);
         assert_eq!(place_cell(&load), Placement::Existing(1));
     }
 
-    /// A busy isolate is still the right home for a cell if it holds fewest
-    /// of them. Turns are a burst; the realm outlives it.
+    /// A busy isolate is still the right home for a cell if it has room.
+    /// Turns are a burst; the realm outlives it.
     #[test]
     fn cell_placement_ignores_how_busy_an_isolate_is() {
-        let mut hot = hosting(0);
+        let mut hot = hosting(2);
         hot.turns = 64;
-        let load = pool(&[hot, hosting(2)]);
+        let load = pool(&[hot, hosting(1)]);
         assert_eq!(place_cell(&load), Placement::Existing(0));
     }
 
@@ -426,6 +441,59 @@ mod tests {
     fn a_pool_of_nothing_but_cell_hosts_retires_none_of_them() {
         let load = pool(&[hosting(1), hosting(2)]);
         assert_eq!(retire(&load), None);
+    }
+
+    /// Placement must not aim at the isolate the walk down is draining.
+    ///
+    /// Only the cut that takes an isolate's last cell returns its heap, so the
+    /// walk down evicts from the isolate closest to empty. Placement used to
+    /// choose that same isolate, so a node that admitted anything during a
+    /// walk down refilled the heap it was draining and paid an eviction plus a
+    /// cold start for no memory back. Measured on the lab fleet: 18 resident
+    /// cells holding 690 MB against a 640 MB resume line, in-use flat for four
+    /// minutes while the reaper ran.
+    ///
+    /// Packing is what separates the two. Whenever any other isolate has room,
+    /// the new cell goes there and the drained one is left to reach zero.
+    ///
+    /// When every other isolate is full the only isolate with room is the
+    /// drained one, and placement has nowhere else to go. Nothing here can fix
+    /// that, and nothing needs to: `has_capacity` refuses admission while the
+    /// latch holds, so a walk down is not competing with new cells.
+    #[test]
+    fn placement_leaves_the_isolate_the_walk_down_is_draining() {
+        let max = limits().max_cells;
+        for occupancy in [
+            vec![1, max, max - 1],
+            vec![max, 1, 2],
+            vec![2, 3, 1],
+            vec![1, 2],
+        ] {
+            let isolates: Vec<IsolateLoad> = occupancy.iter().map(|c| hosting(*c)).collect();
+            let load = pool(&isolates);
+            let draining = load
+                .isolates
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.cells > 0)
+                .min_by_key(|(_, l)| l.cells)
+                .map(|(id, _)| id)
+                .expect("a cell to evict");
+            let elsewhere = occupancy
+                .iter()
+                .enumerate()
+                .any(|(id, cells)| id != draining && *cells < max);
+            if !elsewhere {
+                continue;
+            }
+            assert_ne!(
+                place_cell(&load),
+                Placement::Existing(draining),
+                "occupancy {occupancy:?}: the walk down is emptying isolate \
+                 {draining}, and another isolate has room, so a new cell must \
+                 not land in the one being drained",
+            );
+        }
     }
 }
 

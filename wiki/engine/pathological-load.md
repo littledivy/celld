@@ -275,6 +275,108 @@ capacity state machine, out of a load-loop's safe scope, and it is the
 precise task the focused session should pick up: **give cell pools a reaper
 that is safe against concurrent capacity handoffs.**
 
+**The reaper landed, and it reclaims almost nothing (2026-08-15).**
+`RuntimeManager::new` now spawns the reap loop the paragraph above asks for —
+`reap_empty()` on every cell pool, every 30 s. The heaps still do not come
+back, and the reason is not the reaper. It is that shedding almost never
+empties an isolate.
+
+Two shipped decisions produce that, and neither is wrong alone:
+
+- `isolate::place_cell` puts a new cell in the emptiest heap, so a node that
+  grows to 2,000 cells grows about 63 of them at `MAX_CELLS_PER_ISOLATE = 32`.
+- `State::shed_candidate` evicts the least recently used idle cell. Which cell
+  that is depends on which rooms went quiet, and the core does not know where
+  any cell was placed.
+
+Nothing relates the two orders, so the walk down takes one cell from this heap
+and one from that. `isolate::retire` refuses every isolate that still hosts a
+cell, for the reason its own comment gives: a retiring isolate empties itself
+only when its occupants leave, and a cell does not leave on its own. So the
+survivors hold nearly every heap open. Derived from the shipped rules in
+`shedding_the_working_set_gives_the_isolate_heaps_back`: 93 cells left of
+2,000 hold **49 heaps** where 3 would hold them, and a reap pass frees 14 of
+63.
+
+Measured on the five-node fleet on 2026-08-15, at `CELLD_MAX_RSS_MB=800` on a
+binary carrying #60 and #62. A node shed from 703 cells to 93 and held 751 MB
+against a resume line of 640 MB, twelve minutes after the last client left. Its
+93 cells and 1,181 parked activations come to about 108 MB; the remaining
+640 MB is 49 heaps at about 13 MB each.
+
+This is also why no threshold on the walk down works, which is the substance of
+#50. An eviction returns a cell record of about 26 KB, or a whole heap on the
+eviction that happens to empty an isolate. The yield is **bimodal**, so #60's
+5% band and #62's projection from the last cut both read a number that does not
+describe the next cut.
+
+**Fixed (2026-08-15).** The two orders are related now. `Event::RuntimeStarted`
+carries the isolate the shell placed the cell in, `State` records it per cell,
+and `shed_candidate` orders by that isolate's occupancy before recency — so the
+walk down drains the emptiest heap instead of taking one cell from each. The
+stopping condition gained the matching rule: while a heap can still be emptied,
+the last cut does not price the next one, so the projection does not apply and
+the walk down keeps going. It still refuses to empty the final isolate, which
+is the walk-to-zero the condition exists to prevent.
+
+Confirmed on the same five-node fleet, same ceiling, same 10,000-room load,
+on a binary built from the fix:
+
+| | before | after |
+| --- | --- | --- |
+| cells once shedding stops | 93, frozen | 691-906, serving |
+| queued activations at idle | about 1,181 for twelve minutes | 0 |
+| in-use against a 640 MB line | 751 MB | 738-763 MB, latch clear |
+| `shedding` | `memory`, latched | `None` |
+| a request for a cell | no answer in 20 s | 200 in 0.18 s |
+
+The shedding log's new `heaps` field read 41, then 23, then 36 across the walk
+down, so the cuts are emptying isolates rather than spreading over them.
+
+It also found a flaw in the fix. At a forced 800 MB ceiling a node settled at 18
+resident cells holding 690 MB against a 640 MB resume line, with the in-use
+figure flat for four minutes while the reaper ran. Placement and eviction were
+aiming at the same isolate: `place_cell` took the emptiest, and the walk down
+now evicts from the emptiest because that is the one a cut can empty. So a node
+that admitted anything during a walk down refilled the heap it was draining, and
+paid an eviction plus a cold start per cell for no memory back. `place_cell`
+now packs instead, taking the fullest isolate that still has room, so the two
+decisions push the same way. Re-measured on the fleet at the same ceiling and
+load: four of five nodes clear the latch where none did before, and the best
+node holds 673 cells in 728 MB, or 1.08 MB for each cell. A freshly filled node
+measures 0.63 MB for each cell, so packing costs no density.
+
+**A residue survives all of this, and it is not the walk down.** A node that
+sheds very hard still ends holding about 630 MB with about 20 cells, and the
+memory does not return inside the process. The census separates it from the
+cells: a node with 11 residents holds 642 MB while a node with 673 residents
+holds 728 MB, so 662 extra cells cost 86 MB and roughly 600 MB is fixed. A
+restart returns the node to 27 MB with the same state in the bucket.
+
+The cause is a leaked replication handle, tracked as #92.
+`RuntimeManager::stop_cell` releases it only when the stop is an eviction and
+the cell was in the runtime registry, and `StopCause` has four variants, so
+`Cleanup`, `Fence`, and `Reset` leave it alive for the life of the process.
+Each handle holds two open SQLite connections. A node fence stops every
+resident cell in one pass with `StopCause::Fence`, so one fence leaks the whole
+working set's connections -- which is why the residue tracks shedding rather
+than serving, and why the 50,000-room run at the default ceiling, which never
+fenced, does not show it.
+
+Do not read a small gap between `rss_bytes` and `in_use_bytes` as evidence that
+the allocator is innocent of a residue. `memory.rs` computes `in_use_bytes` as
+the resident set less the allocator slack, so that gap is the slack term by
+construction. Memory outside jemalloc -- V8 isolate heaps, SQLite connections --
+is counted in `in_use_bytes` at full size either way.
+
+The run also found something else. Two nodes self-fenced mid-load with
+`node_lease_watchdog_fence`, after S3 answered `503 Slow Down` often enough that
+a lease renewal missed its TTL. That is the watchdog working, and it is new here
+only because it was unreachable before: a wedged node serves nothing and so
+makes almost no object-store requests. A fleet that actually serves 10,000 rooms
+does, and it meets a request-rate limit. Tracked separately; it is not a memory
+fault.
+
 ---
 
 _Rig: `tests/lab/chart/` collectors plus the ad-hoc drivers in the loop's

@@ -233,9 +233,9 @@ pub fn place(load: &PoolLoad) -> Placement {
 ///
 /// That makes the balance different too. `place` balances `turns`, because
 /// an awaiting request occupies nothing and CPU is what a new turn contends
-/// for. Here the cost is a realm that stays, so this balances `cells` and
-/// leaves turns alone: an isolate running hot right now may still be the
-/// right home for a cell that will outlive the burst.
+/// for. Here the cost is a realm that stays, so this reads `cells` and leaves
+/// turns alone: an isolate running hot right now may still be the right home
+/// for a cell that will outlive the burst.
 ///
 /// Growth happens at `max_cells` rather than at a busy-ness threshold, and
 /// the ceiling is per-isolate for the reason in [`PoolLimits::max_cells`] —
@@ -246,16 +246,27 @@ pub fn place(load: &PoolLoad) -> Placement {
 /// admitted the cell, placement always provides enough isolates to preserve
 /// the per-isolate limit.
 pub fn place_cell(load: &PoolLoad) -> Placement {
-    match load.live().min_by_key(|(_, l)| l.cells) {
+    // The fullest isolate that still has room, not the emptiest.
+    //
+    // Packing is what makes a heap reclaimable. The walk down evicts from the
+    // isolate closest to empty, because only the cut that takes an isolate's
+    // last cell returns its heap. Spreading aimed new cells at that same
+    // isolate, so under any load that keeps admitting, eviction drained a heap
+    // and placement refilled it: the isolate never reached zero, `retire`
+    // refused it, and the node paid an eviction and a cold start per cell for
+    // no memory back.
+    //
+    // Packing costs nothing that `max_cells` was not already bounding. That
+    // ceiling is what limits how many cells one OOM can take, and it applies
+    // either way.
+    match load
+        .live()
+        .filter(|(_, l)| l.cells < load.limits.max_cells)
+        .max_by_key(|(id, l)| (l.cells, std::cmp::Reverse(*id)))
+    {
         // No isolate, or every one of them is draining.
         None => Placement::Grow,
-        Some((id, l)) => {
-            if l.cells >= load.limits.max_cells {
-                Placement::Grow
-            } else {
-                Placement::Existing(id)
-            }
-        }
+        Some((id, _)) => Placement::Existing(id),
     }
 }
 

@@ -326,6 +326,14 @@ pub enum Timer {
     OperationDeadline {
         op: OpId,
     },
+    /// Fires if `cell` is still parked behind the admission gate. Keyed by
+    /// cell because a parked cell has no operation: `OperationDeadline` is
+    /// armed per emitted effect, and parking is the state of having emitted
+    /// none. Without this the queue is the one stall with no bound.
+    QueuedActivation {
+        cell: CellId,
+        generation: u64,
+    },
 }
 
 /// Which mechanism proved a gated write durable. The fences differ: the
@@ -527,6 +535,11 @@ pub enum Event {
     },
     RuntimeStarted {
         op: OpId,
+        /// The isolate now holding this cell's realm. Placement happens in the
+        /// shell, so the core has to be told; the walk down groups on it to
+        /// empty a heap rather than scatter its cuts across every one. `None`
+        /// when no runtime placed the cell.
+        isolate: Option<crate::isolate::IsolateId>,
         result: Result<(), Failure>,
     },
     Published {

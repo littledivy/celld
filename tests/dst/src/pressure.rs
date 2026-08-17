@@ -20,7 +20,7 @@
 use celld_logic::pressure::{Load, PressureConfig};
 use celld_logic::{on_event, Config, Effect, Event, Phase, State, Timer, WebSocketKind};
 
-use crate::{begin, config, drive_to_publish, one, op};
+use crate::{begin, config, deadline_config, drive_to_publish, drive_to_publish_in, one, op};
 
 /// A node with no watermarks at all that releases cells after `idle_ms`.
 fn idle_config(max_resident: usize, idle_ms: u64) -> Config {
@@ -105,6 +105,20 @@ fn resident_and_idle(state: &mut State, request: u64, cell: &str) {
     on_event(state, Event::ActivityFinished { request });
 }
 
+/// The same, with the cell placed in a named isolate, the way the shell
+/// reports placement once it has given the cell a realm.
+fn resident_in_isolate(state: &mut State, request: u64, cell: &str, isolate: usize) {
+    let publish = drive_to_publish_in(state, request, cell, Some(isolate));
+    on_event(
+        state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(state, Event::ActivityFinished { request });
+}
+
 /// A node whose pressure ceiling sits below its hard cap, so the two limits
 /// can be told apart.
 fn ceiling_below_cap(max_resident: usize, high: usize, _low: usize) -> Config {
@@ -166,13 +180,149 @@ fn settle(state: &mut State, effects: Vec<Effect>) {
                     alarm: None,
                 }),
             },
-            Effect::StartRuntime { op, .. } => Event::RuntimeStarted { op, result: Ok(()) },
+            Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
+                op,
+                isolate: None,
+                result: Ok(()),
+            },
             Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
             Effect::EnsureDurable { op, .. } => Event::DurabilityChecked { op, result: Ok(()) },
             Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
             _ => continue,
         };
         queue.extend(on_event(state, event));
+    }
+    panic!("effects never quiesced");
+}
+
+/// The one effect that is not a timer. A node with a deadline configured arms
+/// one alongside every activation effect, so `one` cannot be used there.
+fn only_work(effects: Vec<Effect>, armed: &mut Vec<(u64, Timer)>) -> Effect {
+    arm(armed, &effects);
+    let mut work: Vec<Effect> = effects
+        .into_iter()
+        .filter(|effect| !matches!(effect, Effect::ScheduleTimer { .. }))
+        .collect();
+    assert_eq!(work.len(), 1, "expected exactly one non-timer effect");
+    work.pop().expect("checked length")
+}
+
+/// Bring `cell` to resident and idle on a node that arms deadlines.
+fn resident_and_idle_timed(
+    state: &mut State,
+    request: u64,
+    cell: &str,
+    armed: &mut Vec<(u64, Timer)>,
+) {
+    let resolve = only_work(
+        on_event(
+            state,
+            Event::Request {
+                request,
+                cell: cell.into(),
+            },
+        ),
+        armed,
+    );
+    let acquire = only_work(
+        on_event(
+            state,
+            Event::OwnerRead {
+                op: op(&resolve),
+                now_ms: 0,
+                result: Ok(None),
+            },
+        ),
+        armed,
+    );
+    let restore = only_work(
+        on_event(
+            state,
+            Event::OwnerCasCompleted {
+                op: op(&acquire),
+                result: Ok(celld_logic::CasOutcome::Applied),
+            },
+        ),
+        armed,
+    );
+    let start = only_work(
+        on_event(
+            state,
+            Event::RestoreCompleted {
+                op: op(&restore),
+                result: Ok(celld_logic::RestoreOutcome {
+                    restored: false,
+                    alarm: None,
+                }),
+            },
+        ),
+        armed,
+    );
+    let publish = only_work(
+        on_event(
+            state,
+            Event::RuntimeStarted {
+                op: op(&start),
+                isolate: None,
+                result: Ok(()),
+            },
+        ),
+        armed,
+    );
+    on_event(
+        state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    );
+    on_event(state, Event::ActivityFinished { request });
+}
+
+/// Collect the timers an effect list asks for, the way a shell arms them.
+fn arm(armed: &mut Vec<(u64, Timer)>, effects: &[Effect]) {
+    for effect in effects {
+        if let Effect::ScheduleTimer { timer, at_mono_ms } = effect {
+            armed.push((*at_mono_ms, timer.clone()));
+        }
+    }
+}
+
+/// `settle`, keeping the timers the settling itself schedules.
+fn settle_arming(state: &mut State, effects: Vec<Effect>, armed: &mut Vec<(u64, Timer)>) {
+    let mut queue = effects;
+    for _ in 0..10_000 {
+        let Some(effect) = queue.pop() else { return };
+        let event = match effect {
+            Effect::ReadOwner { op, .. } => Event::OwnerRead {
+                op,
+                now_ms: 0,
+                result: Ok(None),
+            },
+            Effect::CasOwner { op, .. } => Event::OwnerCasCompleted {
+                op,
+                result: Ok(celld_logic::CasOutcome::Applied),
+            },
+            Effect::Restore { op, .. } => Event::RestoreCompleted {
+                op,
+                result: Ok(celld_logic::RestoreOutcome {
+                    restored: false,
+                    alarm: None,
+                }),
+            },
+            Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
+                op,
+                isolate: None,
+                result: Ok(()),
+            },
+            Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
+            Effect::EnsureDurable { op, .. } => Event::DurabilityChecked { op, result: Ok(()) },
+            Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
+            _ => continue,
+        };
+        let next = on_event(state, event);
+        arm(armed, &next);
+        queue.extend(next);
     }
     panic!("effects never quiesced");
 }
@@ -1681,6 +1831,252 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::EnsureDurable { .. })),
             "a node at its cap must not shed a resident it just admitted: {effects:?}"
+        );
+    }
+
+    /// The walk down must empty isolates, not spread its cuts over them.
+    ///
+    /// The memory a cell holds is mostly its isolate's V8 heap, and an
+    /// eviction returns that heap only when it takes the isolate's last cell.
+    /// `place_cell` fills the emptiest isolate, so a growing node spreads its
+    /// cells over many. If eviction then picks purely by recency, it takes one
+    /// cell from here and one from there, and the survivors hold every heap
+    /// open: on the lab fleet, 93 cells left of about 2,000 held 49 heaps
+    /// where 3 would hold them, which is most of the 751 MB that node could
+    /// not give back (#50).
+    ///
+    /// It is also why no band on the sample can work. A cut returns a cell
+    /// record of about 26 KB, or a whole heap of about 13 MB when it empties
+    /// one. That yield is bimodal, so a rule projecting the next cut from the
+    /// last reads a number that does not describe it.
+    #[test]
+    fn shedding_empties_isolates_rather_than_scattering_its_cuts() {
+        // Forty cells over ten isolates, four to each, the way placement
+        // fills them. Recency runs against placement: the cells are touched
+        // in an order that leaves one cell of each isolate looking freshest,
+        // which is what a fleet where every room gets traffic produces.
+        const ISOLATES: usize = 10;
+        const PER_ISOLATE: usize = 4;
+        const CELLS: usize = ISOLATES * PER_ISOLATE;
+
+        // What the node holds: a fixed floor, a heap for every isolate that
+        // still has a cell in it, and the cell records. The heap dominates by
+        // orders of magnitude, which is the whole reason placement decides
+        // whether a cut returns anything.
+        const FIXED: u64 = 5;
+        const PER_HEAP: u64 = 13;
+        const PER_CELL: u64 = 1;
+        let heaps = |s: &State| {
+            s.resident_isolates()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        };
+        let sample =
+            |s: &State| FIXED + heaps(s) as u64 * PER_HEAP + s.occupied() as u64 * PER_CELL;
+
+        // The ceiling sits under what the node grew to, and the resume line is
+        // reachable only by giving heaps back: at ten heaps the sample cannot
+        // fall under it however many cell records go.
+        let mut state = State::new(
+            "n1",
+            Config {
+                max_resident: 200,
+                pressure: PressureConfig {
+                    high_bytes: Some(150),
+                    rss_hard_bytes: None,
+                },
+                ..config(200)
+            },
+        );
+        for i in 0..CELLS {
+            resident_in_isolate(&mut state, i as u64, &format!("c{i:03}"), i % ISOLATES);
+        }
+        assert_eq!(state.occupied(), CELLS, "the working set is resident");
+        assert_eq!(heaps(&state), ISOLATES, "spread over every heap");
+        assert!(
+            FIXED + ISOLATES as u64 * PER_HEAP > 120,
+            "the case is only meaningful if the heaps alone hold the node over \
+             its resume line",
+        );
+
+        let mut trace = Vec::new();
+        for round in 0..80u64 {
+            let in_use = sample(&state);
+            let occupied = state.occupied();
+            trace.push((round, occupied, heaps(&state), in_use));
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(occupied, in_use),
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+            if !state.shedding() {
+                break;
+            }
+        }
+
+        let live = state.occupied();
+        assert!(
+            !state.shedding(),
+            "SCATTERED: the node holds {live} cells over {} of {ISOLATES} heaps \
+             and is still latched at a sample of {}, against a resume line of \
+             120. It gave up {} of {CELLS} cells to get there. Only the cut \
+             that takes an isolate's last cell returns a heap, so a walk down \
+             ordered by recency alone spends the working set and frees nothing. \
+             (round, cells, heaps, sample): {:?}",
+            heaps(&state),
+            sample(&state),
+            CELLS - live,
+            &trace[trace.len().saturating_sub(6)..],
+        );
+        assert!(
+            live > 0,
+            "the node must reach its line by giving heaps back, not by \
+             emptying itself: {trace:?}",
+        );
+    }
+
+    /// A queue that holds memory closes the gate that would drain it.
+    ///
+    /// `has_capacity` refuses admission while the latch holds, and the latch
+    /// holds until the sample falls under the resume line. That is safe while
+    /// the cells hold the memory: the walk down gives cells back, the sample
+    /// falls, and the node opens again. It is a deadlock as soon as the queued
+    /// activations hold any part of it. Each refused request parks a cell,
+    /// each parked cell costs memory, and that memory keeps the sample above
+    /// the line that would admit it.
+    ///
+    /// Nothing else can break it, because a parked cell has no deadline.
+    /// `watch_operations` arms `Timer::OperationDeadline` per emitted effect,
+    /// and a parked cell has emitted none -- that is what parked means. So the
+    /// only exit is `Event::Cancel`, which needs the client to hang up and the
+    /// shell to notice. The lab fleet held 1,181 of them on every node for
+    /// twelve minutes after the last client disconnected.
+    ///
+    /// This models the deadlock alone, with the queue as the only weight, so
+    /// the case stays about the circle rather than about any one term in the
+    /// sample. It is not the whole of #50 and the numbers here are not the
+    /// fleet's: that node's 751 MB is mostly retained isolate heaps, which
+    /// `shedding_the_working_set_gives_the_isolate_heaps_back` covers. The
+    /// queue is worth its own case because an immortal queue is wrong on its
+    /// own terms, and because it makes any other retention unrecoverable.
+    ///
+    /// The exit is a deadline on the queue: a parked activation expires the
+    /// way every other stalled operation expires, and answers
+    /// `CapacityExhausted`, which already tells the caller to re-resolve. The
+    /// node then drops the queue's weight, falls under its line, and opens.
+    #[test]
+    fn a_node_does_not_wedge_behind_a_queue_that_holds_its_memory() {
+        // The ceiling is 1,000 and the latch releases at 800. Residency is not
+        // the limit under test, so the cap is far above what the node holds,
+        // and one activation at a time keeps the rest of the demand parked.
+        let mut state = State::new(
+            "n1",
+            Config {
+                max_resident: 4_000,
+                max_activations: 1,
+                pressure: PressureConfig {
+                    high_bytes: Some(1_000),
+                    rss_hard_bytes: None,
+                },
+                ..deadline_config(4_000, DEADLINE_MS)
+            },
+        );
+
+        // What the process holds before any cell exists, and what one resident
+        // cell and one parked activation each add to the sample. A parked
+        // activation costing anything at all is the whole point: on the fleet
+        // it holds a request, a route, and the isolate work already done.
+        const FIXED: u64 = 30;
+        const PER_CELL: u64 = 1;
+        const PER_PARKED: u64 = 1;
+        const DEADLINE_MS: u64 = 15_000;
+
+        let mut armed: Vec<(u64, Timer)> = Vec::new();
+        for i in 0..200u64 {
+            resident_and_idle_timed(&mut state, i, &format!("c{i:04}"), &mut armed);
+        }
+        assert_eq!(state.occupied(), 200, "the working set is resident");
+
+        // The demand that outruns the node. Every one of these cells is cold,
+        // so each request that is not admitted parks.
+        for i in 0..900u64 {
+            let queued = on_event(
+                &mut state,
+                Event::Request {
+                    request: 10_000 + i,
+                    cell: format!("q{i:04}"),
+                },
+            );
+            arm(&mut armed, &queued);
+        }
+        let parked = |s: &State| (s.waiting().len() + s.activation_waiting().len()) as u64;
+        assert!(
+            parked(&state) > 0,
+            "the demand must park behind the gate for this to be the case under test",
+        );
+
+        // The sample the node actually reads: its floor, its residents, and
+        // the queue it is holding. Nothing else contributes.
+        let sample = |s: &State| FIXED + s.occupied() as u64 * PER_CELL + parked(s) * PER_PARKED;
+
+        // Every client has gone. No new request arrives from here on, so the
+        // only way the queue can shrink is for the node to serve it, and the
+        // only way the sample can fall is for the node to give something back.
+        // The shell arms whatever the core schedules and fires it when it is
+        // due, so the queue's own deadline has to be carried here too. A
+        // sample every second, and the clock reaches the deadline on the way.
+        let mut trace = Vec::new();
+        for round in 0..200u64 {
+            let now_mono_ms = round * 1_000;
+            let in_use = sample(&state);
+            let occupied = state.occupied();
+            trace.push((round, occupied, parked(&state), in_use));
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(occupied, in_use),
+                    now_mono_ms,
+                },
+            );
+            arm(&mut armed, &effects);
+            settle_arming(&mut state, effects, &mut armed);
+
+            let (due, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut armed)
+                .into_iter()
+                .partition(|(at, _)| *at <= now_mono_ms);
+            armed = pending;
+            for (_, timer) in due {
+                let fired = on_event(
+                    &mut state,
+                    Event::TimerFired {
+                        timer,
+                        now_ms: 1_000 + now_mono_ms,
+                        now_mono_ms,
+                    },
+                );
+                arm(&mut armed, &fired);
+                settle_arming(&mut state, fired, &mut armed);
+            }
+            if !state.shedding() {
+                break;
+            }
+        }
+
+        let (_, cells, queued, in_use) = *trace.last().expect("at least one sample");
+        assert!(
+            !state.shedding(),
+            "WEDGE: the node holds {cells} cells and {queued} parked activations, \
+             for a sample of {in_use} against a resume line of 800. It sheds its \
+             cells and stays latched, because the queue it refuses to admit is \
+             what holds the memory. Admission is closed until the sample falls, \
+             and the sample cannot fall while admission is closed. First and \
+             last five samples (round, cells, parked, sample): {:?} ... {:?}",
+            &trace[..5.min(trace.len())],
+            &trace[trace.len().saturating_sub(5)..],
         );
     }
 }

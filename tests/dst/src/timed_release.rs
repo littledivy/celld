@@ -166,9 +166,11 @@ impl Sim {
                         });
                     }
                 }
-                Effect::StartRuntime { op, .. } => {
-                    self.answer(Event::RuntimeStarted { op, result: Ok(()) })
-                }
+                Effect::StartRuntime { op, .. } => self.answer(Event::RuntimeStarted {
+                    op,
+                    isolate: None,
+                    result: Ok(()),
+                }),
                 Effect::Publish { op, .. } => self.answer(Event::Published { op, result: Ok(()) }),
                 Effect::StopRuntime { op, .. } => self.answer(Event::RuntimeStopped { op }),
                 Effect::EnsureDurable { op, .. } => {
@@ -364,27 +366,25 @@ mod tests {
         );
     }
 
-    /// The gap, stated rather than asserted away.
+    /// The gap this used to state, now closed.
     ///
     /// Abandoning an eviction returns the cell but does not produce the
-    /// capacity the eviction was going to free. The request behind it keeps
-    /// waiting, because a capacity wait has no deadline of its own -- the core
-    /// has not decided what shedding under a failing store should do, and a
-    /// timer that guesses would be worse than none.
+    /// capacity the eviction was going to free. The request behind it used to
+    /// wait forever, because a capacity wait had no deadline of its own. It
+    /// has one now, so the wait ends whatever the store is doing.
     ///
-    /// Written in the direction the core behaves, so it is a tripwire: when
-    /// capacity waits gain a bound, this fails and whoever added it can turn
-    /// it into the positive assertion.
+    /// That bound is what stops a node deadlocking against its own queue: a
+    /// gate that closes on memory the queue holds cannot reopen while the
+    /// queue is immortal.
     #[test]
-    fn a_request_behind_an_abandoned_eviction_is_still_stranded() {
+    fn a_request_behind_an_abandoned_eviction_stops_waiting() {
         let mut sim = crowded(Stall::EnsureDurable);
         sim.run_until(DEADLINE_MS * 4);
         assert_eq!(
             sim.state.waiting(),
-            vec!["b"],
-            "a capacity wait has no deadline today. If this now fails, one was \
-             added and this test should become the assertion that a waiting \
-             request always terminates."
+            Vec::<String>::new(),
+            "a capacity wait must terminate on its deadline rather than \
+             outlive the eviction it is waiting for"
         );
     }
 

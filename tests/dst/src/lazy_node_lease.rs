@@ -101,6 +101,7 @@ fn drive_from_owner_read_to_resident(state: &mut State, effects: Vec<Effect>, ce
     let publish = only(on_event(
         state,
         Event::RuntimeStarted {
+            isolate: None,
             op: op(&start),
             result: Ok(()),
         },

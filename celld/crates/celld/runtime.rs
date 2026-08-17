@@ -377,6 +377,10 @@ impl Replication {
     async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) {
         self.ltx.evict(cell, epoch, preserve_local).await
     }
+
+    fn release(&self, cell: &str, epoch: u64) {
+        self.ltx.release(cell, epoch)
+    }
 }
 
 impl RuntimeManager {
@@ -803,7 +807,14 @@ impl RuntimeManager {
     }
 
     /// Materialize an isolate and retain it as non-routable until publication.
-    pub async fn start_cell(&self, cell: String, epoch: u64, fresh: bool) -> anyhow::Result<()> {
+    /// Start a cell's runtime and report which isolate took its realm. The
+    /// core groups eviction on that, so it has to come back from here.
+    pub async fn start_cell(
+        &self,
+        cell: String,
+        epoch: u64,
+        fresh: bool,
+    ) -> anyhow::Result<celld_logic::isolate::IsolateId> {
         let db_path = self.db_path(&cell, epoch);
         let class = cell
             .split_once(':')
@@ -845,6 +856,7 @@ impl RuntimeManager {
             }
         };
         let isolate = residency.slot().clone();
+        let placed_in = isolate.id;
 
         // Everything the cell needs that the isolate must do: open its
         // SQLite — which the isolate owns, not the caller — restore its
@@ -880,7 +892,7 @@ impl RuntimeManager {
                     next_alarm_ms: AtomicI64::new(alarm.unwrap_or(-1)),
                 },
             );
-            Ok(())
+            Ok(placed_in)
         }
     }
 
@@ -943,7 +955,6 @@ impl RuntimeManager {
                 }
             }
         }
-        let stopped_runtime = !stopped.is_empty();
         for handle in stopped {
             // Give the cell back rather than shutting the isolate down: it
             // serves other cells. Taking the isolate for this turn is the
@@ -960,9 +971,22 @@ impl RuntimeManager {
             // the isolate once no cell is left in it.
             drop(handle);
         }
-        if stopped_runtime && evict {
-            if let Some(replication) = &self.replication {
+        if let Some(replication) = &self.replication {
+            // Every stop releases the handle, and this does not test
+            // `stopped_runtime`. The replication entry is created by
+            // `Effect::Restore` and the registry entry by
+            // `Effect::StartRuntime`, so the entry outlives a start that fails
+            // between the two and there is nothing else that would ever remove
+            // it. Its lifetime is the activation's, not the registry's.
+            //
+            // Only an eviction takes the file work. A fence, a cleanup, and a
+            // reset all keep the local replica: the node may serve this cell
+            // again, or a peer may take it over from the bucket, and neither is
+            // helped by deleting what is on disk here.
+            if evict {
                 replication.evict(cell, epoch, preserve_local).await;
+            } else {
+                replication.release(cell, epoch);
             }
         }
     }

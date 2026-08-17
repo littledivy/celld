@@ -88,6 +88,10 @@ enum TimerSlot {
     /// would let arming one silently cancel another, leaving every activation
     /// but the most recent with nothing watching it.
     OperationDeadline(OpId),
+    /// Keyed by cell and generation for the same reason as the deadline
+    /// above: a node parks many cells at once, and one slot per cell would
+    /// let a later parking disarm an earlier one.
+    QueuedActivation(String, u64),
 }
 
 impl TimerSlot {
@@ -97,6 +101,9 @@ impl TimerSlot {
             Timer::NodeLeaseFence { .. } => Self::NodeLeaseFence,
             Timer::CellAlarm { cell, .. } => Self::CellAlarm(cell.clone()),
             Timer::OperationDeadline { op } => Self::OperationDeadline(*op),
+            Timer::QueuedActivation { cell, generation } => {
+                Self::QueuedActivation(cell.clone(), *generation)
+            }
         }
     }
 }
@@ -1301,10 +1308,21 @@ impl Actor {
                 let reason = self.state.shed_reason();
                 if reason != self.logged_shed_reason {
                     self.logged_shed_reason = reason;
+                    // How many V8 heaps the resident cells hold open. Most of
+                    // what a cell costs is its heap, and a heap comes back
+                    // only when its last cell goes, so cells alone do not say
+                    // how much a walk down can still return.
+                    let heaps = self
+                        .state
+                        .resident_isolates()
+                        .into_iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len();
                     match reason {
                         Some(celld_logic::pressure::SHED_RSS_HARD) => tracing::warn!(
                             rss_bytes = load.rss_bytes,
                             in_use_bytes = load.in_use_bytes,
+                            heaps,
                             "shedding on the absolute resident-set cap: the \
                              allocator holds memory that shedding cannot return"
                         ),
@@ -1312,6 +1330,7 @@ impl Actor {
                             reason,
                             rss_bytes = load.rss_bytes,
                             in_use_bytes = load.in_use_bytes,
+                            heaps,
                             "shedding"
                         ),
                         None => tracing::info!("no longer shedding"),
@@ -1963,15 +1982,20 @@ impl Actor {
                     let timing_cell = cell.clone();
                     in_flight.push(Box::pin(async move {
                         let started = Instant::now();
-                        let result = runtime
+                        let placed = runtime
                             .start_cell(cell.clone(), epoch, fresh)
                             .await
                             .map_err(|error| {
                                 eprintln!("celld runtime start failed for {cell}: {error:#}");
                                 Failure::Definite
                             });
+                        let isolate = placed.as_ref().ok().copied();
                         CompletedEffect::timed(
-                            Event::RuntimeStarted { op, result },
+                            Event::RuntimeStarted {
+                                op,
+                                isolate,
+                                result: placed.map(|_| ()),
+                            },
                             timing_cell,
                             RouteStage::IsolateStartup,
                             started,
@@ -1983,7 +2007,11 @@ impl Actor {
                         stage: RouteStage::IsolateStartup,
                         elapsed_us: 0,
                     });
-                    immediate.push_back(Event::RuntimeStarted { op, result: Ok(()) });
+                    immediate.push_back(Event::RuntimeStarted {
+                        op,
+                        isolate: None,
+                        result: Ok(()),
+                    });
                 }
             }
             Effect::Publish { op, cell, epoch } => {

@@ -48,7 +48,11 @@ fn main() {
                             alarm: None,
                         }),
                     },
-                    Effect::StartRuntime { op, .. } => Event::RuntimeStarted { op, result: Ok(()) },
+                    Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
+                        op,
+                        isolate: None,
+                        result: Ok(()),
+                    },
                     Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
                     _ => continue,
                 };

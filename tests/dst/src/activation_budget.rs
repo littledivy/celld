@@ -115,6 +115,7 @@ fn a_slot_covers_the_complete_cold_route_not_only_ownership() {
     let publish = one(on_event(
         &mut state,
         Event::RuntimeStarted {
+            isolate: None,
             op: op(&start),
             result: Ok(()),
         },

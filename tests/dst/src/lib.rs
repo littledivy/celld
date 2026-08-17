@@ -269,6 +269,17 @@ fn begin(state: &mut State, request: u64, cell: &str) -> Effect {
 }
 
 fn drive_to_publish(state: &mut State, request: u64, cell: &str) -> Effect {
+    drive_to_publish_in(state, request, cell, None)
+}
+
+/// The cold route through to the publish effect, reporting `isolate` as the
+/// realm the shell gave the cell. Eviction order groups on it.
+fn drive_to_publish_in(
+    state: &mut State,
+    request: u64,
+    cell: &str,
+    isolate: Option<usize>,
+) -> Effect {
     let resolve = begin(state, request, cell);
     let acquire = one(on_event(
         state,
@@ -298,6 +309,7 @@ fn drive_to_publish(state: &mut State, request: u64, cell: &str) -> Effect {
     one(on_event(
         state,
         Event::RuntimeStarted {
+            isolate,
             op: op(&start),
             result: Ok(()),
         },
@@ -798,6 +810,7 @@ fn finish_admission(state: &mut State, acquire: &Effect, request: u64) {
     let publish = one(on_event(
         state,
         Event::RuntimeStarted {
+            isolate: None,
             op: op(&start),
             result: Ok(()),
         },
@@ -1570,6 +1583,7 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
     let republish = one(on_event(
         &mut state,
         Event::RuntimeStarted {
+            isolate: None,
             op: op(&start),
             result: Ok(()),
         },
@@ -1894,6 +1908,7 @@ fn a_runtime_started_after_fencing_is_compensated() {
     let cleanup = one(on_event(
         &mut state,
         Event::RuntimeStarted {
+            isolate: None,
             op: op(&start),
             result: Ok(()),
         },
@@ -2085,6 +2100,7 @@ fn a_clean_generation_handoff_resumes_local_epochs_without_owner_io() {
         let publish = one(on_event(
             &mut state,
             Event::RuntimeStarted {
+                isolate: None,
                 op: op(&start),
                 result: Ok(()),
             },
@@ -2461,6 +2477,7 @@ fn resident_local(state: &mut State, request: u64, cell: &str) {
     let publish = only_effect(on_event(
         state,
         Event::RuntimeStarted {
+            isolate: None,
             op: op(&start),
             result: Ok(()),
         },
@@ -2998,6 +3015,7 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             }
             Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
                 op,
+                isolate: None,
                 result: if fail { Err(Failure::Definite) } else { Ok(()) },
             },
             Effect::Publish { op, cell, .. } => {
