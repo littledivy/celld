@@ -16,8 +16,8 @@
 
 use super::op;
 use celld_logic::{
-    on_event, Effect, Event, Failure, HaltReason, LeaseCasOutcome, NodeLeaseMode, NodeLeaseSpec,
-    RequestError, State, Timer,
+    on_event, Effect, Event, Failure, HaltReason, LeaseCasOutcome, NodeLeaseSpec, RequestError,
+    State, Timer,
 };
 
 const TTL_MS: u64 = 90;
@@ -33,8 +33,6 @@ fn spec() -> NodeLeaseSpec {
         generation: "generation-1".into(),
         resume_generation: None,
         ttl_ms: TTL_MS,
-        mode: NodeLeaseMode::Continuous,
-        linger_ms: 0,
     }
 }
 
@@ -328,8 +326,7 @@ fn a_failed_initial_acquisition_retries_instead_of_dying() {
 #[cfg(test)]
 mod folded_readback_tests {
     use celld_logic::{
-        on_event, Effect, Event, LeaseCasOutcome, NodeLeaseMode, NodeLeaseRecord, NodeLeaseSpec,
-        State, Timer,
+        on_event, Effect, Event, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, State, Timer,
     };
 
     use crate::{node_config, one, op};
@@ -356,8 +353,6 @@ mod folded_readback_tests {
                     generation: "generation-1".into(),
                     resume_generation: None,
                     ttl_ms: 90,
-                    mode: NodeLeaseMode::Continuous,
-                    linger_ms: 0,
                 },
             },
         ));
@@ -471,8 +466,6 @@ mod folded_readback_tests {
                     generation: "generation-1".into(),
                     resume_generation: None,
                     ttl_ms: 90,
-                    mode: NodeLeaseMode::Continuous,
-                    linger_ms: 0,
                 },
             },
         ));

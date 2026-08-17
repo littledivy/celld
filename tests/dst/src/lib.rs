@@ -24,8 +24,6 @@ mod input_gate;
 #[cfg(test)]
 mod isolate_pool;
 #[cfg(test)]
-mod lazy_node_lease;
-#[cfg(test)]
 mod lease_safety;
 #[cfg(test)]
 mod lease_skew;
@@ -166,8 +164,6 @@ fn node_spec(ttl_ms: u64) -> NodeLeaseSpec {
         generation: "generation-1".into(),
         resume_generation: None,
         ttl_ms,
-        mode: celld_logic::NodeLeaseMode::Continuous,
-        linger_ms: 0,
     }
 }
 
@@ -249,8 +245,6 @@ fn op(effect: &Effect) -> OpId {
         | Effect::FireAlarm { op, .. } => *op,
         Effect::ScheduleTimer { .. }
         | Effect::ReadLocalCells
-        | Effect::ObserveNodeLeaseShadowRelease { .. }
-        | Effect::ObserveNodeLeaseReleased
         | Effect::Complete { .. }
         | Effect::ReleaseResponse { .. }
         | Effect::CompleteWorker { .. }
@@ -2903,8 +2897,6 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             | Effect::ReadSelfNodeLease { .. }
             | Effect::CasNodeLease { .. }
             | Effect::ReadLocalCells
-            | Effect::ObserveNodeLeaseShadowRelease { .. }
-            | Effect::ObserveNodeLeaseReleased
             | Effect::CompleteWorker { .. }
             | Effect::Halt { .. } => {
                 return Err("unexpected node-authority effect in lease-disabled simulation".into());

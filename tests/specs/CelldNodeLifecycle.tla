@@ -21,7 +21,6 @@
 EXTENDS Naturals, TLC
 
 CONSTANTS
-    Mode,           \* "continuous" | "lazy"
     MaxFailures,    \* the bucket eventually cooperates: bounded transient errors
 
     (* Deliberate break: a failed initial acquisition is terminal, which is
@@ -35,7 +34,7 @@ VARIABLES
 
 vars == << auth, hasPrior, failures >>
 
-States == {"unstarted", "inactive", "reading", "writing", "held",
+States == {"unstarted", "reading", "writing", "held",
            "retrying", "failed", "fenced", "halted"}
 
 Init ==
@@ -43,13 +42,10 @@ Init ==
     /\ hasPrior = FALSE
     /\ failures = 0
 
-\* Where a FAILED INITIAL acquisition lands. Lazy returns to Inactive, where
-\* the next request re-acquires. Continuous has no such trigger, so it must
-\* arm its own retry -- or it is finished.
+\* Where a FAILED INITIAL acquisition lands. Nothing else will ever ask, so
+\* the node must arm its own retry -- or it is finished.
 InitialFailureTarget ==
-    IF Mode = "lazy" THEN "inactive"
-    ELSE IF BreakNoRetry THEN "failed"
-    ELSE "retrying"
+    IF BreakNoRetry THEN "failed" ELSE "retrying"
 
 (***************************************************************************)
 (* Transitions                                                              *)
@@ -58,15 +54,8 @@ InitialFailureTarget ==
 \* start_node_lease: the one-shot at process start.
 Start ==
     /\ auth = "unstarted"
-    /\ auth' = IF Mode = "lazy" THEN "inactive" ELSE "reading"
-    /\ UNCHANGED << hasPrior, failures >>
-
-\* A request arrives at an idle lazy node and drives acquisition.
-LazyDemand ==
-    /\ auth = "inactive"
     /\ auth' = "reading"
-    /\ hasPrior' = FALSE
-    /\ UNCHANGED failures
+    /\ UNCHANGED << hasPrior, failures >>
 
 \* read_self_node_lease -> begin_node_lease_write
 ReadOk ==
@@ -134,7 +123,7 @@ RetryFire ==
     /\ UNCHANGED failures
 
 Next ==
-    \/ Start \/ LazyDemand
+    \/ Start
     \/ ReadOk \/ ReadFail
     \/ WriteOk \/ WriteExpired \/ WriteFail
     \/ RenewDue \/ FenceExpiry \/ Halt \/ RetryFire
@@ -152,7 +141,6 @@ Next ==
 (***************************************************************************)
 Fairness ==
     /\ WF_vars(Start)
-    /\ WF_vars(LazyDemand)
     /\ WF_vars(ReadOk)
     /\ WF_vars(WriteOk)
     /\ WF_vars(RetryFire)
@@ -186,7 +174,7 @@ NoZombieNode == []<>(auth \in {"held", "halted"})
 \* Stated the other way round, closer to how it is observed in production:
 \* every non-serving state is transient.
 NonServingIsTransient ==
-    [](auth \in {"reading", "writing", "retrying", "failed", "inactive"}
+    [](auth \in {"reading", "writing", "retrying", "failed"}
         => <>(auth \in {"held", "halted"}))
 
 ===============================================================================

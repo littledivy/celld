@@ -1565,7 +1565,9 @@ second coordination feature to give it a real customer.
 The quiet deciding gate also surfaced a real feature interaction: a
 lazy-released idle node (CELLD_LAZY_NODE_LEASE=lazy) promises zero
 periodic bucket I/O, and fleet-mode maintenance ticks (maintain,
-sweep, bundle GC) break that promise. Follow-up beside the takeover
+sweep, bundle GC) break that promise. (This interaction is what later
+killed the mode: the lazy/shadow lifecycle was deleted on 2026-08-17,
+cleanup 51343846.) Follow-up beside the takeover
 gate: fleet maintenance must quiesce while lease authority is
 released and no record is Open — the design question is exactly when
 an Open record permits skipping, so it is not a pre-merge patch. The

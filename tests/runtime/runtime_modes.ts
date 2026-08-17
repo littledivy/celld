@@ -26,12 +26,7 @@ import {
   outboundWebSocketClients,
   outboundWebSocketsSurviveConcurrentLoad,
 } from "./modes_outbound_ws.ts";
-import {
-  lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes,
-  lazyIdleNodeStopsAuthoritativeLeaseWrites,
-  lazyShadowOnlyObservesRelease,
-  sqliteExplorerReadsHibernatedReplica,
-} from "./modes_lazy.ts";
+import { sqliteExplorerReadsHibernatedReplica } from "./modes_explorer.ts";
 import {
   alarmOnlyWritesAreDurablyReplicated,
   managedStartupFailureStatesAreSpecific,
@@ -96,7 +91,6 @@ if (
     "stall-fence",
     "restore-lifetime",
     "local-reuse",
-    "lazy",
     "fleet",
     "dispatch",
     "peer-retry",
@@ -109,7 +103,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|alarm-durability|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|lazy|fleet|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|alarm-durability|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|fleet|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 async function publicHelpListsConfigurationSurface(): Promise<void> {
@@ -3165,11 +3159,6 @@ if (selectedSuite === "pressure-sticky") {
   await localCacheStaysBoundedAndPrunedCellsStillWake();
 } else if (selectedSuite === "fleet") {
   await bucketPostureTakeoverRecoversFleetTail();
-} else if (selectedSuite === "lazy") {
-  await lazyShadowOnlyObservesRelease();
-  await lazyIdleNodeStopsAuthoritativeLeaseWrites();
-  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
-  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");
 } else if (selectedSuite === "stall-fence") {
   await stalledLeaseRenewalStillSelfFences();
   await watchdogAloneFencesWithinTheModelledBound();
@@ -3210,7 +3199,6 @@ if (
   selectedSuite !== "waker-gc" &&
   selectedSuite !== "restore-lifetime" &&
   selectedSuite !== "local-reuse" &&
-  selectedSuite !== "lazy" &&
   selectedSuite !== "fleet"
 ) {
   await workerdCompatibilityRunsAcrossRuntimeModes("managed_r2");
@@ -3247,8 +3235,6 @@ if (selectedSuite === "all") {
   await pressureSheddingCanRemainOwnerSticky();
   await rssLatchedNodeRefusesAdmissionToSpare();
   await sqliteExplorerReadsHibernatedReplica();
-  await lazyShadowOnlyObservesRelease();
-  await lazyIdleNodeStopsAuthoritativeLeaseWrites();
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await markerGcRetiresOverlappingGenerationsWithoutOwnershipReads();
   await incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals();
@@ -3263,7 +3249,5 @@ if (selectedSuite === "all" || selectedSuite === "origins") {
   await stalledLeaseRenewalStillSelfFences();
   await watchdogAloneFencesWithinTheModelledBound();
   await stalledStorageFailsRequestsInBoundedTime();
-  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("managed_r2");
-  await lazyActiveNodeSelfFencesOnLeaseFailureAcrossModes("byo");
 }
 console.log("CMCP/standalone runtime mode matrix passed");

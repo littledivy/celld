@@ -13,7 +13,6 @@ fn presence_is_an_exact_projection_of_published_runtimes() {
             serving: true,
             cells: Vec::new(),
             activity: ActivitySnapshot::default(),
-            lazy_lease_shadow: Default::default(),
         }
     );
 
@@ -55,7 +54,6 @@ fn presence_is_an_exact_projection_of_published_runtimes() {
                 acquired: 2,
                 ..ActivitySnapshot::default()
             },
-            lazy_lease_shadow: Default::default(),
         }
     );
 }
@@ -116,7 +114,6 @@ fn fencing_atomically_withdraws_serving_and_the_resident_inventory() {
                 acquired: 1,
                 ..ActivitySnapshot::default()
             },
-            lazy_lease_shadow: Default::default(),
         }
     );
 }

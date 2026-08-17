@@ -34,7 +34,6 @@ FAST_SET=(
   "SmallShipped.cfg          CelldLease.tla          fail"  # same, small config
   "ReviewGap.cfg             CelldLease.tla          fail"  # BUG-3: expired install
   "CelldNodeLifecycle.cfg    CelldNodeLifecycle.tla  pass"
-  "LifecycleLazy.cfg         CelldNodeLifecycle.tla  pass"
   "ZombieNode.cfg            CelldNodeLifecycle.tla  fail"  # BUG-4: dead-forever node
   "BrokenLeaseTakeoverSkipsGate.cfg CelldLease.tla      fail" # the folded takeover gate: a seize over an open log loses the tail
   "BrokenLeaseRenewalDropsLog.cfg CelldLease.tla        fail" # renewals must carry the folded log fields through unchanged

@@ -19,7 +19,7 @@ use celld::ownership_store::{now_ms, BucketOwnership};
 use celld::peer_auth::{self, PeerAuth};
 use celld::runtime::{CohostedWorker, Replication, RuntimeFetch, RuntimeManager, RuntimeOptions};
 use celld_logic::{
-    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome, NodeLeaseMode,
+    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
     NodeLeaseRecord, NodeLeaseSpec, OpId, OwnerRecord, OwnershipOnEvict, Phase, RequestError,
     Route, State, StopCause, Timer, WebSocketKind, WorkerRoute,
 };
@@ -1018,7 +1018,6 @@ struct ActorIdentity {
     node: String,
     advertise: String,
     region: String,
-    managed: bool,
 }
 
 impl Actor {
@@ -1035,7 +1034,6 @@ impl Actor {
             node,
             advertise,
             region,
-            managed,
         } = identity;
         let ownership = if let Some(ownership) = ownership {
             ownership
@@ -1062,19 +1060,6 @@ impl Actor {
             Ownership::Memory(_) => random_process_generation(),
         };
         let ttl_ms = celld::env_vars::positive_or("CELLD_TTL_MS", 10_000)?;
-        let lease_mode_value = celld::env_vars::value("CELLD_LAZY_NODE_LEASE")?;
-        let lease_mode = match lease_mode_value.as_deref() {
-            Some("lazy") => NodeLeaseMode::Lazy,
-            Some("shadow") => NodeLeaseMode::Shadow,
-            Some("continuous") | None => NodeLeaseMode::Continuous,
-            Some(value) => anyhow::bail!(
-                "CELLD_LAZY_NODE_LEASE must be continuous, lazy, or shadow, not {value:?}"
-            ),
-        };
-        let lease_linger_ms = celld::env_vars::with_default(
-            "CELLD_LEASE_LINGER_MS",
-            if managed { 0 } else { ttl_ms },
-        )?;
         let lease_spec = NodeLeaseSpec {
             // Startup has already resolved the environment and CLI settings
             // into this validated internal address. Reading the environment
@@ -1085,8 +1070,6 @@ impl Actor {
             generation: std::env::var("CELLD_TEST_GENERATION").unwrap_or(process_generation),
             resume_generation,
             ttl_ms,
-            mode: lease_mode,
-            linger_ms: lease_linger_ms,
         };
         Ok(Self {
             node_log: Arc::new(std::sync::Mutex::new(None)),
@@ -1247,14 +1230,12 @@ impl Actor {
                         Event::CapacityRequestAt {
                             request,
                             cell: cell.clone(),
-                            now_ms: now_ms(),
                             now_mono_ms: self.started_at.elapsed().as_millis() as u64,
                         }
                     } else {
                         Event::RequestAt {
                             request,
                             cell: cell.clone(),
-                            now_ms: now_ms(),
                             now_mono_ms: self.started_at.elapsed().as_millis() as u64,
                         }
                     },
@@ -1506,7 +1487,6 @@ impl Actor {
                 self.drive(
                     Event::WakeHintAt {
                         cell,
-                        now_ms: now_ms(),
                         now_mono_ms: self.started_at.elapsed().as_millis() as u64,
                     },
                     in_flight,
@@ -1822,21 +1802,6 @@ impl Actor {
                     };
                     CompletedEffect::plain(Event::LocalCellsRead { result })
                 }));
-            }
-            Effect::ObserveNodeLeaseShadowRelease { sequence } => {
-                tracing::info!(
-                    event = "node_lease_shadow_release",
-                    node = %self.state.node(),
-                    sequence,
-                    "lazy lease shadow mode would stop renewal"
-                );
-            }
-            Effect::ObserveNodeLeaseReleased => {
-                tracing::info!(
-                    event = "node_lease_released",
-                    node = %self.state.node(),
-                    "no locally dependent cells; stopping node lease renewal"
-                );
             }
             Effect::ReadOwner { op, cell } => {
                 self.route_effect_started(&cell);
@@ -4768,7 +4733,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             node: node.clone(),
             advertise: advertise.clone(),
             region: settings.region.clone(),
-            managed: settings.control_plane,
         },
         resume_generation,
     )
@@ -4837,20 +4801,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         matches!(durability.as_str(), "bucket" | "fleet"),
         "CELLD_DURABILITY must be `bucket` or `fleet`"
     );
-    // Lazy lease mode releases the record's only writer while the fleet
-    // log rides that same record (lease-fold): a lapsed lease drops
-    // nudges, every folded-log write eats its full timeout, and a
-    // re-acquisition installs a stale slot object. Refuse the pair.
-    if durability == "fleet" {
-        anyhow::ensure!(
-            !matches!(
-                std::env::var("CELLD_LAZY_NODE_LEASE").as_deref(),
-                Ok("lazy")
-            ),
-            "CELLD_LAZY_NODE_LEASE=lazy is not supported with CELLD_DURABILITY=fleet: \
-             the folded node log needs a continuously held lease"
-        );
-    }
     let mut node_log_close: Option<Arc<celld::node_log::NodeLogManager>> = None;
     if let Ownership::Bucket(bucket_ownership) = &actor.ownership {
         if let (Some(replication), Some(spec)) = (

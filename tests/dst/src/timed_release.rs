@@ -729,7 +729,6 @@ fn a_wake_during_an_inflight_release_reads_ownership_instead_of_resuming() {
         &mut sim.state,
         Event::WakeHintAt {
             cell: "a".into(),
-            now_ms: sim.now_ms,
             now_mono_ms: sim.now_mono_ms,
         },
     );

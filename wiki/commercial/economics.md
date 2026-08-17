@@ -147,11 +147,11 @@ lease-renewal cost.
 The remaining cost lever is the lease lifecycle itself: acquire the R2 node
 lease on first cell ownership and release it when no cells remain, moving
 cost from "installed daemon × wall time" toward "active ownership × wall
-time." The decision core models this in shadow mode
-([`logic/lib.rs`](../../celld/crates/logic/lib.rs),
-`lazy_lease_shadow`); the enacted lifecycle still renews while a deployment
-is loaded. Free-tier economics should use measured active node-hours after
-the lazy lifecycle is enacted, not the current worst case.
+time." That lifecycle (and its shadow-mode model) was deleted on
+2026-08-17 (cleanup 51343846) after fleet maintenance ticks broke its
+zero-idle-I/O promise; the engine keeps only the continuous lifecycle. If
+free-tier economics revive the idea, it restarts as a design with the
+maintenance-quiescence question answered first.
 
 Managed bucket placement stays one physical R2 bucket per fleet: clean
 isolation, simple credentials, native metrics, easy deletion and export. R2

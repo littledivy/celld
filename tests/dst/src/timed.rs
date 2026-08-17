@@ -519,7 +519,6 @@ mod tests {
                 Event::RequestAt {
                     request: 999,
                     cell: "past-expiry".into(),
-                    now_ms: sim.now_ms,
                     now_mono_ms: sim.now_mono_ms,
                 },
             );

@@ -188,7 +188,9 @@ The lazy/shadow node-lease mode (`NodeAuthority::Lapsed`, `node_lease_waiters`,
 `LifecycleLazy.cfg`) exists for hosted-product economics that are deferred, and
 `optimizing-writes.md` records that fleet maintenance ticks already break its zero-idle-I/O
 promise. It is a few hundred lines across core, DST, and spec. A product call, not a protocol
-one; recorded here so it is not forgotten.
+one; recorded here so it is not forgotten. **Outcome (2026-08-17): deleted** in cleanup
+51343846 — net −1,600 lines, every `Lapsed` collapse mechanical, the sole non-lazy test in the
+suite rescued into `modes_explorer.ts`.
 
 ## Spec hygiene
 

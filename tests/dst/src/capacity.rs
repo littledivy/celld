@@ -135,7 +135,6 @@ fn stale_capacity_handoff_refuses_without_waiting_or_forwarding() {
         Event::CapacityRequestAt {
             request: 2,
             cell: "candidate".into(),
-            now_ms: 1_000,
             now_mono_ms: 10,
         },
     ));

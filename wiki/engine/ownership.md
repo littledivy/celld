@@ -78,8 +78,11 @@ layer).
 Hosted coordination does not change this: a hibernating DO WebSocket may
 carry deployment commands and advisory presence, but does not replace the
 per-node bucket lease — a DO outage must not interrupt serving or fencing.
-Hosted economics instead depend on lazy lease acquisition/release and short
-free-tier ownership linger.
+The lazy lease lifecycle that hosted economics once leaned on was deleted
+on 2026-08-17 (cleanup 51343846): fleet maintenance ticks broke its
+zero-idle-I/O promise, so the engine keeps exactly one lifecycle —
+continuous. Free-tier economics need a different lever when the hosted
+product resumes.
 
 Latency reality: S3 Standard ~20-30ms p50 small PUT/GET (fine for activation
 path, irrelevant steady-state); Express single-digit-ms claims are marketing but

@@ -46,7 +46,6 @@ pub struct PresenceSnapshot {
     pub serving: bool,
     pub cells: Vec<PresenceCell>,
     pub activity: ActivitySnapshot,
-    pub lazy_lease_shadow: LeaseLifecycleShadowBatch,
 }
 
 impl PresenceSnapshot {
@@ -193,56 +192,6 @@ pub struct NodeLeaseSpec {
     /// still-live generation.
     pub resume_generation: Option<String>,
     pub ttl_ms: u64,
-    pub mode: NodeLeaseMode,
-    pub linger_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NodeLeaseMode {
-    #[default]
-    Continuous,
-    Shadow,
-    Lazy,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeLeaseAuthorityAction {
-    Hold,
-    Renew,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LeaseLifecycleShadowSnapshot {
-    pub mode: NodeLeaseMode,
-    pub active_cells: usize,
-    pub serving_cells: usize,
-    pub idle_ms: u64,
-    pub linger_ms: u64,
-    pub lease_active: bool,
-    pub elapsed_since_ok_ms: u64,
-    pub elapsed_since_renew_ms: u64,
-    pub ttl_ms: u64,
-    pub shadow_release_reported: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LeaseLifecycleShadowExpected {
-    pub shadow_release: bool,
-    pub authority_action: NodeLeaseAuthorityAction,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LeaseLifecycleShadowDecision {
-    pub sequence: u64,
-    pub observed_at_ms: u64,
-    pub snapshot: LeaseLifecycleShadowSnapshot,
-    pub expected: LeaseLifecycleShadowExpected,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LeaseLifecycleShadowBatch {
-    pub dropped: u64,
-    pub decisions: Vec<LeaseLifecycleShadowDecision>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,13 +364,12 @@ pub enum Event {
         request: RequestId,
         cell: CellId,
     },
-    /// Production form of [`Event::Request`] with the sampled clocks needed
-    /// to acquire an idle lazy node lease. Untimed model slices retain the
-    /// compact variant above and use the state's last observed clocks.
+    /// Production form of [`Event::Request`] with the sampled clocks. Untimed
+    /// model slices retain the compact variant above and use the state's last
+    /// observed clocks.
     RequestAt {
         request: RequestId,
         cell: CellId,
-        now_ms: u64,
         now_mono_ms: u64,
     },
     /// A peer selected this node as a possible landing place for an unowned
@@ -431,7 +379,6 @@ pub enum Event {
     CapacityRequestAt {
         request: RequestId,
         cell: CellId,
-        now_ms: u64,
         now_mono_ms: u64,
     },
     /// Reserve an idle resident isolate for a top-level Worker request. The
@@ -512,7 +459,6 @@ pub enum Event {
     },
     WakeHintAt {
         cell: CellId,
-        now_ms: u64,
         now_mono_ms: u64,
     },
     OwnerRead {
@@ -671,14 +617,6 @@ pub enum Effect {
     /// Read the local cell inventory. This is emitted only after the initial
     /// node lease CAS replaced the exact certified predecessor generation.
     ReadLocalCells,
-    /// Shadow mode proposed the lazy release but deliberately retained
-    /// authority. The shell only records this decision; it performs no I/O.
-    ObserveNodeLeaseShadowRelease {
-        sequence: u64,
-    },
-    /// Lazy mode stopped renewing its idle node lease. The bucket object is
-    /// intentionally left to expire; this effect is observability only.
-    ObserveNodeLeaseReleased,
     ReadOwner {
         op: OpId,
         cell: CellId,

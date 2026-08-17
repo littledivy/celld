@@ -168,10 +168,10 @@ The first explicit non-seed corpus now lives privately as the golden table in
 holds named snapshots with the invariant and expected authority decision, and
 validates the REAL `celld_logic::lease::decide` — not a model copy. The same
 `conformance` gate runs the DST crate's unit tests and strict Clippy, 200,000
-seeded random decision snapshots, and seeded stateful lazy-lifecycle
-transitions, alongside the multi-node ownership and alarm schedules (`mnexec`).
-New shadow-canary disagreements still need a
-required ingestion/triage path before lazy leases can become the default.
+seeded random decision snapshots, and the multi-node ownership and alarm
+schedules (`mnexec`). The seeded lazy-lifecycle transitions and the
+shadow-canary ingestion question left with the lazy mode itself (deleted
+2026-08-17, cleanup 51343846).
 
 ---
 

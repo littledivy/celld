@@ -495,7 +495,6 @@ Deno.test("celld rejects malformed environment values before startup", async () 
       ["CELLD_OTEL", "true", "must be 0 or 1"],
       ["CELLD_TRUST_FORWARDED_HEADERS", "on", "must be 0 or 1"],
       ["CELLD_TTL_MS", "ten", "invalid value"],
-      ["CELLD_LAZY_NODE_LEASE", "on", "continuous, lazy, or shadow"],
     ] as const
   ) {
     const result = await runCli(["--help"], { [name]: value });

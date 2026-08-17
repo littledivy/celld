@@ -59,9 +59,8 @@ const harness = (name: string) =>
   });
 
 // The DST harness subsumed the p0f simulator: it drives the real `celld-logic`
-// core under the same fault model, reproduces every anti-vacuity tooth
-// (`mnexec`), and holds the lazy-lease-shadow oracle (`lazy_shadow`).
-// `tests/p0/p0f` was deleted; nothing was lost.
+// core under the same fault model and reproduces every anti-vacuity tooth
+// (`mnexec`). `tests/p0/p0f` was deleted; nothing was lost.
 //
 // The stages run in this order under `all`, and each one also runs alone by
 // name, because the whole gate takes longer than some callers can wait.

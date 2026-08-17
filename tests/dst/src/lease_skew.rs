@@ -22,8 +22,8 @@
 //! rewrites this header.
 
 use celld_logic::{
-    on_event, Effect, Event, HaltReason, LeaseCasOutcome, NodeLeaseMode, NodeLeaseRecord,
-    NodeLeaseSpec, OwnerRecord, State, Timer,
+    on_event, Effect, Event, HaltReason, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec,
+    OwnerRecord, State, Timer,
 };
 
 use crate::{config, node_config, one, op};
@@ -47,8 +47,6 @@ fn owner_node() -> State {
                 generation: "generation-1".into(),
                 resume_generation: None,
                 ttl_ms: TTL_MS,
-                mode: NodeLeaseMode::Continuous,
-                linger_ms: 0,
             },
         },
     ));
