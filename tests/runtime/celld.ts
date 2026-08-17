@@ -4682,6 +4682,69 @@ Deno.test("an evicted cell loses its memory and keeps its storage and name", asy
   }
 });
 
+/// A breakage belongs to the instance that broke, not to the isolate that
+/// hosted it.
+///
+/// A cell broken under a stub-mediated abort was recorded in `__brokenActors`,
+/// which nothing removed, so the cell refused every later RPC with the original
+/// reason for the life of the isolate -- including after an eviction handed it
+/// a newly constructed instance. The stub that carried the breakage outlived
+/// the residency too, and calling through it reached the released instance
+/// instead of failing.
+Deno.test("an evicted cell drops its breakage and the stub that carried it", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/residency.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-cell-residency-" });
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Keeper,Holder",
+    CELLD_TEST_DO_BINDINGS: "KEEPER=Keeper,HOLDER=Holder",
+    CELLD_TEST_DATA_DIR: dataDir,
+    // Both cells must be resident together: the stub is local only while the
+    // holder and the keeper share an isolate.
+    CELLD_MAX_RESIDENT_CELLS: "4",
+  });
+  const call = async (path: string) =>
+    await (await fetch(`${origin}${path}`)).json() as {
+      ok?: string;
+      error?: string;
+    };
+  const evictKeeper = async () => {
+    const residents = (await internalJson(origin, "/state")).body
+      .residents as string[];
+    const keeper = residents.find((scope) => scope.startsWith("Keeper:"));
+    assert(keeper, `no resident keeper in ${JSON.stringify(residents)}`);
+    assert((await fetch(`${internal(origin)}/evict/${keeper}`)).ok);
+  };
+  try {
+    assertEquals(await call("/ping"), { ok: "pong" });
+    // The control: the stub reaches the keeper for as long as it is resident.
+    assertEquals(await call("/hold"), { ok: "handle" });
+    assertEquals(await call("/held"), { ok: "handle" });
+
+    await evictKeeper();
+    // The stub was minted by the residency that ended, so it fails rather
+    // than reaching the instance the eviction released.
+    const held = await call("/held");
+    assert(
+      held.error?.includes("no longer runs on this node"),
+      `a stub of an evicted cell must fail loudly, got ${JSON.stringify(held)}`,
+    );
+
+    assertEquals(await call("/hold"), { ok: "handle" });
+    assert((await call("/break")).error);
+    // The second control: while the residency lasts, the breakage stands.
+    assert((await call("/ping")).error, "a broken cell must refuse RPC");
+
+    await evictKeeper();
+    assertEquals(await call("/ping"), { ok: "pong" });
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 /// A cell scope becomes a path component under the data directory and a key
 /// under the bucket prefix, so a scope carrying its own path segments walks out
 /// of both. `fetch` normalises `..` away before the request leaves, so the

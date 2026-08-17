@@ -468,19 +468,21 @@ pub(super) fn adopt_cell(
     // target checked against what is already on the stack; correctness
     // first.
     //
-    // The script also releases the instance, on both edges: the give-back
-    // frees whatever the application left on its fields — memory the node
-    // cannot shed, because the cell has left residency — and the take-in stops
-    // a stale instance spanning two epochs, which corrupts rather than leaks
-    // (#76). Neither deletion loses anything: `getWebSockets` reads the host
-    // registry, so a hibernated cell keeps its sockets, and
-    // `register_actor_name` persists the id name before writing it here, so
-    // the take-in below reads it back.
+    // The script also releases everything the isolate holds for this cell's
+    // residency, on both edges: the give-back frees what the application left
+    // behind — memory the node cannot shed, because the cell has left
+    // residency — and the take-in stops state spanning two epochs, which
+    // corrupts rather than leaks. `__cell.release` lives in the harness
+    // because what a residency owns is decided by the maps that hold it; this
+    // side only says when.
+    //
+    // The release loses nothing the cell needs back: `register_actor_name`
+    // persists the id name before writing it here, so the take-in below reads
+    // it back.
     let source = format!(
         "(() => {{ const s = {cell:?}; \
          delete __cell.owned[s]; \
-         delete __cell.instances[s]; \
-         delete __cell.idNames[s]; }})();"
+         __cell.release(s); }})();"
     );
     let code = v8::String::new(tc, &source).unwrap();
     let script = v8::Script::compile(tc, code, None).ok_or_else(|| anyhow!("adopt compile"))?;

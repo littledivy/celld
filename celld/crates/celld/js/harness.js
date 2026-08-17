@@ -1924,6 +1924,44 @@ const __actorBreak = (scope, reason) => {
     if (entry.scope === scope)
       __ctxAbort(entry.ctx, new __ActorAbort(reason));
 };
+// Everything this isolate holds for one cell scope that belongs to the
+// cell's residency rather than to the isolate, so a fresh instance
+// inherits none of it. `adopt_cell` calls this on both edges: the
+// give-back frees it, the take-in guarantees that no epoch spans.
+// Storage is not here — `stop_cell` closes it host-side — and sockets
+// live in the host registry, so a hibernated cell keeps them.
+const __cellRelease = (scope) => {
+  delete __cell.instances[scope];
+  delete __cell.idNames[scope];
+  __brokenActors.delete(scope);
+  // An abandoned block never runs `__blockLeave`, leaving `shut` above
+  // zero for a scope with no critical section. This is an invariant
+  // rather than a fix: an eviction cannot abandon a block, because the
+  // block holds the cell's gate and a cell with an event in flight is
+  // not given back. Only a stop that waits for nobody -- a fence, a
+  // reset, a clean reload -- reaches it, and by then the only reader
+  // left is a stub minted in the next epoch, which reads `holder` for
+  // one microtask before the next acquire overwrites it. Cheap to hold,
+  // and it keeps the rule whole: the release drops everything this
+  // isolate keys by the scope.
+  __cellBlocks.delete(scope);
+  // An entry holds `target`, which can be an object the released
+  // instance owns. Dropping it ends that reachability; `released` is
+  // what an already-revived handle reads, since it holds its entry
+  // directly and never looks in this map again.
+  for (const entry of __stubEntries.values()) {
+    if (entry.scope !== scope) continue;
+    entry.released = true;
+    __stubEntries.delete(entry.id);
+    // Break in-flight ops as an abort would, but not through
+    // `__actorBreak`: that records the scope broken for the life of the
+    // isolate, which is the state this function drops.
+    __ctxAbort(entry.ctx, new __ActorAbort(__releasedStubError()));
+  }
+};
+const __releasedStubError = () => new Error(
+  "The Durable Object that returned this RPC stub no longer runs on " +
+  "this node.");
 const __disposeStub = (meta) => {
   if (meta.disposed) return;
   meta.disposed = true;
@@ -2449,6 +2487,10 @@ const __rpcWalk = async (root, path, args, entrypointRoot) => {
 const __stubOp = (meta, path, args) => {
   if (meta.disposed) return Promise.reject(__stubDisposedError());
   const entry = meta.entry;
+  // The cell that minted this stub left residency, so `entry.target`
+  // belongs to an instance this node released. The stub fails here
+  // rather than calling into it.
+  if (entry.released) return Promise.reject(__releasedStubError());
   // A stub rooted in an aborted context is broken: reject with the
   // abort reason, before and after the dispatch (the target may
   // abort its own context mid-call). Gated on one field read.
@@ -3546,6 +3588,7 @@ globalThis.__cell = {
   deleteAllDeletesAlarm: false,
   compat: { jsRpc: false, fetcherGetPutDelete: false },
   makeNamespace,
+  release: __cellRelease,
 };
 // `cloudflare:workers` module surface. The DO base class sets ctx/env the
 // way `class X extends DurableObject` expects; env aliases the cell env.
