@@ -1126,10 +1126,122 @@ fn workerd_sql_to_array_stops_materializing_after_heap_limit_condemnation() {
                 {"v": 4},
                 {"v": 5},
             ],
-            "nonEmptyError": "result set is too large to fit in memory",
+            // A deliberate divergence: workerd's "result set is too large to
+            // fit in memory" accuses the query, and the guard reads the heap.
+            // See cpp-ports/sql-toarray-oom-cases.md.
+            "nonEmptyError": concat!(
+                "the isolate is over its V8 heap limit, so it stopped ",
+                "materializing a result set (see CELLD_V8_HEAP_LIMIT_MB)",
+            ),
             "emptyRows": [],
         }),
     );
+}
+
+/// celld#41. The condemnation flag used to latch for the life of the process,
+/// so one burst left the cell answering 500 to every later request.
+#[test]
+fn heap_limit_condemnation_lifts_once_the_heap_drains() {
+    let database = TestDatabase::new();
+    let worker = test_worker(&database.scope, false);
+
+    let condemned = rpc(&worker, &database.scope, "exerciseSqlToArrayHeapLimit");
+    assert_ne!(condemned["nonEmptyError"], "");
+
+    assert_eq!(
+        rpc(
+            &worker,
+            &database.scope,
+            "probeSqlToArrayAfterCondemnation",
+        ),
+        json!([{"v": 1}, {"v": 2}, {"v": 3}]),
+    );
+}
+
+/// celld#41, and the harder half of it. Clearing the flag is not enough on its
+/// own: an idle cell allocates nothing, so V8 collects nothing and the reading
+/// that decides recovery is a reading of dead objects. Recovery has to force a
+/// collection to see through it.
+#[test]
+fn heap_limit_condemnation_lifts_through_a_dead_heap() {
+    let database = TestDatabase::new();
+    let worker = test_worker(&database.scope, false);
+
+    let filled = rpc(&worker, &database.scope, "condemnWithADeadHeap");
+    let share = filled["share"].as_f64().expect("a heap share");
+    assert!(
+        share >= 0.75,
+        "the heap must sit over the recovery share, or the test proves \
+         nothing: {share}",
+    );
+
+    assert_eq!(
+        rpc(
+            &worker,
+            &database.scope,
+            "probeSqlToArrayAfterCondemnation",
+        ),
+        json!([{"v": 1}, {"v": 2}, {"v": 3}]),
+    );
+}
+
+/// celld#41. A cell that accepts more hibernatable sockets than it can carry
+/// serves none of them, so an isolate near its heap limit refuses the accept
+/// and the error names the heap.
+#[test]
+fn a_cell_near_its_heap_limit_refuses_a_hibernatable_websocket() {
+    let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+    let scope = format!("WebSocketHibernationDO:{sequence}");
+    let _database = TestDatabase::for_scope(scope.clone());
+    let worker = test_worker(&scope, false);
+    let headers = vec![("Upgrade".to_string(), "websocket".to_string())];
+
+    assert_eq!(
+        rpc_with_args(&worker, &scope, "forceHeapAdmissionRefusal", "[true]"),
+        json!({"forced": true}),
+    );
+
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let refused = cell_event(
+        &worker,
+        CellJob::Fetch {
+            request_id: None,
+            scope: scope.clone(),
+            name: None,
+            url: "http://example.com/hibernation".to_string(),
+            method: "GET".to_string(),
+            body: Vec::new(),
+            headers: headers.clone(),
+            reply,
+            order: None,
+        },
+        receive,
+    );
+    let refused = match refused {
+        Ok(response) => panic!(
+            "an isolate near its heap limit accepted a WebSocket: {}",
+            response.status,
+        ),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        refused.contains("V8 heap limit") && refused.contains("refused a WebSocket"),
+        "the refusal must name the heap: {refused}",
+    );
+
+    assert_eq!(
+        rpc_with_args(&worker, &scope, "forceHeapAdmissionRefusal", "[false]"),
+        json!({"forced": false}),
+    );
+    let accepted = fetch_do_with_headers(
+        &worker,
+        &scope,
+        "http://example.com/hibernation",
+        "GET",
+        "",
+        &headers,
+    );
+    assert_eq!(accepted.status, 101);
 }
 
 #[test]

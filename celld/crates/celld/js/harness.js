@@ -696,7 +696,9 @@ class SqlCursor {
       if (result.done) return rows;
       rows.push(result.value);
       if (__heap_limit_excessively_exceeded())
-        throw new Error("result set is too large to fit in memory");
+        throw new Error(
+          "the isolate is over its V8 heap limit, so it stopped " +
+          "materializing a result set (see CELLD_V8_HEAP_LIMIT_MB)");
     }
   }
   one() {
@@ -1271,6 +1273,10 @@ class DurableObjectState {
     return JSON.parse(__ws_list(this._scope, tag)).map((row) => __socketFromRow(row));
   }
   acceptWebSocket(ws, tags = []) {
+    if (__heap_over_admission_share())
+      throw new Error(
+        "the isolate is near its V8 heap limit, so it refused a " +
+        "WebSocket (see CELLD_V8_HEAP_LIMIT_MB)");
     ws._target = { id: ws._id, scope: this._scope };
     if (ws._peer) ws._peer._target = ws._target;
     ws._hibernatable = true;

@@ -64,7 +64,7 @@ by category:
 | RPC | **Yes**, for most of the surface. See [RPC](#rpc). |
 | Streams | **Yes.** This includes byte streams, BYOB readers, `tee`/`pipeTo`/`pipeThrough`, `IdentityTransformStream`, `FixedLengthStream`, and `CompressionStream`/`DecompressionStream`. Gap: `ReadableStream.from()`. |
 | Encoding | **Yes**: `TextEncoder`/`TextDecoder` (legacy encodings included), encoder and decoder streams, `atob`/`btoa`. |
-| WebSockets | **Yes**, inbound (hibernatable, with attachments) and outbound. An attachment holds anything that structured clone accepts. Auto-response works: `setWebSocketAutoResponse` answers a matched message without a wake of the cell. Gap: `getTags()`. |
+| WebSockets | **Yes**, inbound (hibernatable, with attachments) and outbound. An attachment holds anything that structured clone accepts. Auto-response works: `setWebSocketAutoResponse` answers a matched message without a wake of the cell. Gap: `getTags()`. Divergence: `acceptWebSocket()` throws when the isolate is near its V8 heap limit (see [Isolate heap limit](#isolate-heap-limit)). |
 | Web Crypto | **Partial**: `digest` (including MD5), HMAC sign and verify, AES-GCM, RSA-OAEP decrypt, Ed25519 and ECDSA-P256 sign, and `verify` for RSASSA-PKCS1-v1_5 and ECDSA-P256 (RS256 and ES256 JWTs). `importKey` and `exportKey` handle `spki`, `pkcs8`, `jwk` and `raw` for RSA, EC (P-256, P-384, P-521), Ed25519 and X25519, validating at import; keys cross to `node:crypto` through `KeyObject.from()`. `generateKey` covers AES, HMAC, RSA (OAEP, PKCS#1 v1.5, PSS), EC P-256 and Ed25519. Cloudflare's extensions `timingSafeEqual` and `DigestStream` (with CRC32, CRC32C and CRC64-NVME) are available. AES-CBC, AES-CTR and AES-GCM (12- or 16-byte IVs). ECDH `deriveBits` and `deriveKey` on P-256, P-384 and P-521. Missing: `wrapKey`/`unwrapKey`, RSA-PSS *signing*, HKDF and PBKDF2 through `deriveBits` (they are available through `node:crypto`). An algorithm that is not available throws. |
 | Web standards | **Yes**: `URL`, `URLSearchParams`, `URLPattern`, `AbortController`/`AbortSignal` (with `timeout()`, `any()`; a signal does **not** abort across an RPC call, and `signal.onabort` is accepted but never invoked — use `addEventListener('abort')`), `Blob`/`File`/`FormData`, `Event`/`EventTarget`, `DOMException`, `queueMicrotask`, `structuredClone` (not conformant on exotic types), `navigator.userAgent`. |
 | WebAssembly | **Yes** (V8's own, without restrictions). A bundle can import a `.wasm` file as a compiled module, as on Cloudflare; see [WebAssembly](wasm.md). |
@@ -146,6 +146,31 @@ use the Wrangler-style unenv polyfills):
   global exists, the module does not), `node:worker_threads`, `node:vm`,
   `node:child_process`, and the others. Known silent gap: these
   currently give inert stubs. They do not fail the import.
+
+## Isolate heap limit
+
+Each isolate has a V8 heap limit, and celld defaults it to 128 MB to
+match a Durable Object on Cloudflare. `CELLD_V8_HEAP_LIMIT_MB` changes
+it. celld keeps an isolate that reaches this limit, and Cloudflare
+discards one. Two behaviors follow from that difference, and both
+diverge from workerd on purpose.
+
+`state.acceptWebSocket()` throws when the isolate uses more than 90% of
+the limit. A hibernatable WebSocket is state that the cell holds until
+the peer goes away, so a cell that accepts more sockets than it can
+carry serves none of them. The error names the heap and
+`CELLD_V8_HEAP_LIMIT_MB`. Cloudflare does not refuse the accept.
+
+`SqlStorage.Cursor.toArray()` throws a different message. workerd throws
+`result set is too large to fit in memory`. The guard tests the heap of
+the isolate and not the size of the result, so it fires for a query that
+returns one row, and the workerd message then names the wrong cause.
+celld names the heap instead.
+
+Neither state is permanent. celld measures the heap before each event
+and lifts the refusal when the heap drains. A restart of the process is
+not necessary. The [README](../README.md#operate-a-fleet) gives the
+thresholds.
 
 ## Compatibility flags
 

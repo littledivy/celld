@@ -175,6 +175,25 @@ set size, and celld reports this at startup. `CELLD_MAX_RSS_MB=0`
 disables the threshold and the cap together. When celld cannot read the size of
 the available memory, it applies a cap of 125% of an explicit threshold.
 
+Each isolate also has a V8 heap limit, and this limit is separate from the
+memory of the node. The default is 128 MB, and it matches the limit of a
+Durable Object on Cloudflare. Set `CELLD_V8_HEAP_LIMIT_MB` to change it. The
+limit decides how much state one isolate can hold, so it decides how many
+hibernatable WebSocket clients a cell can carry. Each client holds state in the
+heap. A cell holds approximately 50,000 clients with the default limit, and it
+needs approximately 512 MB to hold 100,000 clients.
+
+An isolate that uses more than 90% of this limit refuses a new hibernatable
+WebSocket, and the error names the heap. The refusal is not permanent, and the
+isolate accepts a WebSocket again when the use of the heap falls under 90%.
+
+An isolate that reaches the limit stops more than an accept. It also stops the
+materialization of a SQL result set, and that error names the heap too. celld
+measures the heap before each event, and the isolate serves again when the use
+of the heap falls under 75% of the limit. An idle isolate holds a dead heap
+until something allocates again, so celld forces a collection when a
+measurement is above that share. A restart of the process is not necessary.
+
 Under pressure, celld durably replicates and fences the least-recently used idle
 cells. It then publishes the cells as unowned without resetting their epochs.
 Those cells become inactive, and celld refuses to reacquire new unowned cells.

@@ -1191,6 +1191,44 @@ export class RuntimeStorageDO {
     return { fiveRows, nonEmptyError, emptyRows };
   }
 
+  // A second turn on the same isolate: condemnation lifts before this runs,
+  // because the heap that caused it has drained (celld#41).
+  probeSqlToArrayAfterCondemnation() {
+    return this.ctx.storage.sql.exec(
+      "SELECT column1 AS v FROM (VALUES (1), (2), (3))",
+    ).toArray();
+  }
+
+  // celld#41, the part a cleared flag alone does not cover: fill the heap
+  // over the recovery share, drop the reference, and condemn the isolate, so
+  // recovery has to collect before it can measure anything live.
+  condemnWithADeadHeap() {
+    for (
+      const hook of [
+        "__test_set_heap_limit_excessively_exceeded",
+        "__test_heap_share",
+      ]
+    ) {
+      if (typeof globalThis[hook] !== "function") {
+        throw new Error(`${hook} is unavailable`);
+      }
+    }
+
+    let garbage = [];
+    // 0.8 sits over the 0.75 recovery share and under the 0.9 admission
+    // share, so the heap is dead enough to matter and the isolate is not
+    // near enough to the limit to condemn itself on the way there.
+    for (let round = 0; round < 200 && __test_heap_share() < 0.8; round++) {
+      const chunk = [];
+      for (let i = 0; i < 20000; i++) chunk.push({ i, filler: "x".repeat(512) });
+      garbage.push(chunk);
+    }
+    const share = __test_heap_share();
+    garbage = null;
+    __test_set_heap_limit_excessively_exceeded(true);
+    return { share };
+  }
+
   async probeBlockConcurrencyAtDepth(enterCount) {
     const recurse = async (remaining) => {
       if (remaining > 0) {
@@ -2763,6 +2801,16 @@ export class FailingInitializationDO {
 export class WebSocketHibernationDO {
   constructor(state) {
     this.state = state;
+  }
+
+  // celld#41: stands in for a heap over the admission share, which a test
+  // cannot reach by allocating.
+  forceHeapAdmissionRefusal(force) {
+    if (typeof __test_force_heap_admission_refusal !== "function") {
+      throw new Error("heap-admission test hook is unavailable");
+    }
+    __test_force_heap_admission_refusal(force);
+    return { forced: force };
   }
 
   async fetch(request) {

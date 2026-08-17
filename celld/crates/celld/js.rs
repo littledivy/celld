@@ -1282,6 +1282,49 @@ impl WorkerIsolate {
         (self.isolate.lock(), self.cells.install())
     }
 
+    /// Lift condemnation from an isolate whose heap has drained.
+    ///
+    /// `near_heap_limit` latches a flag that nothing used to clear, so a cell
+    /// that reached its limit once stayed condemned until the process
+    /// restarted. The flag is re-read here, between turns rather than inside
+    /// one, because a handler must not see the isolate recover halfway
+    /// through.
+    ///
+    /// A heap still over the line buys one `low_memory_notification` and a
+    /// second reading. V8 stops collecting once it is past the limit, so a
+    /// drained isolate holds the dead heap until something allocates again —
+    /// without the forced collection the reading that decides recovery is a
+    /// reading of garbage. `HEAP_GC_NUDGE_INTERVAL` bounds the cost.
+    ///
+    /// Removing the callback with the original limit puts back the limit
+    /// `near_heap_limit` raised; re-adding it re-arms the guard.
+    fn recover_heap(&self, locker: &mut v8::Locker<'_>) {
+        let Some(state) = locker.get_slot::<Arc<HeapLimitState>>().cloned() else {
+            return;
+        };
+        if !state.excessively_exceeded.load(Ordering::Relaxed) {
+            return;
+        }
+        if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+            if !state.due_for_gc_nudge() {
+                return;
+            }
+            locker.low_memory_notification();
+            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+                return;
+            }
+        }
+        state.excessively_exceeded.store(false, Ordering::Relaxed);
+        let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
+        locker.remove_near_heap_limit_callback(near_heap_limit, state.limit);
+        locker.add_near_heap_limit_callback(near_heap_limit, data);
+        tracing::info!(
+            event = "isolate_heap_recovered",
+            limit_bytes = state.limit,
+            "isolate heap fell back under its limit, so it serves again"
+        );
+    }
+
     /// Localise the realm for one turn.
     ///
     /// **Taking the scope is the point.** Reaching a realm means touching
@@ -1324,9 +1367,64 @@ impl std::ops::DerefMut for Worker {
 const DEFAULT_V8_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 const V8_HEAP_EMERGENCY_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Default)]
+/// Share of the heap limit past which an isolate takes on no more retained
+/// state. It sits below the near-limit callback on purpose: this refuses one
+/// hibernatable socket while the isolate still works, where the callback
+/// fires once it no longer does.
+const HEAP_ADMISSION_SHARE: f64 = 0.9;
+
+/// Share of the heap limit under which a condemned isolate is condemned no
+/// more. Under `HEAP_ADMISSION_SHARE` by enough that recovery does not
+/// immediately re-admit into a heap that is about to fail again.
+const HEAP_RECOVERY_SHARE: f64 = 0.75;
+
+/// The shortest gap between two collections forced by `recover_heap`. A full
+/// collection of a 128 MB heap costs tens of milliseconds and a loaded cell
+/// begins many turns each second, so an unbounded nudge would spend more of a
+/// condemned isolate on collecting than on serving.
+const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
+
 struct HeapLimitState {
     excessively_exceeded: AtomicBool,
+    /// The limit V8 gave this isolate, before any emergency extension.
+    /// Recovery measures against this one because `near_heap_limit` raises
+    /// the current one.
+    limit: usize,
+    last_gc_nudge: Mutex<Option<Instant>>,
+    /// Test-only: a real heap over the admission share is unreachable from a
+    /// test, and the condemnation flag cannot stand in for it because
+    /// recovery clears that one at the next turn.
+    #[cfg(all(test, celld_internal_tests))]
+    forced_admission_refusal: AtomicBool,
+}
+
+impl HeapLimitState {
+    /// Whether a condemned isolate can pay for another forced collection.
+    ///
+    /// Rate-limited rather than once for each condemnation: the load can
+    /// still be live at the first reading and gone by the second, so a
+    /// one-shot nudge would leave the cell condemned exactly as before.
+    fn due_for_gc_nudge(&self) -> bool {
+        let Ok(mut last) = self.last_gc_nudge.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if last.is_some_and(|at| now.duration_since(at) < HEAP_GC_NUDGE_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+#[cfg(all(test, celld_internal_tests))]
+fn admission_refusal_forced(state: &HeapLimitState) -> bool {
+    state.forced_admission_refusal.load(Ordering::Relaxed)
+}
+
+#[cfg(not(all(test, celld_internal_tests)))]
+fn admission_refusal_forced(_state: &HeapLimitState) -> bool {
+    false
 }
 
 type SerializedPut = (String, Vec<u8>);
@@ -1437,6 +1535,14 @@ extern "C" fn near_heap_limit(
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
     current_heap_limit.saturating_add(V8_HEAP_EMERGENCY_BYTES)
+}
+
+/// Live heap use, as a share of `limit`.
+fn heap_share(isolate: &mut v8::Isolate, limit: usize) -> f64 {
+    if limit == 0 {
+        return 0.0;
+    }
+    isolate.get_heap_statistics().used_heap_size() as f64 / limit as f64
 }
 
 fn v8_heap_limit_bytes() -> usize {
@@ -1870,6 +1976,7 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
+        inner.recover_heap(&mut locker);
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -2717,7 +2824,13 @@ impl Worker {
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
-        let heap_limit_state = Arc::new(HeapLimitState::default());
+        let heap_limit_state = Arc::new(HeapLimitState {
+            excessively_exceeded: AtomicBool::new(false),
+            limit: original_heap_limit,
+            last_gc_nudge: Mutex::new(None),
+            #[cfg(all(test, celld_internal_tests))]
+            forced_admission_refusal: AtomicBool::new(false),
+        });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
             egress: config.egress,
@@ -2989,6 +3102,7 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
+        inner.recover_heap(&mut locker);
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -3074,6 +3188,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
     ops! { scope, global,
         "__heap_limit_excessively_exceeded" =>
             op_heap_limit_excessively_exceeded,
+        "__heap_over_admission_share" => op_heap_over_admission_share,
         "__ws_send" => websocket::op_ws_send,
         "__ws_send_binary" => websocket::op_ws_send_binary,
         "__ws_close" => websocket::op_ws_close,
@@ -3191,6 +3306,9 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__loader_count" => op_loader_count,
         "__test_set_heap_limit_excessively_exceeded" =>
             op_test_set_heap_limit_excessively_exceeded,
+        "__test_force_heap_admission_refusal" =>
+            op_test_force_heap_admission_refusal,
+        "__test_heap_share" => op_test_heap_share,
         "__sql_set_max_page_count_for_test" =>
             storage_ops::op_sql_set_max_page_count_for_test,
         "__sql_set_write_fault_for_test" => storage_ops::op_sql_set_write_fault_for_test,
@@ -4774,6 +4892,26 @@ fn op_heap_limit_excessively_exceeded(
         .is_some_and(|state| state.excessively_exceeded.load(Ordering::Relaxed));
     rv.set(v8::Boolean::new(scope, exceeded).into());
 }
+/// Whether this isolate is too close to its heap limit to retain more state.
+fn op_heap_over_admission_share(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let state = scope.get_slot::<Arc<HeapLimitState>>().cloned();
+    let over = match state {
+        // A condemned isolate admits nothing, whatever the heap now reads.
+        Some(state)
+            if state.excessively_exceeded.load(Ordering::Relaxed)
+                || admission_refusal_forced(&state) =>
+        {
+            true
+        }
+        Some(state) => heap_share(scope, state.limit) >= HEAP_ADMISSION_SHARE,
+        None => false,
+    };
+    rv.set(v8::Boolean::new(scope, over).into());
+}
 #[cfg(all(test, celld_internal_tests))]
 fn op_test_set_heap_limit_excessively_exceeded(
     scope: &mut v8::PinScope,
@@ -4785,6 +4923,32 @@ fn op_test_set_heap_limit_excessively_exceeded(
             .excessively_exceeded
             .store(args.get(0).boolean_value(scope), Ordering::Relaxed);
     }
+}
+#[cfg(all(test, celld_internal_tests))]
+fn op_test_force_heap_admission_refusal(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some(state) = scope.get_slot::<Arc<HeapLimitState>>() {
+        state
+            .forced_admission_refusal
+            .store(args.get(0).boolean_value(scope), Ordering::Relaxed);
+    }
+}
+/// Lets a test fill the heap to a share instead of to a byte count.
+#[cfg(all(test, celld_internal_tests))]
+fn op_test_heap_share(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let limit = scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .map(|state| state.limit)
+        .unwrap_or(0);
+    let share = heap_share(scope, limit);
+    rv.set(v8::Number::new(scope, share).into());
 }
 #[cfg(all(test, celld_internal_tests))]
 fn op_test_gc(
