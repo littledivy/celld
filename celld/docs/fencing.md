@@ -5,9 +5,11 @@ durable before celld acknowledges it. This page gives the mechanism
 behind each claim, so you can check the argument against the code.
 
 A short version first. The ownership records use conditional writes.
-The replication stream uses plain writes, because the epoch in the key
-is the fence. The acknowledgement path re-reads the ownership record,
-so a stale node cannot make a promise that the fleet does not keep.
+The bucket replication path uses plain writes, because the epoch in the key
+is the fence. The default node log can prove a write on peer disks before the
+bucket upload completes. A cold activation recovers that log before it reads
+the bucket. The acknowledgement path re-reads the ownership record, so a
+stale node cannot make a promise that the fleet does not keep.
 
 ## The ownership record
 
@@ -23,17 +25,19 @@ fresh epoch, and an epoch never has two writers.
 
 ## Replication and the epoch prefix
 
-The replicator copies the SQLite data of each cell to the bucket under
-an epoch prefix: `cells/<cell>/ltx/e<epoch>/`. These segment writes
-are plain, unconditional PUTs. That is intentional: the fence is the
-epoch in the key, not a condition on the request. A node that lost its
-ownership can continue to write, but its writes land in a superseded
-prefix. A restore selects the current lineage, so the stale node
-cannot corrupt the data of the new owner, and the data path pays no
-conditional-write cost.
+The replicator copies the SQLite data of each cell to the bucket under an
+epoch prefix: `cells/<cell>/ltx/e<epoch>/`. These segment writes are plain,
+unconditional PUTs. The tiering path can first combine segments from many
+cells into a node bundle, and it later drains each segment into its per-cell
+prefix.
 
-The prefix protects the data. It does not, alone, protect the promise
-to the client. The next two mechanisms close that gap.
+The epoch in the key is the fence, so the data path needs no conditional
+write. A node that lost ownership can continue to write, but its writes land
+in a superseded prefix. A restore selects the current lineage, so the stale
+node cannot corrupt the data of the new owner.
+
+The prefix protects the current owner from stale writes. The acknowledgement
+rule and the takeover recovery gate protect the durability promise.
 
 ## The acknowledgement rule (RPO=0)
 
@@ -47,23 +51,28 @@ acknowledgement for a write that the surviving lineage does not
 contain. The check is a read of the record, not a clock comparison, so
 a paused process or a skewed clock cannot pass it.
 
-## The epoch seal
+## The takeover recovery gate
 
-A restore selects the newest epoch prefix that contains data. A fenced
-node can append to that prefix after the takeover, because the segment
-writes are unconditional. Without a further rule, a later restore
-could read that appended tail: writes that no client saw acknowledged.
+The default fleet mode can acknowledge a write after all members of a node
+log ensemble store the write. The bucket upload can complete later. Each
+process session therefore creates a conditional node log record before its
+first fleet-durable acknowledgement.
 
-The seal closes this hole. The first activation that restores from an
-epoch writes a seal object (`e<epoch>.seal.json`) with a conditional
-create, and the seal fixes the highest transaction that any restore of
-that epoch can read. The conditional create means that the first
-restorer wins, so every later restore reads the same cut. Every
-acknowledged write sits at or below the seal, because the
-acknowledgement required an ownership read, and the takeover preceded
-the seal. The later writes of the fenced node sit above the seal, so
-they never return. If the seal write fails, the activation fails,
-because a restore of an unsealed prefix reopens the hole.
+A cold activation checks the log records of the prior owner before it reads
+the bucket. An absent record proves that the session never acknowledged past
+the bucket, and a sealed record proves that recovery completed. An open or
+recovering record makes the activation run recovery.
+
+Recovery uses compare-and-swap writes to fence the record. It seals the
+reachable followers, gathers their retained segments and bundles, and uploads
+the missing segments into the per-cell prefixes. Recovery then marks the log
+record as sealed with another compare-and-swap write. The activation cannot
+restore until this sequence completes.
+
+celld no longer writes an epoch seal object. A fixed restore cut can exclude
+an acknowledged segment that recovery or the bundle drain uploads later.
+After the recovery gate, a restore reads the newest complete LTX chain from
+the per-cell prefixes.
 
 ## Self-fencing
 
@@ -85,6 +94,11 @@ celld needs three properties from the object store:
 - Read-after-write consistency. A read after a successful write must
   return that write.
 
+The bucket adapter treats `AlreadyExists` and `Precondition` as clean
+conditional-write rejections. Azure uses `Precondition` for an HTTP 412
+response. The adapter keeps every other error ambiguous. A caller must
+reconcile an ambiguous error because the write can have changed the object.
+
 On an S3-compatible bucket, celld sends the `If-None-Match: *` and
 `If-Match` headers, and the condition compares the etag. Amazon S3,
 Cloudflare R2, and Tigris document these operations. celld's release
@@ -97,6 +111,17 @@ precondition and OAuth credentials, and the condition compares the
 object generation. celld does not send the S3 request dialect to
 Cloud Storage, because Cloud Storage does not apply `If-Match` to a
 PUT.
+
+An `az://` bucket selects Azure Blob Storage, where the NAME is the
+container. celld then sends the same `If-None-Match: *` and `If-Match`
+headers, and the condition compares the etag, because Put Blob applies
+both headers. Microsoft documents these operations.
+
+celld does not qualify Azure Blob Storage. The qualified stores are Amazon
+S3, Cloudflare R2, Tigris, and Google Cloud Storage. The `az://` backend is
+implemented, but no test of the conditional-write contract against a live
+Azure account exists. You must not run a production fleet on an `az://`
+bucket before that test passes.
 
 Some S3-compatible stores do not qualify. MinIO (the community
 edition), Backblaze B2, Hetzner Object Storage, and DigitalOcean

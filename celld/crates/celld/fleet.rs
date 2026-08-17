@@ -393,7 +393,10 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         options.endpoint = env("S3_ENDPOINT");
     }
     if !options.dry_run && options.bucket.is_none() {
-        bail!("celld deploy requires --bucket s3://NAME or gs://NAME (or CELLD_BUCKET)");
+        bail!(
+            "celld deploy requires --bucket s3://NAME, gs://NAME or az://CONTAINER \
+             (or CELLD_BUCKET)"
+        );
     }
     let built = deploy::build(&options)?;
     built.report();

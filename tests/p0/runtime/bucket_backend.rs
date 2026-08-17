@@ -1,16 +1,16 @@
 // Deterministic coverage for the bucket backend seam
-// (wiki/designs/gcs-support.md): spec parsing and backend selection,
-// the gs://-with-S3-options rejections, and the CAS token dialect. This
-// file is included inside `celld::bucket` through the
-// CELLD_CONFORMANCE_BUCKET_TESTS slot, so it reaches the module's
-// private items directly. What it deliberately does not cover: whether
-// a real provider maps precondition failures to Ok(None) — that is the
-// env-gated live test's job, and a mock cannot answer it. Nor does it
-// cover how `probe_cas_steps` classifies a store: the black-box suite
-// drives that through the real binary, against a fixture that can be
-// told to ignore or mishandle a precondition.
+// (wiki/designs/gcs-support.md, wiki/designs/azure-support.md): spec
+// parsing and backend selection, the gs://- and az://-with-foreign-option
+// rejections, and the CAS token dialect. This file is included inside
+// `celld::bucket` through the CELLD_CONFORMANCE_BUCKET_TESTS slot, so it
+// reaches the module's private items directly. What it deliberately does
+// not cover: whether a real provider maps precondition failures to
+// Ok(None) — that is the env-gated live test's job, and a mock cannot
+// answer it. Nor does it cover how `probe_cas_steps` classifies a store:
+// the black-box suite drives that through the real binary, against a
+// fixture that can ignore or mishandle a precondition.
 
-use super::{split_spec, Bucket, StaticCredentials, StorageBackend};
+use super::{split_spec, AzureEnv, Bucket, CloudSources, StaticCredentials, StorageBackend};
 use object_store::gcp::GoogleCloudStorageBuilder;
 
 /// A GCS builder that reads no `GOOGLE_*` environment and disables
@@ -25,6 +25,113 @@ fn google_env_independent_builder() -> GoogleCloudStorageBuilder {
     )
 }
 
+/// A minimal accepted `AZURE_*` environment: the account and an account
+/// key. The key must be valid base64, because `build()` decodes it.
+/// Supplying the environment explicitly keeps an ambient
+/// AZURE_STORAGE_SAS_KEY or AZURE_USE_AZURE_CLI from deciding the
+/// assertions below.
+fn azure_env(extra: &[(&str, &str)]) -> AzureEnv {
+    let mut pairs = vec![
+        ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+        ("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1hY2NvdW50LWtleQ=="),
+    ];
+    pairs.extend_from_slice(extra);
+    AzureEnv::from_pairs(pairs)
+}
+
+/// [`Bucket::open_with_sources`] with an environment-independent GCS
+/// builder and the accepted Azure environment.
+fn open(
+    spec: &str,
+    endpoint: Option<&str>,
+    credentials: Option<StaticCredentials>,
+) -> anyhow::Result<Bucket> {
+    open_with_azure(spec, endpoint, credentials, azure_env(&[]))
+}
+
+/// [`open`] with an explicit Azure environment, for the settings celld
+/// refuses.
+fn open_with_azure(
+    spec: &str,
+    endpoint: Option<&str>,
+    credentials: Option<StaticCredentials>,
+    azure: AzureEnv,
+) -> anyhow::Result<Bucket> {
+    Bucket::open_with_sources(
+        spec,
+        endpoint,
+        "unused-region",
+        credentials,
+        Some("test"),
+        CloudSources {
+            gcs: google_env_independent_builder(),
+            azure,
+        },
+    )
+}
+
+fn s3_credentials() -> StaticCredentials {
+    StaticCredentials {
+        access_key_id: "AKIA".into(),
+        secret_access_key: "secret".into(),
+        session_token: None,
+    }
+}
+
+// Live CAS contract against a real S3-compatible, GCS, or Azure bucket,
+// or against a pre-provisioned Azurite container. CELLD_CAS_LIVE keeps
+// this test out of the ordinary corpus gate. A mock cannot prove that a
+// provider applies a write precondition or maps its rejection correctly.
+//
+// Run `deno run -A tests/run.ts test` with these variables:
+//
+// S3-compatible:
+//   CELLD_CAS_LIVE=1 CELLD_CAS_BUCKET=<bucket> CELLD_CAS_ENDPOINT=<endpoint> AWS_*=...
+// GCS, with Application Default Credentials:
+//   CELLD_CAS_LIVE=1 CELLD_CAS_BUCKET=gs://<bucket>
+// Azure, with an account key or an identity:
+//   CELLD_CAS_LIVE=1 CELLD_CAS_BUCKET=az://<container> \
+//     AZURE_STORAGE_ACCOUNT_NAME=<account> AZURE_STORAGE_ACCOUNT_KEY=<key>
+// Azurite, after the container exists:
+//   CELLD_CAS_LIVE=1 CELLD_CAS_BUCKET=az://<container> \
+//     AZURE_STORAGE_USE_EMULATOR=true
+#[tokio::test]
+async fn put_cas_contract_against_real_bucket() {
+    if std::env::var("CELLD_CAS_LIVE").as_deref() != Ok("1") {
+        eprintln!("SKIP put_cas_contract_against_real_bucket: CELLD_CAS_LIVE is not 1");
+        return;
+    }
+    let name = std::env::var("CELLD_CAS_BUCKET").expect("CELLD_CAS_BUCKET");
+    let endpoint = std::env::var("CELLD_CAS_ENDPOINT").ok();
+    let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "auto".into());
+    // Only the S3 dialect takes static keys. Ambient AWS credentials must
+    // not change a GCS or Azure run into a mixed-configuration failure.
+    let s3_spec = !(name.starts_with("gs://") || name.starts_with("az://"));
+    let credentials = std::env::var("AWS_ACCESS_KEY_ID")
+        .ok()
+        .filter(|_| s3_spec)
+        .map(|access_key_id| StaticCredentials {
+            access_key_id,
+            secret_access_key: std::env::var("AWS_SECRET_ACCESS_KEY")
+                .expect("AWS_SECRET_ACCESS_KEY"),
+            session_token: std::env::var("AWS_SESSION_TOKEN").ok(),
+        });
+    let bucket = Bucket::open(
+        &name,
+        endpoint.as_deref(),
+        &region,
+        credentials,
+        Some("cas-test"),
+    )
+    .expect("open bucket");
+
+    bucket
+        .probe_cas()
+        .await
+        .expect("the store must keep the conditional-write contract");
+    eprintln!("CAS verified on {name}: create / reject-create / update / reject-stale");
+}
+
 #[test]
 fn spec_parsing_selects_the_backend_and_normalizes_the_prefix() {
     for (spec, backend, name, prefix) in [
@@ -35,14 +142,26 @@ fn spec_parsing_selects_the_backend_and_normalizes_the_prefix() {
         // gs:// selects the generation dialect.
         ("gs://bucket", StorageBackend::Gcs, "bucket", ""),
         ("gs://bucket/pre", StorageBackend::Gcs, "bucket", "pre/"),
-        // Prefixes normalize the same way for both dialects.
+        // az:// selects Azure Blob Storage, where NAME is the container
+        // and the second segment is the key prefix, exactly as it is on
+        // the other two schemes — the storage account is never in the
+        // spec.
+        ("az://container", StorageBackend::Azure, "container", ""),
         (
-            "gs://bucket/a//b/",
-            StorageBackend::Gcs,
-            "bucket",
+            "az://container/pre",
+            StorageBackend::Azure,
+            "container",
+            "pre/",
+        ),
+        // Prefixes normalize the same way for every dialect.
+        ("gs://bucket/a//b/", StorageBackend::Gcs, "bucket", "a/b/"),
+        ("s3://bucket/a//b/", StorageBackend::S3, "bucket", "a/b/"),
+        (
+            "az://container/a//b/",
+            StorageBackend::Azure,
+            "container",
             "a/b/",
         ),
-        ("s3://bucket/a//b/", StorageBackend::S3, "bucket", "a/b/"),
     ] {
         let (got_backend, got_name, got_prefix) = split_spec(spec);
         assert_eq!(got_backend, backend, "backend for {spec:?}");
@@ -53,15 +172,7 @@ fn spec_parsing_selects_the_backend_and_normalizes_the_prefix() {
 
 #[test]
 fn open_binds_the_gs_scheme_and_prefix() {
-    let bucket = Bucket::open_with_gcs_builder(
-        "gs://name/pre",
-        None,
-        "unused-region",
-        None,
-        Some("test"),
-        google_env_independent_builder(),
-    )
-    .expect("open gs bucket");
+    let bucket = open("gs://name/pre", None, None).expect("open gs bucket");
     assert_eq!(bucket.backend(), StorageBackend::Gcs);
     assert_eq!(bucket.scheme(), "gs");
     assert_eq!(bucket.name, "name");
@@ -69,42 +180,371 @@ fn open_binds_the_gs_scheme_and_prefix() {
 }
 
 #[test]
+fn open_binds_the_az_scheme_and_prefix() {
+    let bucket = open("az://container/pre", None, None).expect("open az bucket");
+    assert_eq!(bucket.backend(), StorageBackend::Azure);
+    assert_eq!(bucket.scheme(), "az");
+    assert_eq!(bucket.name, "container");
+    assert_eq!(bucket.prefix, "pre/");
+}
+
+#[test]
+fn az_uses_separate_primary_lease_cas_and_replica_transports() {
+    // Each open builds a new transport. The authority lease therefore
+    // cannot queue behind primary traffic, CAS writes use their retry-free
+    // transport, and replica uploads have an independent pool too.
+    let primary = open("az://container", None, None).expect("open primary az bucket");
+    let lease = open("az://container", None, None).expect("open lease az bucket");
+    let replica = super::azure_replica_store_with_env(&azure_env(&[]), "container")
+        .expect("open az replica store");
+
+    assert!(!std::sync::Arc::ptr_eq(&primary.store, &primary.cas_store));
+    assert!(!std::sync::Arc::ptr_eq(&primary.store, &lease.store));
+    assert!(!std::sync::Arc::ptr_eq(&primary.store, &replica));
+}
+
+#[test]
 fn gs_refuses_s3_endpoint_and_s3_static_credentials() {
     // The S3 dialect cannot fence on GCS (no If-Match on PUT), so mixed
     // configuration must fail at startup, not be reinterpreted.
-    let error = Bucket::open_with_gcs_builder(
-        "gs://name",
-        Some("https://minio.local:9000"),
-        "auto",
-        None,
-        None,
-        google_env_independent_builder(),
-    )
-    .err()
-    .expect("gs + endpoint must refuse");
+    let error = open("gs://name", Some("https://minio.local:9000"), None)
+        .err()
+        .expect("gs + endpoint must refuse");
     assert!(
         error.to_string().contains("endpoint"),
         "error names the endpoint: {error:#}"
     );
 
-    let credentials = StaticCredentials {
-        access_key_id: "AKIA".into(),
-        secret_access_key: "secret".into(),
-        session_token: None,
-    };
-    let error = Bucket::open_with_gcs_builder(
-        "gs://name",
-        None,
-        "auto",
-        Some(credentials),
-        None,
-        google_env_independent_builder(),
-    )
-    .err()
-    .expect("gs + static credentials must refuse");
+    let error = open("gs://name", None, Some(s3_credentials()))
+        .err()
+        .expect("gs + static credentials must refuse");
     assert!(
         error.to_string().contains("credentials"),
         "error names the credentials: {error:#}"
+    );
+}
+
+#[test]
+fn az_refuses_s3_endpoint_and_s3_static_credentials() {
+    // Azure speaks the same etag dialect as S3, but through a different
+    // client with different credentials, so an S3 endpoint or an S3 key
+    // pair addresses nothing here and must not be silently dropped.
+    let error = open("az://container", Some("https://minio.local:9000"), None)
+        .err()
+        .expect("az + endpoint must refuse");
+    assert!(
+        error.to_string().contains("endpoint"),
+        "error names the endpoint: {error:#}"
+    );
+
+    let error = open("az://container", None, Some(s3_credentials()))
+        .err()
+        .expect("az + static credentials must refuse");
+    assert!(
+        error.to_string().contains("credentials"),
+        "error names the credentials: {error:#}"
+    );
+}
+
+#[test]
+fn az_refuses_every_setting_outside_the_accepted_set() {
+    // celld accepts a storage account key, a managed identity, and a
+    // workload identity, on the public Azure cloud. Everything else in
+    // object_store's Azure surface refuses at startup, because a silently
+    // ignored credential surfaces later as a permission error that points
+    // at the container instead of the configuration, and a silently
+    // honored endpoint override points a fleet at another store.
+    //
+    // The first four are other credential sources. The next three are the
+    // escapes a denylist let through: a fabric endpoint retargets the
+    // client at OneLake, the four AZURE_FABRIC_* variables form a
+    // credential that wins ahead of the account key, and a skipped
+    // signature makes every request anonymous. The rest are endpoint and
+    // transport overrides celld sets itself.
+    for variable in [
+        "AZURE_STORAGE_SAS_KEY",
+        "AZURE_STORAGE_TOKEN",
+        "AZURE_CLIENT_SECRET",
+        "AZURE_USE_AZURE_CLI",
+        "AZURE_USE_FABRIC_ENDPOINT",
+        "AZURE_FABRIC_SESSION_TOKEN",
+        "AZURE_SKIP_SIGNATURE",
+        "AZURE_STORAGE_ENDPOINT",
+        "AZURE_MSI_ENDPOINT",
+        "AZURE_STORAGE_AUTHORITY_HOST",
+        "AZURE_DISABLE_TAGGING",
+        "AZURE_CONTAINER_NAME",
+        "AZURE_ALLOW_HTTP",
+    ] {
+        let error = open_with_azure(
+            "az://container",
+            None,
+            None,
+            azure_env(&[(variable, "true")]),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{variable} must refuse"));
+        assert!(
+            error.to_string().contains(variable),
+            "error names {variable}: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn az_accepts_a_managed_identity() {
+    // The two credentials that need no account key. Neither can be
+    // reached if the allowlist is too narrow, so pin them beside the
+    // refusals above.
+    let managed = AzureEnv::from_pairs([
+        ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+        ("AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000000"),
+    ]);
+    open_with_azure("az://container", None, None, managed).expect("managed identity must open");
+
+    // Each of the three selectors reaches the family on its own.
+    for selector in [
+        "AZURE_CLIENT_ID",
+        "AZURE_OBJECT_ID",
+        "AZURE_MSI_RESOURCE_ID",
+    ] {
+        let env = AzureEnv::from_pairs([
+            ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+            (selector, "00000000-0000-0000-0000-000000000000"),
+        ]);
+        open_with_azure("az://container", None, None, env)
+            .unwrap_or_else(|error| panic!("{selector} must open: {error:#}"));
+    }
+}
+
+#[test]
+fn az_refuses_two_managed_identity_selectors() {
+    // These three are not aliases, so the duplicate-alias check does not
+    // see them, and object_store resolves a pair by precedence instead:
+    // client_id, then object_id, then msi_res_id. The node would then
+    // authenticate as an identity the operator did not select, and the
+    // mistake would surface as a permission error against the container.
+    for (first, second) in [
+        ("AZURE_CLIENT_ID", "AZURE_OBJECT_ID"),
+        ("AZURE_CLIENT_ID", "AZURE_MSI_RESOURCE_ID"),
+        ("AZURE_OBJECT_ID", "AZURE_MSI_RESOURCE_ID"),
+    ] {
+        let env = AzureEnv::from_pairs([
+            ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+            (first, "00000000-0000-0000-0000-000000000000"),
+            (second, "22222222-2222-2222-2222-222222222222"),
+        ]);
+        let error = open_with_azure("az://container", None, None, env)
+            .err()
+            .unwrap_or_else(|| panic!("{first} with {second} must refuse"));
+        let message = error.to_string();
+        assert!(message.contains(first), "error names {first}: {error:#}");
+        assert!(message.contains(second), "error names {second}: {error:#}");
+    }
+}
+
+#[test]
+fn az_accepts_the_standard_aks_workload_identity_environment() {
+    // The AKS workload-identity webhook injects all four identity
+    // variables. Its public authority host commonly carries a trailing
+    // slash, so celld must accept and normalize that canonical spelling.
+    let workload = AzureEnv::from_pairs([
+        ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+        ("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com/"),
+        ("AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000000"),
+        ("AZURE_TENANT_ID", "11111111-1111-1111-1111-111111111111"),
+        ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/secrets/token"),
+    ]);
+    open_with_azure("az://container", None, None, workload).expect("workload identity must open");
+}
+
+#[test]
+fn az_refuses_a_non_public_authority_host() {
+    for authority in [
+        "https://login.microsoftonline.us/",
+        "https://identity.example.test/",
+    ] {
+        let env = AzureEnv::from_pairs([
+            ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+            ("AZURE_AUTHORITY_HOST", authority),
+            ("AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000000"),
+            ("AZURE_TENANT_ID", "11111111-1111-1111-1111-111111111111"),
+            ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/secrets/token"),
+        ]);
+        let error = open_with_azure("az://container", None, None, env)
+            .err()
+            .unwrap_or_else(|| panic!("authority host {authority:?} must refuse"));
+        assert!(
+            error.to_string().contains("AZURE_AUTHORITY_HOST"),
+            "error names the authority host: {error:#}"
+        );
+        assert!(
+            error.to_string().contains("public Azure"),
+            "error names the public-cloud policy: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn az_refuses_mixed_credential_families() {
+    for (label, extra) in [
+        (
+            "account key plus managed identity",
+            vec![("AZURE_OBJECT_ID", "22222222-2222-2222-2222-222222222222")],
+        ),
+        (
+            "account key plus workload identity",
+            vec![
+                ("AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000000"),
+                ("AZURE_TENANT_ID", "11111111-1111-1111-1111-111111111111"),
+                ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/secrets/token"),
+            ],
+        ),
+    ] {
+        let error = open_with_azure(
+            "az://container",
+            None,
+            None,
+            azure_env(extra.as_slice()),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{label} must refuse"));
+        assert!(
+            error.to_string().contains("credential families"),
+            "{label} names the mixed-family error: {error:#}"
+        );
+    }
+
+    let workload_and_managed = AzureEnv::from_pairs([
+        ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+        ("AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000000"),
+        ("AZURE_TENANT_ID", "11111111-1111-1111-1111-111111111111"),
+        ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/secrets/token"),
+        ("AZURE_OBJECT_ID", "22222222-2222-2222-2222-222222222222"),
+    ]);
+    let error = open_with_azure("az://container", None, None, workload_and_managed)
+        .err()
+        .expect("workload identity plus managed identity must refuse");
+    assert!(
+        error.to_string().contains("credential families"),
+        "mixed-family error is explicit: {error:#}"
+    );
+}
+
+#[test]
+fn az_refuses_duplicate_aliases_for_one_config_key() {
+    for (first, second) in [
+        ("AZURE_STORAGE_ACCOUNT_KEY", "AZURE_STORAGE_ACCESS_KEY"),
+        ("AZURE_CLIENT_ID", "AZURE_STORAGE_CLIENT_ID"),
+    ] {
+        let env = AzureEnv::from_pairs([
+            ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+            (first, "dGVzdC1hY2NvdW50LWtleQ=="),
+            (second, "dGVzdC1hY2NvdW50LWtleQ=="),
+        ]);
+        let error = open_with_azure("az://container", None, None, env)
+            .err()
+            .unwrap_or_else(|| panic!("aliases {first} and {second} must refuse"));
+        let message = error.to_string();
+        assert!(message.contains(first), "error names {first}: {error:#}");
+        assert!(message.contains(second), "error names {second}: {error:#}");
+    }
+}
+
+#[test]
+fn az_refuses_an_incomplete_workload_identity() {
+    for extra in [
+        vec![("AZURE_TENANT_ID", "11111111-1111-1111-1111-111111111111")],
+        vec![("AZURE_FEDERATED_TOKEN_FILE", "/var/run/secrets/token")],
+        vec![
+            ("AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000000"),
+            ("AZURE_TENANT_ID", "11111111-1111-1111-1111-111111111111"),
+        ],
+    ] {
+        let mut pairs = vec![("AZURE_STORAGE_ACCOUNT_NAME", "celldtest")];
+        pairs.extend(extra);
+        let error = open_with_azure(
+            "az://container",
+            None,
+            None,
+            AzureEnv::from_pairs(pairs),
+        )
+        .err()
+        .expect("an incomplete workload identity must refuse");
+        assert!(
+            error.to_string().contains("workload identity requires"),
+            "error names the complete workload family: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn az_ignores_an_unrecognized_azure_variable() {
+    open_with_azure(
+        "az://container",
+        None,
+        None,
+        azure_env(&[("AZURE_SOMETHING_OBJECT_STORE_DOES_NOT_PARSE", "value")]),
+    )
+    .expect("an unrecognized Azure variable must remain outside object_store configuration");
+}
+
+#[test]
+fn az_needs_a_storage_account() {
+    // The container is the spec's NAME, so the account has nowhere else
+    // to come from and its absence must be said plainly.
+    let env = AzureEnv::from_pairs([("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1hY2NvdW50LWtleQ==")]);
+    let error = open_with_azure("az://container", None, None, env)
+        .err()
+        .expect("az without an account must refuse");
+    assert!(
+        error.to_string().contains("AZURE_STORAGE_ACCOUNT_NAME"),
+        "error names the account variable: {error:#}"
+    );
+}
+
+#[test]
+fn the_emulator_switch_admits_no_second_reading() {
+    // Azurite is the one endpoint override celld allows. celld parses the
+    // switch itself and hands object_store a parsed bool, because
+    // object_store's own parse accepts y and n as well as true and false.
+    // A value only one of the two parsers accepts must fail loudly: if
+    // celld read it as "off" while the client read it as "on", celld
+    // would validate a production configuration while the client talked
+    // to a local Azurite, and two such nodes would each own every cell.
+    let env = AzureEnv::from_pairs([("AZURE_STORAGE_USE_EMULATOR", "true")]);
+    open_with_azure("az://container", None, None, env).expect("azurite must open");
+
+    for value in ["y", "on", "yes", "1extra", ""] {
+        let env = AzureEnv::from_pairs([
+            ("AZURE_STORAGE_ACCOUNT_NAME", "celldtest"),
+            ("AZURE_STORAGE_USE_EMULATOR", value),
+        ]);
+        // An empty value is dropped, so it leaves a plain account
+        // configuration; every other unrecognized value must refuse.
+        let opened = open_with_azure("az://container", None, None, env);
+        if value.is_empty() {
+            opened.expect("an empty emulator switch is no switch");
+            continue;
+        }
+        let error = opened
+            .err()
+            .unwrap_or_else(|| panic!("emulator switch {value:?} must refuse"));
+        assert!(
+            error.to_string().contains("AZURE_STORAGE_USE_EMULATOR"),
+            "error names the emulator switch: {error:#}"
+        );
+    }
+
+    // false is unambiguous, and it leaves the production requirements in
+    // place rather than skipping them.
+    let env = AzureEnv::from_pairs([("AZURE_STORAGE_USE_EMULATOR", "false")]);
+    let error = open_with_azure("az://container", None, None, env)
+        .err()
+        .expect("a disabled emulator still needs an account");
+    assert!(
+        error.to_string().contains("AZURE_STORAGE_ACCOUNT_NAME"),
+        "error names the account variable: {error:#}"
     );
 }
 
@@ -116,6 +556,10 @@ fn the_token_dialect_extracts_the_right_field_and_refuses_absence() {
     // S3 tokens are etags; the generation is ignored.
     let token = StorageBackend::S3.token(etag(), generation()).unwrap();
     assert_eq!(token, "\"etag-1\"");
+    // Azure tokens are etags too. Put Blob applies If-None-Match and
+    // If-Match, so Azure needs no dialect of its own.
+    let token = StorageBackend::Azure.token(etag(), generation()).unwrap();
+    assert_eq!(token, "\"etag-1\"");
     // GCS tokens are generations; the etag is ignored, because GCS
     // ignores etags on writes and a stored etag could never fence.
     let token = StorageBackend::Gcs.token(etag(), generation()).unwrap();
@@ -125,16 +569,26 @@ fn the_token_dialect_extracts_the_right_field_and_refuses_absence() {
     // the other dialect's field is present — never an empty token a
     // later conditional write would send as a real precondition.
     assert!(StorageBackend::S3.token(None, generation()).is_err());
-    assert!(StorageBackend::S3.token(Some(String::new()), generation()).is_err());
+    assert!(StorageBackend::S3
+        .token(Some(String::new()), generation())
+        .is_err());
+    assert!(StorageBackend::Azure.token(None, generation()).is_err());
+    assert!(StorageBackend::Azure
+        .token(Some(String::new()), generation())
+        .is_err());
     assert!(StorageBackend::Gcs.token(etag(), None).is_err());
-    assert!(StorageBackend::Gcs.token(etag(), Some(String::new())).is_err());
+    assert!(StorageBackend::Gcs
+        .token(etag(), Some(String::new()))
+        .is_err());
 }
 
 #[test]
 fn the_update_precondition_carries_the_token_in_the_dialect_field() {
-    let update = StorageBackend::S3.update("\"etag-1\"");
-    assert_eq!(update.e_tag.as_deref(), Some("\"etag-1\""));
-    assert_eq!(update.version, None, "S3 must not send a version");
+    for backend in [StorageBackend::S3, StorageBackend::Azure] {
+        let update = backend.update("\"etag-1\"");
+        assert_eq!(update.e_tag.as_deref(), Some("\"etag-1\""));
+        assert_eq!(update.version, None, "{backend:?} must not send a version");
+    }
 
     let update = StorageBackend::Gcs.update("1754868000000000");
     assert_eq!(update.version.as_deref(), Some("1754868000000000"));
@@ -145,7 +599,53 @@ fn the_update_precondition_carries_the_token_in_the_dialect_field() {
 }
 
 #[test]
+fn cas_rejection_classification_accepts_both_provider_conflict_errors_only() {
+    let source = || Box::new(std::io::Error::other("provider response"));
+    for error in [
+        object_store::Error::AlreadyExists {
+            path: "key".into(),
+            source: source(),
+        },
+        object_store::Error::Precondition {
+            path: "key".into(),
+            source: source(),
+        },
+    ] {
+        assert!(
+            super::is_clean_cas_rejection(&error),
+            "a first-writer-wins conflict must be a clean rejection: {error}"
+        );
+    }
+
+    let ambiguous = object_store::Error::Generic {
+        store: "test",
+        source: source(),
+    };
+    assert!(
+        !super::is_clean_cas_rejection(&ambiguous),
+        "an ambiguous provider error must remain Err"
+    );
+}
+
+#[test]
 fn the_replica_store_builds_for_a_gs_bucket() {
     super::gcs_replica_store_with_builder(google_env_independent_builder(), "name")
         .expect("build gs replica store");
+}
+
+#[test]
+fn the_replica_store_builds_for_an_az_container() {
+    // The replica lane narrows configuration the same way the fleet
+    // client does, so one seam decides both.
+    super::azure_replica_store_with_env(&azure_env(&[]), "container")
+        .expect("build az replica store");
+    let error = super::azure_replica_store_with_env(
+        &azure_env(&[("AZURE_USE_FABRIC_ENDPOINT", "true")]),
+        "container",
+    )
+    .expect_err("the replica lane must refuse a fabric endpoint too");
+    assert!(
+        error.to_string().contains("AZURE_USE_FABRIC_ENDPOINT"),
+        "error names the fabric endpoint: {error:#}"
+    );
 }

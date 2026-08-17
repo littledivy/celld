@@ -82,6 +82,12 @@ pub use client::object_store::ObjectStoreClient;
 #[cfg(feature = "s3")]
 pub use client::object_store::ObjectStoreConfig;
 
+/// Which object-metadata name carries an LTX header timestamp, behind the
+/// `s3` feature. Re-exported from
+/// [`crate::client::object_store::TimestampMetadataKey`].
+#[cfg(feature = "s3")]
+pub use client::object_store::TimestampMetadataKey;
+
 /// The underlying `object_store` crate, re-exported so a host can name the
 /// shared `Arc<dyn ObjectStore>` that [`ObjectStoreConfig::build_store`] returns
 /// and hand it to [`ObjectStoreClient::with_store`].

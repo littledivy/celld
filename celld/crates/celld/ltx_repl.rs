@@ -36,6 +36,7 @@ use celld_ltx::ObjectStoreConfig;
 use celld_ltx::Pos;
 use celld_ltx::Replica;
 use celld_ltx::ReplicaClient;
+use celld_ltx::TimestampMetadataKey;
 use celld_ltx::TXID;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
@@ -237,6 +238,9 @@ type CellHandle = Arc<Cell>;
 pub struct LtxRepl {
     /// Local root: cell dbs live at `watch/<cell>/ltx/e<epoch>/db.sqlite`.
     watch: PathBuf,
+    /// The object-metadata name for an LTX header timestamp. Azure refuses
+    /// a hyphen in a metadata name, so the fleet bucket's dialect picks it.
+    timestamp_metadata_key: TimestampMetadataKey,
     bucket: String,
     /// The bucket spec's key prefix: empty, or slash-terminated.
     prefix: String,
@@ -280,6 +284,7 @@ impl LtxRepl {
         ));
         Self {
             watch: watch.to_path_buf(),
+            timestamp_metadata_key: TimestampMetadataKey::default(),
             bucket: "test".into(),
             prefix: String::new(),
             endpoint: None,
@@ -308,6 +313,7 @@ impl LtxRepl {
         Self::assemble(
             watch,
             store,
+            TimestampMetadataKey::default(),
             "test".into(),
             String::new(),
             None,
@@ -332,14 +338,24 @@ impl LtxRepl {
     ) -> anyhow::Result<Self> {
         let compaction = compaction_config_from_env()?;
         // Everything downstream of the store is backend-agnostic already,
-        // so the dialect decides construction and nothing else.
+        // so the dialect decides construction and the metadata name, and
+        // nothing else.
         let store = match backend {
             crate::bucket::StorageBackend::Gcs => crate::bucket::gcs_replica_store(&bucket)?,
+            crate::bucket::StorageBackend::Azure => crate::bucket::azure_replica_store(&bucket)?,
             crate::bucket::StorageBackend::S3 => {
                 node_config(&bucket, endpoint.as_deref(), &region, credentials.as_ref())
                     .build_store()
                     .map_err(|error| anyhow!("build shared object store: {error}"))?
             }
+        };
+        // Azure blob metadata names must be C# identifiers, so the standard
+        // Litestream key cannot carry its hyphen there. External Litestream
+        // tooling reads that key, therefore an az:// replica gives up
+        // Litestream-tool timestamp restore. celld never reads it back.
+        let timestamp_metadata_key = match backend {
+            crate::bucket::StorageBackend::Azure => TimestampMetadataKey::Underscore,
+            _ => TimestampMetadataKey::Litestream,
         };
         // The tiering flush interval: with a healthy shipper, at most one
         // upload per cell per interval; it is simultaneously the bucket lag
@@ -348,6 +364,7 @@ impl LtxRepl {
         Ok(Self::assemble(
             watch,
             store,
+            timestamp_metadata_key,
             bucket,
             prefix,
             endpoint,
@@ -365,6 +382,7 @@ impl LtxRepl {
     fn assemble(
         watch: &Path,
         store: Arc<dyn ObjectStore>,
+        timestamp_metadata_key: TimestampMetadataKey,
         bucket: String,
         prefix: String,
         endpoint: Option<String>,
@@ -396,6 +414,7 @@ impl LtxRepl {
         tokio::spawn(bundle_loop(cells.clone(), bundle_sink.clone(), flush_ms));
         Self {
             watch: watch.to_path_buf(),
+            timestamp_metadata_key,
             bucket,
             prefix,
             endpoint,
@@ -528,6 +547,7 @@ impl LtxRepl {
             self.credentials.as_ref(),
         );
         config.path = format!("{}cells/{cell}/ltx/e{epoch}", self.prefix);
+        config.timestamp_metadata_key = self.timestamp_metadata_key;
         ObjectStoreClient::with_store(config, self.store.clone())
     }
 
@@ -1688,5 +1708,6 @@ fn node_config(
         session_token,
         skip_verify: false,
         part_size: 0,
+        timestamp_metadata_key: TimestampMetadataKey::default(),
     }
 }

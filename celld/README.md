@@ -5,12 +5,13 @@ Self-hosted, distributed **Durable Objects**.
 celld is an open-source daemon that runs Cloudflare Workers and Durable
 Objects on your own machines. Each object is its own SQLite database.
 celld addresses an object by name and replicates it to a bucket that you
-own. The bucket can be S3-compatible or Google Cloud Storage. The nodes
-coordinate through that bucket alone, with no control plane and no
-consensus. Because every object is its own small database,
-applications shard by construction — the contention and blast-radius failures
-of one shared database are designed out, not managed. A cell that no node
-holds is inactive, and an inactive cell costs nearly nothing. Learn more at
+own. The bucket can be S3-compatible, Google Cloud Storage, or Azure
+Blob Storage. The nodes coordinate through that bucket alone, with no
+control plane and no consensus. Because every object is its own small
+database, applications shard by construction — the contention and
+blast-radius failures of one shared database are designed out, not
+managed. A cell that no node holds is inactive, and an inactive cell
+costs nearly nothing. Learn more at
 [celld.dev](https://celld.dev) or read the
 [documentation](https://celld.dev/docs).
 
@@ -18,9 +19,10 @@ holds is inactive, and an inactive cell costs nearly nothing. Learn more at
 
 Every `celld` node embeds V8 and executes Wrangler bundles. The fleet shares
 one bucket, which contains deployments, cell state, and small ownership
-records. The bucket can be S3-compatible or Google Cloud Storage. Object-storage compare-and-swap ensures that exactly one node owns a
-cell at a time, without a membership protocol, failure detector, or consensus
-service.
+records. The bucket can be S3-compatible, Google Cloud Storage, or Azure
+Blob Storage. Object-storage compare-and-swap ensures that exactly one
+node owns a cell at a time, without a membership protocol, failure
+detector, or consensus service.
 
 celld continuously replicates each cell's SQLite database to the bucket.
 When a cell moves, or when an inactive cell activates, its new owner restores
@@ -106,6 +108,26 @@ uses Application Default Credentials. celld rejects an S3 `--endpoint` for a
 ```sh
 celld deploy . --bucket gs://my-cells-bucket
 celld --bucket gs://my-cells-bucket --listen 0.0.0.0:8080 \
+  --internal-listen 10.0.0.12:8081 --advertise 10.0.0.12:8081
+```
+
+An `az://` bucket selects Azure Blob Storage, where the NAME is the
+container. The storage account comes from `AZURE_STORAGE_ACCOUNT_NAME`.
+celld requires exactly one storage account key, managed identity, or workload
+identity. An AKS workload identity uses `AZURE_AUTHORITY_HOST`,
+`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_FEDERATED_TOKEN_FILE`.
+The authority host must identify the public Azure cloud. A Microsoft Entra
+identity needs data-plane permission to read, write, list, and delete blobs.
+The `Storage Blob Data Contributor` role supplies these permissions. celld
+rejects an S3 `--endpoint` for an `az://` bucket, and it ignores the storage
+region. No test of the conditional-write contract against a live Azure
+account exists, so celld does not qualify an `az://` bucket for a production
+fleet:
+
+```sh
+export AZURE_STORAGE_ACCOUNT_NAME=myaccount
+celld deploy . --bucket az://my-cells-container
+celld --bucket az://my-cells-container --listen 0.0.0.0:8080 \
   --internal-listen 10.0.0.12:8081 --advertise 10.0.0.12:8081
 ```
 

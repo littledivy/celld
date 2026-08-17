@@ -70,7 +70,7 @@ it). All validated live on 2026-08-10:
   create / reject-create / update / reject-stale:
 
       CELLD_CAS_LIVE=1 CELLD_CAS_BUCKET=gs://celld-lab-dev \
-        cargo test -p celld put_cas_contract -- --nocapture
+        deno run -A tests/run.ts test
 
 - End-to-end smoke on `gs://celld-lab-dev/smoke` (prefix handling
   included): `celld deploy` of a SQLite counter DO (the deploy pointer

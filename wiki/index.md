@@ -103,6 +103,11 @@ door, certificates, and rollout are deleted mechanisms),
 [`storage-conformance.md`](designs/storage-conformance.md) (proving the bucket
 can fence, and what the probe deliberately skips).
 
+Implemented but not yet validated live:
+[`azure-support.md`](designs/azure-support.md) (the `az://` backend — the
+conditional-write contract awaits a run against a real Azure account, and its
+live checklist is in the record).
+
 Open: [`coordination-hardening.md`](designs/coordination-hardening.md) (the
 tracker for the Cellarium and TLA+ review findings),
 [`ltx-compaction.md`](designs/ltx-compaction.md) (the Litestream-aligned

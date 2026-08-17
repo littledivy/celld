@@ -4366,16 +4366,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let mut adapter_credential_version = None;
     let managed_storage = if settings.control_plane {
         // The control plane issues and validates S3-compatible storage
-        // only; celld's GCS client authenticates with OAuth, which the
-        // control plane's S3-shaped credentials cannot provide.
-        if settings
-            .bucket
-            .as_deref()
-            .is_some_and(|b| b.starts_with("gs://"))
-        {
-            anyhow::bail!(
-                "--control-plane storage is S3-compatible; a gs:// bucket runs without it"
-            );
+        // only. celld's GCS client authenticates with OAuth and its Azure
+        // client with an Azure identity or account key, and the control
+        // plane's S3-shaped credentials provide neither.
+        for scheme in ["gs://", "az://"] {
+            if settings
+                .bucket
+                .as_deref()
+                .is_some_and(|bucket| bucket.starts_with(scheme))
+            {
+                anyhow::bail!(
+                    "--control-plane storage is S3-compatible; a {scheme} bucket runs without it"
+                );
+            }
         }
         // The control plane issues one bucket per fleet and its enrollment
         // API rejects a bucket name holding a slash, so a prefix has neither
