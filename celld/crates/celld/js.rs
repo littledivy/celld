@@ -566,7 +566,8 @@ pub struct WsTarget {
 /// Encode a host response for the JS side. A text body crosses as a
 /// JS string (cheap, lossless), binary as a byte array, and a streaming body
 /// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
-/// for real DO responses. `ws_target` is carried only by the DO path.
+/// for real DO responses. `ws_target` is carried by the paths that can answer
+/// with a WebSocket upgrade: a Durable Object call and a service-binding call.
 fn encode_http_response(mut response: HttpResponse, ws_target: bool) -> String {
     let mut obj = serde_json::json!({
         "status": response.status,
@@ -3306,7 +3307,7 @@ fn op_svc_call_impl(
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => Ok(encode_http_response(response, false)),
+            Ok(Ok(response)) => Ok(encode_http_response(response, true)),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };

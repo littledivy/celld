@@ -2606,6 +2606,149 @@ Deno.test("celld co-hosts deployed service fetch, RPC, vars, and Durable Objects
   }
 });
 
+// A router Worker reaches a backend Worker over a service binding, and the
+// backend answers with a WebSocket upgrade from one of its cells. The upgrade
+// carries a target the host must bind the client connection to. That target
+// used to be dropped on the cross-script hop, so the client got a 101 whose
+// socket went nowhere and the browser closed it with 1006 (denoland/celld#149).
+Deno.test("celld carries a WebSocket upgrade across a service binding", async () => {
+  const s3 = new S3Fixture();
+  const root = await Deno.makeTempDir({ prefix: "celld-service-ws-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-service-ws-data-" });
+  const target = `${root}/target`;
+  const main = `${root}/main`;
+  await Deno.mkdir(`${target}/src`, { recursive: true });
+  await Deno.mkdir(`${main}/src`, { recursive: true });
+  await Deno.writeTextFile(
+    `${target}/src/index.js`,
+    `import { DurableObject } from "cloudflare:workers";
+    export class SocketCell extends DurableObject {
+      constructor(state, env) { super(state, env); this.state = state; }
+      fetch(request) {
+        if (request.headers.get("Upgrade") !== "websocket") {
+          return new Response("expected an upgrade", { status: 426 });
+        }
+        const pair = new WebSocketPair();
+        this.state.acceptWebSocket(pair[0]);
+        return new Response(null, { status: 101, webSocket: pair[1] });
+      }
+      webSocketMessage(socket, message) { socket.send("echo:" + message); }
+      webSocketClose(socket, code, reason) { socket.close(code, reason); }
+    }
+    export default {
+      fetch(request, env) {
+        return env.SOCKET_CELL.getByName("service-socket").fetch(request);
+      }
+    };`,
+  );
+  await Deno.writeTextFile(
+    `${target}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "socket-target",
+      main: "./src/index.js",
+      compatibility_date: "2026-08-02",
+      durable_objects: {
+        bindings: [{ name: "SOCKET_CELL", class_name: "SocketCell" }],
+      },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["SocketCell"] }],
+    }),
+  );
+  await Deno.writeTextFile(
+    `${main}/src/index.js`,
+    `export default {
+      fetch(request, env) { return env.TARGET.fetch(request); }
+    };`,
+  );
+  await Deno.writeTextFile(
+    `${main}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "socket-main",
+      main: "./src/index.js",
+      compatibility_date: "2026-08-02",
+      services: [{ binding: "TARGET", service: "socket-target" }],
+    }),
+  );
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  for (const project of [target, main]) {
+    const deployed = await new Deno.Command(binary, {
+      args: ["deploy", project, ...args],
+      env: { ...Deno.env.toObject(), ...credentials },
+      stdout: "null",
+      stderr: "piped",
+    }).output();
+    assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+  }
+
+  const { child, origin } = await start({
+    ...credentials,
+    CELLD_NODE: "socket-node",
+    CELLD_TEST_DATA_DIR: dataDir,
+  }, args);
+  const socket = new WebSocket(`${origin.replace("http://", "ws://")}/ws`);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("service-bound WebSocket did not open")),
+        10_000,
+      );
+      socket.addEventListener("open", () => {
+        clearTimeout(timeout);
+        resolve();
+      }, { once: true });
+      socket.addEventListener("error", () => {
+        clearTimeout(timeout);
+        reject(new Error("service-bound WebSocket failed to open"));
+      }, { once: true });
+    });
+    const echoed = new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("service-bound WebSocket did not echo")),
+        10_000,
+      );
+      socket.addEventListener("message", (event) => {
+        clearTimeout(timeout);
+        resolve(String(event.data));
+      }, { once: true });
+    });
+    socket.send("across the binding");
+    assertEquals(await echoed, "echo:across the binding");
+    const closed = new Promise<CloseEvent>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("service-bound WebSocket did not close")),
+        10_000,
+      );
+      socket.addEventListener("close", (event) => {
+        clearTimeout(timeout);
+        resolve(event);
+      }, { once: true });
+    });
+    socket.close(4200, "binding complete");
+    const close = await closed;
+    assertEquals(close.code, 4200);
+    assertEquals(close.wasClean, true);
+  } finally {
+    socket.close();
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(root, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld serves a response from the production V8 adapter", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/hello.js", import.meta.url).pathname,
