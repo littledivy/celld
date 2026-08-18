@@ -82,59 +82,141 @@ pub struct ActivationResult {
     pub restored: bool,
 }
 
-/// Enforce a byte ceiling over the preserved snapshots under `watch`,
-/// evicting least-recently-used first. The walk is layout-independent.
-/// `.hibernated` is the pre-2026-08-05 name and is still swept, or a node
-/// upgrading would keep those files forever without counting them.
-pub(crate) fn prune_watch(watch: &std::path::Path, max_bytes: u64) -> (usize, usize, u64) {
-    use celld_logic::cache::CacheEntry;
-    let mut paths = Vec::new();
-    let mut entries = Vec::new();
-    let mut stack = vec![watch.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
+/// Is this a preserved eviction snapshot? `.hibernated` is the pre-2026-08-05
+/// name and is still recognised, or a node upgrading would keep those files
+/// forever without counting them.
+fn is_snapshot(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "evicted" || ext == "hibernated")
+}
+
+/// The preserved-snapshot cache, held in memory so the prune does not have to
+/// walk the data directory to discover it has nothing to do.
+///
+/// `celld_logic::cache::plan_eviction` states the contract this exists to
+/// honour: "An empty result means the cache already fits — the common case,
+/// and it must never do I/O-worthy work then." The walk that used to feed it
+/// broke that promise, because finding out the cache already fits meant
+/// reading every directory under the watch root and stat-ing every entry in
+/// them, once a minute, forever.
+///
+/// Keyed by path rather than by cell and epoch: a reactivation may consume the
+/// *previous* epoch's snapshot, and either the current or the legacy name, so
+/// the path is the only key that covers every case uniformly.
+#[derive(Default)]
+pub(crate) struct PreservedCache {
+    entries: std::collections::BTreeMap<PathBuf, celld_logic::cache::CacheEntry>,
+    bytes: u64,
+    /// Prunes served since the index was last rebuilt from the filesystem.
+    /// `None` until the first adoption.
+    since_resync: Option<u32>,
+}
+
+/// Rebuild after this many prunes. The index is maintained at every point that
+/// creates or consumes a snapshot, but a failed rename or a file removed from
+/// outside would drift it. Over-counting is harmless -- the node evicts a
+/// little early -- while under-counting would let the cache grow past its
+/// ceiling unnoticed, which is the whole thing this bounds, so the truth is
+/// re-read periodically. At the 60 s prune period this is hourly.
+const RESYNC_EVERY: u32 = 60;
+
+impl PreservedCache {
+    /// Record a snapshot this process just created.
+    ///
+    /// The size and mtime are read from the file rather than assumed: `rename`
+    /// carries the original modification time, so stamping "now" here would
+    /// quietly reorder the LRU against what the filesystem actually holds.
+    pub(crate) fn insert(&mut self, path: PathBuf) {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
         };
-        for item in read.flatten() {
-            let path = item.path();
-            let Ok(meta) = item.metadata() else { continue };
-            if meta.is_dir() {
-                stack.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|ext| ext == "evicted" || ext == "hibernated")
-            {
-                let last_used_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                entries.push(CacheEntry {
-                    last_used_ms,
+        let entry = celld_logic::cache::CacheEntry {
+            last_used_ms: modified_ms(&meta),
+            bytes: meta.len(),
+        };
+        if let Some(previous) = self.entries.insert(path, entry) {
+            self.bytes = self.bytes.saturating_sub(previous.bytes);
+        }
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+    }
+
+    /// Drop a snapshot that has been consumed or deleted.
+    pub(crate) fn forget(&mut self, path: &std::path::Path) {
+        if let Some(entry) = self.entries.remove(path) {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+        }
+    }
+
+    /// Bring the cache under `max_bytes`, returning (kept, evicted, bytes).
+    ///
+    /// Answers without touching the filesystem whenever the cache already
+    /// fits, which is the steady state.
+    pub(crate) fn prune(&mut self, watch: &std::path::Path, max_bytes: u64) -> (usize, usize, u64) {
+        match self.since_resync {
+            // First prune of the process: adopt whatever a previous process
+            // left behind. The walk rebuilds from ground truth, so anything
+            // inserted before now is corrected rather than double-counted.
+            None => self.adopt(watch),
+            Some(count) if count >= RESYNC_EVERY => self.adopt(watch),
+            Some(count) => self.since_resync = Some(count + 1),
+        }
+        if self.bytes <= max_bytes {
+            return (self.entries.len(), 0, self.bytes);
+        }
+        let paths: Vec<PathBuf> = self.entries.keys().cloned().collect();
+        let entries: Vec<celld_logic::cache::CacheEntry> = self.entries.values().copied().collect();
+        let evict = celld_logic::cache::plan_eviction(&entries, max_bytes);
+        for &index in &evict {
+            let _ = std::fs::remove_file(&paths[index]);
+            self.forget(&paths[index]);
+        }
+        (self.entries.len(), evict.len(), self.bytes)
+    }
+
+    /// Read the preserved snapshots off disk and replace the index with them.
+    ///
+    /// The only walk left, and it runs once per process plus a periodic
+    /// resync. `file_type` answers the recursion question from the directory
+    /// entry itself, so a `stat` is spent only on the files that are actually
+    /// candidates -- the live databases, their WALs, their shared-memory
+    /// indexes and the meta directories are skipped on their names.
+    fn adopt(&mut self, watch: &std::path::Path) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.since_resync = Some(0);
+        let mut stack = vec![watch.to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            for item in read.flatten() {
+                let Ok(kind) = item.file_type() else { continue };
+                let path = item.path();
+                if kind.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !is_snapshot(&path) {
+                    continue;
+                }
+                let Ok(meta) = item.metadata() else { continue };
+                let entry = celld_logic::cache::CacheEntry {
+                    last_used_ms: modified_ms(&meta),
                     bytes: meta.len(),
-                });
-                paths.push(path);
+                };
+                self.bytes = self.bytes.saturating_add(entry.bytes);
+                self.entries.insert(path, entry);
             }
         }
     }
-    let total: u64 = entries.iter().map(|entry| entry.bytes).sum();
-    let evict = celld_logic::cache::plan_eviction(&entries, max_bytes);
-    // The kept bytes come out of the pass that already visits every evicted
-    // index, rather than from a membership test per entry. `evict` is a `Vec`,
-    // so asking it whether it holds each index made the accounting
-    // O(entries x evicted) -- 138 ms at 64k snapshots, on the blocking thread,
-    // every prune, to produce a number only the log line reads.
-    let mut freed = 0_u64;
-    for &index in &evict {
-        freed = freed.saturating_add(entries[index].bytes);
-        let _ = std::fs::remove_file(&paths[index]);
-    }
-    (
-        entries.len() - evict.len(),
-        evict.len(),
-        total.saturating_sub(freed),
-    )
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Copy a live database into a standalone snapshot. SQLite's backup API

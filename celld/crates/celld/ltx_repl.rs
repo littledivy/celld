@@ -48,7 +48,6 @@ use tracing::info;
 use tracing::warn;
 
 use crate::asyncrt;
-use crate::replication::prune_watch;
 use crate::replication::sqlite_snapshot;
 use crate::replication::ActivationOptions;
 use crate::replication::ActivationResult;
@@ -267,6 +266,10 @@ pub struct LtxRepl {
     restore_slots: Arc<Semaphore>,
     compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
     compaction_min_txids: u64,
+    /// Preserved eviction snapshots, tracked in memory so the local-cache
+    /// prune answers without walking the data directory. See
+    /// [`crate::replication::PreservedCache`].
+    preserved: Mutex<crate::replication::PreservedCache>,
     /// Woken when a gate ticket arrives, so the ship loop group-commits
     /// without polling.
     dirty_ship: Arc<Notify>,
@@ -469,6 +472,7 @@ impl LtxRepl {
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
             compaction_queue: compaction.map(start_compaction_loop),
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
+            preserved: Mutex::default(),
             dirty_ship,
             shipper,
             bundle_sink,
@@ -692,6 +696,10 @@ impl LtxRepl {
             info!(cell, epoch, "resumed clean local replica");
         } else if let Some(snapshot) = local_snapshot {
             std::fs::rename(&snapshot, &dst)?;
+            self.preserved
+                .lock()
+                .expect("preserved cache poisoned")
+                .forget(&snapshot);
             info!(cell, epoch, "reused local eviction snapshot");
             restored = true;
         } else if !fresh {
@@ -971,6 +979,11 @@ impl LtxRepl {
             let preserved = db.with_extension("evicted");
             if let Err(error) = std::fs::rename(&db, &preserved) {
                 warn!(cell, epoch, %error, "preserve local snapshot failed");
+            } else {
+                self.preserved
+                    .lock()
+                    .expect("preserved cache poisoned")
+                    .insert(preserved);
             }
         }
         // Clear the WAL/meta siblings and the live db regardless: a reactivation
@@ -1026,7 +1039,10 @@ impl LtxRepl {
     }
 
     pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
-        prune_watch(&self.watch, max_bytes)
+        self.preserved
+            .lock()
+            .expect("preserved cache poisoned")
+            .prune(&self.watch, max_bytes)
     }
 
     /// Close the replicator handle while retaining the live database and WAL
@@ -1103,8 +1119,12 @@ impl LtxRepl {
             .filter(|cell| !keep.contains(&(cell.id.clone(), cell.epoch)))
             .collect();
         for cell in &stale {
-            if let Some(parent) = self.db_path(&cell.id, cell.epoch).parent() {
+            let db = self.db_path(&cell.id, cell.epoch);
+            if let Some(parent) = db.parent() {
                 std::fs::remove_dir_all(parent)?;
+                let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
+                preserved.forget(&db.with_extension("evicted"));
+                preserved.forget(&db.with_extension("hibernated"));
             }
         }
         let remaining: std::collections::BTreeSet<_> = self
