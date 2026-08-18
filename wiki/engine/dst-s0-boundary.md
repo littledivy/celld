@@ -1,6 +1,7 @@
 # Whole-system DST S0 boundary
 
-Status: ported to the P0-inclusive `e9f177b8` baseline, 2026-08-18.
+Status: current through the S1 rolling checkpoint based on main `273fa773`,
+2026-08-18.
 
 S0 adds the execution domain, the steppable Actor, and the decision-tape
 substrate. It does not add a fault schedule or a distributed-systems coverage
@@ -10,7 +11,7 @@ real Actor.
 The executable inventory is
 [`tests/dst/boundary_audit.ts`](../../tests/dst/boundary_audit.ts). `deno task
 check` runs it. The inventory scans both Rust crates and fails when a site has
-no classification. Its current verdict is 399 classified sites and zero
+no classification. Its current verdict is 404 classified sites and zero
 unclassified sites.
 
 ## Boundary
@@ -170,16 +171,16 @@ The current classification totals are:
 
 | category | migrated | replaced | outside-with-reason |
 | --- | ---: | ---: | ---: |
-| spawn and blocking | 27 | 0 | 48 |
-| time | 71 | 0 | 83 |
-| RNG | 4 | 0 | 19 |
+| spawn and blocking | 28 | 0 | 48 |
+| time | 74 | 0 | 83 |
+| RNG | 5 | 0 | 19 |
 | process identity | 4 | 0 | 6 |
 | select | 7 | 1 | 15 |
 | iterated containers | 0 | 0 | 31 |
 | process globals | 21 | 3 | 51 |
 | SQLite callbacks | 0 | 0 | 8 |
-| **total** | **134** | **4** | **261** |
+| **total** | **139** | **4** | **261** |
 
-The sum is 399, and the unclassified count is zero. These counts describe a
+The sum is 404, and the unclassified count is zero. These counts describe a
 boundary inventory, not test coverage. An intentional boundary expansion must
 update the executable classifier and this page in the same change.

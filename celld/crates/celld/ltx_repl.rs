@@ -255,6 +255,9 @@ pub struct LtxRepl {
     /// One connection pool for the whole node, shared by every cell client.
     store: Arc<dyn ObjectStore>,
     ltx_host: LtxHost,
+    /// An explicit SQLite VFS for both managed connections. Production keeps
+    /// this unset; the deterministic World selects its host-callback shim.
+    vfs_name: Option<String>,
     cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     /// Woken when a cell's `committed` advances, so the background loop syncs
     /// without polling; a slow tick backstops any missed notification.
@@ -272,8 +275,8 @@ pub struct LtxRepl {
 }
 
 impl LtxRepl {
-    /// Private-corpus constructor over an injected store, so the epoch-seal
-    /// protocol runs against an in-memory bucket instead of S3.
+    /// Internal test constructor over an injected store, so the shipping
+    /// restore and replication path runs against an in-memory bucket.
     #[cfg(all(test, celld_internal_tests))]
     pub fn start_with_store_for_test(watch: &Path, store: Arc<dyn ObjectStore>) -> Self {
         Self::start_with_store(watch, store, None, 0)
@@ -287,6 +290,35 @@ impl LtxRepl {
         compaction: Option<CompactionConfig>,
         flush_ms: u64,
     ) -> Self {
+        Self::start_with_store_and_optional_vfs(watch, store, compaction, flush_ms, None)
+    }
+
+    /// Build the same loop topology and route managed SQLite through `vfs`.
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn start_with_store_on_vfs(
+        watch: &Path,
+        store: Arc<dyn ObjectStore>,
+        compaction: Option<CompactionConfig>,
+        flush_ms: u64,
+        vfs: &str,
+    ) -> Self {
+        Self::start_with_store_and_optional_vfs(
+            watch,
+            store,
+            compaction,
+            flush_ms,
+            Some(vfs.to_string()),
+        )
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    fn start_with_store_and_optional_vfs(
+        watch: &Path,
+        store: Arc<dyn ObjectStore>,
+        compaction: Option<CompactionConfig>,
+        flush_ms: u64,
+        vfs_name: Option<String>,
+    ) -> Self {
         Self::assemble(
             watch,
             store,
@@ -299,10 +331,11 @@ impl LtxRepl {
             compaction,
             flush_ms,
             deterministic_ltx_host(),
+            vfs_name,
         )
     }
 
-    /// Private-corpus constructor with additive L1 compaction enabled.
+    /// Internal test constructor with additive L1 compaction enabled.
     #[cfg(all(test, celld_internal_tests))]
     pub fn start_with_compaction_for_test(
         watch: &Path,
@@ -325,6 +358,7 @@ impl LtxRepl {
             }),
             0,
             deterministic_ltx_host(),
+            None,
         )
     }
 
@@ -374,6 +408,7 @@ impl LtxRepl {
             compaction,
             flush_ms,
             production_ltx_host(),
+            None,
         ))
     }
 
@@ -393,6 +428,7 @@ impl LtxRepl {
         compaction: Option<CompactionConfig>,
         flush_ms: u64,
         ltx_host: LtxHost,
+        vfs_name: Option<String>,
     ) -> Self {
         let cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>> = Arc::default();
         let dirty = Arc::new(Notify::new());
@@ -427,6 +463,7 @@ impl LtxRepl {
             credentials,
             store,
             ltx_host,
+            vfs_name,
             cells,
             dirty,
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
@@ -564,13 +601,24 @@ impl LtxRepl {
         let base = ObjPath::from(format!("{}cells/{cell}/ltx", self.prefix));
         let listing = self.store.list_with_delimiter(Some(&base)).await?;
         let mut best: Option<u64> = None;
+        #[cfg(all(test, celld_internal_tests))]
+        let restore_superseded =
+            asyncrt::sabotage_active(crate::host_services::EngineSabotage::RestoreSupersededEpoch);
+        #[cfg(not(all(test, celld_internal_tests)))]
+        let restore_superseded = false;
         for prefix in listing.common_prefixes {
             if let Some(epoch) = prefix
                 .filename()
                 .and_then(|name| name.strip_prefix('e'))
                 .and_then(|value| value.parse::<u64>().ok())
             {
-                best = Some(best.map_or(epoch, |current| current.max(epoch)));
+                best = Some(best.map_or(epoch, |current| {
+                    if restore_superseded {
+                        current.min(epoch)
+                    } else {
+                        current.max(epoch)
+                    }
+                }));
             }
         }
         Ok(best)
@@ -697,8 +745,18 @@ impl LtxRepl {
         // fall back to that listing.
         let dst_ = dst.clone();
         let ltx_host = self.ltx_host.clone();
+        let vfs_name = self.vfs_name.clone();
         let (db, seed) = asyncrt::blocking(move || {
-            let mut db = Db::open_with_host(&dst_, ltx_host)?;
+            #[cfg(all(test, celld_internal_tests))]
+            let mut db = match vfs_name.as_deref() {
+                Some(vfs_name) => Db::open_with_host_and_vfs(&dst_, ltx_host, vfs_name)?,
+                None => Db::open_with_host(&dst_, ltx_host)?,
+            };
+            #[cfg(not(all(test, celld_internal_tests)))]
+            let mut db = {
+                debug_assert!(vfs_name.is_none());
+                Db::open_with_host(&dst_, ltx_host)?
+            };
             let seed = db.pos().ok();
             anyhow::Ok((db, seed))
         })
@@ -783,6 +841,10 @@ impl LtxRepl {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        #[cfg(all(test, celld_internal_tests))]
+        if asyncrt::sabotage_active(crate::host_services::EngineSabotage::CoverTicketEarly) {
+            return Ok((position, celld_logic::ProofSource::Bucket));
+        }
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         let started = asyncrt::mono_ms();
@@ -883,7 +945,27 @@ impl LtxRepl {
             );
             return;
         }
-        self.release(cell, epoch);
+        self.remove_local(cell, epoch, preserve_local);
+    }
+
+    /// Discard a reset runtime without another durability attempt.
+    ///
+    /// The proof that triggered Reset already failed. Retrying it here can keep
+    /// the unproved database resident and contradicts Reset's keep-nothing
+    /// contract, so this path removes the handle and every live local file.
+    pub(crate) fn discard(&self, cell: &str, epoch: u64) {
+        self.remove_local(cell, epoch, false);
+    }
+
+    fn remove_local(&self, cell: &str, epoch: u64, preserve_local: bool) {
+        let removed = self
+            .cells
+            .lock()
+            .unwrap()
+            .remove(&(cell.to_string(), epoch));
+        if let Some(handle) = removed {
+            cancel_compaction(&handle);
+        }
         let db = self.db_path(cell, epoch);
         if preserve_local {
             let preserved = db.with_extension("evicted");
@@ -1381,6 +1463,11 @@ async fn sync_loop(
             let map = cells.lock().unwrap();
             map.values()
                 .filter(|c| {
+                    #[cfg(all(test, celld_internal_tests))]
+                    if asyncrt::sabotage_active(crate::host_services::EngineSabotage::HideDirtyCell)
+                    {
+                        return false;
+                    }
                     c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
                         && !bundling
                         && (!paced
@@ -1755,6 +1842,9 @@ fn deterministic_ltx_host() -> LtxHost {
                 .map_err(|error| HostTaskError::new(error.to_string()))
         },
     )
+    .with_compaction_input_drop(|| {
+        asyncrt::sabotage_active(crate::host_services::EngineSabotage::DropCompactionInput)
+    })
 }
 
 fn file_age(path: &Path) -> std::io::Result<Duration> {

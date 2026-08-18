@@ -6,10 +6,11 @@ behind each claim, so you can check the argument against the code.
 
 A short version first. The ownership records use conditional writes.
 The bucket replication path uses plain writes, because the epoch in the key
-is the fence. The default node log can prove a write on peer disks before the
-bucket upload completes. A cold activation recovers that log before it reads
-the bucket. The acknowledgement path re-reads the ownership record, so a
-stale node cannot make a promise that the fleet does not keep.
+is the fence. After a bucket proof, celld re-reads the ownership record and
+acknowledges the write only if the record still names this node. Every
+follower must fsync the write for a fleet proof. During a cold activation,
+celld recovers the prior node log before it reads the bucket. These paths
+stop a stale node from acknowledging a write that the fleet does not store.
 
 ## The ownership record
 
@@ -41,15 +42,17 @@ rule and the takeover recovery gate protect the durability promise.
 
 ## The acknowledgement rule (RPO=0)
 
-A gate holds the response of each write until the replicator proves
-that the write is in the bucket. After the proof, celld reads the
-ownership record one time, and celld acknowledges only if the record
-still names this node at this epoch. A partitioned node can commit
-locally and replicate into its own superseded prefix, but its
-ownership read shows the new owner, so the client never receives an
-acknowledgement for a write that the surviving lineage does not
-contain. The check is a read of the record, not a clock comparison, so
-a paused process or a skewed clock cannot pass it.
+A gate holds each write response until a durability proof covers the write.
+After a bucket proof, celld reads the ownership record one time. celld
+acknowledges only if the record still names this node at this epoch. A
+partitioned node can commit locally and replicate into its superseded prefix.
+The ownership read then shows the new owner, so celld does not acknowledge the
+write. The check reads the record instead of comparing a clock, so a paused
+process or a skewed clock cannot pass it.
+
+A fleet proof does not require this read. Every member of the follower
+ensemble must fsync the write. A takeover seals the prior node-log session
+before it restores, so the stale owner cannot complete another fleet proof.
 
 ## The takeover recovery gate
 
@@ -69,10 +72,24 @@ the missing segments into the per-cell prefixes. Recovery then marks the log
 record as sealed with another compare-and-swap write. The activation cannot
 restore until this sequence completes.
 
-celld no longer writes an epoch seal object. A fixed restore cut can exclude
-an acknowledged segment that recovery or the bundle drain uploads later.
-After the recovery gate, a restore reads the newest complete LTX chain from
-the per-cell prefixes.
+## Full-prefix restore
+
+celld no longer writes an epoch seal object. A restore selects the newest
+epoch prefix that contains LTX data, and it reads the full contiguous chain
+from transaction zero. A legacy `e<epoch>.seal.json` object does not limit
+this chain.
+
+A fenced node can append an unacknowledged tail to an older prefix. A later
+restore can expose that tail if it selects the prefix. This result does not
+violate the acknowledgement contract, because a failed or absent
+acknowledgement does not prove that the write is absent.
+
+A node-log recovery or a bundle drain can add an acknowledged follower tail
+after an earlier restore. A fixed restore cut stops at the transaction of that
+earlier restore, therefore it hides the recovered tail and loses acknowledged
+data. celld does not use a fixed restore cut. The full-prefix rule reads the
+complete chain, so a later restore returns the recovered tail and the
+acknowledgement contract holds.
 
 ## Self-fencing
 

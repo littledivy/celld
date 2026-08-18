@@ -12,7 +12,7 @@ use crate::machine::{
 };
 use crate::ownership_store::{now_ms, BucketOwnership};
 use crate::peer_auth::{self, PeerAuth};
-use crate::runtime::RuntimeManager;
+use crate::runtime::{CellHost, RuntimeManager};
 use anyhow::Context as _;
 use celld_logic::{
     on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
@@ -1023,7 +1023,7 @@ struct WsBarrier {
 pub struct Actor {
     state: State,
     pub ownership: Ownership,
-    runtime: Option<RuntimeManager>,
+    host: Option<CellHost>,
     /// The node-log manager, filled at boot once the log tier exists:
     /// the executor's RecoverNodeLog effect runs through it directly.
     pub node_log: Arc<std::sync::Mutex<Option<Arc<crate::node_log::NodeLogManager>>>>,
@@ -1088,11 +1088,68 @@ pub struct ActorIdentity {
 }
 
 impl Actor {
+    /// Return the privileged O4 projection for the private deterministic World.
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn presence_snapshot_for_test(&self) -> celld_logic::PresenceSnapshot {
+        self.state.presence_snapshot()
+    }
+
+    /// Report whether the real response or WebSocket barrier still owns a
+    /// request. The World uses this O1 boundary when the caller has vanished,
+    /// because task readiness can no longer reveal `ReleaseResponse`.
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn response_held_for_test(&self, request: u64) -> bool {
+        self.gated_responses.contains_key(&request) || self.ws_gated.contains_key(&request)
+    }
+
     pub async fn from_environment(
         limits: AdmissionLimits,
         fail_publish_once: bool,
         fence: mpsc::UnboundedSender<i32>,
         runtime: Option<RuntimeManager>,
+        ownership: Option<Ownership>,
+        identity: ActorIdentity,
+        resume_generation: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::from_environment_with_cell_host(
+            limits,
+            fail_publish_once,
+            fence,
+            runtime.map(CellHost::V8),
+            ownership,
+            identity,
+            resume_generation,
+        )
+        .await
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) async fn from_environment_with_scripted_host(
+        limits: AdmissionLimits,
+        fail_publish_once: bool,
+        fence: mpsc::UnboundedSender<i32>,
+        host: crate::conformance_sim_cell_host::SimCellHost,
+        ownership: Option<Ownership>,
+        identity: ActorIdentity,
+        resume_generation: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::from_environment_with_cell_host(
+            limits,
+            fail_publish_once,
+            fence,
+            Some(CellHost::Scripted(host)),
+            ownership,
+            identity,
+            resume_generation,
+        )
+        .await
+    }
+
+    async fn from_environment_with_cell_host(
+        limits: AdmissionLimits,
+        fail_publish_once: bool,
+        fence: mpsc::UnboundedSender<i32>,
+        host: Option<CellHost>,
         ownership: Option<Ownership>,
         identity: ActorIdentity,
         resume_generation: Option<String>,
@@ -1173,7 +1230,7 @@ impl Actor {
                 },
             ),
             ownership,
-            runtime,
+            host,
             region,
             pending: BTreeMap::new(),
             request_cells: BTreeMap::new(),
@@ -1822,7 +1879,7 @@ impl Actor {
                 }));
             }
             Effect::ReadLocalCells => {
-                let runtime = self.runtime.clone();
+                let runtime = self.host.clone();
                 out.effects.push(Box::pin(async move {
                     let result = match runtime {
                         // The host runtime's blocking pool, not a second
@@ -1955,7 +2012,7 @@ impl Actor {
                 cell,
                 next_alarm_ms,
             } => {
-                if self.runtime.is_some() {
+                if self.host.is_some() {
                     // An ARMED alarm must always be reconcilable, tracked or
                     // not: belief can be lost while the alarm stands (a
                     // failed arm-time PUT, an entry retired under a racing
@@ -1994,7 +2051,7 @@ impl Actor {
             }
             Effect::Restore { op, cell, spec } => {
                 self.route_effect_started(&cell);
-                if let Some(runtime) = self.runtime.clone() {
+                if let Some(runtime) = self.host.clone() {
                     let timing_cell = cell.clone();
                     // A restore downloads, merges, and fsyncs a whole
                     // database. Poll it on the host runtime: this future
@@ -2033,7 +2090,7 @@ impl Actor {
             }
             Effect::StartRuntime { op, cell, epoch } => {
                 self.route_effect_started(&cell);
-                if let Some(runtime) = self.runtime.clone() {
+                if let Some(runtime) = self.host.clone() {
                     let fresh = self
                         .route_timings
                         .get(&cell)
@@ -2082,7 +2139,7 @@ impl Actor {
                     self.fail_publish_once = false;
                     Err(Failure::Ambiguous)
                 } else {
-                    self.runtime
+                    self.host
                         .as_ref()
                         .map_or(Ok(()), |runtime| runtime.publish_cell(&cell, epoch))
                         .map_err(|error| {
@@ -2107,7 +2164,7 @@ impl Actor {
             Effect::EnsureDurable { op, cell, epoch } => {
                 let waiters = self.eviction_waiters.remove(&cell).unwrap_or_default();
                 self.durability_waiters.insert(op, (cell.clone(), waiters));
-                if let Some(runtime) = self.runtime.clone() {
+                if let Some(runtime) = self.host.clone() {
                     out.effects.push(Box::pin(async move {
                         let result = runtime.ensure_durable(&cell, epoch).await.map_err(|error| {
                             eprintln!(
@@ -2130,7 +2187,7 @@ impl Actor {
                 epoch,
                 position,
             } => {
-                if let Some(runtime) = self.runtime.clone() {
+                if let Some(runtime) = self.host.clone() {
                     out.effects.push(Box::pin(async move {
                         // The replicator reports the position it actually
                         // proved durable and which mechanism proved it; the
@@ -2139,7 +2196,17 @@ impl Actor {
                         // verification must run first (Effect::VerifyOwnership).
                         let (result, source) =
                             match runtime.await_durable(&cell, epoch, position).await {
-                                Ok((durable, source)) => (Ok(durable), source),
+                                Ok((durable, source)) => {
+                                    #[cfg(all(test, celld_internal_tests))]
+                                    let durable = if crate::asyncrt::sabotage_active(
+                                        crate::host_services::EngineSabotage::MisreportGatePosition,
+                                    ) {
+                                        durable.saturating_sub(1)
+                                    } else {
+                                        durable
+                                    };
+                                    (Ok(durable), source)
+                                }
                                 Err(error) => {
                                     eprintln!(
                                         "celld output-gate durability proof failed for {cell} \
@@ -2203,6 +2270,14 @@ impl Actor {
                 epoch,
                 cause,
             } => {
+                #[cfg(all(test, celld_internal_tests))]
+                if matches!(cause, StopCause::Reset)
+                    && crate::asyncrt::sabotage_active(
+                        crate::host_services::EngineSabotage::SuppressResetStop,
+                    )
+                {
+                    return;
+                }
                 self.stops += 1;
                 let evicting = matches!(cause, StopCause::Evict { .. });
                 if matches!(cause, StopCause::Fence) {
@@ -2226,7 +2301,7 @@ impl Actor {
                     }
                 }
                 self.published.remove(&cell);
-                if let Some(runtime) = self.runtime.clone() {
+                if let Some(runtime) = self.host.clone() {
                     out.effects.push(Box::pin(async move {
                         runtime
                             .stop_cell(&cell, epoch, evicting, preserve_local)
@@ -2243,7 +2318,7 @@ impl Actor {
                 epoch,
                 scheduled_ms,
             } => {
-                if let Some(runtime) = self.runtime.clone() {
+                if let Some(runtime) = self.host.clone() {
                     let ownership = self.ownership.clone();
                     let node = self.state.node().to_string();
                     out.effects.push(Box::pin(async move {

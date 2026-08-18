@@ -449,6 +449,18 @@ fn worker_fetch(cell: &Cell, url: &str) -> anyhow::Result<super::HttpResponse> {
 /// The raw, fallible form: tests that assert on an error need the `Result`
 /// rather than a panic.
 fn try_rpc(cell: &Cell, scope: &str, method: &str, args: &str) -> anyhow::Result<String> {
+    match try_rpc_outcome(cell, scope, method, args)?.data {
+        super::RpcData::Json(json) => Ok(json),
+        super::RpcData::V8(_) => Err(anyhow::anyhow!("{method} answered bytes")),
+    }
+}
+
+fn try_rpc_outcome(
+    cell: &Cell,
+    scope: &str,
+    method: &str,
+    args: &str,
+) -> anyhow::Result<super::RpcOutcome> {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let job = CellJob::Rpc {
         scope: scope.to_string(),
@@ -457,10 +469,7 @@ fn try_rpc(cell: &Cell, scope: &str, method: &str, args: &str) -> anyhow::Result
         args: super::RpcData::Json(args.to_string()),
         reply,
     };
-    match cell_event(cell, job, receive)?.data {
-        super::RpcData::Json(json) => Ok(json),
-        super::RpcData::V8(_) => Err(anyhow::anyhow!("{method} answered bytes")),
-    }
+    cell_event(cell, job, receive)
 }
 
 /// Reach the isolate for the calls that are not events — naming an actor,
@@ -546,6 +555,36 @@ fn rpc_with_args(
     let json = try_rpc(cell, scope, method, args)
         .unwrap_or_else(|error| panic!("{method} failed: {error:#}"));
     serde_json::from_str(&json).expect("RPC result is JSON")
+}
+
+#[test]
+fn workerd_s1_response_and_alarm_boundary_reports_positions() {
+    let database = TestDatabase::new();
+    let worker = test_worker(&database.scope, false);
+
+    let response = try_rpc_outcome(&worker, &database.scope, "exerciseSyncKv", "[]")
+        .expect("run a raw-V8 response write");
+    let response_position = response
+        .write_position
+        .expect("a raw-V8 response reports its committed write position");
+    assert!(response_position > 0);
+
+    let alarm = try_rpc_outcome(&worker, &database.scope, "configureAlarm", "[]")
+        .expect("arm an alarm through raw V8");
+    let alarm_position = alarm
+        .write_position
+        .expect("the alarm report carries its committed write position");
+    assert!(alarm_position > response_position);
+    assert_eq!(storage::get_alarm(&database.scope), Some(123456));
+
+    let rows = crate::conformance_sim_cell_host::boundary_contract_rows();
+    let response_row = rows
+        .iter()
+        .find(|row| row.channel == "response")
+        .expect("the pinned boundary schema contains response");
+    assert_eq!(response_row.actor_input, "request/gate_write");
+    assert_eq!(response_row.gate_observation, "rpc_outcome.write_position");
+    assert_eq!(response_row.alarm_observation, "message.alarm_observed");
 }
 
 /// Run one RPC on a worker that must also serve the events routed back to it.

@@ -54,7 +54,7 @@ use crate::{
     ltx_file_path, ltx_level_dir, Pos, CHECKPOINT_MODE_PASSIVE, CHECKPOINT_MODE_RESTART,
     CHECKPOINT_MODE_TRUNCATE, META_DIR_SUFFIX, TXID, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -187,10 +187,32 @@ impl Db {
 
     /// Opens the database with an injected clock and executor host.
     pub fn open_with_host(path: impl AsRef<Path>, host: crate::LtxHost) -> Result<Db> {
+        Self::open_with_host_and_optional_vfs(path, host, None)
+    }
+
+    /// Opens both managed connections through an internal test VFS.
+    #[cfg(celld_internal_tests)]
+    pub fn open_with_host_and_vfs(
+        path: impl AsRef<Path>,
+        host: crate::LtxHost,
+        vfs: &str,
+    ) -> Result<Db> {
+        Self::open_with_host_and_optional_vfs(path, host, Some(vfs))
+    }
+
+    fn open_with_host_and_optional_vfs(
+        path: impl AsRef<Path>,
+        host: crate::LtxHost,
+        vfs: Option<&str>,
+    ) -> Result<Db> {
         let path = path.as_ref().to_path_buf();
         let meta_path = Self::meta_path_for(&path);
 
-        let conn = Connection::open(&path).map_err(sql_err)?;
+        let open = |path: &Path| match vfs {
+            Some(vfs) => Connection::open_with_flags_and_vfs(path, OpenFlags::default(), vfs),
+            None => Connection::open(path),
+        };
+        let conn = open(&path).map_err(sql_err)?;
 
         // DSN pragmas: busy_timeout + wal_autocheckpoint(0) (db.go:818).
         // autocheckpoint MUST be 0 — litestream owns checkpointing (footgun
@@ -223,7 +245,7 @@ impl Db {
         .map_err(sql_err)?;
 
         // Dedicated read-lock connection (mirrors a second pooled connection).
-        let rtx_conn = Connection::open(&path).map_err(sql_err)?;
+        let rtx_conn = open(&path).map_err(sql_err)?;
         rtx_conn
             .busy_timeout(Self::DEFAULT_BUSY_TIMEOUT)
             .map_err(sql_err)?;

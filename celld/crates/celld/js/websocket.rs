@@ -290,6 +290,29 @@ pub fn ws_next_id() -> u64 {
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
     ws_registry().lock().unwrap().register(id, tx);
 }
+
+/// Install one hibernatable socket in a private deterministic World.
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn ws_register_hibernatable_for_test(
+    id: u64,
+    scope: &str,
+    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
+) {
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    registry.register(id, tx);
+    registry.metadata.insert(
+        id,
+        WsMeta {
+            scope: scope.to_string(),
+            hibernatable: true,
+            tags: Vec::new(),
+            attachment: None,
+            pending: Vec::new(),
+            auto_response_at: None,
+        },
+    );
+}
 pub fn ws_register_outbound(id: u64, scope: &str) {
     let inserted = {
         let registry = ws_registry();

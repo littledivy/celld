@@ -4,6 +4,7 @@
 //! process default VFS but fails writes with `SQLITE_IOERR` while the current
 //! thread has armed the fault. Compiled only into test builds —
 //! production binaries contain none of this code and no seam for it.
+use rand::RngCore as _;
 use rusqlite::ffi;
 use std::cell::Cell;
 use std::ffi::c_char;
@@ -11,8 +12,10 @@ use std::ffi::c_int;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Once;
+use std::time::Duration;
 
 const FAULT_VFS_NAME: &std::ffi::CStr = c"cells-fault-vfs";
+const HOST_VFS_NAME: &std::ffi::CStr = c"cells-host-vfs";
 
 thread_local! {
     static WRITE_FAULT: Cell<bool> = const { Cell::new(false) };
@@ -40,6 +43,10 @@ unsafe fn real_file(file: *mut ffi::sqlite3_file) -> *mut ffi::sqlite3_file {
 
 unsafe fn real_vfs(vfs: *mut ffi::sqlite3_vfs) -> *mut ffi::sqlite3_vfs {
     (*vfs).pAppData.cast()
+}
+
+unsafe fn uses_host_callbacks(vfs: *mut ffi::sqlite3_vfs) -> bool {
+    (*vfs).zName == HOST_VFS_NAME.as_ptr()
 }
 
 macro_rules! file_delegate {
@@ -220,12 +227,30 @@ unsafe extern "C" fn shim_randomness(
     length: c_int,
     out: *mut c_char,
 ) -> c_int {
+    if uses_host_callbacks(vfs) && crate::asyncrt::simulation_active() {
+        if length <= 0 {
+            return 0;
+        }
+        let bytes = std::slice::from_raw_parts_mut(out.cast::<u8>(), length as usize);
+        crate::asyncrt::rng("sqlite").fill_bytes(bytes);
+        return length;
+    }
     vfs_delegate!(vfs, xRandomness, length, out)
 }
 unsafe extern "C" fn shim_sleep(vfs: *mut ffi::sqlite3_vfs, microseconds: c_int) -> c_int {
+    if uses_host_callbacks(vfs) && crate::asyncrt::simulation_active() {
+        let microseconds = microseconds.max(0) as u64;
+        let wait = Duration::from_millis(microseconds.div_ceil(1_000));
+        crate::asyncrt::block_on(async move { crate::asyncrt::sleep(wait).await });
+        return microseconds.min(c_int::MAX as u64) as c_int;
+    }
     vfs_delegate!(vfs, xSleep, microseconds)
 }
 unsafe extern "C" fn shim_current_time(vfs: *mut ffi::sqlite3_vfs, out: *mut f64) -> c_int {
+    if uses_host_callbacks(vfs) && crate::asyncrt::simulation_active() {
+        *out = crate::asyncrt::wall_ms() as f64 / 86_400_000.0 + 2_440_587.5;
+        return ffi::SQLITE_OK;
+    }
     vfs_delegate!(vfs, xCurrentTime, out)
 }
 unsafe extern "C" fn shim_get_last_error(
@@ -236,6 +261,11 @@ unsafe extern "C" fn shim_get_last_error(
     vfs_delegate!(vfs, xGetLastError, length, out)
 }
 unsafe extern "C" fn shim_current_time_int64(vfs: *mut ffi::sqlite3_vfs, out: *mut i64) -> c_int {
+    if uses_host_callbacks(vfs) && crate::asyncrt::simulation_active() {
+        // SQLite expresses this callback as Julian-day milliseconds.
+        *out = crate::asyncrt::wall_ms().saturating_add(210_866_760_000_000);
+        return ffi::SQLITE_OK;
+    }
     vfs_delegate!(vfs, xCurrentTimeInt64, out)
 }
 
@@ -248,33 +278,51 @@ fn install() {
         unsafe {
             let real = ffi::sqlite3_vfs_find(std::ptr::null());
             assert!(!real.is_null(), "no default SQLite VFS");
-            let vfs = Box::leak(Box::new(ffi::sqlite3_vfs {
-                iVersion: 2,
-                szOsFile: (*real).szOsFile + size_of::<ShimFile>() as c_int,
-                mxPathname: (*real).mxPathname,
-                pNext: std::ptr::null_mut(),
-                zName: FAULT_VFS_NAME.as_ptr(),
-                pAppData: real.cast(),
-                xOpen: Some(shim_open),
-                xDelete: Some(shim_delete),
-                xAccess: Some(shim_access),
-                xFullPathname: Some(shim_full_pathname),
-                xDlOpen: None,
-                xDlError: None,
-                xDlSym: None,
-                xDlClose: None,
-                xRandomness: Some(shim_randomness),
-                xSleep: Some(shim_sleep),
-                xCurrentTime: Some(shim_current_time),
-                xGetLastError: Some(shim_get_last_error),
-                xCurrentTimeInt64: Some(shim_current_time_int64),
-                xSetSystemCall: None,
-                xGetSystemCall: None,
-                xNextSystemCall: None,
-            }));
-            assert_eq!(ffi::sqlite3_vfs_register(vfs, 0), ffi::SQLITE_OK);
+            for name in [FAULT_VFS_NAME, HOST_VFS_NAME] {
+                let vfs = Box::leak(Box::new(ffi::sqlite3_vfs {
+                    iVersion: 2,
+                    szOsFile: (*real).szOsFile + size_of::<ShimFile>() as c_int,
+                    mxPathname: (*real).mxPathname,
+                    pNext: std::ptr::null_mut(),
+                    zName: name.as_ptr(),
+                    pAppData: real.cast(),
+                    xOpen: Some(shim_open),
+                    xDelete: Some(shim_delete),
+                    xAccess: Some(shim_access),
+                    xFullPathname: Some(shim_full_pathname),
+                    xDlOpen: None,
+                    xDlError: None,
+                    xDlSym: None,
+                    xDlClose: None,
+                    xRandomness: Some(shim_randomness),
+                    xSleep: Some(shim_sleep),
+                    xCurrentTime: Some(shim_current_time),
+                    xGetLastError: Some(shim_get_last_error),
+                    xCurrentTimeInt64: Some(shim_current_time_int64),
+                    xSetSystemCall: None,
+                    xGetSystemCall: None,
+                    xNextSystemCall: None,
+                }));
+                assert_eq!(ffi::sqlite3_vfs_register(vfs, 0), ffi::SQLITE_OK);
+            }
         }
     });
+}
+
+/// Register and return the deterministic host-callback VFS name.
+pub(crate) fn host_vfs_name() -> &'static str {
+    install();
+    HOST_VFS_NAME.to_str().unwrap()
+}
+
+/// Open a scripted cell's connection through the host-callback VFS.
+pub(crate) fn open_host_database(path: &str) -> rusqlite::Result<rusqlite::Connection> {
+    install();
+    rusqlite::Connection::open_with_flags_and_vfs(
+        path,
+        rusqlite::OpenFlags::default(),
+        HOST_VFS_NAME.to_str().unwrap(),
+    )
 }
 
 /// Open `path` through the fault-injection VFS.

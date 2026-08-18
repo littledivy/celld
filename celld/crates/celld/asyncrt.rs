@@ -345,6 +345,11 @@ impl Domain {
         self.inner.services.clone()
     }
 
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn arm_sabotage(&self, sabotage: crate::host_services::EngineSabotage) {
+        self.inner.services.arm_sabotage(sabotage);
+    }
+
     /// Set this domain as current for one synchronous World operation.
     pub fn enter<R>(&self, operation: impl FnOnce() -> R) -> R {
         CURRENT_DOMAINS.with(|domains| domains.borrow_mut().push(self.clone()));
@@ -624,6 +629,31 @@ fn current_domain() -> Domain {
 
 pub fn current_task_id() -> Option<TaskId> {
     CURRENT_TASKS.with(|tasks| tasks.borrow().last().cloned())
+}
+
+/// Whether the calling thread currently belongs to a deterministic World.
+/// SQLite's private host-callback VFS uses this without constructing the
+/// process domain when a callback arrives on a blocking lane.
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn simulation_active() -> bool {
+    CURRENT_DOMAINS.with(|domains| {
+        domains
+            .borrow()
+            .last()
+            .is_some_and(|domain| matches!(&domain.inner.backend, Backend::Simulation(_)))
+    })
+}
+
+/// Query one test-only engine tooth without constructing an ambient production
+/// domain. Hooks are inert unless their current poll belongs to a simulation.
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn sabotage_active(sabotage: crate::host_services::EngineSabotage) -> bool {
+    CURRENT_DOMAINS.with(|domains| {
+        domains
+            .borrow()
+            .last()
+            .is_some_and(|domain| domain.inner.services.sabotage_active(sabotage))
+    })
 }
 
 /// Install the process domain. The set-once lifecycle matches the old host

@@ -8,6 +8,28 @@ export interface StoredObject {
   body: Uint8Array;
   etag: string;
   mtime: Date;
+  metadata: Record<string, string>;
+}
+
+interface MultipartUpload {
+  key: string;
+  metadata: Record<string, string>;
+  parts: Map<number, { body: Uint8Array; etag: string }>;
+}
+
+function userMetadata(headers: Headers): Record<string, string> {
+  return Object.fromEntries(
+    [...headers.entries()].filter(([name]) => name.startsWith("x-amz-meta-")),
+  );
+}
+
+function objectHeaders(object: StoredObject): Record<string, string> {
+  return {
+    ETag: object.etag,
+    "Content-Length": String(object.body.length),
+    "Last-Modified": object.mtime.toUTCString(),
+    ...object.metadata,
+  };
 }
 
 export interface NodeLeaseWriteObservation {
@@ -87,6 +109,7 @@ export class S3Fixture {
   readonly requests: Array<{ method: string; key: string }> = [];
   readonly nodeLeaseWrites: NodeLeaseWriteObservation[] = [];
   readonly signedAccessKeys = new Set<string>();
+  readonly multipartUploads = new Map<string, MultipartUpload>();
   readonly server: Deno.HttpServer;
   failAfterCommitKey: string | null = null;
   delayedGet: { key: string; milliseconds: number } | null = null;
@@ -115,6 +138,7 @@ export class S3Fixture {
   readonly stalledNodeLeaseWrites: Array<() => void> = [];
   readonly stalledWakeWrites: Array<() => void> = [];
   #etag = 1;
+  #upload = 1;
 
   constructor() {
     this.server = Deno.serve(
@@ -133,6 +157,7 @@ export class S3Fixture {
       body: new TextEncoder().encode(JSON.stringify(value)),
       etag: `"seed-${this.#etag++}"`,
       mtime: new Date(),
+      metadata: {},
     });
   }
 
@@ -141,6 +166,7 @@ export class S3Fixture {
       body: new TextEncoder().encode(value),
       etag: `"seed-${this.#etag++}"`,
       mtime: new Date(),
+      metadata: {},
     });
   }
 
@@ -149,6 +175,7 @@ export class S3Fixture {
       body,
       etag: `"seed-${this.#etag++}"`,
       mtime: new Date(),
+      metadata: {},
     });
   }
 
@@ -243,11 +270,7 @@ export class S3Fixture {
         });
       }
       return new Response(null, {
-        headers: {
-          ETag: object.etag,
-          "Content-Length": String(object.body.length),
-          "Last-Modified": object.mtime.toUTCString(),
-        },
+        headers: objectHeaders(object),
       });
     }
     if (request.method === "GET") {
@@ -270,17 +293,86 @@ export class S3Fixture {
       const rangeHeader = request.headers.get("Range");
       if (rangeHeader) {
         const partial = rangeResponse(object.body, rangeHeader, {
-          ETag: object.etag,
-          "Last-Modified": object.mtime.toUTCString(),
+          ...objectHeaders(object),
         });
         if (partial) return partial;
       }
       return new Response(object.body.slice().buffer as ArrayBuffer, {
-        headers: {
-          ETag: object.etag,
-          "Last-Modified": object.mtime.toUTCString(),
-        },
+        headers: objectHeaders(object),
       });
+    }
+    if (request.method === "POST" && url.searchParams.has("uploads")) {
+      const uploadId = `fixture-upload-${this.#upload++}`;
+      this.multipartUploads.set(uploadId, {
+        key,
+        metadata: userMetadata(request.headers),
+        parts: new Map(),
+      });
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>managed-test</Bucket><Key>${key}</Key><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`,
+        { headers: { "Content-Type": "application/xml" } },
+      );
+    }
+    if (
+      request.method === "PUT" && url.searchParams.has("partNumber") &&
+      url.searchParams.has("uploadId")
+    ) {
+      const uploadId = url.searchParams.get("uploadId")!;
+      const upload = this.multipartUploads.get(uploadId);
+      if (!upload || upload.key !== key) {
+        return new Response("<Error><Code>NoSuchUpload</Code></Error>", {
+          status: 404,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      const partNumber = Number(url.searchParams.get("partNumber"));
+      const etag = `"part-${this.#etag++}"`;
+      upload.parts.set(partNumber, {
+        body: new Uint8Array(await request.arrayBuffer()),
+        etag,
+      });
+      return new Response(null, { headers: { ETag: etag } });
+    }
+    if (request.method === "POST" && url.searchParams.has("uploadId")) {
+      const uploadId = url.searchParams.get("uploadId")!;
+      const upload = this.multipartUploads.get(uploadId);
+      if (!upload || upload.key !== key) {
+        return new Response("<Error><Code>NoSuchUpload</Code></Error>", {
+          status: 404,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      const body = [...upload.parts.entries()].sort(([left], [right]) => left - right)
+        .map(([, part]) => part.body);
+      const size = body.reduce((total, part) => total + part.length, 0);
+      const merged = new Uint8Array(size);
+      let offset = 0;
+      for (const part of body) {
+        merged.set(part, offset);
+        offset += part.length;
+      }
+      const stored: StoredObject = {
+        body: merged,
+        etag: `"multipart-${this.#etag++}"`,
+        mtime: new Date(),
+        metadata: upload.metadata,
+      };
+      this.objects.set(key, stored);
+      this.multipartUploads.delete(uploadId);
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Location>${this.origin()}/managed-test/${key}</Location><Bucket>managed-test</Bucket><Key>${key}</Key><ETag>${stored.etag}</ETag></CompleteMultipartUploadResult>`,
+        { headers: { "Content-Type": "application/xml" } },
+      );
+    }
+    if (request.method === "POST" && url.searchParams.has("delete")) {
+      const body = await request.text();
+      const keys = [...body.matchAll(/<Key>([^<]+)<\/Key>/g)].map((match) => match[1]);
+      for (const deleted of keys) this.objects.delete(deleted);
+      const deleted = keys.map((item) => `<Deleted><Key>${item}</Key></Deleted>`).join("");
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><DeleteResult>${deleted}</DeleteResult>`,
+        { headers: { "Content-Type": "application/xml" } },
+      );
     }
     if (request.method === "PUT") {
       if (this.failReplicaWrites && key.includes("/ltx/")) {
@@ -351,10 +443,11 @@ export class S3Fixture {
           headers: { "Content-Type": "application/xml" },
         });
       }
-      const stored = {
+      const stored: StoredObject = {
         body,
         etag: `"put-${this.#etag++}"`,
         mtime: new Date(),
+        metadata: userMetadata(request.headers),
       };
       this.objects.set(key, stored);
       if (nodeLeaseWrite) nodeLeaseWrite.committedAtMs = stored.mtime.getTime();
@@ -370,6 +463,8 @@ export class S3Fixture {
       return new Response(null, { headers: { ETag: stored.etag } });
     }
     if (request.method === "DELETE") {
+      const uploadId = url.searchParams.get("uploadId");
+      if (uploadId) this.multipartUploads.delete(uploadId);
       this.objects.delete(key);
       return new Response(null, { status: 204 });
     }

@@ -56,6 +56,26 @@ mod conformance_world_tests {
     include!(env!("CELLD_CONFORMANCE_WORLD_TESTS"));
 }
 
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) mod conformance_sim_store {
+    include!(env!("CELLD_CONFORMANCE_SIM_STORE_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) mod conformance_sim_cell_host {
+    include!(env!("CELLD_CONFORMANCE_SIM_CELL_HOST_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) mod conformance_o3_oracle {
+    include!(env!("CELLD_CONFORMANCE_O3_ORACLE_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_world_s1_tests {
+    include!(env!("CELLD_CONFORMANCE_WORLD_S1_TESTS"));
+}
+
 /// Completion token for a resident-isolate reservation made by the decision
 /// core. Dropping the queued/running job reports that the cell is idle again;
 /// the token contains no selection or lifecycle policy of its own.

@@ -78,3 +78,7 @@ webpki-roots.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+lz4_flex.workspace = true

@@ -21,6 +21,10 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_PRESENCE_CANCEL_TESTS: `${runtimeRoot}/p0/runtime/presence_cancel.rs`,
   CELLD_CONFORMANCE_WAKE_GATE_TESTS: `${runtimeRoot}/p0/runtime/wake_gate.rs`,
   CELLD_CONFORMANCE_WORLD_TESTS: `${runtimeRoot}/p0/runtime/world_s0.rs`,
+  CELLD_CONFORMANCE_SIM_STORE_TESTS: `${runtimeRoot}/p0/runtime/sim_store.rs`,
+  CELLD_CONFORMANCE_SIM_CELL_HOST_TESTS: `${runtimeRoot}/p0/runtime/sim_cell_host.rs`,
+  CELLD_CONFORMANCE_O3_ORACLE_TESTS: `${runtimeRoot}/p0/runtime/o3_oracle.rs`,
+  CELLD_CONFORMANCE_WORLD_S1_TESTS: `${runtimeRoot}/p0/runtime/world_s1.rs`,
 };
 
 // The corpus gate is a private --cfg, not a Cargo feature, so the public
@@ -101,10 +105,30 @@ const stages: Record<string, () => Promise<void>> = {
   // Parquet, a pinned otelcol decodes the OTLP. The consumers are
   // external binaries, cached under tests/.cache/tools.
   telemetry: () => harness("telemetry_export"),
+  store: () =>
+    run("deno", ["run", "-A", `${runtimeRoot}/runtime/sim_store_backend_conformance.ts`], {
+      cwd: celldRepo,
+      env: privateTestEnv,
+    }),
+  versity: () =>
+    run("deno", ["run", "-A", `${runtimeRoot}/runtime/versity_store_conformance.ts`], {
+      cwd: celldRepo,
+      env: privateTestEnv,
+    }),
   deploy: () => harness("native_deploy"),
 };
 
 const mode = Deno.args[0] ?? "all";
+if (mode === "rust-filter") {
+  const filter = Deno.args[1];
+  if (!filter) throw new Error("rust-filter requires a libtest filter");
+  await run(
+    "cargo",
+    ["test", "-p", "celld", "--locked", filter, "--", ...Deno.args.slice(2)],
+    { cwd: celldRepo, env: conformanceBuildEnv },
+  );
+  Deno.exit(0);
+}
 const wanted = mode === "all" || mode === "conformance" ? Object.keys(stages) : [mode];
 for (const name of wanted) {
   const stage = stages[name];

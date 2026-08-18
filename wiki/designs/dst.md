@@ -28,6 +28,14 @@
 > with zero unclassified sites. The smoke World adds no fault schedule, so the
 > coverage claims below do not expand yet.
 
+> **Whole-system S1 note (2026-08-18).** The
+> [single-node World](../engine/dst-s1-single-node.md) now executes the real
+> Actor, SQLite, LTX capture, bucket-proof output gate, C1 ownership reread,
+> reset, compaction, and restore path over the staged `SimStore`. R1, R4, and
+> R5 have an executable 1,000-seed shipping-policy gate and first-class teeth.
+> Restore reads the newest complete LTX prefix and ignores legacy epoch-seal
+> objects. V8 remains outside the World.
+
 ## Coverage & confidence (what DST does and does not buy)
 
 The detailed production-code audit is

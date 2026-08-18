@@ -76,6 +76,8 @@ density numbers. [`adding-nodes.md`](engine/adding-nodes.md) and
 and reach. [`deployments.md`](engine/deployments.md) is the standalone deploy
 protocol. [`dst-s0-boundary.md`](engine/dst-s0-boundary.md) records the
 execution-domain boundary and its zero-unclassified audit.
+[`dst-s1-single-node.md`](engine/dst-s1-single-node.md) records the real
+single-node durability World, its restore oracle, and its acceptance limits.
 [`dispatch.md`](engine/dispatch.md),
 [`async-ops.md`](engine/async-ops.md) and
 [`workers-compat.md`](engine/workers-compat.md) are the request path and the

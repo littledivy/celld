@@ -526,6 +526,15 @@ impl Bucket {
             None => PutMode::Create,
             Some(token) => PutMode::Update(self.backend.update(token)),
         };
+        #[cfg(all(test, celld_internal_tests))]
+        let mode = if token.is_none()
+            && crate::asyncrt::sabotage_active(
+                crate::host_services::EngineSabotage::FreshCreateOverwrites,
+            ) {
+            PutMode::Overwrite
+        } else {
+            mode
+        };
         match self
             .cas_store
             .put_opts(

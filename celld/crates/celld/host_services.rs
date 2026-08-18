@@ -9,7 +9,24 @@
 //! host measurements.
 
 use crate::ownership_store::LiveLoad;
+#[cfg(all(test, celld_internal_tests))]
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Test-only faults planted in production adapter transitions. Each value is
+/// scoped to one simulation domain, so parallel corpus tests cannot arm one
+/// another's teeth.
+#[cfg(all(test, celld_internal_tests))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EngineSabotage {
+    SuppressResetStop,
+    CoverTicketEarly,
+    MisreportGatePosition,
+    RestoreSupersededEpoch,
+    FreshCreateOverwrites,
+    DropCompactionInput,
+    HideDirtyCell,
+}
 
 /// One resource observation used by the pressure path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,6 +48,8 @@ pub struct HostServices {
     wake_entry: crate::js::WakeEntryService,
     websockets: crate::js::WebSocketService,
     metrics: MetricsBackend,
+    #[cfg(all(test, celld_internal_tests))]
+    sabotages: Mutex<BTreeSet<EngineSabotage>>,
 }
 
 impl HostServices {
@@ -40,6 +59,8 @@ impl HostServices {
             wake_entry: crate::js::WakeEntryService::default(),
             websockets: crate::js::WebSocketService::default(),
             metrics: MetricsBackend::Production(Mutex::new(ProcessLoadSampler::default())),
+            #[cfg(all(test, celld_internal_tests))]
+            sabotages: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -50,6 +71,7 @@ impl HostServices {
             wake_entry: crate::js::WakeEntryService::default(),
             websockets: crate::js::WebSocketService::default(),
             metrics: MetricsBackend::Scripted(Mutex::new(HostMetricsSample::default())),
+            sabotages: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -91,6 +113,16 @@ impl HostServices {
             panic!("scripted metrics require a simulation HostServices instance");
         };
         *current.lock().unwrap() = sample;
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn arm_sabotage(&self, sabotage: EngineSabotage) {
+        self.sabotages.lock().unwrap().insert(sabotage);
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn sabotage_active(&self, sabotage: EngineSabotage) -> bool {
+        self.sabotages.lock().unwrap().contains(&sabotage)
     }
 }
 

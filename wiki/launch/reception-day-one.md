@@ -22,6 +22,12 @@ HN user somerandom1, citing Kleppmann's fencing post:
 > an AI skim through the code with me, and the actual segment writes
 > looked like plain, unconditional PUTs with no epoch check.
 
+**Superseded 2026-08-16.** The implementation deleted the epoch seal after the
+specification review in [[spec-driven-simplification]]. A restore now reads the
+complete healed prefix, and a failed or absent acknowledgement leaves the write
+indeterminate. Bucket proofs use the C1 ownership read. Fleet proofs use the
+fsynced follower ensemble and the node-log takeover interlock.
+
 The observation is correct and the conclusion is the one the design
 already answers. The LTX segment PUTs *are* unconditional
 ([[write-ack-fencing]] says so in almost the same words); what fences

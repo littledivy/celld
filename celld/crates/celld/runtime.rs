@@ -207,6 +207,107 @@ pub struct RuntimeManager {
     region: Arc<str>,
 }
 
+/// The Actor's cell-runtime boundary. Ordinary builds contain only the V8
+/// arm; an internal test build adds the deterministic scripted arm.
+#[derive(Clone)]
+pub(crate) enum CellHost {
+    V8(RuntimeManager),
+    #[cfg(all(test, celld_internal_tests))]
+    Scripted(crate::conformance_sim_cell_host::SimCellHost),
+}
+
+impl CellHost {
+    pub(crate) fn local_reload_cells(&self) -> anyhow::Result<Vec<celld_logic::LocalCell>> {
+        match self {
+            Self::V8(runtime) => runtime.local_reload_cells(),
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(runtime) => runtime.local_reload_cells(),
+        }
+    }
+
+    pub(crate) async fn restore_cell(
+        &self,
+        cell: &str,
+        spec: &celld_logic::RestoreSpec,
+    ) -> anyhow::Result<celld_logic::RestoreOutcome> {
+        match self {
+            Self::V8(runtime) => runtime.restore_cell(cell, spec).await,
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(runtime) => runtime.restore_cell(cell, spec).await,
+        }
+    }
+
+    pub(crate) async fn start_cell(
+        &self,
+        cell: String,
+        epoch: u64,
+        fresh: bool,
+    ) -> anyhow::Result<celld_logic::isolate::IsolateId> {
+        match self {
+            Self::V8(runtime) => runtime.start_cell(cell, epoch, fresh).await,
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(runtime) => runtime.start_cell(cell, epoch, fresh).await,
+        }
+    }
+
+    pub(crate) fn publish_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        match self {
+            Self::V8(runtime) => runtime.publish_cell(cell, epoch),
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(runtime) => runtime.publish_cell(cell, epoch),
+        }
+    }
+
+    pub(crate) async fn ensure_durable(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        match self {
+            Self::V8(runtime) => runtime.ensure_durable(cell, epoch).await,
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(runtime) => runtime.ensure_durable(cell, epoch).await,
+        }
+    }
+
+    pub(crate) async fn await_durable(
+        &self,
+        cell: &str,
+        epoch: u64,
+        position: u64,
+    ) -> anyhow::Result<(u64, celld_logic::ProofSource)> {
+        match self {
+            Self::V8(runtime) => runtime.await_durable(cell, epoch, position).await,
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(runtime) => runtime.await_durable(cell, epoch, position).await,
+        }
+    }
+
+    pub(crate) async fn stop_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        evict: bool,
+        preserve_local: bool,
+    ) {
+        match self {
+            Self::V8(runtime) => runtime.stop_cell(cell, epoch, evict, preserve_local).await,
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(runtime) => {
+                runtime.stop_cell(cell, epoch, evict, preserve_local).await;
+            }
+        }
+    }
+
+    pub(crate) async fn fire_alarm(
+        &self,
+        cell: String,
+        scheduled_ms: i64,
+    ) -> anyhow::Result<(Option<i64>, bool, Option<u64>)> {
+        match self {
+            Self::V8(runtime) => runtime.fire_alarm(cell, scheduled_ms).await,
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(runtime) => runtime.fire_alarm(cell, scheduled_ms).await,
+        }
+    }
+}
+
 pub struct CohostedWorker {
     pub options: WorkerConfigOptions,
     pub services: Vec<(String, String, Option<String>)>,
@@ -1008,14 +1109,15 @@ impl RuntimeManager {
             // between the two and there is nothing else that would ever remove
             // it. Its lifetime is the activation's, not the registry's.
             //
-            // Only an eviction takes the file work. A fence, a cleanup, and a
-            // reset all keep the local replica: the node may serve this cell
-            // again, or a peer may take it over from the bucket, and neither is
-            // helped by deleting what is on disk here.
+            // Eviction takes the orderly file path. A reset discards the local
+            // database without another durability attempt, while every other
+            // stop releases the handle and keeps its files for reactivation.
             if evict {
                 replication.evict(cell, epoch, preserve_local).await;
-            } else {
+            } else if preserve_local {
                 replication.release(cell, epoch);
+            } else {
+                replication.ltx.discard(cell, epoch);
             }
         }
     }

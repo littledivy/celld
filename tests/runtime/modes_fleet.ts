@@ -15,8 +15,8 @@ import {
 // The 0.3.0 upgrade seam (option A, wiki/designs/optimizing-writes.md): a
 // BUCKET-posture node takes over from a dead FLEET-posture owner whose acked
 // tail exists only on a follower's disk. The all-posture takeover gate must
-// read `log/<owner>.json`, find it Open, and run node-log recovery before
-// `read_or_seal` fixes a cut — the hole-proof audit measured 1,304 acked
+// read the owner's folded lease, find its log Open, and run node-log recovery
+// before the full-prefix restore. The hole-proof audit measured 1,304 acked
 // writes lost at exactly this seam when the gate was posture-conditional.
 export async function bucketPostureTakeoverRecoversFleetTail(): Promise<void> {
   const source = `
