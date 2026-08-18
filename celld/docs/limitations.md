@@ -9,10 +9,6 @@ The boundaries of the current alpha:
   filesystem mode, so local development needs a real bucket or a local
   store that provides conditional writes (see [ownership and
   fencing](fencing.md)).
-- The `az://` backend's conditional-write contract passed a live Azure
-  test on 2026-08-17, but the shipped revision and the block-blob
-  multipart path have no live coverage, so celld does not yet qualify
-  Azure Blob Storage for a production fleet.
 - The peer HTTP protocol does not terminate TLS. Run the fleet on a
   private network or an encrypted overlay, and terminate public TLS in an
   ingress proxy.

@@ -132,6 +132,172 @@ async fn put_cas_contract_against_real_bucket() {
     eprintln!("CAS verified on {name}: create / reject-create / update / reject-stale");
 }
 
+// Live multipart contract against the same real bucket. The replica client
+// switches from a single PUT to a chunked upload at 5 MiB
+// (celld/crates/ltx/src/client/object_store.rs), and on Azure that means
+// Put Block / Put Block List instead of Put Blob — a provider path the CAS
+// matrix never reaches, because `probe_cas` writes a few bytes. The property
+// under test is that the object the provider assembles from those parts is
+// byte-identical to what was written, so the test reads it back and compares.
+//
+// `integration_s3.rs` covers this for the S3 dialect against a local fixture.
+// This one takes whatever `CELLD_CAS_BUCKET` names, so one live run covers
+// the multipart path on the provider being qualified. Same gate and same
+// variables as the CAS matrix above.
+#[tokio::test]
+async fn multipart_round_trip_against_real_bucket() {
+    use celld_ltx::ReplicaClient as _;
+
+    if std::env::var("CELLD_CAS_LIVE").as_deref() != Ok("1") {
+        eprintln!("SKIP multipart_round_trip_against_real_bucket: CELLD_CAS_LIVE is not 1");
+        return;
+    }
+    let name = std::env::var("CELLD_CAS_BUCKET").expect("CELLD_CAS_BUCKET");
+    let endpoint = std::env::var("CELLD_CAS_ENDPOINT").ok();
+    let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "auto".into());
+    let s3_spec = !(name.starts_with("gs://") || name.starts_with("az://"));
+    let credentials = std::env::var("AWS_ACCESS_KEY_ID")
+        .ok()
+        .filter(|_| s3_spec)
+        .map(|access_key_id| StaticCredentials {
+            access_key_id,
+            secret_access_key: std::env::var("AWS_SECRET_ACCESS_KEY")
+                .expect("AWS_SECRET_ACCESS_KEY"),
+            session_token: std::env::var("AWS_SESSION_TOKEN").ok(),
+        });
+    let bucket = Bucket::open(
+        &name,
+        endpoint.as_deref(),
+        &region,
+        credentials,
+        Some("multipart-test"),
+    )
+    .expect("open bucket");
+
+    // `ObjectStoreConfig` describes only the S3 dialect, so a gs:// or az://
+    // host injects a store instead. Take the same one `ltx_repl` gives the
+    // replica lane, rather than the fleet bucket's: they are built from the
+    // same builder today, but the replica lane is a separate construction with
+    // its own transport and its own retry policy, and it is the one whose
+    // uploads this test is about. The timestamp key follows the backend for the
+    // reason it does in production — Azure refuses a hyphen in a metadata name.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or_default();
+    let config = celld_ltx::ObjectStoreConfig {
+        bucket: bucket.name.clone(),
+        // Unique per run, and under the fleet prefix when the spec carries one,
+        // so a probe never collides with another probe or with fleet objects.
+        path: format!(
+            "{}multipart-probe/{nanos}-{}",
+            bucket.prefix,
+            std::process::id()
+        ),
+        timestamp_metadata_key: match bucket.backend {
+            StorageBackend::Azure => celld_ltx::TimestampMetadataKey::Underscore,
+            _ => celld_ltx::TimestampMetadataKey::Litestream,
+        },
+        ..Default::default()
+    };
+    let store = match bucket.backend {
+        StorageBackend::Gcs => super::gcs_replica_store(&bucket.name).expect("gcs replica store"),
+        StorageBackend::Azure => {
+            super::azure_replica_store(&bucket.name).expect("azure replica store")
+        }
+        // The S3 replica store is built from the litestream-ported config in
+        // `ltx_repl`, which this module cannot reach; the bucket's own store is
+        // the same dialect. `integration_s3.rs` covers the S3 multipart
+        // boundary directly against a local fixture.
+        StorageBackend::S3 => bucket.store.clone(),
+    };
+    let client = celld_ltx::ObjectStoreClient::with_store(config, store);
+
+    let data = large_ltx_file(6 * 1024 * 1024);
+    assert!(
+        data.len() >= 5 * 1024 * 1024,
+        "the fixture must cross the multipart threshold (got {} bytes)",
+        data.len()
+    );
+
+    let info = client
+        .write_ltx_file(0, celld_ltx::TXID(1), celld_ltx::TXID(1), &data)
+        .await
+        .expect("the store must accept an LTX file uploaded in parts");
+    assert_eq!(info.size, data.len() as i64);
+
+    let got = client
+        .open_ltx_file(0, celld_ltx::TXID(1), celld_ltx::TXID(1))
+        .await
+        .expect("the store must return the object it assembled from the parts");
+    assert_eq!(got, data, "a multipart upload must read back byte-for-byte");
+
+    client.delete_all().await.expect("cleanup");
+    eprintln!(
+        "multipart verified on {name}: {} bytes uploaded in parts, read back byte-exact",
+        data.len()
+    );
+}
+
+/// A real, decodable LTX file of at least `min_bytes`, so the upload path
+/// parses a header and then chooses the chunked branch on size alone. Pages
+/// are SplitMix64-filled: deterministic, and incompressible enough that a
+/// transport which silently compresses cannot shrink the body below the
+/// threshold. Ported from `integration_s3.rs`, which covers the same boundary
+/// for the S3 dialect.
+fn large_ltx_file(min_bytes: usize) -> Vec<u8> {
+    use celld_ltx::ltx::{self, Header, HEADER_FLAG_NO_CHECKSUM, VERSION};
+    use celld_ltx::TXID;
+
+    let page_size: u32 = 4096;
+    let lock = ltx::lock_pgno(page_size);
+    let n_pages = (min_bytes / page_size as usize) + 8;
+
+    let mut pages: Vec<(u32, Vec<u8>)> = Vec::with_capacity(n_pages);
+    let mut pgno: u32 = 1;
+    let mut commit: u32 = 0;
+    while pages.len() < n_pages {
+        if pgno == lock {
+            pgno += 1;
+            continue;
+        }
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(pgno as u64 + 1);
+        let mut buf = vec![0u8; page_size as usize];
+        let mut i = 0;
+        while i < buf.len() {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            let take = bytes.len().min(buf.len() - i);
+            buf[i..i + take].copy_from_slice(&bytes[..take]);
+            i += take;
+        }
+        pages.push((pgno, buf));
+        commit = pgno;
+        pgno += 1;
+    }
+
+    let header = Header {
+        version: VERSION,
+        flags: HEADER_FLAG_NO_CHECKSUM,
+        page_size,
+        commit,
+        min_txid: TXID(1),
+        max_txid: TXID(1),
+        timestamp: 0,
+        pre_apply_checksum: 0,
+        wal_offset: 0,
+        wal_size: 0,
+        wal_salt1: 0,
+        wal_salt2: 0,
+        node_id: 0,
+    };
+    ltx::encode_file(&header, &pages, 0).expect("encode a large LTX file")
+}
+
 #[test]
 fn spec_parsing_selects_the_backend_and_normalizes_the_prefix() {
     for (spec, backend, name, prefix) in [

@@ -168,10 +168,11 @@ Data Contributor` role supplies these permissions. See the
 An `az://` bucket takes no `S3_ENDPOINT` and no `AWS_*` credentials, and celld
 ignores the storage region.
 
-The conditional-write contract passed a live Azure test on 2026-08-17, but
-the shipped revision and the block-blob multipart path have no live
-coverage, so celld does not yet qualify an `az://` bucket for a production
-fleet. See [ownership and fencing](fencing.md).
+celld qualifies an `az://` bucket for a production fleet: the
+conditional-write contract and the multipart upload path were tested against
+a live Azure account on 2026-08-18, under an account key, a VM managed
+identity, and an AKS workload identity. See
+[ownership and fencing](fencing.md).
 
 For local development against Azurite, set
 `AZURE_STORAGE_USE_EMULATOR=true`. celld then accepts the emulator
@@ -189,9 +190,9 @@ the bucket, therefore an existing fleet does not move its data.
 
 The store must provide conditional writes and read-after-write
 consistency, because the ownership records depend on them. Amazon S3,
-Cloudflare R2, Google Cloud Storage, and Tigris qualify; MinIO
-(community edition), Backblaze B2, Hetzner, and DigitalOcean Spaces do
-not. celld supports Azure Blob Storage, but it does not yet qualify it.
+Cloudflare R2, Google Cloud Storage, Tigris, and Azure Blob Storage
+qualify; MinIO (community edition), Backblaze B2, Hetzner, and
+DigitalOcean Spaces do not.
 See [ownership and fencing](fencing.md) for the exact requirements.
 
 ## Deploy an application

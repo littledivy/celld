@@ -120,10 +120,10 @@ The authority host must identify the public Azure cloud. A Microsoft Entra
 identity needs data-plane permission to read, write, list, and delete blobs.
 The `Storage Blob Data Contributor` role supplies these permissions. celld
 rejects an S3 `--endpoint` for an `az://` bucket, and it ignores the storage
-region. The conditional-write contract passed a live Azure test on
-2026-08-17, but the shipped revision and the block-blob multipart path have
-no live coverage, so celld does not yet qualify an `az://` bucket for a
-production fleet:
+region. celld qualifies an `az://` bucket: the conditional-write contract and
+the multipart upload path were tested against a live Azure account on
+2026-08-18, under each of the three credential families named above. See
+[ownership and fencing](docs/fencing.md):
 
 ```sh
 export AZURE_STORAGE_ACCOUNT_NAME=myaccount

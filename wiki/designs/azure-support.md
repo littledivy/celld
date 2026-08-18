@@ -190,11 +190,11 @@ both `Error::AlreadyExists` and Azure's HTTP-412
 
 ## Validation
 
-**Azure Blob Storage has been exercised live: 2026-08-17.** The
-conditional-write contract this backend rests on holds against a real
-Azure account, under all three credential families. Two gaps remain, so
-`celld/docs/fencing.md` still does not list Azure as qualified; they are
-recorded below.
+**Azure Blob Storage is qualified: 2026-08-18.** Every item of the live
+checklist below passes against a real Azure account, on the shipped
+revision, under all three credential families — and so does the
+block-blob multipart path the checklist did not previously reach.
+`celld/docs/fencing.md` lists Azure among the qualified stores.
 
 What is verified without an Azure account:
 
@@ -263,23 +263,46 @@ One operational note: RBAC on a data-plane scope took 45 s to
 propagate. A 403 in the first minutes after a role assignment is not a
 failure yet.
 
-**Not covered, and why Azure is still unqualified:**
+**The second run, 2026-08-18, closed both gaps the first left.** Same
+shape of environment, a fresh disposable resource group, and this time
+the target was `origin/main` at `1e6bbe00` — the shipped revision,
+including the one-managed-identity-selector fix that landed after the
+first run.
 
-- **Block-blob multipart.** Every object written was under 2 KiB, three
-  orders of magnitude below the 5 MiB threshold in
-  `client/object_store.rs`, so `Put Block` / `Put Block List` never ran.
-  Item 3 cannot reach it — a counter DO produces no transaction that
-  large — so closing this needs a purpose-built write above 5 MiB whose
-  restore round-trips.
-- The merged revision itself, per above.
-- Blob versioning was combined only with the account-key credential.
+- Items 1 through 5 all passed again, at that revision: the CAS matrix
+  under an account key and with versioning enabled, the smoke from a
+  laptop and again from a node on an Azure VM under a system-assigned
+  identity, and `celld diagnose` in an AKS pod under workload identity.
+  Both negative controls reproduced — 403 before the container-scoped
+  role assignment and 200 forty-six seconds after it, and a pod refused
+  when only the `azure.workload.identity/use` label is missing.
+- **Multipart is covered, and stays covered.**
+  `multipart_round_trip_against_real_bucket` now sits beside the CAS
+  matrix in the corpus under the same gate and the same
+  `CELLD_CAS_BUCKET`, so qualifying any provider exercises its multipart
+  path in the same run. It wrote a 6,374,666-byte LTX file and read it
+  back byte-for-byte, under an account key and again under a managed
+  identity. Azure's committed block list for the object shows two
+  blocks, 5,242,880 and 1,131,786 bytes — the provider's own record that
+  `Put Block` ran twice and `Put Block List` committed the result, and
+  that both arms of the chunking loop ran. Review moved the test onto the
+  replica-lane store `ltx_repl` uses rather than the fleet bucket's, since
+  that is the construction whose uploads it is about; it was re-run
+  against a live account afterwards, so the recorded result is the
+  committed code's.
+
+**Still not covered:**
+
 - Managed identity on App Service and Container Apps, per
   `celld/docs/limitations.md`.
+- Per-blob write rate limits shaping lease cadence under sustained load,
+  unmeasured here as on GCS.
+- Multi-node contention: both runs were single-node.
 
-**Live checklist — run in full on 2026-08-17, as recorded above. Re-run
-it against the merged revision and close the multipart gap before
-promoting Azure Blob Storage into `celld/docs/fencing.md`'s
-qualified-store list and flipping this record's status:**
+**Live checklist — run in full on 2026-08-17 and again on 2026-08-18, as
+recorded above. Re-run it against a candidate revision before claiming
+that revision is qualified; `multipart_round_trip_against_real_bucket`
+runs alongside item 1 and needs no separate step:**
 
 1. The four-step CAS matrix — create / reject-create / update /
    reject-stale:
