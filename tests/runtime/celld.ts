@@ -1,5 +1,9 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
-import { S3Fixture } from "./s3_fixture.ts";
+import {
+  nodeLeaseTraceCoversWindow,
+  type NodeLeaseWriteObservation,
+  S3Fixture,
+} from "./s3_fixture.ts";
 
 const binary = Deno.args[0];
 if (!binary) {
@@ -1800,11 +1804,166 @@ Deno.test("celld redispatches around a dead owner without running a request twic
   );
 });
 
+// The node-lease TTL both regression tests below give the observed node.
+const routerLeaseTtlMs = 1_000;
+// Watch two complete TTLs. One TTL can be spanned by a single lease, so a
+// shorter window cannot tell a running renewal timer from a stalled one.
+const routerObservationMs = routerLeaseTtlMs * 2;
+// How many renewals must commit inside that window. The ttl/3 cadence produces
+// five or six, and this leaves room for the scheduler without accepting a
+// window that only one stale lease covers.
+const routerRenewalsRequired = 4;
+
+// Forwarded requests driven before the observed window opens. Measured on this
+// corpus: an unread stdout pipe carries about 800 bytes of `info` records per
+// request, it passes the 60 KiB assertion at about 76 requests, and it stops
+// accumulating at its 63594-byte capacity at about 90. Driving 300 is a
+// deliberate overshoot, and it costs nothing because a full pipe accumulates
+// nothing more. The overshoot buys the property that matters: the window this
+// test judges opens well inside the period when the sink is certainly blocked.
+const logDriveRequests = 300;
+
+/** The lease writes one node published, in the order the fixture received them. */
+function nodeLeaseTrace(s3: S3Fixture, node: string): NodeLeaseWriteObservation[] {
+  return s3.nodeLeaseWrites
+    .filter((write) => write.key === `nodes/${node}.json`)
+    .map((write) => ({ ...write }));
+}
+
+function committedNodeLeaseTrace(
+  writes: readonly NodeLeaseWriteObservation[],
+): NodeLeaseWriteObservation[] {
+  return writes.filter((write) =>
+    write.responseStatus === 200 && write.committedAtMs !== null && write.expiresMs !== null
+  );
+}
+
+// Harness drift allowed before a lease write counts as late. The fixture
+// stamps `attemptedAtMs` inside its own request handler, which shares one
+// event loop with the flood, so the stamp can trail the true arrival.
+const leaseLatenessMarginMs = routerLeaseTtlMs / 3;
+
+/**
+ * The first committed lease write the fixture received after the prior
+ * committed record's `expires_ms`, if the trace holds one.
+ *
+ * The fixture stamps `attemptedAtMs` before it answers, so the engine observed
+ * the write complete at an equal or later instant. A write that late extended
+ * nothing: every peer was already entitled to read the prior record, find it
+ * dead, and seize this node's cells. That much needs no epsilon, and it holds
+ * in one direction only, which is the direction this suite asserts.
+ *
+ * `assertNoLeaseResurrection` then demands a halt, and a halt follows from the
+ * engine's clock rather than from the harness's, so the predicate carries
+ * `leaseLatenessMarginMs` of slack. A stall in the test process therefore
+ * cannot fabricate a late write and fail a healthy engine.
+ */
+function lateNodeLeaseWrite(
+  writes: readonly NodeLeaseWriteObservation[],
+): { index: number; committed: NodeLeaseWriteObservation[] } | null {
+  const committed = committedNodeLeaseTrace(writes);
+  for (let index = 1; index < committed.length; index++) {
+    if (
+      committed[index].attemptedAtMs >=
+        committed[index - 1].expiresMs! + leaseLatenessMarginMs
+    ) {
+      return { index, committed };
+    }
+  }
+  return null;
+}
+
+/**
+ * The anti-resurrection property, asserted from the bucket's own request log.
+ * A late write must be the last thing this node ever published, and the node
+ * must halt on it. Rewriting `nodes/<node>.json` does not retract a takeover
+ * already in flight, so resurrecting the lease here is precisely how two nodes
+ * end up serving one cell (see `complete_node_lease_write` in
+ * `celld/crates/logic/lib.rs`).
+ */
+function assertNoLeaseResurrection(
+  writes: readonly NodeLeaseWriteObservation[],
+  exit: Deno.CommandStatus | null,
+  diagnostic: string,
+): void {
+  const late = lateNodeLeaseWrite(writes);
+  if (!late) return;
+  assertEquals(
+    late.committed.length - 1,
+    late.index,
+    `a node-lease write landed after the prior record's expiry, so the node must publish no further lease\n${diagnostic}`,
+  );
+  assertEquals(
+    exit?.code ?? null,
+    3,
+    `a node-lease write landed after the prior record's expiry, so the node must self-fence\n${diagnostic}`,
+  );
+}
+
+/**
+ * Wait, with a bound, for a halt that a late lease write has already made
+ * mandatory. Without this the trace can be read in the gap between the write
+ * completing and the halt landing, which reads a fence in flight as a
+ * resurrection.
+ */
+async function settleLeaseFence(
+  writes: () => NodeLeaseWriteObservation[],
+  exit: () => Deno.CommandStatus | null,
+): Promise<void> {
+  if (!lateNodeLeaseWrite(writes())) return;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline && exit() === null) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** The committed lease writes that landed inside a window two TTLs long. */
+function renewalsInWindow(
+  committed: readonly NodeLeaseWriteObservation[],
+  startedAtMs: number,
+): NodeLeaseWriteObservation[] {
+  return committed.filter((write) =>
+    write.committedAtMs! >= startedAtMs &&
+    write.committedAtMs! <= startedAtMs + routerObservationMs
+  );
+}
+
+function leaseDiagnostic(
+  writes: readonly NodeLeaseWriteObservation[],
+  originMs: number,
+  extra: Record<string, unknown>,
+): string {
+  return JSON.stringify(
+    {
+      ...extra,
+      lease_writes: writes.map((write) => ({
+        attempted_offset_ms: write.attemptedAtMs - originMs,
+        committed_offset_ms: write.committedAtMs === null ? null : write.committedAtMs - originMs,
+        expires_offset_ms: write.expiresMs === null ? null : write.expiresMs - originMs,
+        status: write.responseStatus,
+        error: write.error,
+      })),
+    },
+    null,
+    2,
+  );
+}
+
 Deno.test("celld renews its node lease while the diagnostic sink is blocked", async () => {
   // The release fleet reproduced this with Docker attached to journald: a
   // peer outage emitted enough synchronous warnings to stop every Tokio
   // worker, including the actor that polls the node-lease timer. Leave this
-  // child's stdout pipe unread so the kernel supplies the same backpressure.
+  // child's stdout pipe unread so the kernel supplies the same backpressure,
+  // and drive only the traffic that fault needs to fill the pipe. A request
+  // flood belongs in the next test instead: it starves the single worker of
+  // CPU, which fences the node for a different and legitimate reason, and it
+  // therefore hides whether the blocked sink stalled anything at all.
+  //
+  // The judged window opens when the drive count is complete, which is well
+  // after the pipe is full, and it runs for two TTLs from there. Judging from
+  // the acquisition instead would let a stall that begins when the pipe fills
+  // pass, because the lease committed just before the stall stays unexpired
+  // for a further TTL and would cover the rest of a window anchored that early.
   const s3 = new S3Fixture();
   await seedCounterDeployment(s3);
   const ownerData = await Deno.makeTempDir({ prefix: "celld-log-owner-" });
@@ -1832,8 +1991,21 @@ Deno.test("celld renews its node lease while the diagnostic sink is blocked", as
   }, args);
   const routerPort = freePort();
   let router: Deno.ChildProcess | undefined;
-  let flood: Promise<unknown>[] = [];
+  let routerExit: Deno.CommandStatus | null = null;
+  let routerExitBeforeCleanup: Deno.CommandStatus | null = null;
+  let routerExitWatch: Promise<void> | undefined;
+  // Read through a typed accessor: a `let` only ever assigned from a callback
+  // narrows to `null` in the checker, which loses the exit code downstream.
+  const observedRouterExit = (): Deno.CommandStatus | null => routerExit;
+  let driving = true;
+  let drivers: Promise<unknown>[] = [];
+  let driven = 0;
   let routerLogs = "";
+  let observationStartedAtMs = 0;
+  let filledAtMs = 0;
+  let observationEndedAtMs = 0;
+  let observationSatisfied = false;
+  let leaseTrace: NodeLeaseWriteObservation[] = [];
   try {
     await fetch(`${owner.origin}/counter?name=log-backpressure`);
     const ownerKey = [...s3.objects.keys()].find((key) =>
@@ -1858,7 +2030,7 @@ Deno.test("celld renews its node lease while the diagnostic sink is blocked", as
         CELLD_ADDR: `127.0.0.1:${routerPort}`,
         CELLD_MAX_RESIDENT_CELLS: "1",
         CELLD_TEST_DATA_DIR: routerData,
-        CELLD_TTL_MS: "1000",
+        CELLD_TTL_MS: String(routerLeaseTtlMs),
         CELLD_TOKIO_THREADS: "1",
         RUST_LOG: "info",
       },
@@ -1867,6 +2039,11 @@ Deno.test("celld renews its node lease while the diagnostic sink is blocked", as
       stdout: "piped",
       stderr: "null",
     }).spawn();
+    // A persistent observer, not a race against a timer: a child exit that
+    // arrives between two polls must still be visible to every later read.
+    routerExitWatch = router.status.then((status) => {
+      routerExit = status;
+    });
     const routerOrigin = `http://127.0.0.1:${routerPort}`;
     const readyDeadline = Date.now() + 10_000;
     while (Date.now() < readyDeadline) {
@@ -1882,31 +2059,292 @@ Deno.test("celld renews its node lease while the diagnostic sink is blocked", as
       "the backpressure router must become ready",
     );
 
+    // Anchor the window on a committed acquisition. A count of writes proves
+    // nothing until this node is known to have held authority once.
+    let acquisition: NodeLeaseWriteObservation | null = null;
+    const acquisitionDeadline = Date.now() + 8_000;
+    while (Date.now() < acquisitionDeadline && routerExit === null) {
+      acquisition = committedNodeLeaseTrace(nodeLeaseTrace(s3, "log-router"))[0] ?? null;
+      if (acquisition) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(acquisition, "the backpressure router must commit its node-lease acquisition");
+    observationStartedAtMs = acquisition.committedAtMs!;
+
+    // Two workers, paced. Every request forwards to a peer that is gone, so
+    // each one costs a refused connection and emits the warning that fills
+    // the pipe. The pacing keeps the single Tokio worker off its CPU limit,
+    // which is what separates this fault from the flood in the next test.
+    drivers = Array.from({ length: 2 }, async () => {
+      while (driving) {
+        await fetch(`${routerOrigin}/counter?name=log-backpressure`, {
+          signal: AbortSignal.timeout(4_000),
+        }).catch(() => undefined);
+        driven++;
+        // Stamp the instant the pipe is certainly full. The drivers carry on
+        // past it, so the fault stays engaged for the whole judged window.
+        if (filledAtMs === 0 && driven >= logDriveRequests) filledAtMs = Date.now();
+        await new Promise((resolve) => setTimeout(resolve, 4));
+      }
+    });
+
+    // Event driven, never a fixed sleep: wait for the drive volume, then for
+    // two TTLs of renewal measured from there, and treat the deadline itself
+    // as a failure.
+    const observationDeadline = Date.now() + 25_000;
+    while (Date.now() < observationDeadline) {
+      if (routerExit !== null) break;
+      const committed = committedNodeLeaseTrace(nodeLeaseTrace(s3, "log-router"));
+      if (
+        filledAtMs !== 0 &&
+        Date.now() >= filledAtMs + routerObservationMs &&
+        renewalsInWindow(committed, filledAtMs).length >= routerRenewalsRequired &&
+        nodeLeaseTraceCoversWindow(committed, filledAtMs, filledAtMs + routerObservationMs)
+      ) {
+        // One event-loop turn, so a just-delivered exit notification is read
+        // here rather than after the window has already been declared good.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (routerExit === null) {
+          observationSatisfied = true;
+          break;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await settleLeaseFence(() => nodeLeaseTrace(s3, "log-router"), observedRouterExit);
+    observationEndedAtMs = Date.now();
+    routerExitBeforeCleanup = observedRouterExit();
+    leaseTrace = nodeLeaseTrace(s3, "log-router");
+  } finally {
+    driving = false;
+    await Promise.allSettled(drivers);
+    if (router) {
+      if (routerExit === null) {
+        try {
+          router.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      await (routerExitWatch ?? router.status.then(() => undefined));
+      // Drain only after exit so this test does not retain the pipe contents.
+      routerLogs = await new Response(router.stdout).text();
+    }
+    try {
+      owner.child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    await s3.server.shutdown();
+    await Deno.remove(ownerData, { recursive: true });
+    await Deno.remove(routerData, { recursive: true });
+  }
+
+  const committed = committedNodeLeaseTrace(leaseTrace);
+  const diagnostic = leaseDiagnostic(leaseTrace, observationStartedAtMs, {
+    observation_ms: observationEndedAtMs - observationStartedAtMs,
+    observation_satisfied: observationSatisfied,
+    window_offset_ms: filledAtMs === 0 ? null : filledAtMs - observationStartedAtMs,
+    renewals_in_window: filledAtMs === 0 ? null : renewalsInWindow(committed, filledAtMs).length,
+    driven_requests: driven,
+    log_bytes: routerLogs.length,
+    late_lease_write: lateNodeLeaseWrite(leaseTrace)?.index ?? null,
+    process_exit: routerExitBeforeCleanup,
+  });
+  assert(
+    routerLogs.length >= 60 * 1024,
+    `the fault must fill a normal pipe; captured only ${routerLogs.length} log bytes\n${diagnostic}`,
+  );
+  assert(
+    routerExitBeforeCleanup === null,
+    `a blocked diagnostic sink alone must not cost this node its lease\n${diagnostic}`,
+  );
+  assert(
+    observationSatisfied,
+    `the router must renew through log backpressure without a deadline\n${diagnostic}`,
+  );
+  assert(
+    renewalsInWindow(committed, filledAtMs).length >= routerRenewalsRequired,
+    `the router must keep publishing renewals while its sink is blocked; observed ${
+      renewalsInWindow(committed, filledAtMs).length
+    } inside the window\n${diagnostic}`,
+  );
+  // The cadence check. Coverage over a window two TTLs long cannot be met by
+  // one stale lease, so this is what proves the renewal timer kept turning
+  // after the pipe filled rather than before it.
+  assert(
+    nodeLeaseTraceCoversWindow(committed, filledAtMs, filledAtMs + routerObservationMs),
+    `the committed lease trace must cover two complete TTLs of the blocked sink\n${diagnostic}`,
+  );
+  assertNoLeaseResurrection(leaseTrace, routerExitBeforeCleanup, diagnostic);
+});
+
+Deno.test("celld halts instead of resurrecting a node lease a request flood starved", async () => {
+  // The same fleet, loaded instead of muzzled: two thousand concurrent
+  // requests against a single Tokio worker. Either the node keeps its lease or
+  // it loses it, and losing it must halt the process rather than republish a
+  // record every peer already read as dead. Both answers are correct, so this
+  // test waits for whichever arrives instead of sleeping for a fixed span and
+  // counting writes. The sink is drained here, so the fence line is a reliable
+  // observation rather than a casualty of a full pipe.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const ownerData = await Deno.makeTempDir({ prefix: "celld-flood-owner-" });
+  const routerData = await Deno.makeTempDir({ prefix: "celld-flood-router-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  const owner = await start({
+    ...credentials,
+    CELLD_NODE: "flood-owner",
+    CELLD_TEST_DATA_DIR: ownerData,
+    CELLD_TTL_MS: "10000",
+  }, args);
+  const routerPort = freePort();
+  let router: Deno.ChildProcess | undefined;
+  let routerExit: Deno.CommandStatus | null = null;
+  let routerExitBeforeCleanup: Deno.CommandStatus | null = null;
+  let routerExitWatch: Promise<void> | undefined;
+  let routerExitAtMs = 0;
+  // Read through a typed accessor: a `let` only ever assigned from a callback
+  // narrows to `null` in the checker, which loses the exit code downstream.
+  const observedRouterExit = (): Deno.CommandStatus | null => routerExit;
+  let drain: Promise<void> | undefined;
+  let flood: Promise<unknown>[] = [];
+  const routerLogChunks: string[] = [];
+  let outcome: "halted" | "renewing" | null = null;
+  let observationStartedAtMs = 0;
+  let observationEndedAtMs = 0;
+  let leaseTrace: NodeLeaseWriteObservation[] = [];
+  try {
+    await fetch(`${owner.origin}/counter?name=flood-backpressure`);
+    const ownerKey = [...s3.objects.keys()].find((key) =>
+      key.startsWith("cells/") && key.endsWith("/own.json")
+    );
+    assert(ownerKey, "the owner must publish the exercised cell");
+    owner.child.kill("SIGKILL");
+    await owner.child.status;
+
+    // The dead route stays authoritative, so every flooded request pays for a
+    // lookup and a refused forward instead of resolving locally.
+    const ownerLease = s3.read("nodes/flood-owner.json");
+    s3.seed("nodes/flood-owner.json", {
+      ...ownerLease,
+      expires_ms: Date.now() + 60_000,
+    });
+    router = new Deno.Command(binary, {
+      env: {
+        ...Deno.env.toObject(),
+        ...credentials,
+        CELLD_NODE: "flood-router",
+        CELLD_ADDR: `127.0.0.1:${routerPort}`,
+        CELLD_MAX_RESIDENT_CELLS: "1",
+        CELLD_TEST_DATA_DIR: routerData,
+        CELLD_TTL_MS: String(routerLeaseTtlMs),
+        CELLD_TOKIO_THREADS: "1",
+        RUST_LOG: "info",
+      },
+      args,
+      stdout: "piped",
+      stderr: "null",
+    }).spawn();
+    routerExitWatch = router.status.then((status) => {
+      // Stamp here, not after the await below: the halt is only corroborated
+      // by when it was observed, and every later read adds lag.
+      routerExitAtMs = Date.now();
+      routerExit = status;
+    });
+    drain = (async (stream: ReadableStream<Uint8Array>) => {
+      const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (value) routerLogChunks.push(value);
+        if (done) return;
+      }
+    })(router.stdout);
+    const routerOrigin = `http://127.0.0.1:${routerPort}`;
+    const readyDeadline = Date.now() + 10_000;
+    while (Date.now() < readyDeadline) {
+      try {
+        if ((await fetch(`${routerOrigin}/__celld/health`)).ok) break;
+      } catch {
+        // Still starting.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(
+      (await fetch(`${routerOrigin}/__celld/health`)).ok,
+      "the flooded router must become ready",
+    );
+
+    let acquisition: NodeLeaseWriteObservation | null = null;
+    const acquisitionDeadline = Date.now() + 8_000;
+    while (Date.now() < acquisitionDeadline && routerExit === null) {
+      acquisition = committedNodeLeaseTrace(nodeLeaseTrace(s3, "flood-router"))[0] ?? null;
+      if (acquisition) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(
+      acquisition,
+      "the flooded router must commit its node-lease acquisition before the load",
+    );
+    observationStartedAtMs = acquisition.committedAtMs!;
+
     flood = Array.from(
       { length: 2_000 },
       () =>
-        fetch(`${routerOrigin}/counter?name=log-backpressure`, {
+        fetch(`${routerOrigin}/counter?name=flood-backpressure`, {
           signal: AbortSignal.timeout(8_000),
         }).catch(() => undefined),
     );
-    await new Promise((resolve) => setTimeout(resolve, 2_500));
-    const renewals = s3.requests.filter((request) =>
-      request.method === "PUT" && request.key === "nodes/log-router.json"
-    ).length;
-    assert(
-      renewals >= 4,
-      `the router must keep renewing through log backpressure; observed ${renewals} node-lease writes`,
-    );
+
+    const observationDeadline = Date.now() + 15_000;
+    while (Date.now() < observationDeadline) {
+      if (routerExit !== null) {
+        outcome = "halted";
+        break;
+      }
+      const committed = committedNodeLeaseTrace(nodeLeaseTrace(s3, "flood-router"));
+      if (
+        Date.now() >= observationStartedAtMs + routerObservationMs &&
+        committed.length >= 1 + routerRenewalsRequired &&
+        nodeLeaseTraceCoversWindow(committed, observationStartedAtMs, Date.now())
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (routerExit === null) {
+          outcome = "renewing";
+          break;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await settleLeaseFence(() => nodeLeaseTrace(s3, "flood-router"), observedRouterExit);
+    observationEndedAtMs = Date.now();
+    routerExitBeforeCleanup = observedRouterExit();
+    leaseTrace = nodeLeaseTrace(s3, "flood-router");
   } finally {
     if (router) {
-      try {
-        router.kill("SIGKILL");
-      } catch {
-        // Already exited.
+      if (routerExit === null) {
+        try {
+          router.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
       }
-      await router.status;
-      // Drain only after exit so this test does not retain the pipe contents.
-      routerLogs = await new Response(router.stdout).text();
+      await (routerExitWatch ?? router.status.then(() => undefined));
+      await drain;
     }
     await Promise.allSettled(flood);
     try {
@@ -1918,10 +2356,56 @@ Deno.test("celld renews its node lease while the diagnostic sink is blocked", as
     await Deno.remove(ownerData, { recursive: true });
     await Deno.remove(routerData, { recursive: true });
   }
+
+  const routerLogs = routerLogChunks.join("");
+  const committed = committedNodeLeaseTrace(leaseTrace);
+  const diagnostic = leaseDiagnostic(leaseTrace, observationStartedAtMs, {
+    observation_ms: observationEndedAtMs - observationStartedAtMs,
+    outcome,
+    committed_lease_writes: committed.length,
+    log_bytes: routerLogs.length,
+    late_lease_write: lateNodeLeaseWrite(leaseTrace)?.index ?? null,
+    process_exit: routerExitBeforeCleanup,
+    exit_after_prior_expiry_ms: routerExitAtMs === 0 || committed.length < 2
+      ? null
+      : routerExitAtMs - committed.at(-2)!.expiresMs!,
+  });
+  // A node that has lost authority and stays up is the failure this backstop
+  // exists to prevent, and the deadline is the only way to observe it.
   assert(
-    routerLogs.length >= 60 * 1024,
-    `the fault must fill a normal pipe; captured only ${routerLogs.length} log bytes`,
+    outcome !== null,
+    `under the flood the router must either keep renewing or halt, and it did neither\n${diagnostic}`,
   );
+  if (routerExitBeforeCleanup !== null) {
+    assertEquals(
+      routerExitBeforeCleanup.code,
+      3,
+      `a node that cannot renew must exit 3, not die another way\n${diagnostic}`,
+    );
+    assert(
+      routerLogs.includes("node_lease_watchdog_fence"),
+      `the halt must say why it happened\n${diagnostic}`,
+    );
+    // Exit 3 and a fence line are also what a node that fenced for no reason
+    // would produce, so corroborate the halt against the clock. Compare with
+    // the record before the last one: when the halt comes from a write that
+    // landed after its predecessor expired, the last record's own expiry is
+    // still ahead, and asserting on that one would fail a correct engine.
+    // Observation lag only moves the exit later, so this errs safe.
+    assert(committed.length >= 2, `a fenced node must have held a lease first\n${diagnostic}`);
+    assert(
+      routerExitAtMs >= committed.at(-2)!.expiresMs!,
+      `the node halted ${
+        committed.at(-2)!.expiresMs! - routerExitAtMs
+      }ms before the lease it held expired, so renewal was still working\n${diagnostic}`,
+    );
+  } else {
+    assert(
+      nodeLeaseTraceCoversWindow(committed, observationStartedAtMs, observationEndedAtMs),
+      `a router that survived the flood must hold authority across the window\n${diagnostic}`,
+    );
+  }
+  assertNoLeaseResurrection(leaseTrace, routerExitBeforeCleanup, diagnostic);
 });
 
 Deno.test("celld streams a forwarded response instead of buffering it", async () => {

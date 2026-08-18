@@ -10,6 +10,38 @@ export interface StoredObject {
   mtime: Date;
 }
 
+export interface NodeLeaseWriteObservation {
+  key: string;
+  attemptedAtMs: number;
+  expiresMs: number | null;
+  committedAtMs: number | null;
+  completedAtMs: number | null;
+  responseStatus: number | null;
+  error: string | null;
+}
+
+export function nodeLeaseTraceCoversWindow(
+  writes: readonly NodeLeaseWriteObservation[],
+  startedAtMs: number,
+  endedAtMs: number,
+): boolean {
+  const intervals = writes
+    .filter((write) => write.committedAtMs !== null && write.expiresMs !== null)
+    .map((write) => ({
+      committedAtMs: write.committedAtMs!,
+      expiresMs: write.expiresMs!,
+    }))
+    .sort((left, right) => left.committedAtMs - right.committedAtMs);
+  let coveredUntil = startedAtMs;
+  for (const interval of intervals) {
+    if (interval.expiresMs <= coveredUntil) continue;
+    if (interval.committedAtMs > coveredUntil) return false;
+    coveredUntil = Math.max(coveredUntil, interval.expiresMs);
+    if (coveredUntil > endedAtMs) return true;
+  }
+  return coveredUntil > endedAtMs;
+}
+
 function rangeResponse(
   body: Uint8Array,
   rangeHeader: string,
@@ -53,6 +85,7 @@ export class S3Fixture {
     ifNoneMatch: string | null;
   }> = [];
   readonly requests: Array<{ method: string; key: string }> = [];
+  readonly nodeLeaseWrites: NodeLeaseWriteObservation[] = [];
   readonly signedAccessKeys = new Set<string>();
   readonly server: Deno.HttpServer;
   failAfterCommitKey: string | null = null;
@@ -256,11 +289,43 @@ export class S3Fixture {
           headers: { "Content-Type": "application/xml" },
         });
       }
+      const attemptedAtMs = Date.now();
+      const nodeLeaseWrite: NodeLeaseWriteObservation | null = key.startsWith("nodes/")
+        ? {
+          key,
+          attemptedAtMs,
+          expiresMs: null,
+          committedAtMs: null,
+          completedAtMs: null,
+          responseStatus: null,
+          error: null,
+        }
+        : null;
+      if (nodeLeaseWrite) this.nodeLeaseWrites.push(nodeLeaseWrite);
+      let body: Uint8Array;
+      try {
+        body = new Uint8Array(await request.arrayBuffer());
+        if (nodeLeaseWrite) nodeLeaseWrite.expiresMs = nodeLeaseExpiry(body);
+      } catch (error) {
+        if (nodeLeaseWrite) {
+          nodeLeaseWrite.completedAtMs = Date.now();
+          nodeLeaseWrite.error = error instanceof Error
+            ? `${error.name}: ${error.message}`
+            : String(error);
+        }
+        throw error;
+      }
+      const completeNodeLeaseWrite = (status: number) => {
+        if (!nodeLeaseWrite) return;
+        nodeLeaseWrite.completedAtMs = Date.now();
+        nodeLeaseWrite.responseStatus = status;
+      };
       if (this.stallWakeWrites && key.startsWith("wake/")) {
         await new Promise<void>((resolve) => this.stalledWakeWrites.push(resolve));
       }
       if (this.stallNodeLeaseWrites && key.startsWith("nodes/")) {
         await new Promise<void>((resolve) => this.stalledNodeLeaseWrites.push(resolve));
+        completeNodeLeaseWrite(503);
         return new Response("<Error><Code>ServiceUnavailable</Code></Error>", {
           status: 503,
           headers: { "Content-Type": "application/xml" },
@@ -273,30 +338,35 @@ export class S3Fixture {
       const owesRejection = (ifNoneMatch === "*" && current) ||
         (ifMatch && ifMatch !== current?.etag);
       if (owesRejection && this.failWritePreconditions) {
+        completeNodeLeaseWrite(500);
         return new Response("<Error><Code>InternalError</Code></Error>", {
           status: 500,
           headers: { "Content-Type": "application/xml" },
         });
       }
       if (owesRejection && !this.ignoreWritePreconditions) {
+        completeNodeLeaseWrite(412);
         return new Response("<Error><Code>PreconditionFailed</Code></Error>", {
           status: 412,
           headers: { "Content-Type": "application/xml" },
         });
       }
       const stored = {
-        body: new Uint8Array(await request.arrayBuffer()),
+        body,
         etag: `"put-${this.#etag++}"`,
         mtime: new Date(),
       };
       this.objects.set(key, stored);
+      if (nodeLeaseWrite) nodeLeaseWrite.committedAtMs = stored.mtime.getTime();
       if (this.failAfterCommitKey === key) {
         this.failAfterCommitKey = null;
+        completeNodeLeaseWrite(500);
         return new Response("<Error><Code>InternalError</Code></Error>", {
           status: 500,
           headers: { "Content-Type": "application/xml" },
         });
       }
+      completeNodeLeaseWrite(200);
       return new Response(null, { headers: { ETag: stored.etag } });
     }
     if (request.method === "DELETE") {
@@ -304,5 +374,16 @@ export class S3Fixture {
       return new Response(null, { status: 204 });
     }
     return new Response(null, { status: 405 });
+  }
+}
+
+function nodeLeaseExpiry(body: Uint8Array): number | null {
+  try {
+    const value = JSON.parse(new TextDecoder().decode(body)) as { expires_ms?: unknown };
+    return typeof value.expires_ms === "number" && Number.isFinite(value.expires_ms)
+      ? value.expires_ms
+      : null;
+  } catch {
+    return null;
   }
 }
