@@ -436,6 +436,13 @@ struct FollowerState {
     sealed_to: u64,
 }
 
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(all(test, celld_internal_tests))]
+type DirectorySyncForTest = dyn Fn(&Path) -> std::io::Result<()> + Send + Sync;
+
 /// One node's store of the log fragments it follows, one directory per
 /// leader under `<root>/peerlog/`. The seal mark is persisted before the
 /// seal response leaves, so it survives a follower restart.
@@ -449,6 +456,8 @@ pub struct FollowerStore {
     /// persists writes the stale `sealed_to` back afterwards — the seal
     /// mark is atomic in the model and must be atomic here.
     guards: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    #[cfg(all(test, celld_internal_tests))]
+    directory_sync_for_test: Arc<DirectorySyncForTest>,
 }
 
 impl FollowerStore {
@@ -459,7 +468,62 @@ impl FollowerStore {
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
             guards: Mutex::new(HashMap::new()),
+            #[cfg(all(test, celld_internal_tests))]
+            directory_sync_for_test: Arc::new(sync_directory),
         }
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    fn new_with_directory_sync_for_test(
+        root: &Path,
+        bucket: Option<Arc<Bucket>>,
+        node: &str,
+        directory_sync: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        let mut store = Self::new(root, bucket, node);
+        store.directory_sync_for_test = Arc::new(directory_sync);
+        store
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
+        (self.directory_sync_for_test)(path)
+    }
+
+    #[cfg(not(all(test, celld_internal_tests)))]
+    fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
+        sync_directory(path)
+    }
+
+    /// Barrier every directory entry from the session leaf through the data
+    /// root. A follower session is `<node>/<generation>`, so the chain is
+    /// four directories deep, and a leaf-only fsync leaves the two
+    /// intermediate entries outside the barrier the acknowledgment claims.
+    ///
+    /// The chain is walked on every persist, not only when `create_dir_all`
+    /// reports a fresh directory. A predecessor process can create the
+    /// chain and die before its own barrier completes; this process would
+    /// then find the directories present, skip the fsync, and acknowledge
+    /// over a chain that was never durable. The price is four directory
+    /// fsyncs for each persist — nine for a steady-state append, which
+    /// persists twice for the truncate and syncs the leaf once more for the
+    /// entry files.
+    fn sync_namespace_to_data_root(&self, leaf: &Path) -> anyhow::Result<()> {
+        let data_root = self
+            .root
+            .parent()
+            .ok_or_else(|| anyhow!("peerlog root has no data-root parent"))?;
+        for directory in leaf.ancestors() {
+            self.sync_directory(directory)?;
+            if directory == data_root {
+                return Ok(());
+            }
+        }
+        Err(anyhow!(
+            "follower directory {} is outside data root {}",
+            leaf.display(),
+            data_root.display()
+        ))
     }
 
     fn guard(&self, leader: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -495,7 +559,7 @@ impl FollowerStore {
         std::fs::write(&tmp, serde_json::to_vec(&state)?)?;
         std::fs::File::open(&tmp)?.sync_all()?;
         std::fs::rename(&tmp, &path)?;
-        std::fs::File::open(&dir)?.sync_all()?;
+        self.sync_namespace_to_data_root(&dir)?;
         self.logs.lock().unwrap().insert(leader.to_string(), state);
         Ok(())
     }
@@ -628,7 +692,24 @@ impl FollowerStore {
         }
         let ok = log.end >= req.entries.last().map_or(log.end, |entry| entry.seq);
         if synced {
-            let _ = std::fs::File::open(&dir).and_then(|dir| dir.sync_all());
+            if let Err(error) = self.sync_directory(&dir) {
+                // The entry files written above stay on disk. They are
+                // debris above the persisted `end` — the same shape a crash
+                // between the entry writes and `persist` leaves — so `tail`
+                // reads them as unacked debris, a retransmission overwrites
+                // them, and `adopt` or the fragment GC removes them.
+                warn!(
+                    leader = req.leader,
+                    epoch = req.epoch,
+                    end = state.end,
+                    %error,
+                    "append refused: entry directory sync failed"
+                );
+                return AppendResp {
+                    ok: false,
+                    end: state.end,
+                };
+            }
         }
         let new_state = FollowerState {
             fragment_epoch: log.fragment_epoch,
@@ -2646,4 +2727,8 @@ impl crate::ltx_repl::BundleSink for NodeLogManager {
             Ok(bytes)
         })
     }
+}
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_node_log_tests {
+    include!(env!("CELLD_CONFORMANCE_NODE_LOG_TESTS"));
 }
