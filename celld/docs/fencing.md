@@ -76,12 +76,48 @@ the per-cell prefixes.
 
 ## Self-fencing
 
-A node that cannot reach the bucket cannot renew its lease, and it
-cannot replicate. Such a node must not own cells, so it fences itself:
-it stops the writes and releases its residency. A different node can
-then acquire the cells through the ownership records. The failure of a
-node is a normal input, not a recovery procedure; the [testing
-page](testing.md) shows the kill tests that exercise this path.
+Each node holds a node lease in the bucket. The lease carries an expiry, and
+the node renews the lease after one third of the lease lifetime. The
+`CELLD_TTL_MS` variable sets that lifetime, and the default is 10000 ms. A
+renewal that does not reach the bucket does not fence the node, because the
+node retries while the published expiry has not passed.
+
+A node that cannot reach the bucket cannot renew its lease, and it cannot
+replicate. Such a node must not own cells, so it fences itself when its
+published expiry passes. It stops each active cell, and it fails every
+request that it has not completed. A node whose lease record another writer
+replaced or removed fences at once, because that record proves the authority
+moved.
+
+The fence writes nothing to the bucket. Each peer already reads the lease
+record as dead or as replaced, therefore a peer can acquire the cells through
+the ownership records. The handover comes from the lease record itself, not
+from a release that the fenced node performs.
+
+A request is safe even before the fence runs. celld compares the current time
+against the published expiry each time it routes a request, so a node with a
+lapsed lease refuses the request. The fence stops the process, and the
+dispatch check keeps one owner per cell.
+
+A fenced node logs a line that starts with `SELF-FENCE:`, and then the process
+stops with the exit code 3. The line names the cause, because celld reports
+other internal failures with the same prefix and the same exit code. The
+fenced state is terminal, so the process cannot take a new lease, and only a
+restart returns the node to the fleet. A restart uses the same cold activation
+path that a peer failure already uses, therefore celld needs no second
+recovery procedure.
+
+You must run celld under a supervisor that restarts the process, such as
+systemd, Docker with a restart policy, or Kubernetes. A node without such a
+supervisor does not return after a fence, and the fleet loses that capacity
+until an operator intervenes. The supervisor must restart the process without
+an attempt limit, and it must wait at least one lease lifetime between
+attempts. A node that cannot acquire a lease at startup retries and does not
+exit, so a repeated fence needs a node that acquires a lease and then loses
+it, and the wait keeps that cycle slow enough to observe.
+
+The failure of a node is a normal input, not a recovery procedure; the
+[testing page](testing.md) shows the kill tests that exercise this path.
 
 ## What the bucket must provide
 
