@@ -22,6 +22,12 @@
 > `lazy_node_lease.rs`. Old names below in the slice tracker and design
 > record are the historical record; read them through this mapping.
 
+> **Whole-system S0 note (2026-08-16).** The execution domain, steppable
+> Actor, and record/replay tape substrate now exist. The
+> [S0 boundary audit](../engine/dst-s0-boundary.md) classifies both Rust crates
+> with zero unclassified sites. The smoke World adds no fault schedule, so the
+> coverage claims below do not expand yet.
+
 ## Coverage & confidence (what DST does and does not buy)
 
 The detailed production-code audit is

@@ -118,6 +118,7 @@ struct SyncInfo {
 /// Ported from `DB` (db.go:64-198). Synchronous by DECISION (see module docs):
 /// the `!Sync` connection stays on whatever thread T10 drives it from.
 pub struct Db {
+    host: crate::LtxHost,
     path: PathBuf,
     meta_path: PathBuf,
     /// Main connection: writes, PRAGMAs, checkpoints, page-size reads.
@@ -181,6 +182,11 @@ impl Db {
     /// Ported from `DB.init` (db.go:795-911) — the connection-setup half plus the
     /// read-lock acquire and `ensureWALExists`. (Replica wiring lands in T10.)
     pub fn open(path: impl AsRef<Path>) -> Result<Db> {
+        Self::open_with_host(path, crate::LtxHost::default())
+    }
+
+    /// Opens the database with an injected clock and executor host.
+    pub fn open_with_host(path: impl AsRef<Path>, host: crate::LtxHost) -> Result<Db> {
         let path = path.as_ref().to_path_buf();
         let meta_path = Self::meta_path_for(&path);
 
@@ -223,6 +229,7 @@ impl Db {
             .map_err(sql_err)?;
 
         let mut db = Db {
+            host,
             path,
             meta_path,
             conn,
@@ -852,7 +859,7 @@ impl Db {
             commit,
             min_txid: tx_id,
             max_txid: tx_id,
-            timestamp: now_unix_millis(),
+            timestamp: self.host.now_unix_millis(),
             pre_apply_checksum: 0,
             wal_offset: info.offset,
             wal_size: sz,
@@ -882,7 +889,7 @@ impl Db {
             pre_apply_checksum: 0,
             post_apply_checksum: 0,
             size: encoded.len() as i64,
-            created_at: Some(SystemTime::now()),
+            created_at: Some(system_time_from_unix_millis(self.host.now_unix_millis())),
         });
         // The encoder's post-apply pos: for a NoChecksum file the post-apply
         // checksum is 0; the position is (tx_id, 0).
@@ -984,10 +991,7 @@ impl Db {
         // checkpoint (#896). Uses the DB-file mtime and a logical-size guard so an
         // idle DB does not spin LTX files (db.go:1133-1153).
         if self.checkpoint_interval > Duration::ZERO && self.synced_since_checkpoint {
-            let modified = std::fs::metadata(&self.path)?.modified()?;
-            let elapsed = SystemTime::now()
-                .duration_since(modified)
-                .unwrap_or(Duration::ZERO);
+            let elapsed = self.host.file_age(&self.path)?;
             if elapsed > self.checkpoint_interval && new_wal_size > calc_wal_size(self.page_size, 1)
             {
                 return self.checkpoint_passive_swallowing_busy();
@@ -1172,7 +1176,7 @@ impl Db {
             commit,
             min_txid: TXID(1),
             max_txid: pos.txid,
-            timestamp: now_unix_millis(),
+            timestamp: self.host.now_unix_millis(),
             pre_apply_checksum: 0,
             wal_offset,
             wal_size: sz,
@@ -1358,12 +1362,12 @@ fn remove_tmp_files(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Current time as Unix milliseconds (the LTX header timestamp).
-fn now_unix_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+fn system_time_from_unix_millis(milliseconds: i64) -> SystemTime {
+    if milliseconds >= 0 {
+        UNIX_EPOCH + Duration::from_millis(milliseconds as u64)
+    } else {
+        UNIX_EPOCH - Duration::from_millis(milliseconds.unsigned_abs())
+    }
 }
 
 /// Big-endian `u32` from the first four bytes of `b`.

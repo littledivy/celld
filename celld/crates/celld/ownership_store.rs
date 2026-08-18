@@ -1,5 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+#![warn(clippy::disallowed_macros)]
+
 //! Bucket ownership effect adapter, over either conditional-write dialect.
 //!
 //! This module deliberately contains serialization, wall-clock sampling, SDK
@@ -15,7 +17,6 @@ use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize)]
 struct OwnerWire<'a> {
@@ -113,10 +114,7 @@ fn capacity_record_is_recent(last_modified_secs: i64, now_ms: u64, lease_ttl_ms:
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    crate::asyncrt::wall_ms().max(0) as u64
 }
 
 /// The production-compatible conditional object store used by ownership
@@ -148,24 +146,16 @@ pub struct BucketOwnership {
 /// What this node currently looks like, for peers deciding where to place a
 /// cell. The executor owns these numbers and publishes them on every lease
 /// renewal; nothing here decides anything locally.
-/// The shedding latch, readable without the core loop.
-///
-/// Admission on the stateless path is a relaxed atomic load, not a message:
-/// that path is the hello-world path, and asking the core would reinstate the
-/// round trip removed to reach its throughput. Set once at startup, alongside
-/// the counters peers rank this node by.
-static NODE_LOAD: std::sync::OnceLock<std::sync::Arc<LiveLoad>> = std::sync::OnceLock::new();
-
 pub fn set_node_load(load: std::sync::Arc<LiveLoad>) {
-    let _ = NODE_LOAD.set(load);
+    crate::asyncrt::services().set_node_load(load);
 }
 
 /// Is this node over a resource ceiling and recovering? False when nothing
 /// publishes load (no bucket), which is also when there is no pressure
 /// sampler to say otherwise.
 pub fn node_is_shedding() -> bool {
-    NODE_LOAD
-        .get()
+    crate::asyncrt::services()
+        .node_load()
         .is_some_and(|load| load.pressured.load(std::sync::atomic::Ordering::Relaxed))
 }
 

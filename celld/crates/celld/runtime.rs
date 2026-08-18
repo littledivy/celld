@@ -1,5 +1,9 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+// RuntimeManager is the V8 cell-host arm. A later scripted cell host replaces
+// it in the World, so its executor and observability clocks remain ambient.
+#![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
+
 //! V8 runtime materialization behind core-authorized lifecycle effects.
 //!
 //! The manager owns handles and filesystem paths, never lifecycle policy.

@@ -1,5 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+#![warn(clippy::disallowed_macros)]
+
 //! v0 of the in-fleet replicated log tier (`CELLD_DURABILITY=fleet`).
 //!
 //! Each node streams the per-cell L0 LTX segments it has captured but not
@@ -55,12 +57,7 @@ const RECOVERY_UPLOAD_CONCURRENCY: usize = 8;
 /// Process-monotonic milliseconds for follower-health bookkeeping: latency
 /// windows and quarantine arithmetic must not jump with the wall clock.
 fn mono_ms() -> u64 {
-    use std::sync::OnceLock;
-    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-    EPOCH
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
+    crate::asyncrt::mono_ms()
 }
 
 /// The eviction policy, defaults per the design doc, every constant an E8
@@ -212,16 +209,16 @@ impl OwnLog {
         let mut rx = self.ownership.applied_log();
         let seq = self.ownership.set_own_log(log);
         (self.nudge)();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = crate::asyncrt::mono_ms().saturating_add(10_000);
         loop {
             if rx.borrow_and_update().1 >= seq {
                 return Ok(());
             }
-            tokio::select! {
+            crate::asyncrt::select! {
                 changed = rx.changed() => {
                     anyhow::ensure!(changed.is_ok(), "the lease writer is gone");
-                }
-                _ = tokio::time::sleep_until(deadline) => {
+                },
+                _ = crate::asyncrt::sleep_until(deadline) => {
                     anyhow::bail!(
                         "no lease write carried the folded log within 10s;                          treating this session as fenced"
                     );
@@ -1493,7 +1490,7 @@ impl NodeLogManager {
             let node = member.node.clone();
             let health = self.health.clone();
             let manager = self.clone();
-            tokio::spawn(async move {
+            crate::asyncrt::spawn(async move {
                 let member = shipper
                     .members
                     .iter()
@@ -1537,7 +1534,8 @@ impl NodeLogManager {
                     }
                     AppendSend::Failed(_) => {}
                 }
-            });
+            })
+            .detach();
         }
     }
 
@@ -1640,7 +1638,7 @@ impl NodeLogManager {
                                 let jitter = (min_txid.wrapping_mul(2654435761) >> 27) % 97;
                                 let wait = 150_u64 * (1 << attempt) + jitter;
                                 warn!(%error, cell, min_txid, attempt, "recovery upload refused; backing off");
-                                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                                crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await;
                             }
                             Err(error) => {
                                 return Err(error).with_context(|| {
@@ -1723,7 +1721,7 @@ impl NodeLogManager {
             }
 
             let now = crate::ownership_store::now_ms();
-            let pass_started = std::time::Instant::now();
+            let pass_started = mono_ms();
             let mut witnesses = 0_usize;
             // A member is CONCLUSIVE when its fate is known: lease provably
             // expired and unreachable (its disk is not coming back on its
@@ -1789,7 +1787,7 @@ impl NodeLogManager {
                     gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
                 }
             }
-            let members_ms = pass_started.elapsed().as_millis() as u64;
+            let members_ms = mono_ms().saturating_sub(pass_started);
             // The dead leader's un-drained bundles are bucket-durable
             // coverage that recovery folds into the per-cell prefixes —
             // one GET per bundle, sliced locally, the same idempotent
@@ -1846,7 +1844,9 @@ impl NodeLogManager {
             }
             drop(fetches);
 
-            let bundles_ms = pass_started.elapsed().as_millis() as u64 - members_ms;
+            let bundles_ms = mono_ms()
+                .saturating_sub(pass_started)
+                .saturating_sub(members_ms);
             // `active` was CASed before the first fleet ack of this epoch
             // was credited, so: no witness + active means acked frames
             // existed and every holder is gone or wiped. If any member's
@@ -1895,9 +1895,9 @@ impl NodeLogManager {
             // version cost the lab ~47 s for 180 entries — while rows
             // within a cell stay ordered; any failure aborts the pass
             // before the record can seal.
-            let upload_started = std::time::Instant::now();
+            let upload_started = mono_ms();
             let count = self.upload_gathered(gathered).await?;
-            let upload_ms = upload_started.elapsed().as_millis() as u64;
+            let upload_ms = mono_ms().saturating_sub(upload_started);
             let Some(done) = log_tier::finish_recovery(&record, record.tiered) else {
                 continue;
             };
@@ -1913,7 +1913,7 @@ impl NodeLogManager {
                     bundles_read,
                     bundles_ms,
                     upload_ms,
-                    total_ms = pass_started.elapsed().as_millis() as u64,
+                    total_ms = mono_ms().saturating_sub(pass_started),
                     "node log recovered and sealed"
                 );
                 return Ok(());
@@ -1978,7 +1978,7 @@ impl NodeLogManager {
             if self.ltx.all_shipped_tiered() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            crate::asyncrt::sleep(std::time::Duration::from_millis(200)).await;
         }
         // eprintln, not tracing: this runs on the way out of the process,
         // and buffered stdout may never flush before exit.
@@ -2000,7 +2000,7 @@ impl NodeLogManager {
             if !self.flush_in_flight.load(Ordering::SeqCst) {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
         }
         // In bundle mode "tiered" includes bundle coverage, but a sealed
         // record tells every future recovery there is nothing to gather —
@@ -2304,7 +2304,7 @@ impl NodeLogManager {
         // listing puts it.
         const EXAMINED_PER_TICK: usize = 512;
         const TICK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
-        let started = std::time::Instant::now();
+        let started = mono_ms();
         let prefix = format!("log/{}/bundle/", self.session);
         let mut covered: HashMap<(String, u64), u64> = HashMap::new();
         let mut deletable: Vec<(String, usize)> = Vec::new();
@@ -2315,7 +2315,7 @@ impl NodeLogManager {
             .into_iter()
             .take(EXAMINED_PER_TICK)
         {
-            if started.elapsed() > TICK_BUDGET {
+            if mono_ms().saturating_sub(started) > TICK_BUDGET.as_millis() as u64 {
                 break;
             }
             let key = meta.location.as_ref().to_string();
@@ -2492,9 +2492,9 @@ impl NodeLogManager {
 /// an eviction repairs the ensemble immediately.
 pub fn spawn_maintenance(manager: Arc<NodeLogManager>) {
     let watcher = manager.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    crate::asyncrt::spawn(async move {
+        let mut tick = crate::asyncrt::interval(std::time::Duration::from_secs(30));
+        tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             if let Err(error) = manager.maintain().await {
@@ -2507,12 +2507,13 @@ pub fn spawn_maintenance(manager: Arc<NodeLogManager>) {
                 warn!(%error, "bundle GC failed");
             }
         }
-    });
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut repair_since: Option<std::time::Instant> = None;
-        let mut last_repair_try = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    })
+    .detach();
+    crate::asyncrt::spawn(async move {
+        let mut tick = crate::asyncrt::interval(std::time::Duration::from_millis(250));
+        tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
+        let mut repair_since: Option<u64> = None;
+        let mut last_repair_try = mono_ms().saturating_sub(2_000);
         let mut repair_interval = std::time::Duration::from_secs(1);
         loop {
             tick.tick().await;
@@ -2528,20 +2529,20 @@ pub fn spawn_maintenance(manager: Arc<NodeLogManager>) {
                 if let Some(since) = repair_since.take() {
                     info!(
                         event = "posture_repair",
-                        degraded_ms = since.elapsed().as_millis() as u64,
+                        degraded_ms = mono_ms().saturating_sub(since),
                         "fleet posture repaired"
                     );
                 }
                 repair_interval = std::time::Duration::from_secs(1);
                 continue;
             }
-            repair_since.get_or_insert_with(std::time::Instant::now);
+            repair_since.get_or_insert_with(mono_ms);
             // The first repair after a degrade is immediate — that is the
             // 0.7s swap — but successive failed repairs back off to the
             // swap rate cap: a full peer partition once opened seventeen
             // doomed epochs in twenty seconds at the flat retry rate.
-            if last_repair_try.elapsed() >= repair_interval {
-                last_repair_try = std::time::Instant::now();
+            if mono_ms().saturating_sub(last_repair_try) >= repair_interval.as_millis() as u64 {
+                last_repair_try = mono_ms();
                 let epoch_before = crate::ltx_repl::Shipper::epoch(&*watcher);
                 if let Err(error) = watcher.maintain().await {
                     warn!(%error, "posture repair failed");
@@ -2556,7 +2557,8 @@ pub fn spawn_maintenance(manager: Arc<NodeLogManager>) {
                 };
             }
         }
-    });
+    })
+    .detach();
 }
 
 /// The follower-side fragment GC: a fragment whose epoch the record has
@@ -2568,14 +2570,15 @@ pub fn spawn_maintenance(manager: Arc<NodeLogManager>) {
 /// epoch is refused from here on, which is also what makes the deletion
 /// safe against any straggling append.
 pub fn spawn_fragment_gc(store: Arc<FollowerStore>) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    crate::asyncrt::spawn(async move {
+        let mut tick = crate::asyncrt::interval(std::time::Duration::from_secs(600));
+        tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             store.gc_fragments().await;
         }
-    });
+    })
+    .detach();
 }
 
 impl crate::ltx_repl::BundleSink for NodeLogManager {

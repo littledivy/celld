@@ -1,5 +1,8 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+// Isolate admission and deadlines are in the V8 arm outside the World.
+#![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
+
 //! The isolate pool: the shell around `celld_logic::isolate`.
 //!
 //! One multi-threaded tokio runtime owns every socket and timer. Isolates

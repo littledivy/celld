@@ -1818,7 +1818,17 @@ async function plannedReloadRetiresColdRestore(): Promise<void> {
     predecessor.kill("SIGKILL");
     const predecessorStatus = await waitForExit(predecessor, 5_000);
     assert.equal(predecessorStatus.success, false);
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    const sourceLease = JSON.parse(
+      bucket.readText("nodes/preserve-source.json") ?? "null",
+    ) as { expires_ms?: number } | null;
+    const sourceLeaseExpiresMs = sourceLease?.expires_ms;
+    assert.ok(Number.isFinite(sourceLeaseExpiresMs));
+    await new Promise((resolve) =>
+      setTimeout(
+        resolve,
+        Math.max(0, sourceLeaseExpiresMs! - Date.now() + 10),
+      )
+    );
 
     let target = spawn(
       "preserve-target",

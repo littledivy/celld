@@ -1,0 +1,26 @@
+# The execution boundary must use celld::asyncrt. Modules which never execute
+# in the World carry an explicit lint allow and are listed in the S0 audit.
+disallowed-methods = [
+  { path = "tokio::spawn", reason = "use celld::asyncrt::spawn inside the World boundary" },
+  { path = "tokio::runtime::Handle::spawn", reason = "use celld::asyncrt::spawn inside the World boundary" },
+  { path = "tokio::task::spawn_blocking", reason = "use celld::asyncrt::blocking inside the World boundary" },
+  { path = "tokio::runtime::Handle::spawn_blocking", reason = "use celld::asyncrt::blocking inside the World boundary" },
+  { path = "tokio::time::sleep", reason = "use celld::asyncrt::sleep inside the World boundary" },
+  { path = "tokio::time::sleep_until", reason = "use celld::asyncrt::sleep_until inside the World boundary" },
+  { path = "tokio::time::timeout", reason = "use celld::asyncrt::timeout inside the World boundary" },
+  { path = "tokio::time::timeout_at", reason = "use celld::asyncrt::timeout_at inside the World boundary" },
+  { path = "tokio::time::interval", reason = "use celld::asyncrt::interval inside the World boundary" },
+  { path = "tokio::time::interval_at", reason = "use celld::asyncrt::interval_at inside the World boundary" },
+  { path = "std::time::SystemTime::now", reason = "use the execution-domain wall clock inside the World boundary" },
+  { path = "std::time::Instant::now", reason = "use the execution-domain monotonic clock inside the World boundary" },
+  { path = "rand::random", reason = "use a labeled execution-domain RNG inside the World boundary" },
+  { path = "std::process::id", reason = "use the execution-domain process tag inside the World boundary" },
+]
+
+disallowed-macros = [
+  { path = "tokio::select", reason = "use celld::asyncrt::select with a declared priority inside the World boundary" },
+]
+
+disallowed-types = [
+  { path = "rand::rngs::OsRng", reason = "use a labeled execution-domain RNG inside the World boundary" },
+]

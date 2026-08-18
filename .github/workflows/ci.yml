@@ -240,6 +240,7 @@ jobs:
           CELLD_CONFORMANCE_STARTUP_TESTS: ${{ github.workspace }}/tests/p0/perf/listen_backlog.rs
           CELLD_CONFORMANCE_MAIN_TESTS: ${{ github.workspace }}/tests/p0/perf/pressure_hysteresis.rs
           CELLD_CONFORMANCE_NODE_LOG_TESTS: ${{ github.workspace }}/tests/p0/runtime/follower_directory_durability.rs
+          CELLD_CONFORMANCE_WORLD_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s0.rs
           CELLD_CONFORMANCE_OWNERSHIP_TESTS: ${{ github.workspace }}/tests/p0/perf/capacity_lookup.rs
           CELLD_CONFORMANCE_WEBSOCKET_REGISTRY_TESTS: ${{ github.workspace }}/tests/p0/runtime/websocket_registration.rs
         run: cargo check --locked -p celld --all-targets

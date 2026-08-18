@@ -1,5 +1,13 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+// The raw V8 adapter and its child modules remain outside the World. The
+// Actor-reachable wake and WebSocket state is injected through HostServices.
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+
 //! The JS engine: rusty_v8 directly. One isolate per cell.
 //!
 //! This slice runs actual Durable Objects: the worker's default-export `fetch`
@@ -264,14 +272,26 @@ pub struct ArmGate {
     pub bucket: crate::bucket::Bucket,
     pub flusher: Arc<crate::wake::WakeFlusher>,
 }
-static ARM_GATE: OnceLock<ArmGate> = OnceLock::new();
+
+type ArmGateRx = tokio::sync::oneshot::Receiver<Result<(), String>>;
+
+#[derive(Default)]
+pub(crate) struct WakeEntryService {
+    gate: OnceLock<ArmGate>,
+    pending: Mutex<HashMap<String, Vec<ArmGateRx>>>,
+}
+
 pub fn set_arm_gate(gate: ArmGate) {
-    let _ = ARM_GATE.set(gate);
+    let _ = asyncrt::services().wake_entry().gate.set(gate);
 }
 
 /// Whether this node still holds a wake entry for `cell`.
 pub fn wake_entry_tracked(cell: &str) -> bool {
-    ARM_GATE.get().is_some_and(|gate| gate.flusher.tracks(cell))
+    asyncrt::services()
+        .wake_entry()
+        .gate
+        .get()
+        .is_some_and(|gate| gate.flusher.tracks(cell))
 }
 
 /// Drop this node's belief about `cell`'s wake entry — the cell fenced or
@@ -279,7 +299,8 @@ pub fn wake_entry_tracked(cell: &str) -> bool {
 /// Defined since the wake audit and now actually called (it was dead code,
 /// which meant a node that lost a cell kept believing in its entry).
 pub fn forget_wake_entry(cell: &str) {
-    if let Some(gate) = ARM_GATE.get() {
+    let services = asyncrt::services();
+    if let Some(gate) = services.wake_entry().gate.get() {
         gate.flusher.forget(cell);
     }
 }
@@ -287,7 +308,8 @@ pub fn forget_wake_entry(cell: &str) {
 /// Adopt the wake entry a restored alarm implies, so consuming that alarm
 /// deletes it rather than orphaning it.
 pub fn adopt_wake_entry(cell: &str, at_ms: i64) {
-    if let Some(gate) = ARM_GATE.get() {
+    let services = asyncrt::services();
+    if let Some(gate) = services.wake_entry().gate.get() {
         gate.flusher.adopt(cell, at_ms);
     }
 }
@@ -301,7 +323,8 @@ pub fn adopt_wake_entry(cell: &str, at_ms: i64) {
 /// while the commit that consumed the alarm is still only local would lose
 /// both the alarm and the record that could have revived it.
 pub async fn reconcile_wake_entry(cell: &str, next_alarm_ms: i64, consume_durable: bool) {
-    let Some(gate) = ARM_GATE.get() else {
+    let services = asyncrt::services();
+    let Some(gate) = services.wake_entry().gate.get() else {
         return;
     };
     gate.flusher
@@ -309,24 +332,21 @@ pub async fn reconcile_wake_entry(cell: &str, next_alarm_ms: i64, consume_durabl
         .await;
 }
 
-type ArmGateRx = tokio::sync::oneshot::Receiver<Result<(), String>>;
-static PENDING_ARM_GATES: OnceLock<Mutex<HashMap<String, Vec<ArmGateRx>>>> = OnceLock::new();
-fn pending_arm_gates() -> &'static Mutex<HashMap<String, Vec<ArmGateRx>>> {
-    PENDING_ARM_GATES.get_or_init(Default::default)
-}
-
 /// A committed alarm tightened the durable wake bound: launch the entry PUT
 /// and register it against the cell's output gate. No-op when the bound
 /// already covers it or no gate is configured (unit tests).
 fn spawn_arm_gate(cell: &str, at_ms: i64) {
-    let Some(gate) = ARM_GATE.get() else { return };
+    let services = asyncrt::services();
+    let Some(gate) = services.wake_entry().gate.get() else {
+        return;
+    };
     let Some(celld_logic::wake::Op::Put { key, due_ms }) = gate.flusher.arm_op(cell, at_ms) else {
         return;
     };
     let cell_ = cell.to_string();
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
-        let mut pending = pending_arm_gates().lock().unwrap();
+        let mut pending = services.wake_entry().pending.lock().unwrap();
         let gates = pending.entry(cell_.clone()).or_default();
         // Arms with no response edge to drain them (alarm handlers,
         // WebSocket events) must not accumulate: drop already-settled gates.
@@ -338,8 +358,8 @@ fn spawn_arm_gate(cell: &str, at_ms: i64) {
         });
         gates.push(rx);
     }
-    asyncrt::op_handle().spawn(async move {
-        let gate = ARM_GATE.get().unwrap();
+    asyncrt::spawn(async move {
+        let gate = services.wake_entry().gate.get().unwrap();
         // A delete of this exact key may already be on the wire — the tracked
         // entry's consume-delete, or the move-delete of a key this arm is
         // about to re-PUT. Either way the PUT must land after that delete,
@@ -355,7 +375,8 @@ fn spawn_arm_gate(cell: &str, at_ms: i64) {
             .map(|_| gate.flusher.confirm_arm(&cell_, due_ms, key))
             .map_err(|e| format!("setAlarm wake entry: {e}"));
         let _ = tx.send(result);
-    });
+    })
+    .detach();
 }
 
 /// Await the cell's pending wake-entry PUTs — the output-gate drain a
@@ -363,7 +384,8 @@ fn spawn_arm_gate(cell: &str, at_ms: i64) {
 /// the response would acknowledge is not durably covered; the caller must
 /// fail the response rather than lie (the flusher retries the entry).
 pub async fn drain_arm_gates(cell: &str) -> Result<(), String> {
-    let gates = pending_arm_gates().lock().unwrap().remove(cell);
+    let services = asyncrt::services();
+    let gates = services.wake_entry().pending.lock().unwrap().remove(cell);
     let Some(gates) = gates else { return Ok(()) };
     for gate in gates {
         match gate.await {
@@ -725,6 +747,7 @@ thread_local! {
 }
 
 mod websocket;
+pub(crate) use websocket::WebSocketService;
 pub use websocket::*;
 use websocket::{ws_capture_begin, ws_capture_take};
 

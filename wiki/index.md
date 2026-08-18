@@ -74,7 +74,9 @@ scheduling, eviction, and dead-node reconciliation.
 density numbers. [`adding-nodes.md`](engine/adding-nodes.md) and
 [`global-topology.md`](engine/global-topology.md) cover discovery, capacity,
 and reach. [`deployments.md`](engine/deployments.md) is the standalone deploy
-protocol. [`dispatch.md`](engine/dispatch.md),
+protocol. [`dst-s0-boundary.md`](engine/dst-s0-boundary.md) records the
+execution-domain boundary and its zero-unclassified audit.
+[`dispatch.md`](engine/dispatch.md),
 [`async-ops.md`](engine/async-ops.md) and
 [`workers-compat.md`](engine/workers-compat.md) are the request path and the
 JavaScript surface. [`scope.md`](engine/scope.md) is the deliberate

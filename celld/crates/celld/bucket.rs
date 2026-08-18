@@ -1,5 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+#![warn(clippy::disallowed_macros)]
+
 //! The engine's single object-store client: the `object_store` crate
 //! `celld-ltx` already links, bound to one bucket. Replaces aws-sdk-s3.
 //! No call site streamed a body, so everything is in-memory `Bytes`.
@@ -181,6 +183,24 @@ fn split_spec(spec: &str) -> (StorageBackend, &str, String) {
 }
 
 impl Bucket {
+    /// Builds a bucket over injected ordinary and conditional-write stores.
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn with_stores(
+        store: Arc<dyn ObjectStore>,
+        cas_store: Arc<dyn ObjectStore>,
+        backend: StorageBackend,
+        name: String,
+        prefix: String,
+    ) -> Self {
+        Self {
+            store,
+            cas_store,
+            backend,
+            name,
+            prefix,
+        }
+    }
+
     /// `bucket` is `[s3://|gs://|az://]NAME[/PREFIX]`. With a PREFIX every
     /// key this client reads or writes lives under `PREFIX/`, so several
     /// fleets can share one bucket without colliding.
@@ -659,10 +679,7 @@ impl Bucket {
     /// fault, a rejected credential — and a retry can clear it, so a
     /// caller that must not fail on a transient blip keeps serving.
     pub(crate) async fn probe_cas_steps(&self) -> anyhow::Result<CasVerdict> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|since| since.as_nanos())
-            .unwrap_or_default();
+        let nanos = crate::asyncrt::wall_ms().max(0) as u128 * 1_000_000;
         // Unique per probe, so several nodes probing at once touch
         // disjoint keys and no probe reads another one's object as the
         // store misbehaving — a collision surfaces as a false `Violation`,
@@ -671,8 +688,8 @@ impl Bucket {
         // leaves `nanos` at zero.
         let key = format!(
             "probe/cas-{nanos}-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
+            crate::asyncrt::process_tag(),
+            rand::RngCore::next_u64(&mut crate::asyncrt::rng("cas_probe"))
         );
         let verdict = self.cas_contract(&key).await;
         // The object is debris on every path, so retire it before the

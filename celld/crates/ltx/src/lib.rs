@@ -1,3 +1,9 @@
+#![warn(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+
 //! `rustyriver` — embeddable streaming replication of a SQLite database to
 //! object storage, with point-in-time restore and object-storage lease fencing.
 //!
@@ -21,6 +27,7 @@ pub mod compaction_level;
 pub mod compactor;
 pub mod db;
 pub mod error;
+pub mod host;
 pub mod ltx;
 mod lz4_block;
 pub mod replica;
@@ -37,6 +44,7 @@ pub mod wal;
 
 // Re-export the error model at the crate root.
 pub use error::{new_ltx_error, Error, LTXError, Result};
+pub use host::{HostTaskError, LtxHost};
 
 /// A SQLite database managed for replication (WAL-mode checkpoint takeover plus
 /// the WAL→LTX capture loop). Re-exported from [`crate::db::Db`].

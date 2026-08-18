@@ -186,14 +186,30 @@ impl WsRegistry {
         }
     }
 }
-static WS_REGISTRY: OnceLock<std::sync::Mutex<WsRegistry>> = OnceLock::new();
-static REGULAR_WS_COUNTS: OnceLock<std::sync::Mutex<HashMap<String, usize>>> = OnceLock::new();
-static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
-fn ws_registry() -> &'static std::sync::Mutex<WsRegistry> {
-    WS_REGISTRY.get_or_init(|| std::sync::Mutex::new(WsRegistry::default()))
+pub(crate) struct WebSocketService {
+    registry: Arc<std::sync::Mutex<WsRegistry>>,
+    regular_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    next_id: AtomicU64,
+    auto_responses: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
 }
-fn regular_ws_counts() -> &'static std::sync::Mutex<HashMap<String, usize>> {
-    REGULAR_WS_COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+
+impl Default for WebSocketService {
+    fn default() -> Self {
+        Self {
+            registry: Arc::new(std::sync::Mutex::new(WsRegistry::default())),
+            regular_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            auto_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+fn ws_registry() -> Arc<std::sync::Mutex<WsRegistry>> {
+    asyncrt::services().websockets().registry.clone()
+}
+
+fn regular_ws_counts() -> Arc<std::sync::Mutex<HashMap<String, usize>>> {
+    asyncrt::services().websockets().regular_counts.clone()
 }
 fn increment_regular_ws(scope: &str) {
     *regular_ws_counts()
@@ -203,7 +219,8 @@ fn increment_regular_ws(scope: &str) {
         .or_default() += 1;
 }
 fn decrement_regular_ws(scope: &str) {
-    let mut counts = regular_ws_counts().lock().unwrap();
+    let counts = regular_ws_counts();
+    let mut counts = counts.lock().unwrap();
     let Some(count) = counts.get_mut(scope) else {
         return;
     };
@@ -223,11 +240,8 @@ pub fn has_regular_websocket(scope: &str) -> bool {
 /// `state.setWebSocketAutoResponse`. Shell state, like the socket registry:
 /// the whole point of the feature is answering a matched message while the
 /// cell is not resident, so the isolate cannot hold it.
-static WS_AUTO_RESPONSE: OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> =
-    OnceLock::new();
-
-fn ws_auto_responses() -> &'static std::sync::Mutex<HashMap<String, (String, String)>> {
-    WS_AUTO_RESPONSE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn ws_auto_responses() -> Arc<std::sync::Mutex<HashMap<String, (String, String)>>> {
+    asyncrt::services().websockets().auto_responses.clone()
 }
 
 /// The shell's read path asks here before dispatching a text frame. A match
@@ -237,14 +251,16 @@ fn ws_auto_responses() -> &'static std::sync::Mutex<HashMap<String, (String, Str
 /// lives in the hibernation manager's read loop.
 pub fn ws_auto_response(scope: &str, id: u64, text: &str) -> Option<String> {
     let response = {
-        let pairs = ws_auto_responses().lock().unwrap();
+        let pairs = ws_auto_responses();
+        let pairs = pairs.lock().unwrap();
         let (request, response) = pairs.get(scope)?;
         if request != text {
             return None;
         }
         response.clone()
     };
-    let mut registry = ws_registry().lock().unwrap();
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
     let meta = registry.metadata.get_mut(&id)?;
     if !meta.hibernatable {
         return None;
@@ -254,10 +270,7 @@ pub fn ws_auto_response(scope: &str, id: u64, text: &str) -> Option<String> {
 }
 
 fn unix_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as f64
+    asyncrt::wall_ms() as f64
 }
 
 pub fn ws_hibernatable(id: u64) -> Option<bool> {
@@ -269,14 +282,18 @@ pub fn ws_hibernatable(id: u64) -> Option<bool> {
         .map(|meta| meta.hibernatable)
 }
 pub fn ws_next_id() -> u64 {
-    NEXT_WS_ID.fetch_add(1, Ordering::Relaxed)
+    asyncrt::services()
+        .websockets()
+        .next_id
+        .fetch_add(1, Ordering::Relaxed)
 }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
     ws_registry().lock().unwrap().register(id, tx);
 }
 pub fn ws_register_outbound(id: u64, scope: &str) {
     let inserted = {
-        let mut registry = ws_registry().lock().unwrap();
+        let registry = ws_registry();
+        let mut registry = registry.lock().unwrap();
         if let std::collections::hash_map::Entry::Vacant(entry) = registry.metadata.entry(id) {
             entry.insert(WsMeta {
                 scope: scope.to_string(),
@@ -328,7 +345,8 @@ pub(super) fn ws_capture_take() -> Vec<(u64, WsOut)> {
 /// the loop never finishes, so the frame is never released. Frames from those
 /// sockets go straight out, as they did before the gate existed.
 fn ws_gate_may_hold(id: u64) -> bool {
-    let registry = ws_registry().lock().unwrap();
+    let registry = ws_registry();
+    let registry = registry.lock().unwrap();
     registry
         .metadata
         .get(&id)
@@ -428,7 +446,8 @@ fn ws_emit(id: u64, out: WsOut) {
 /// Flush frames the output gate held: send each to its socket's task. Called
 /// from the actor thread once the gating write is proved durable.
 pub fn ws_emit_batch(frames: Vec<(u64, WsOut)>) {
-    let mut registry = ws_registry().lock().unwrap();
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
     for (id, out) in frames {
         registry.emit(id, out);
     }
@@ -441,7 +460,8 @@ pub fn ws_close_scope(scope: &str, code: u16, reason: &str) {
     // A reset cell is a new actor; workerd's hibernation manager dies with
     // the old one and takes the auto-response pair with it.
     ws_auto_responses().lock().unwrap().remove(scope);
-    let mut registry = ws_registry().lock().unwrap();
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
     let ids: Vec<u64> = registry
         .metadata
         .iter()
@@ -673,7 +693,8 @@ pub(super) fn op_ws_accept(
     let tags: Vec<String> =
         serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)).unwrap_or_default();
     let replaced_regular_scope = {
-        let mut registry = ws_registry().lock().unwrap();
+        let registry = ws_registry();
+        let mut registry = registry.lock().unwrap();
         let sockets = &mut registry.metadata;
         let replaced_regular_scope = sockets
             .get(&id)
@@ -713,7 +734,8 @@ pub(super) fn op_ws_accept_regular(
         .unwrap_or(0);
     let cell = args.get(1).to_rust_string_lossy(scope);
     let inserted = {
-        let mut registry = ws_registry().lock().unwrap();
+        let registry = ws_registry();
+        let mut registry = registry.lock().unwrap();
         let sockets = &mut registry.metadata;
         if let std::collections::hash_map::Entry::Vacant(entry) = sockets.entry(id) {
             entry.insert(WsMeta {

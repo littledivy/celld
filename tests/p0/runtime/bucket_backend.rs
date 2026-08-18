@@ -144,6 +144,8 @@ async fn put_cas_contract_against_real_bucket() {
 // This one takes whatever `CELLD_CAS_BUCKET` names, so one live run covers
 // the multipart path on the provider being qualified. Same gate and same
 // variables as the CAS matrix above.
+// Live provider setup is outside the injected execution-domain boundary.
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn multipart_round_trip_against_real_bucket() {
     use celld_ltx::ReplicaClient as _;

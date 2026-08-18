@@ -1,5 +1,12 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+// Managed control-plane sessions do not execute in the engine World.
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+
 use crate::bucket::Bucket;
 use crate::protocol::{asset_blob_key, AssetIndex, DeployPointer, Manifest};
 use anyhow::{anyhow, Context};

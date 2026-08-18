@@ -1,5 +1,8 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+// Deployment is an operator control-plane path outside the engine World.
+#![allow(clippy::disallowed_methods)]
+
 //! `celld deploy` — build a Wrangler project and write it to the fleet bucket.
 //!
 //! Bundling is esbuild's job; this module does config, identity, and durable

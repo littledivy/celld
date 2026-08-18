@@ -1,5 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+#![warn(clippy::disallowed_macros)]
+
 //! In-process replication backend built on `celld-ltx`.
 //!
 //! One shared `object_store` client for the whole node, and a managed
@@ -14,7 +16,7 @@
 //! it carries the fleet's key prefix itself: without that, two fleets sharing
 //! one bucket would replicate over each other.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -24,13 +26,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::anyhow;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
 use celld_ltx::replica_compactor::ReplicaCompactor;
 use celld_ltx::Db;
+use celld_ltx::HostTaskError;
+use celld_ltx::LtxHost;
 use celld_ltx::ObjectStoreClient;
 use celld_ltx::ObjectStoreConfig;
 use celld_ltx::Pos;
@@ -44,6 +47,7 @@ use tokio::sync::Semaphore;
 use tracing::info;
 use tracing::warn;
 
+use crate::asyncrt;
 use crate::replication::prune_watch;
 use crate::replication::sqlite_snapshot;
 use crate::replication::ActivationOptions;
@@ -175,9 +179,9 @@ impl celld_ltx::BundleFetcher for SinkFetcher {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CompactionConfig {
-    min_txids: u64,
-    concurrency: usize,
+pub struct CompactionConfig {
+    pub min_txids: u64,
+    pub concurrency: usize,
 }
 
 struct CellCompaction {
@@ -185,6 +189,7 @@ struct CellCompaction {
     epoch: u64,
     client: celld_ltx::BundleOverlayClient<ObjectStoreClient>,
     local_path: PathBuf,
+    host: LtxHost,
     queue: mpsc::UnboundedSender<CompactionWork>,
     min_txids: u64,
     compacted_txid: AtomicU64,
@@ -195,7 +200,7 @@ struct CellCompaction {
 
 struct CompactionWork {
     cell: Weak<Cell>,
-    queued_at: Instant,
+    queued_at_mono_ms: u64,
 }
 
 /// One resident cell's replication state: the `celld_ltx::Db` shadowing its WAL
@@ -249,7 +254,8 @@ pub struct LtxRepl {
     credentials: Option<StorageCredentials>,
     /// One connection pool for the whole node, shared by every cell client.
     store: Arc<dyn ObjectStore>,
-    cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
+    ltx_host: LtxHost,
+    cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     /// Woken when a cell's `committed` advances, so the background loop syncs
     /// without polling; a slow tick backstops any missed notification.
     dirty: Arc<Notify>,
@@ -270,36 +276,30 @@ impl LtxRepl {
     /// protocol runs against an in-memory bucket instead of S3.
     #[cfg(all(test, celld_internal_tests))]
     pub fn start_with_store_for_test(watch: &Path, store: Arc<dyn ObjectStore>) -> Self {
-        let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
-        let dirty = Arc::new(Notify::new());
-        let slots = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
-        let shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>> = Arc::default();
-        tokio::spawn(sync_loop(
-            cells.clone(),
-            dirty.clone(),
-            slots,
-            shipper.clone(),
-            Arc::default(),
-            0,
-        ));
-        Self {
-            watch: watch.to_path_buf(),
-            timestamp_metadata_key: TimestampMetadataKey::default(),
-            bucket: "test".into(),
-            prefix: String::new(),
-            endpoint: None,
-            region: "auto".into(),
-            credentials: None,
+        Self::start_with_store(watch, store, None, 0)
+    }
+
+    /// Build the production loop topology over an injected object store.
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn start_with_store(
+        watch: &Path,
+        store: Arc<dyn ObjectStore>,
+        compaction: Option<CompactionConfig>,
+        flush_ms: u64,
+    ) -> Self {
+        Self::assemble(
+            watch,
             store,
-            cells,
-            dirty,
-            restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
-            compaction_queue: None,
-            compaction_min_txids: 0,
-            dirty_ship: Arc::new(Notify::new()),
-            shipper,
-            bundle_sink: Arc::default(),
-        }
+            TimestampMetadataKey::default(),
+            "test".into(),
+            String::new(),
+            None,
+            "auto".into(),
+            None,
+            compaction,
+            flush_ms,
+            deterministic_ltx_host(),
+        )
     }
 
     /// Private-corpus constructor with additive L1 compaction enabled.
@@ -324,6 +324,7 @@ impl LtxRepl {
                 concurrency,
             }),
             0,
+            deterministic_ltx_host(),
         )
     }
 
@@ -372,6 +373,7 @@ impl LtxRepl {
             credentials,
             compaction,
             flush_ms,
+            production_ltx_host(),
         ))
     }
 
@@ -390,28 +392,31 @@ impl LtxRepl {
         credentials: Option<StorageCredentials>,
         compaction: Option<CompactionConfig>,
         flush_ms: u64,
+        ltx_host: LtxHost,
     ) -> Self {
-        let cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>> = Arc::default();
+        let cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>> = Arc::default();
         let dirty = Arc::new(Notify::new());
         let dirty_ship = Arc::new(Notify::new());
         let shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>> = Arc::default();
         let bundle_sink: Arc<Mutex<Option<Arc<dyn BundleSink>>>> = Arc::default();
         // Bound how many cells upload at once so one slow cell cannot stall the
         // others and a thousand hot cells cannot open a thousand uploads.
-        tokio::spawn(sync_loop(
+        asyncrt::spawn(sync_loop(
             cells.clone(),
             dirty.clone(),
             Arc::new(Semaphore::new(SYNC_CONCURRENCY)),
             shipper.clone(),
             bundle_sink.clone(),
             flush_ms,
-        ));
-        tokio::spawn(ship_loop(
+        ))
+        .detach();
+        asyncrt::spawn(ship_loop(
             cells.clone(),
             dirty_ship.clone(),
             shipper.clone(),
-        ));
-        tokio::spawn(bundle_loop(cells.clone(), bundle_sink.clone(), flush_ms));
+        ))
+        .detach();
+        asyncrt::spawn(bundle_loop(cells.clone(), bundle_sink.clone(), flush_ms)).detach();
         Self {
             watch: watch.to_path_buf(),
             timestamp_metadata_key,
@@ -421,6 +426,7 @@ impl LtxRepl {
             region,
             credentials,
             store,
+            ltx_host,
             cells,
             dirty,
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
@@ -690,8 +696,9 @@ impl LtxRepl {
         // rate-limiting store. On the rare decode error we leave it unseeded and
         // fall back to that listing.
         let dst_ = dst.clone();
-        let (db, seed) = tokio::task::spawn_blocking(move || {
-            let mut db = Db::open(&dst_)?;
+        let ltx_host = self.ltx_host.clone();
+        let (db, seed) = asyncrt::blocking(move || {
+            let mut db = Db::open_with_host(&dst_, ltx_host)?;
             let seed = db.pos().ok();
             anyhow::Ok((db, seed))
         })
@@ -710,7 +717,7 @@ impl LtxRepl {
             // Frames at or below the seed came from the bucket (or a proven
             // snapshot); the followers only ever need what follows.
             shipped_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
-            last_sync_ms: AtomicU64::new(epoch_ms()),
+            last_sync_ms: AtomicU64::new(asyncrt::wall_ms().max(0) as u64),
             durable_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
@@ -729,6 +736,7 @@ impl LtxRepl {
                     })),
                 ),
                 local_path: Db::meta_path_for_path(&dst),
+                host: self.ltx_host.clone(),
                 queue: queue.clone(),
                 min_txids: self.compaction_min_txids,
                 compacted_txid: AtomicU64::new(0),
@@ -777,8 +785,8 @@ impl LtxRepl {
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
-        let started = Instant::now();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let started = asyncrt::mono_ms();
+        let deadline = started.saturating_add(Duration::from_secs(10).as_millis() as u64);
         loop {
             // Register the waiter before checking, so a sync that completes
             // between the check and the await is not missed. Either proof
@@ -798,13 +806,13 @@ impl LtxRepl {
                     target: "timing",
                     event = "durable_wait",
                     cell,
-                    wait_us = started.elapsed().as_micros() as u64,
+                    wait_us = asyncrt::mono_ms().saturating_sub(started).saturating_mul(1_000),
                     proof = if shipped { "fleet" } else { "bucket" },
                     "durability proof reached"
                 );
                 return Ok((position, source));
             }
-            if tokio::time::timeout_at(deadline, ready).await.is_err() {
+            if asyncrt::timeout_at(deadline, ready).await.is_err() {
                 anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
             }
         }
@@ -1058,7 +1066,7 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
     // ticket taken during the sync is credited by the next one, not this.
     type Staged = (u64, Vec<(u64, Vec<u8>)>);
     let handle_ = handle.clone();
-    let staged: Option<Result<Staged, ()>> = tokio::task::spawn_blocking(move || {
+    let staged: Option<Result<Staged, ()>> = asyncrt::blocking(move || {
         let captured = handle_.req_seq.load(Ordering::SeqCst);
         let mut replica = handle_.replica.lock().unwrap();
         let from = replica.pos().txid.0 + 1;
@@ -1105,7 +1113,9 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             .await
         {
             warn!(%error, txid, "ltx upload failed");
-            handle.last_sync_ms.store(epoch_ms(), Ordering::SeqCst);
+            handle
+                .last_sync_ms
+                .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
             handle.ready.notify_waiters();
             return Some(false);
         }
@@ -1122,7 +1132,9 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
     }
     handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
     maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
-    handle.last_sync_ms.store(epoch_ms(), Ordering::SeqCst);
+    handle
+        .last_sync_ms
+        .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
     handle.ready.notify_waiters();
     Some(true)
 }
@@ -1145,7 +1157,7 @@ fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
         .queue
         .send(CompactionWork {
             cell: Arc::downgrade(handle),
-            queued_at: Instant::now(),
+            queued_at_mono_ms: asyncrt::mono_ms(),
         })
         .is_err()
     {
@@ -1164,7 +1176,7 @@ fn cancel_compaction(handle: &CellHandle) {
 fn start_compaction_loop(config: CompactionConfig) -> mpsc::UnboundedSender<CompactionWork> {
     let (queue, mut work) = mpsc::unbounded_channel::<CompactionWork>();
     let slots = Arc::new(Semaphore::new(config.concurrency));
-    tokio::spawn(async move {
+    asyncrt::spawn(async move {
         while let Some(work) = work.recv().await {
             let Ok(permit) = slots.clone().acquire_owned().await else {
                 break;
@@ -1172,16 +1184,18 @@ fn start_compaction_loop(config: CompactionConfig) -> mpsc::UnboundedSender<Comp
             let Some(cell) = work.cell.upgrade() else {
                 continue;
             };
-            tokio::spawn(async move {
+            asyncrt::spawn(async move {
                 let _permit = permit;
-                compact_cell(cell, work.queued_at).await;
-            });
+                compact_cell(cell, work.queued_at_mono_ms).await;
+            })
+            .detach();
         }
-    });
+    })
+    .detach();
     queue
 }
 
-async fn compact_cell(handle: CellHandle, queued_at: Instant) {
+async fn compact_cell(handle: CellHandle, queued_at_mono_ms: u64) {
     let Some(compaction) = &handle.compaction else {
         return;
     };
@@ -1191,16 +1205,16 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
         return;
     }
 
-    let queue_ms = queued_at.elapsed().as_millis() as u64;
-    let started = Instant::now();
+    let queue_ms = asyncrt::mono_ms().saturating_sub(queued_at_mono_ms);
+    let started = asyncrt::mono_ms();
     let compactor = ReplicaCompactor::new(&compaction.client)
+        .with_host(compaction.host.clone())
         .with_verification(true)
         .with_local_path(&compaction.local_path)
         .with_limits(COMPACTION_MAX_FILES, COMPACTION_MAX_INPUT_BYTES);
     let worker = compactor.compact(1);
     tokio::pin!(worker);
-    let result = tokio::select! {
-        biased;
+    let result = asyncrt::select! {
         _ = &mut cancelled => None,
         result = &mut worker => Some(result),
     };
@@ -1227,7 +1241,7 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
                 remote_input_objects = output.input_files - output.local_input_files,
                 output_bytes = info.size,
                 queue_ms,
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms = asyncrt::mono_ms().saturating_sub(started),
                 result = "ok",
                 "compacted an additive LTX level"
             );
@@ -1244,7 +1258,7 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
                 source_level = 0,
                 destination_level = 1,
                 queue_ms,
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms = asyncrt::mono_ms().saturating_sub(started),
                 result = "no_work",
                 "the additive LTX level is current"
             );
@@ -1257,7 +1271,7 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
                 source_level = 0,
                 destination_level = 1,
                 queue_ms,
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms = asyncrt::mono_ms().saturating_sub(started),
                 result = "error",
                 %error,
                 "additive LTX compaction failed"
@@ -1271,7 +1285,7 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
                 source_level = 0,
                 destination_level = 1,
                 queue_ms,
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms = asyncrt::mono_ms().saturating_sub(started),
                 result = "cancelled",
                 "cancelled an additive LTX compaction"
             );
@@ -1285,13 +1299,15 @@ async fn compact_cell(handle: CellHandle, queued_at: Instant) {
         // round it follows (capped), so a cell compacts at half duty cycle
         // while the worker slot frees for other cells immediately — this
         // task detaches and does not hold the concurrency permit.
-        let pause = started.elapsed().min(std::time::Duration::from_secs(2));
+        let pause = Duration::from_millis(asyncrt::mono_ms().saturating_sub(started))
+            .min(Duration::from_secs(2));
         let handle_ = handle.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(pause).await;
+        asyncrt::spawn(async move {
+            asyncrt::sleep(pause).await;
             let durable_txid = handle_.durable_txid.load(Ordering::SeqCst);
             maybe_queue_compaction(&handle_, durable_txid);
-        });
+        })
+        .detach();
     }
 }
 
@@ -1325,7 +1341,7 @@ fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
 /// bound). A cell's writes reported between its syncs still clear on one upload:
 /// the batching win, without the cross-cell head-of-line blocking.
 async fn sync_loop(
-    cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
+    cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     dirty: Arc<Notify>,
     slots: Arc<Semaphore>,
     shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>>,
@@ -1333,9 +1349,9 @@ async fn sync_loop(
     flush_ms: u64,
 ) {
     loop {
-        tokio::select! {
-            _ = dirty.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        asyncrt::select! {
+            _ = dirty.notified() => {},
+            _ = asyncrt::sleep(Duration::from_millis(25)) => {},
         }
         // The upload-cadence dial. With a healthy shipper installed, acks
         // ride the followers, so uploads become tiering and are PACED: an
@@ -1360,7 +1376,7 @@ async fn sync_loop(
                 .unwrap()
                 .as_ref()
                 .is_some_and(|sink| sink.active());
-        let now = epoch_ms();
+        let now = asyncrt::wall_ms().max(0) as u64;
         let work: Vec<CellHandle> = {
             let map = cells.lock().unwrap();
             map.values()
@@ -1385,7 +1401,7 @@ async fn sync_loop(
             }
             let slots = slots.clone();
             let dirty = dirty.clone();
-            tokio::spawn(async move {
+            asyncrt::spawn(async move {
                 // Keep syncing this cell while it stays dirty, rather than
                 // notifying the main loop to re-scan every completion — that made
                 // the loop wake O(cells) times and starved throughput as cells
@@ -1408,7 +1424,7 @@ async fn sync_loop(
                         break;
                     }
                     if ok != Some(true) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        asyncrt::sleep(Duration::from_millis(50)).await;
                     }
                 }
                 cell.syncing.store(false, Ordering::SeqCst);
@@ -1417,7 +1433,8 @@ async fn sync_loop(
                 if cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst) {
                     dirty.notify_one();
                 }
-            });
+            })
+            .detach();
         }
     }
 }
@@ -1431,15 +1448,15 @@ async fn sync_loop(
 /// position deliberately does NOT advance, so the direct sync_wait drain
 /// still knows exactly which frames lack per-cell objects.
 async fn bundle_loop(
-    cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
+    cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     sink: Arc<Mutex<Option<Arc<dyn BundleSink>>>>,
     flush_ms: u64,
 ) {
     if flush_ms == 0 {
         return;
     }
-    let mut tick = tokio::time::interval(Duration::from_millis(flush_ms));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = asyncrt::interval(Duration::from_millis(flush_ms));
+    tick.set_missed_tick_behavior(asyncrt::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let installed = sink.lock().unwrap().clone();
@@ -1460,7 +1477,7 @@ async fn bundle_loop(
         }
         type Credits = Vec<(CellHandle, u64, u64)>;
         let (entries, credits): (Vec<celld_ltx::bundle::BundleEntry>, Credits) =
-            tokio::task::spawn_blocking(move || {
+            asyncrt::blocking(move || {
                 let mut entries = Vec::new();
                 let mut credits = Vec::new();
                 for ((cell, epoch), handle) in work {
@@ -1514,7 +1531,9 @@ async fn bundle_loop(
             for (handle, tickets, position) in credits {
                 handle.durable_txid.fetch_max(position, Ordering::SeqCst);
                 handle.synced_seq.fetch_max(tickets, Ordering::SeqCst);
-                handle.last_sync_ms.store(epoch_ms(), Ordering::SeqCst);
+                handle
+                    .last_sync_ms
+                    .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
                 // The compactor's overlay client sees bundle rows, so
                 // bundle credits queue compaction like per-cell uploads do
                 // — compaction is the continuous drain into pure layout.
@@ -1525,19 +1544,13 @@ async fn bundle_loop(
     }
 }
 
-fn epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 /// The log tier's group-commit loop, `sync_loop`'s fleet twin: wake on a
 /// gate ticket, capture every dirty cell's new L0 segments in one blocking
 /// pass, ship them as one batch, and credit the tickets the capture
 /// covered. One batch in flight is what keeps every follower's fragment
 /// contiguous, and nothing on this path waits for the bucket.
 async fn ship_loop(
-    cells: Arc<Mutex<HashMap<(String, u64), CellHandle>>>,
+    cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     dirty_ship: Arc<Notify>,
     shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>>,
 ) {
@@ -1552,9 +1565,9 @@ async fn ship_loop(
     let mut ledger: celld_logic::log_tier::ShipLedger<Vec<(CellHandle, u64)>> =
         celld_logic::log_tier::ShipLedger::default();
     loop {
-        tokio::select! {
-            _ = dirty_ship.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        asyncrt::select! {
+            _ = dirty_ship.notified() => {},
+            _ = asyncrt::sleep(Duration::from_millis(25)) => {},
         }
         let installed = shipper.lock().unwrap().clone();
         let Some(active) = installed.filter(|shipper| shipper.active()) else {
@@ -1575,52 +1588,51 @@ async fn ship_loop(
         if work.is_empty() {
             continue;
         }
-        let round = Instant::now();
+        let round = asyncrt::mono_ms();
         type Credits = Vec<(CellHandle, u64, u64)>;
-        let (entries, credits): (Vec<ShipEntry>, Credits) =
-            tokio::task::spawn_blocking(move || {
-                let mut entries = Vec::new();
-                let mut credits = Vec::new();
-                for ((cell, epoch), handle) in work {
-                    // Tickets taken before the capture are covered by it —
-                    // the same discipline as sync_cell.
-                    let tickets = handle.req_seq.load(Ordering::SeqCst);
-                    let mut replica = handle.replica.lock().unwrap();
-                    let Some(db) = replica.db_mut() else { continue };
-                    if db.sync().is_err() {
-                        continue;
-                    }
-                    let Ok(pos) = db.pos() else { continue };
-                    let from = handle.shipped_txid.load(Ordering::SeqCst) + 1;
-                    let mut complete = true;
-                    for txid in from..=pos.txid.0 {
-                        let path = db.ltx_path(0, TXID(txid), TXID(txid));
-                        match std::fs::read(&path) {
-                            Ok(bytes) => entries.push(ShipEntry {
-                                cell: cell.clone(),
-                                epoch,
-                                txid,
-                                bytes,
-                            }),
-                            // A pruned L0 the bucket already holds is not a
-                            // gap the followers need filled; anything else
-                            // leaves the cell uncredited for this round.
-                            Err(_) if txid <= handle.durable_txid.load(Ordering::SeqCst) => {}
-                            Err(_) => {
-                                complete = false;
-                                break;
-                            }
+        let (entries, credits): (Vec<ShipEntry>, Credits) = asyncrt::blocking(move || {
+            let mut entries = Vec::new();
+            let mut credits = Vec::new();
+            for ((cell, epoch), handle) in work {
+                // Tickets taken before the capture are covered by it —
+                // the same discipline as sync_cell.
+                let tickets = handle.req_seq.load(Ordering::SeqCst);
+                let mut replica = handle.replica.lock().unwrap();
+                let Some(db) = replica.db_mut() else { continue };
+                if db.sync().is_err() {
+                    continue;
+                }
+                let Ok(pos) = db.pos() else { continue };
+                let from = handle.shipped_txid.load(Ordering::SeqCst) + 1;
+                let mut complete = true;
+                for txid in from..=pos.txid.0 {
+                    let path = db.ltx_path(0, TXID(txid), TXID(txid));
+                    match std::fs::read(&path) {
+                        Ok(bytes) => entries.push(ShipEntry {
+                            cell: cell.clone(),
+                            epoch,
+                            txid,
+                            bytes,
+                        }),
+                        // A pruned L0 the bucket already holds is not a
+                        // gap the followers need filled; anything else
+                        // leaves the cell uncredited for this round.
+                        Err(_) if txid <= handle.durable_txid.load(Ordering::SeqCst) => {}
+                        Err(_) => {
+                            complete = false;
+                            break;
                         }
                     }
-                    drop(replica);
-                    if complete {
-                        credits.push((handle, tickets, pos.txid.0));
-                    }
                 }
-                (entries, credits)
-            })
-            .await
-            .unwrap_or_default();
+                drop(replica);
+                if complete {
+                    credits.push((handle, tickets, pos.txid.0));
+                }
+            }
+            (entries, credits)
+        })
+        .await
+        .unwrap_or_default();
         if credits.is_empty() {
             continue;
         }
@@ -1630,7 +1642,7 @@ async fn ship_loop(
                 .all(|(handle, txid)| handle.durable_txid.load(Ordering::SeqCst) >= *txid)
         });
         let covered_seq = ledger.covered_seq();
-        let captured_ms = round.elapsed().as_millis() as u64;
+        let captured_ms = asyncrt::mono_ms().saturating_sub(round);
         let shipped = if entries.is_empty() {
             Some(covered_seq)
         } else {
@@ -1651,7 +1663,9 @@ async fn ship_loop(
                 entries = entries.len(),
                 cells = credits.len(),
                 capture_ms = captured_ms,
-                ship_ms = round.elapsed().as_millis() as u64 - captured_ms,
+                ship_ms = asyncrt::mono_ms()
+                    .saturating_sub(round)
+                    .saturating_sub(captured_ms),
                 "shipped a log batch"
             );
             for (handle, tickets, position) in credits {
@@ -1710,4 +1724,46 @@ fn node_config(
         part_size: 0,
         timestamp_metadata_key: TimestampMetadataKey::default(),
     }
+}
+
+fn production_ltx_host() -> LtxHost {
+    LtxHost::new(
+        asyncrt::wall_ms,
+        file_age,
+        |path| async move { tokio::fs::read(path).await },
+        |job| async move {
+            asyncrt::blocking(job)
+                .await
+                .map_err(|error| HostTaskError::new(error.to_string()))
+        },
+    )
+}
+
+#[cfg(all(test, celld_internal_tests))]
+fn deterministic_ltx_host() -> LtxHost {
+    LtxHost::new(
+        asyncrt::wall_ms,
+        file_age,
+        |path| async move {
+            asyncrt::blocking(move || std::fs::read(path))
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?
+        },
+        |job| async move {
+            asyncrt::blocking(job)
+                .await
+                .map_err(|error| HostTaskError::new(error.to_string()))
+        },
+    )
+}
+
+fn file_age(path: &Path) -> std::io::Result<Duration> {
+    let modified = std::fs::metadata(path)?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as i64;
+    Ok(Duration::from_millis(
+        asyncrt::wall_ms().saturating_sub(modified).max(0) as u64,
+    ))
 }

@@ -1,5 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+#![warn(clippy::disallowed_macros)]
+
 //! Alarm wake for inactive cells (on by default).
 //!
 //! Committed alarm state is mirrored into the bucket as
@@ -202,7 +204,7 @@ impl WakeFlusher {
                                 warn!(%cell, %key, error = %e, "wake entry delete failed");
                             }
                             Err(_) => {
-                                tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                                crate::asyncrt::sleep(Duration::from_millis(100 << attempt)).await;
                             }
                         }
                     }
@@ -304,6 +306,7 @@ impl WakeFlusher {
 // on top of them, where an arm that asks the wrong question still answers
 // correctly and only answers late.
 #[cfg(all(test, celld_internal_tests))]
+#[allow(clippy::disallowed_methods)]
 mod wake_gate_private {
     use super::*;
     include!(env!("CELLD_CONFORMANCE_WAKE_GATE_TESTS"));

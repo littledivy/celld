@@ -1,11 +1,15 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+#![warn(clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_macros)]
+
 //! Effect adapters for the clean-sheet core.
 //!
 //! The executable owns one serial actor which is the only caller of
 //! `celld_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+pub mod actor;
 pub mod assets;
 pub mod asyncrt;
 pub mod bucket;
@@ -22,8 +26,10 @@ pub mod env_vars;
 #[cfg(all(test, celld_internal_tests))]
 mod fault;
 pub mod fleet;
+pub mod host_services;
 pub mod js;
 pub mod ltx_repl;
+pub mod machine;
 pub mod memory;
 pub mod node_log;
 mod otlp;
@@ -43,6 +49,11 @@ pub mod ws_client;
 #[cfg(all(test, celld_internal_tests))]
 mod conformance_main_tests {
     include!(env!("CELLD_CONFORMANCE_MAIN_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_world_tests {
+    include!(env!("CELLD_CONFORMANCE_WORLD_TESTS"));
 }
 
 /// Completion token for a resident-isolate reservation made by the decision

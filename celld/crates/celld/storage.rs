@@ -1,5 +1,8 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+// This is V8-thread SQLite plumbing, not the Actor/LTX World boundary.
+#![allow(clippy::disallowed_methods)]
+
 //! Cell storage: SQLite backing for the Durable Object storage API.
 //!
 //! DO's `ctx.storage` is async in JS but synchronous underneath (local SQLite).
