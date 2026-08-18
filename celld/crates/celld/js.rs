@@ -1544,7 +1544,17 @@ extern "C" fn near_heap_limit(
     state.excessively_exceeded.store(true, Ordering::Relaxed);
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
-    current_heap_limit.saturating_add(V8_HEAP_EMERGENCY_BYTES)
+    //
+    // The extension must also cover one allocation as large as the limit
+    // itself: flattening a 128 MiB cons string asks V8 for a single 128 MiB
+    // block, and V8 re-invokes this callback across last-resort GC rounds
+    // only unreliably (under parallel load it often stops after one round
+    // and aborts the process). Doubling the original limit makes the first
+    // invocation sufficient on its own; `recover_heap` and `Drop` still
+    // restore the original limit, so nothing else changes.
+    current_heap_limit
+        .saturating_add(V8_HEAP_EMERGENCY_BYTES)
+        .max(state.limit.saturating_mul(2))
 }
 
 /// Live heap use, as a share of `limit`.
