@@ -168,8 +168,9 @@ Data Contributor` role supplies these permissions. See the
 An `az://` bucket takes no `S3_ENDPOINT` and no `AWS_*` credentials, and celld
 ignores the storage region.
 
-No test of the conditional-write contract against a live Azure account
-exists, so celld does not qualify an `az://` bucket for a production
+The conditional-write contract passed a live Azure test on 2026-08-17, but
+the shipped revision and the block-blob multipart path have no live
+coverage, so celld does not yet qualify an `az://` bucket for a production
 fleet. See [ownership and fencing](fencing.md).
 
 For local development against Azurite, set

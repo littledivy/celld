@@ -117,11 +117,22 @@ container. celld then sends the same `If-None-Match: *` and `If-Match`
 headers, and the condition compares the etag, because Put Blob applies
 both headers. Microsoft documents these operations.
 
-celld does not qualify Azure Blob Storage. The qualified stores are Amazon
-S3, Cloudflare R2, Tigris, and Google Cloud Storage. The `az://` backend is
-implemented, but no test of the conditional-write contract against a live
-Azure account exists. You must not run a production fleet on an `az://`
-bucket before that test passes.
+celld does not yet qualify Azure Blob Storage. The qualified stores are
+Amazon S3, Cloudflare R2, Tigris, and Google Cloud Storage.
+
+The gap is narrower than it was. On 2026-08-17 the conditional-write
+contract was tested against a live Azure account under all three
+credential families — an account key, a VM managed identity, and an AKS
+workload identity — and it holds: the four-step matrix passes, and a
+node restores a cell from an Azure replica alone. Two things still have
+no live evidence. No run covered the revision that shipped, and no write
+crossed the 5 MiB threshold at which celld switches to block-blob
+multipart, so the path that carries a large database is untested on
+Azure. `wiki/designs/azure-support.md` records both.
+
+Until those close, do not run a production fleet on an `az://` bucket.
+The fencing contract is no longer the open question; the large-object
+path is.
 
 Some S3-compatible stores do not qualify. MinIO (the community
 edition), Backblaze B2, Hetzner Object Storage, and DigitalOcean

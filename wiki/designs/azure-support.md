@@ -190,8 +190,13 @@ both `Error::AlreadyExists` and Azure's HTTP-412
 
 ## Validation
 
-**Nobody on this change had an Azure account, so no live Azure request
-has ever been made.** What is verified:
+**Azure Blob Storage has been exercised live: 2026-08-17.** The
+conditional-write contract this backend rests on holds against a real
+Azure account, under all three credential families. Two gaps remain, so
+`celld/docs/fencing.md` still does not list Azure as qualified; they are
+recorded below.
+
+What is verified without an Azure account:
 
 - The engine compiles with the `azure` feature of `object_store`, and
   `cargo test --locked` is green.
@@ -218,9 +223,63 @@ has ever been made.** What is verified:
 - The private Rust conformance corpus is green, including the existing
   S3 and GCS coverage.
 
-**Live checklist — a person with an Azure storage account runs these,
-then promotes Azure Blob Storage into `celld/docs/fencing.md`'s
-qualified-store list and flips this record's status:**
+**The live run, 2026-08-17.** A disposable `StorageV2` / `Standard_LRS`
+account in `japaneast` holding one private container, on a free-trial
+subscription; every resource was deleted afterwards. Two revisions of
+this branch were exercised, and **neither is what landed**: the squash
+commit `e121e571` carries a later fix — one managed-identity selector,
+never two — that no live run has covered.
+
+- **Items 1 and 2, at `4d518421`.** The four-step matrix passed under an
+  account key, and again against a container with blob versioning
+  enabled. The versioned run left two retained versions of the probe
+  key, not three: the re-create that step 2 requires to be refused wrote
+  nothing. That is the contract confirmed by the store's own bookkeeping
+  rather than by the test's reporting. Both ran through the
+  `put_cas_contract` entry point, which still lived in the public tree at
+  that revision; a re-run today goes through the private harness the
+  checklist now names.
+- **Item 3, at `4d518421` and again at `6deef449`.** `celld deploy`, a
+  counter DO served to n=4, `kill -9`, a wiped `CELLD_WATCH`, and a cold
+  restart that reported `restore_plan … objects=4 bytes=2336` and
+  `restored remote replica … from=1 to=2` at `epoch=2 fresh=false`, then
+  kept counting from 5. Blob metadata on an LTX object carries
+  `litestream_timestamp` and no hyphenated key, so the Azure-only rename
+  is right on the wire.
+- **Item 4, at `6deef449`.** The same smoke from a node on an Azure VM
+  with a system-assigned identity, the box carrying no account key and
+  no az CLI. Before the role assignment the identity obtained an IMDS
+  token but the data plane answered `403
+  AuthorizationPermissionMismatch`; 45 s after granting `Storage Blob
+  Data Contributor` at container scope, 200. Token acquisition and
+  authorization fail separately and are told apart by the error.
+- **Item 5, at `6deef449`.** `celld diagnose` in an AKS pod under
+  workload identity reports `ok bucket conditional write (create,
+  reject-create, update, reject-stale)`. An identical Job differing only
+  in a missing `azure.workload.identity/use` label is refused with 403:
+  it reaches the node identity over IMDS, which holds no storage role.
+
+One operational note: RBAC on a data-plane scope took 45 s to
+propagate. A 403 in the first minutes after a role assignment is not a
+failure yet.
+
+**Not covered, and why Azure is still unqualified:**
+
+- **Block-blob multipart.** Every object written was under 2 KiB, three
+  orders of magnitude below the 5 MiB threshold in
+  `client/object_store.rs`, so `Put Block` / `Put Block List` never ran.
+  Item 3 cannot reach it — a counter DO produces no transaction that
+  large — so closing this needs a purpose-built write above 5 MiB whose
+  restore round-trips.
+- The merged revision itself, per above.
+- Blob versioning was combined only with the account-key credential.
+- Managed identity on App Service and Container Apps, per
+  `celld/docs/limitations.md`.
+
+**Live checklist — run in full on 2026-08-17, as recorded above. Re-run
+it against the merged revision and close the multipart gap before
+promoting Azure Blob Storage into `celld/docs/fencing.md`'s
+qualified-store list and flipping this record's status:**
 
 1. The four-step CAS matrix — create / reject-create / update /
    reject-stale:
@@ -245,8 +304,10 @@ qualified-store list and flips this record's status:**
    deploy` (the deploy pointer is itself a CAS create), a SQLite counter
    DO serving increments, then a kill, a wiped `CELLD_WATCH`, and a cold
    restart that restores the counter from the Azure replica alone. This
-   is the only step that exercises the LTX lane, the block-blob
-   multipart path, and the renamed metadata key against real Azure.
+   is the only step that exercises the LTX lane and the renamed metadata
+   key against real Azure. It does **not** reach the block-blob
+   multipart path, as running it showed: a counter DO's transactions are
+   kilobytes, and `client/object_store.rs` single-puts below 5 MiB.
 4. One node on an Azure VM with a managed identity attached, and no
    `AZURE_STORAGE_ACCOUNT_KEY` in the environment — the credential mode
    the deterministic tests cannot reach, and the one a real deployment
