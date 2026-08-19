@@ -1685,7 +1685,14 @@ async fn ship_loop(
         let Some(active) = installed.filter(|shipper| shipper.active()) else {
             continue;
         };
-        ledger.observe_epoch(active.epoch());
+        #[cfg(all(test, celld_internal_tests))]
+        let skip_observe_epoch =
+            asyncrt::sabotage_active(crate::host_services::EngineSabotage::SkipObserveLogEpoch);
+        #[cfg(not(all(test, celld_internal_tests)))]
+        let skip_observe_epoch = false;
+        if !skip_observe_epoch {
+            ledger.observe_epoch(active.epoch());
+        }
         let work: Vec<((String, u64), CellHandle)> = {
             let map = cells.lock().unwrap();
             map.iter()

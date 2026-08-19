@@ -30,6 +30,19 @@ pub enum EngineSabotage {
     IgnoreTookOver,
     SkipArmTimeWakePut,
     IgnoreAlarmConsumeOnRestore,
+    SuppressReleasingDecrement,
+    SkipBucketProofOwnershipRead,
+    SkipTakeoverInterlock,
+    SkipBundleCreditRecordRead,
+    SkipObserveLogEpoch,
+    ClearShipInFlightEarly,
+    DeleteUncoveredBundle,
+    CollectOpenFragment,
+    GracefulSealUsesCreditedCoverage,
+    AcceptAppendPastSeal,
+    FilterRecoveryBundlesByRecordEpoch,
+    SealAmnesiacWithoutLossRecord,
+    SkipActivationFenceCas,
 }
 
 /// One resource observation used by the pressure path.

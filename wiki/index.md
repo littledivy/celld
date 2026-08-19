@@ -80,6 +80,8 @@ execution-domain boundary and its zero-unclassified audit.
 single-node durability World, its restore oracle, and its acceptance limits.
 [`dst-s2-logical-crash.md`](engine/dst-s2-logical-crash.md) records the local
 whole-node mechanisms and the deliberately narrow logical-crash contract.
+[`dst-s3-fleet-world.md`](engine/dst-s3-fleet-world.md) records the shipping
+fleet World, frozen log transport, proof fallback, and recovery limits.
 [`dispatch.md`](engine/dispatch.md),
 [`async-ops.md`](engine/async-ops.md) and
 [`workers-compat.md`](engine/workers-compat.md) are the request path and the

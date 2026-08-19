@@ -326,6 +326,13 @@ impl SimCellHost {
         std::mem::take(&mut *self.inner.observations.lock().unwrap())
     }
 
+    /// The shipping replicator owned by this host. Fleet World installs the
+    /// real node-log shipper on this exact instance. The Actor owns the
+    /// takeover-recovery interlock.
+    pub fn replication_for_world(&self) -> Arc<LtxRepl> {
+        self.inner.replication.clone()
+    }
+
     pub fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
         self.inner
             .root

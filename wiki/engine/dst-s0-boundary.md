@@ -1,7 +1,6 @@
 # Whole-system DST S0 boundary
 
-Status: current through the S2 rolling checkpoint based on main `80289175`,
-2026-08-19.
+Status: current through the S3 rolling checkpoint, 2026-08-19.
 
 S0 adds the execution domain, the steppable Actor, and the decision-tape
 substrate. It does not add a fault schedule or a distributed-systems coverage
@@ -11,7 +10,7 @@ real Actor.
 The executable inventory is
 [`tests/dst/boundary_audit.ts`](../../tests/dst/boundary_audit.ts). `deno task
 check` runs it. The inventory scans both Rust crates and fails when a site has
-no classification. Its current verdict is 406 classified sites and zero
+no classification. Its current verdict is 417 classified sites and zero
 unclassified sites.
 
 ## Boundary
@@ -27,8 +26,18 @@ The S0 World boundary contains these execution paths:
 
 The World replaces the Actor selector and the process connection shell. V8,
 the web-platform implementation, the real peer transport, the management
-plane, telemetry, and the asset executor stay outside the boundary. The node-log
-transport and filesystem join the World in later slices.
+plane, telemetry, and the asset executor stay outside the boundary. The
+node-log member-transport boundary joins the World in S3, but its authenticated
+HTTP implementation stays outside. The filesystem remains a later slice.
+
+## Member-transport inventory
+
+S3 freezes `LogTransport` as the one member-POST boundary used by production
+and the World. The audit classifies the trait, `SignedPeerTransport`, its
+implementation, the production installation, and the shared constructor as
+five migrated sites. It classifies the `celld_internal_tests` constructor as
+one replaced site. The World dispatches production codecs and follower
+handlers, but it does not claim HTTP framing, PeerAuth, or socket behavior.
 
 ## Spawn and blocking inventory
 
@@ -142,9 +151,11 @@ global names and requires the service fields.
 
 `asyncrt` keeps a set-once production domain plus scoped current-domain and
 current-task stacks. This state is replaced by a selected per-incarnation
-domain during a World poll. `wake.rs` keeps one immutable environment-derived
-configuration value. It cannot change after startup and is common to the
-configuration recorded in a tape.
+domain during a World poll. Private tests also keep a weak domain per Tokio
+runtime identity, so detached work cannot target a runtime owned by an earlier
+test. `wake.rs` keeps one immutable environment-derived configuration value.
+It cannot change after startup and is common to the configuration recorded in
+a tape.
 
 The other state-bearing statics and thread locals are outside-with-reason:
 V8 registries and caches in `js*`, SQLite and isolate state in `storage.rs` and
@@ -171,16 +182,17 @@ The current classification totals are:
 
 | category | migrated | replaced | outside-with-reason |
 | --- | ---: | ---: | ---: |
-| spawn and blocking | 29 | 0 | 47 |
-| time | 74 | 0 | 83 |
+| spawn and blocking | 29 | 0 | 50 |
+| time | 74 | 0 | 85 |
 | RNG | 5 | 0 | 19 |
-| process identity | 4 | 0 | 6 |
+| process identity | 4 | 0 | 5 |
 | select | 7 | 1 | 15 |
 | iterated containers | 0 | 0 | 31 |
-| process globals | 23 | 3 | 51 |
+| process globals | 23 | 4 | 51 |
 | SQLite callbacks | 0 | 0 | 8 |
-| **total** | **142** | **4** | **260** |
+| member transport | 5 | 1 | 0 |
+| **total** | **147** | **6** | **264** |
 
-The sum is 406, and the unclassified count is zero. These counts describe a
+The sum is 417, and the unclassified count is zero. These counts describe a
 boundary inventory, not test coverage. An intentional boundary expansion must
 update the executable classifier and this page in the same change.

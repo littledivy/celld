@@ -26,6 +26,7 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_O3_ORACLE_TESTS: `${runtimeRoot}/p0/runtime/o3_oracle.rs`,
   CELLD_CONFORMANCE_WORLD_S1_TESTS: `${runtimeRoot}/p0/runtime/world_s1.rs`,
   CELLD_CONFORMANCE_WORLD_S2_TESTS: `${runtimeRoot}/p0/runtime/world_s2.rs`,
+  CELLD_CONFORMANCE_WORLD_S3_TESTS: `${runtimeRoot}/p0/runtime/world_s3.rs`,
 };
 
 // The corpus gate is a private --cfg, not a Cargo feature, so the public
@@ -81,6 +82,29 @@ const stages: Record<string, () => Promise<void>> = {
     // no corpus cfg, private to tests/.
     await run("cargo", ["test", "--manifest-path", dstManifest, "--locked"]);
   },
+  "s3-sweep": () =>
+    run(
+      "cargo",
+      [
+        "test",
+        "-p",
+        "celld",
+        "--locked",
+        "conformance_world_s3_tests::s3_t0_seed_sweep_double_runs_every_fleet_tape",
+        "--",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+      ],
+      {
+        cwd: celldRepo,
+        env: {
+          ...conformanceBuildEnv,
+          CELLD_S3_SEEDS: Deno.env.get("CELLD_S3_SEEDS") ?? "64",
+        },
+      },
+    ),
   async lint() {
     const flags = ["--all-targets", "--locked", "--", "-D", "warnings"];
     await run("cargo", ["clippy", "--manifest-path", dstManifest, ...flags]);

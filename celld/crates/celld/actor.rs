@@ -1289,6 +1289,13 @@ impl Actor {
         match input {
             ActorInput::Message(message) => self.handle_message(message, out),
             ActorInput::Completed(completed) => {
+                #[cfg(all(test, celld_internal_tests))]
+                if crate::asyncrt::sabotage_active(
+                    crate::host_services::EngineSabotage::SuppressReleasingDecrement,
+                ) && matches!(&completed.event, Event::OwnerReleased { .. })
+                {
+                    return;
+                }
                 let route_cell = completed.timing.as_ref().map(|timing| timing.cell.clone());
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
@@ -1961,6 +1968,15 @@ impl Actor {
             }
             Effect::RecoverNodeLog { op, cell, owner } => {
                 self.route_effect_started(&cell);
+                #[cfg(all(test, celld_internal_tests))]
+                let interlock = if crate::asyncrt::sabotage_active(
+                    crate::host_services::EngineSabotage::SkipTakeoverInterlock,
+                ) {
+                    None
+                } else {
+                    self.node_log.lock().unwrap().clone()
+                };
+                #[cfg(not(all(test, celld_internal_tests)))]
                 let interlock = self.node_log.lock().unwrap().clone();
                 let timing_cell = cell.clone();
                 out.effects.push(Box::pin(async move {
@@ -2261,6 +2277,15 @@ impl Actor {
                 let ownership = self.ownership.clone();
                 let node = self.state.node().to_string();
                 out.effects.push(Box::pin(async move {
+                    #[cfg(all(test, celld_internal_tests))]
+                    if crate::asyncrt::sabotage_active(
+                        crate::host_services::EngineSabotage::SkipBucketProofOwnershipRead,
+                    ) {
+                        return CompletedEffect::plain(Event::OwnershipVerified {
+                            op,
+                            result: Ok(()),
+                        });
+                    }
                     let result = match ownership.read_owner(&cell).await {
                         Ok(Some(record))
                             if record.node.as_deref() == Some(node.as_str())

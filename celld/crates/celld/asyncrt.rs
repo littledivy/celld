@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+#[cfg(all(test, celld_internal_tests))]
+use std::collections::HashMap;
 use std::fmt;
 use std::future::{poll_fn, Future};
 #[cfg(all(test, celld_internal_tests))]
@@ -28,6 +30,8 @@ use std::pin::Pin;
 #[cfg(all(test, celld_internal_tests))]
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(test, celld_internal_tests))]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 #[cfg(all(test, celld_internal_tests))]
@@ -36,6 +40,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static PROCESS_DOMAIN: OnceLock<Domain> = OnceLock::new();
 static FALLBACK_SERVICES: OnceLock<Arc<HostServices>> = OnceLock::new();
+// A library-test Tokio runtime ends after each `#[tokio::test]`. Cache one
+// ambient domain per runtime so later tests never reuse a closed handle. An
+// anchor task owns the domain only for that runtime's lifetime, and the map is
+// weak because Tokio can reuse an ID after its runtime ends.
+#[cfg(all(test, celld_internal_tests))]
+static TEST_RUNTIME_DOMAINS: OnceLock<Mutex<HashMap<tokio::runtime::Id, Weak<DomainInner>>>> =
+    OnceLock::new();
 
 thread_local! {
     static CURRENT_DOMAINS: RefCell<Vec<Domain>> = const { RefCell::new(Vec::new()) };
@@ -676,9 +687,34 @@ fn current_domain() -> Domain {
     if let Some(domain) = CURRENT_DOMAINS.with(|domains| domains.borrow().last().cloned()) {
         return domain;
     }
-    PROCESS_DOMAIN
-        .get_or_init(|| Domain::production(tokio::runtime::Handle::current()))
-        .clone()
+    if let Some(domain) = PROCESS_DOMAIN.get() {
+        return domain.clone();
+    }
+    #[cfg(all(test, celld_internal_tests))]
+    {
+        let host_handle = tokio::runtime::Handle::current();
+        let mut domains = TEST_RUNTIME_DOMAINS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap();
+        if let Some(inner) = domains.get(&host_handle.id()).and_then(Weak::upgrade) {
+            return Domain { inner };
+        }
+        let domain = Domain::production(host_handle.clone());
+        let anchor = domain.clone();
+        host_handle.spawn(async move {
+            std::future::pending::<()>().await;
+            drop(anchor);
+        });
+        domains.insert(host_handle.id(), Arc::downgrade(&domain.inner));
+        domain
+    }
+    #[cfg(not(all(test, celld_internal_tests)))]
+    {
+        PROCESS_DOMAIN
+            .get_or_init(|| Domain::production(tokio::runtime::Handle::current()))
+            .clone()
+    }
 }
 
 pub fn current_task_id() -> Option<TaskId> {

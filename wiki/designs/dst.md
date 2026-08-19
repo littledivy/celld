@@ -45,6 +45,14 @@
 > domain proves WAL recovery from that image. This is not a process-exit,
 > process-kill, or physical-storage claim.
 
+> **Whole-system S3 note (2026-08-19).** The
+> [fleet World](../engine/dst-s3-fleet-world.md) now runs two or three real
+> Actor, node-log, and follower executors behind the shipping member-transport
+> seam. It exercises fleet and bucket proofs, member and store partitions,
+> generation-qualified sessions, folded log recovery, and thirteen
+> anti-vacuity teeth. The simulated transport does not execute PeerAuth or a
+> real socket, and the retained-disk branch is an explicit clean-reload model.
+
 ## Coverage & confidence (what DST does and does not buy)
 
 The detailed production-code audit is

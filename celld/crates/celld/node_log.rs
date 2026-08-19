@@ -46,6 +46,24 @@ use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 
+/// The one peer-POST boundary used by the node log.
+///
+/// Production installs the signed `reqwest` implementation below. A
+/// scheduler-controlled implementation can replace the transport while all
+/// codecs and follower handlers remain the shipping ones.
+pub(crate) trait LogTransport: Send + Sync + 'static {
+    fn post<'a>(
+        &'a self,
+        node: &'a str,
+        addr: &'a str,
+        path: &'a str,
+        body: Vec<u8>,
+        deadline: Option<std::time::Duration>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
+    >;
+}
+
 /// Concurrent per-cell upload lanes during node-log recovery. The
 /// sequential version cost ~47 s for 180 entries on the lab fleet; more
 /// than a few lanes multiplied across RACING recoverers (self-recovery
@@ -536,6 +554,38 @@ impl FollowerStore {
         self.root.join(leader)
     }
 
+    fn followed_sessions(&self) -> Vec<String> {
+        let mut sessions = Vec::new();
+        let Ok(nodes) = std::fs::read_dir(&self.root) else {
+            return sessions;
+        };
+        for node in nodes.flatten().filter(|item| item.path().is_dir()) {
+            let Some(node_name) = node.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if node.path().join("state.json").is_file() {
+                // Keep fragments written by the former flat leader identity
+                // reachable during an upgrade.
+                sessions.push(node_name.clone());
+            }
+            let Ok(generations) = std::fs::read_dir(node.path()) else {
+                continue;
+            };
+            for generation in generations.flatten().filter(|item| item.path().is_dir()) {
+                let Some(generation_name) = generation.file_name().to_str().map(str::to_string)
+                else {
+                    continue;
+                };
+                if generation.path().join("state.json").is_file() {
+                    sessions.push(format!("{node_name}/{generation_name}"));
+                }
+            }
+        }
+        sessions.sort();
+        sessions.dedup();
+        sessions
+    }
+
     fn load(&self, leader: &str) -> FollowerState {
         if let Some(state) = self.logs.lock().unwrap().get(leader) {
             return *state;
@@ -665,7 +715,20 @@ impl FollowerStore {
         }
         let mut synced = false;
         for entry in &req.entries {
-            if !log.accept_append(req.epoch, entry.seq) {
+            #[cfg(all(test, celld_internal_tests))]
+            let accept = if crate::asyncrt::sabotage_active(
+                crate::host_services::EngineSabotage::AcceptAppendPastSeal,
+            ) && req.epoch == log.fragment_epoch
+                && entry.seq == log.end + 1
+            {
+                log.end = entry.seq;
+                true
+            } else {
+                log.accept_append(req.epoch, entry.seq)
+            };
+            #[cfg(not(all(test, celld_internal_tests)))]
+            let accept = log.accept_append(req.epoch, entry.seq);
+            if !accept {
                 warn!(
                     leader = req.leader,
                     epoch = req.epoch,
@@ -777,14 +840,7 @@ impl FollowerStore {
     /// straggling append at it is refused rather than resurrected.
     pub async fn gc_fragments(&self) {
         let Some(bucket) = &self.bucket else { return };
-        let leaders: Vec<String> = match std::fs::read_dir(&self.root) {
-            Ok(read) => read
-                .flatten()
-                .filter(|item| item.path().is_dir())
-                .filter_map(|item| item.file_name().to_str().map(str::to_string))
-                .collect(),
-            Err(_) => return,
-        };
+        let leaders = self.followed_sessions();
         for leader in leaders {
             let Ok(Some(folded)) = read_record(bucket, &leader).await else {
                 continue;
@@ -796,7 +852,13 @@ impl FollowerStore {
             if state.fragment_epoch == 0 {
                 continue;
             }
-            if !log_tier::fragment_closed(&record, state.fragment_epoch) {
+            #[cfg(all(test, celld_internal_tests))]
+            let closed = crate::asyncrt::sabotage_active(
+                crate::host_services::EngineSabotage::CollectOpenFragment,
+            ) || log_tier::fragment_closed(&record, state.fragment_epoch);
+            #[cfg(not(all(test, celld_internal_tests)))]
+            let closed = log_tier::fragment_closed(&record, state.fragment_epoch);
+            if !closed {
                 continue;
             }
             if state.base == state.end && self.dir(&leader).join("state.json").exists() {
@@ -876,36 +938,56 @@ impl FollowerStore {
     }
 }
 
-/// The one signed peer POST every log endpoint shares: sign, send,
-/// validate, insist on success, hand back the bytes. Callers pick the
-/// body encoding and parse the response.
-async fn signed_post(
-    http: &reqwest::Client,
-    auth: &PeerAuth,
-    node: &str,
-    addr: &str,
-    path: &str,
-    body: Vec<u8>,
-    deadline: Option<std::time::Duration>,
-) -> anyhow::Result<bytes::Bytes> {
-    let mut builder = http.post(format!("http://{addr}{path}"));
-    if let Some(deadline) = deadline {
-        builder = builder.timeout(deadline);
+/// The signed production implementation. It preserves the previous request
+/// construction, authentication, response validation, and timeout behavior.
+struct SignedPeerTransport {
+    http: reqwest::Client,
+    auth: Arc<PeerAuth>,
+}
+
+impl SignedPeerTransport {
+    fn new(auth: Arc<PeerAuth>) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .tcp_nodelay(true)
+                .build()
+                .expect("build log peer client"),
+            auth,
+        }
     }
-    let request = auth.sign(builder, "POST", path, &body, node)?;
-    let response = request.body(body).send().await?;
-    // Status before response-auth: a peer that does not serve this route
-    // (a 0.2.x binary mid-roll) answers an unsigned error, and collapsing
-    // that into the auth failure hides the one signal the caller can
-    // classify on. An on-path forger of error statuses can already time
-    // out or drop the same traffic, so this reorders no threat.
-    if !response.status().is_success() {
-        let status = response.status();
-        return Err(anyhow::Error::new(PeerHttpError { status })
-            .context(format!("peer {node} answered {status}")));
+}
+
+impl LogTransport for SignedPeerTransport {
+    fn post<'a>(
+        &'a self,
+        node: &'a str,
+        addr: &'a str,
+        path: &'a str,
+        body: Vec<u8>,
+        deadline: Option<std::time::Duration>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut builder = self.http.post(format!("http://{addr}{path}"));
+            if let Some(deadline) = deadline {
+                builder = builder.timeout(deadline);
+            }
+            let request = self.auth.sign(builder, "POST", path, &body, node)?;
+            let response = request.body(body).send().await?;
+            // Status before response-auth: an older peer can answer an
+            // unsigned route error, and callers need that status to classify
+            // a protocol-incapable member separately from transport failure.
+            if !response.status().is_success() {
+                let status = response.status();
+                return Err(anyhow::Error::new(PeerHttpError { status })
+                    .context(format!("peer {node} answered {status}")));
+            }
+            crate::peer_auth::validate_response(response.headers())?;
+            Ok(response.bytes().await?)
+        })
     }
-    crate::peer_auth::validate_response(response.headers())?;
-    Ok(response.bytes().await?)
 }
 
 /// A peer answered with an HTTP error status: typed so callers can tell
@@ -937,8 +1019,7 @@ struct Member {
 /// builds a new shipper and the manager swaps it.
 pub struct FleetShipper {
     node: String,
-    auth: Arc<PeerAuth>,
-    http: reqwest::Client,
+    transport: Arc<dyn LogTransport>,
     own_log: Arc<OwnLog>,
     record: log_tier::LogRecord,
     /// The record's CAS token from the open; consumed by the activation
@@ -1014,16 +1095,16 @@ impl FleetShipper {
     /// (and with it the reconfigure barrier) for ten seconds.
     async fn post_append(&self, member: &Member, req: &AppendReq) -> AppendSend {
         let deadline = std::time::Duration::from_millis(self.policy.backstop_ms + 100);
-        let bytes = match signed_post(
-            &self.http,
-            &self.auth,
-            &member.node,
-            &member.addr,
-            "/__log/append",
-            encode_append(req),
-            Some(deadline),
-        )
-        .await
+        let bytes = match self
+            .transport
+            .post(
+                &member.node,
+                &member.addr,
+                "/__log/append",
+                encode_append(req),
+                Some(deadline),
+            )
+            .await
         {
             Ok(bytes) => bytes,
             // A missing or unimplemented route is a binary that does not
@@ -1153,11 +1234,32 @@ impl FleetShipper {
             // credited, the record must say `active`, or a later recovery
             // meeting only amnesiac members would seal an empty gather as
             // if nothing had ever been acked.
-            if !self.activated.load(Ordering::SeqCst) && !self.mark_active().await {
-                self.degrade("activation CAS lost");
-                return None;
+            if !self.activated.load(Ordering::SeqCst) {
+                #[cfg(all(test, celld_internal_tests))]
+                let active = if crate::asyncrt::sabotage_active(
+                    crate::host_services::EngineSabotage::SkipActivationFenceCas,
+                ) {
+                    self.activated.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    self.mark_active().await
+                };
+                #[cfg(not(all(test, celld_internal_tests)))]
+                let active = self.mark_active().await;
+                if !active {
+                    self.degrade("activation CAS lost");
+                    return None;
+                }
             }
-            std::mem::forget(in_flight);
+            #[cfg(all(test, celld_internal_tests))]
+            let clear_early = crate::asyncrt::sabotage_active(
+                crate::host_services::EngineSabotage::ClearShipInFlightEarly,
+            );
+            #[cfg(not(all(test, celld_internal_tests)))]
+            let clear_early = false;
+            if !clear_early {
+                std::mem::forget(in_flight);
+            }
             return Some(last);
         }
         self.degrade("member append failed");
@@ -1208,8 +1310,7 @@ pub struct NodeLogManager {
     bucket: Arc<Bucket>,
     ownership: Arc<crate::ownership_store::BucketOwnership>,
     ltx: Arc<crate::ltx_repl::LtxRepl>,
-    auth: Arc<PeerAuth>,
-    http: reqwest::Client,
+    transport: Arc<dyn LogTransport>,
     /// The current ensemble's shipper, swapped whole by the maintenance
     /// loop. The manager itself is the installed `Shipper`, delegating here.
     inner: Mutex<Option<Arc<FleetShipper>>>,
@@ -1313,6 +1414,47 @@ impl NodeLogManager {
         bundle_mode: bool,
         policy: celld_logic::log_evict::EvictionPolicy,
     ) -> Self {
+        Self::new_with_log_transport(
+            session,
+            bucket,
+            own_log,
+            ltx,
+            Arc::new(SignedPeerTransport::new(auth)),
+            bundle_mode,
+            policy,
+        )
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn new_with_transport(
+        session: &str,
+        bucket: Arc<Bucket>,
+        own_log: Arc<OwnLog>,
+        ltx: Arc<crate::ltx_repl::LtxRepl>,
+        transport: Arc<dyn LogTransport>,
+        bundle_mode: bool,
+        policy: celld_logic::log_evict::EvictionPolicy,
+    ) -> Self {
+        Self::new_with_log_transport(
+            session,
+            bucket,
+            own_log,
+            ltx,
+            transport,
+            bundle_mode,
+            policy,
+        )
+    }
+
+    fn new_with_log_transport(
+        session: &str,
+        bucket: Arc<Bucket>,
+        own_log: Arc<OwnLog>,
+        ltx: Arc<crate::ltx_repl::LtxRepl>,
+        transport: Arc<dyn LogTransport>,
+        bundle_mode: bool,
+        policy: celld_logic::log_evict::EvictionPolicy,
+    ) -> Self {
         let ownership = own_log.ownership.clone();
         Self {
             node: session.split('/').next().unwrap_or(session).to_string(),
@@ -1321,12 +1463,7 @@ impl NodeLogManager {
             bucket,
             ownership,
             ltx,
-            auth,
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .tcp_nodelay(true)
-                .build()
-                .expect("build log peer client"),
+            transport,
             inner: Mutex::new(None),
             bundle_mode,
             bundle_seq: std::sync::atomic::AtomicU64::new(0),
@@ -1546,32 +1683,20 @@ impl NodeLogManager {
         path: &str,
         req: &Req,
     ) -> anyhow::Result<Resp> {
-        let bytes = signed_post(
-            &self.http,
-            &self.auth,
-            node,
-            addr,
-            path,
-            serde_json::to_vec(req)?,
-            None,
-        )
-        .await?;
+        let bytes = self
+            .transport
+            .post(node, addr, path, serde_json::to_vec(req)?, None)
+            .await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// The tail POST: a JSON request, a binary response (the entries
     /// dominate it).
     async fn post_tail(&self, node: &str, addr: &str, req: &TailReq) -> anyhow::Result<TailResp> {
-        let bytes = signed_post(
-            &self.http,
-            &self.auth,
-            node,
-            addr,
-            "/__log/tail",
-            serde_json::to_vec(req)?,
-            None,
-        )
-        .await?;
+        let bytes = self
+            .transport
+            .post(node, addr, "/__log/tail", serde_json::to_vec(req)?, None)
+            .await?;
         decode_tail_resp(&bytes)
     }
 
@@ -1812,6 +1937,24 @@ impl NodeLogManager {
                 .list(&format!("log/{dead}/bundle/"))
                 .await
                 .unwrap_or_default();
+            #[cfg(all(test, celld_internal_tests))]
+            let filter_epoch = crate::asyncrt::sabotage_active(
+                crate::host_services::EngineSabotage::FilterRecoveryBundlesByRecordEpoch,
+            );
+            #[cfg(not(all(test, celld_internal_tests)))]
+            let filter_epoch = false;
+            let bundle_metas: Vec<_> = bundle_metas
+                .into_iter()
+                .filter(|meta| {
+                    !filter_epoch
+                        || meta
+                            .location
+                            .as_ref()
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|name| name.starts_with(&format!("e{}-", record.epoch)))
+                })
+                .collect();
             let bundles_read = bundle_metas.len();
             let fetches = bundle_metas.into_iter().map(|meta| {
                 let bucket = self.bucket.clone();
@@ -1873,12 +2016,20 @@ impl NodeLogManager {
                     "note": "no true witness survived; acked writes within the \
                              final flush window may be unrecovered",
                 });
-                self.bucket
-                    .put(
-                        &format!("log/{dead}.e{}.loss.json", record.epoch),
-                        serde_json::to_vec(&loss)?,
-                    )
-                    .await?;
+                #[cfg(all(test, celld_internal_tests))]
+                let skip_loss_record = crate::asyncrt::sabotage_active(
+                    crate::host_services::EngineSabotage::SealAmnesiacWithoutLossRecord,
+                );
+                #[cfg(not(all(test, celld_internal_tests)))]
+                let skip_loss_record = false;
+                if !skip_loss_record {
+                    self.bucket
+                        .put(
+                            &format!("log/{dead}.e{}.loss.json", record.epoch),
+                            serde_json::to_vec(&loss)?,
+                        )
+                        .await?;
+                }
                 warn!(
                     dead,
                     epoch = record.epoch,
@@ -1963,6 +2114,15 @@ impl NodeLogManager {
         shipper.in_flight.load(Ordering::SeqCst)
     }
 
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn batch_in_flight_for_world(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|shipper| Self::shipper_batch_in_flight(shipper))
+    }
+
     /// The graceful-shutdown drain point: stop fleet acks, wait for the
     /// ticking bundle loop to tier what was shipped, then seal our own
     /// record. The next incarnation finds Sealed and opens a fresh epoch
@@ -2012,8 +2172,15 @@ impl NodeLogManager {
         // hour sealed 1,300 acked rows into orphanhood behind epoch 156.
         // An Open record is always safe: the next incarnation's recovery
         // drains the bundles.
+        #[cfg(all(test, celld_internal_tests))]
+        let credited_only = crate::asyncrt::sabotage_active(
+            crate::host_services::EngineSabotage::GracefulSealUsesCreditedCoverage,
+        );
+        #[cfg(not(all(test, celld_internal_tests)))]
+        let credited_only = false;
         let per_cell_complete = self.ltx.all_shipped_tiered()
-            && (!self.bundle_mode
+            && (credited_only
+                || !self.bundle_mode
                 || match self.uncovered_bundle_rows().await {
                     Ok(uncovered) => uncovered.is_empty(),
                     Err(_) => false,
@@ -2169,8 +2336,7 @@ impl NodeLogManager {
             // fragments and seal marks by it, so a restarted process's
             // appends can never collide with its predecessor's fragments.
             node: self.session.clone(),
-            auth: self.auth.clone(),
-            http: self.http.clone(),
+            transport: self.transport.clone(),
             record: record.clone(),
             own_log: self.own_log.clone(),
             activated: std::sync::atomic::AtomicBool::new(false),
@@ -2351,7 +2517,13 @@ impl NodeLogManager {
                 };
                 paired.push((row.txid, watermark));
             }
-            if !log_tier::bundle_deletable(paired) {
+            #[cfg(all(test, celld_internal_tests))]
+            let delete_uncovered = crate::asyncrt::sabotage_active(
+                crate::host_services::EngineSabotage::DeleteUncoveredBundle,
+            );
+            #[cfg(not(all(test, celld_internal_tests)))]
+            let delete_uncovered = false;
+            if !delete_uncovered && !log_tier::bundle_deletable(paired) {
                 continue;
             }
             deletable.push((key, rows.len()));
@@ -2634,18 +2806,25 @@ impl crate::ltx_repl::BundleSink for NodeLogManager {
                     // record is still Open at this shipper's epoch AFTER
                     // the PUT: any recovery that fences later must list
                     // after this PUT completed and therefore gathers it.
+                    #[cfg(all(test, celld_internal_tests))]
+                    let skip_record_read = crate::asyncrt::sabotage_active(
+                        crate::host_services::EngineSabotage::SkipBundleCreditRecordRead,
+                    );
+                    #[cfg(not(all(test, celld_internal_tests)))]
+                    let skip_record_read = false;
                     // A BUCKET read on purpose: the hazard is a peer's
                     // recovery CAS fencing this record, which the
                     // in-process copy cannot see.
-                    let credit = log_tier::bundle_credit_allowed(
-                        read_record(&self.bucket, &self.session)
-                            .await
-                            .ok()
-                            .flatten()
-                            .as_ref()
-                            .map(|folded| &folded.record),
-                        epoch,
-                    );
+                    let credit = skip_record_read
+                        || log_tier::bundle_credit_allowed(
+                            read_record(&self.bucket, &self.session)
+                                .await
+                                .ok()
+                                .flatten()
+                                .as_ref()
+                                .map(|folded| &folded.record),
+                            epoch,
+                        );
                     if !credit {
                         // Degrade the shipper that OWNED this flush's
                         // epoch, not whichever is installed now: a flush

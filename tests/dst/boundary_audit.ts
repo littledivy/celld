@@ -234,6 +234,7 @@ auditProcessGlobals();
 auditSqliteCallbacks();
 auditExtractedGlobals();
 auditPrioritySelects();
+auditFleetTransportSeam();
 
 const counts = new Map<string, number>();
 for (const site of sites) {
@@ -279,6 +280,36 @@ function auditUnorderedContainers(): void {
         source: match[0],
       });
     }
+  }
+}
+
+function auditFleetTransportSeam(): void {
+  const path = "celld/crates/celld/node_log.rs";
+  const source = contents.get(path) ?? "";
+  const required = [
+    "pub(crate) trait LogTransport: Send + Sync + 'static",
+    "struct SignedPeerTransport",
+    "impl LogTransport for SignedPeerTransport",
+    "Arc::new(SignedPeerTransport::new(auth))",
+    "#[cfg(all(test, celld_internal_tests))]\n    pub(crate) fn new_with_transport",
+    "fn new_with_log_transport",
+  ];
+  for (const marker of required) {
+    const index = source.indexOf(marker);
+    if (index < 0) {
+      failures.push(`${path}: frozen S3 member-transport seam lost ${JSON.stringify(marker)}`);
+      continue;
+    }
+    sites.push({
+      category: "member transport",
+      path,
+      line: lineOf(source, index),
+      status: marker.includes("new_with_transport") ? "replaced" : "migrated",
+      reason: marker.includes("new_with_transport")
+        ? "the private World injects its scheduler only through the cfg-gated constructor"
+        : "the shipping node-log executor uses the frozen signed member-POST boundary",
+      source: marker.split("\n").at(-1) ?? marker,
+    });
   }
 }
 

@@ -512,6 +512,8 @@ struct StoreState {
     blobs: BTreeMap<String, Weak<[u8]>>,
     sabotages: BTreeSet<StoreSabotage>,
     quarantined: BTreeSet<(String, u64)>,
+    partitioned: BTreeSet<(String, u64)>,
+    held_prefixes: BTreeMap<(String, u64), BTreeSet<String>>,
 }
 
 impl Default for StoreState {
@@ -536,6 +538,8 @@ impl Default for StoreState {
             blobs: BTreeMap::new(),
             sabotages: BTreeSet::new(),
             quarantined: BTreeSet::new(),
+            partitioned: BTreeSet::new(),
+            held_prefixes: BTreeMap::new(),
         }
     }
 }
@@ -646,6 +650,8 @@ impl SimStore {
                 blobs,
                 sabotages: BTreeSet::new(),
                 quarantined: BTreeSet::new(),
+                partitioned: BTreeSet::new(),
+                held_prefixes: BTreeMap::new(),
             }),
             page_size: self.page_size,
         })
@@ -688,6 +694,74 @@ impl SimStore {
             .unwrap()
             .quarantined
             .contains(&(node.to_string(), incarnation))
+    }
+
+    /// Hold new automatic operations from one live incarnation at their
+    /// submitted stage. The World can still apply their later stages in any
+    /// order, which distinguishes a partition from a logical crash.
+    pub fn partition_node(&self, node: &str, incarnation: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .partitioned
+            .insert((node.to_string(), incarnation));
+    }
+
+    pub fn heal_node_partition(&self, node: &str, incarnation: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .partitioned
+            .remove(&(node.to_string(), incarnation));
+    }
+
+    pub fn node_is_partitioned(&self, node: &str, incarnation: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .partitioned
+            .contains(&(node.to_string(), incarnation))
+    }
+
+    /// Hold automatic operations whose object key starts with `prefix`.
+    /// This permits a fleet tape to partition the bucket durability lane while
+    /// leaving the log-record CAS lane available on the same node facade.
+    pub fn hold_prefix(&self, node: &str, incarnation: u64, prefix: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .held_prefixes
+            .entry((node.to_string(), incarnation))
+            .or_default()
+            .insert(prefix.into());
+    }
+
+    pub fn release_prefix(&self, node: &str, incarnation: u64, prefix: &str) {
+        let mut state = self.state.lock().unwrap();
+        let source = (node.to_string(), incarnation);
+        if let Some(prefixes) = state.held_prefixes.get_mut(&source) {
+            prefixes.remove(prefix);
+            if prefixes.is_empty() {
+                state.held_prefixes.remove(&source);
+            }
+        }
+    }
+
+    fn automatic_allowed(&self, id: &StoreOpId) -> bool {
+        let state = self.state.lock().unwrap();
+        let Some(operation) = state.in_flight.get(id) else {
+            return false;
+        };
+        if state.partitioned.contains(&operation.source) {
+            return false;
+        }
+        let Some(key) = operation.operation.key() else {
+            return true;
+        };
+        !state
+            .held_prefixes
+            .get(&operation.source)
+            .is_some_and(|prefixes| prefixes.iter().any(|prefix| key.as_ref().starts_with(prefix)))
     }
 
     pub fn arm_sabotage(&self, sabotage: StoreSabotage) {
@@ -1647,7 +1721,8 @@ impl Stream for BodyStream {
         if self.done {
             return Poll::Ready(None);
         }
-        if self.auto {
+        let automatic = self.auto && self.store.automatic_allowed(&self.operation);
+        if automatic {
             self.store
                 .apply(&self.operation, StoreStage::BodyDelivered)
                 .expect("automatic body delivery");
@@ -1709,6 +1784,10 @@ impl fmt::Display for NodeStore {
 }
 
 impl NodeStore {
+    fn automatic(&self, id: &StoreOpId) -> bool {
+        self.auto && self.store.automatic_allowed(id)
+    }
+
     fn register(&self, operation: Operation) -> StoreResult<StoreOpId> {
         self.store
             .register(&self.node, self.incarnation, operation)
@@ -1716,7 +1795,7 @@ impl NodeStore {
 
     async fn mutation(&self, mutation: Mutation) -> StoreResult<OpResponse> {
         let id = self.register(Operation::Mutation(mutation))?;
-        if self.auto {
+        if self.automatic(&id) {
             self.store.auto_mutation(&id);
         }
         let response = wait_response(self.store.clone(), id.clone()).await;
@@ -1730,7 +1809,7 @@ impl NodeStore {
         after: Option<Path>,
     ) -> StoreResult<PageResult> {
         let id = self.register(Operation::ListPage { prefix, after })?;
-        if self.auto {
+        if self.automatic(&id) {
             self.store
                 .apply(&id, StoreStage::ListPageDelivered)
                 .expect("automatic list page");
@@ -1821,7 +1900,7 @@ impl ObjectStore for NodeStore {
             key: location.clone(),
             options,
         })?;
-        if self.auto {
+        if self.automatic(&id) {
             self.store
                 .apply(&id, StoreStage::HeadDelivered)
                 .expect("automatic GET head");
@@ -1885,7 +1964,7 @@ impl ObjectStore for NodeStore {
         let id = self.register(Operation::ListDelimiter {
             prefix: prefix.cloned(),
         })?;
-        if self.auto {
+        if self.automatic(&id) {
             self.store
                 .apply(&id, StoreStage::HeadDelivered)
                 .expect("automatic delimiter list");
