@@ -36,6 +36,15 @@
 > Restore reads the newest complete LTX prefix and ignores legacy epoch-seal
 > objects. V8 remains outside the World.
 
+> **Whole-system S2 note (2026-08-18).** The
+> [whole-node World](../engine/dst-s2-logical-crash.md) now executes local
+> pressure, eviction, alarms, WakeFlusher, clean reload, and legacy no-fold
+> dead-node cleanup. A production fence becomes a World quarantine, and a
+> logical crash retains futures without destructors while it snapshots visible
+> directory bytes without SQLite `-shm`. A successor in a fresh execution
+> domain proves WAL recovery from that image. This is not a process-exit,
+> process-kill, or physical-storage claim.
+
 ## Coverage & confidence (what DST does and does not buy)
 
 The detailed production-code audit is
@@ -59,20 +68,23 @@ bugs found only by watching CI flake).
 
 The bounds on that confidence, honestly:
 
-- **The executor glue is not in the sim.** Sans-IO tests the *decision*; the
-  adapter that *performs* the Effects — the tokio tasks in
-  `ownership_store.rs` / `wake.rs`, the real `object_store` S3 calls, the
-  actual `process::exit(3)` on a Fence, the `ltx_repl.rs` wiring — is not
-  driven by dst. dst proves the brain is correct, not that the hands do what
-  the brain says. **This is the largest gap.**
-- **The store model's fidelity.** The sim's `ObjectStore` is a hand-written
-  model of S3 CAS semantics. A consistency edge or error mode real S3/R2 has and
-  the model lacks is invisible. Confidence is capped by how well we understand S3.
-- **Durability is modeled, not driven.** Litestream is an oracle; real
-  replication/capture is not simulated. This is the deferred in-process-WAL punt.
-- **V8 is outside the boundary by design** — cells are scripted event sources.
-  All JS execution / SQLite-per-cell / streams / web-platform behavior is the
-  conformance corpus's job, a separate moat, not dst.
+- **Part of the executor remains outside the World.** S1 and S2 drive the real
+  Actor, wake, ownership, SQLite, LTX, and bucket adapters. `RuntimeManager`'s
+  V8 registries, isolate lifecycle, peer wire, and process exit remain separate
+  process or raw-V8 coverage. **This is the largest remaining executor gap.**
+- **The store model's fidelity.** Differential tests compare `SimStore` with
+  upstream `InMemory` for method, time-precondition, and invalid-range laws.
+  A separate required CI gate runs the shipping `celld-ltx` S3 client against
+  pinned VersityGW. Its local wrapper skips by default when Docker or the pinned
+  image is absent. A cloud-specific S3 or R2 error mode can still be absent.
+  Cloud backend conformance remains an external gate.
+- **Physical durability is outside the model.** S1 and S2 drive real SQLite
+  commits, LTX capture, upload, compaction, and restore. The logical crash
+  copies visible bytes, so it does not model `fsync`, kernel page cache state,
+  torn writes, a power failure, or a process kill.
+- **V8 is outside the World by design** — cells are scripted event sources.
+  The process and raw-V8 corpus covers JavaScript execution, streams,
+  web-platform behavior, registries, and cancellation separately.
 - **The invariants are the ones we chose.** The teeth prove our checks *bite*;
   they do not prove our checks are *complete*. A safety property nobody thought
   to assert is invisible — the inherent limit of an invariant-based approach.
@@ -83,26 +95,23 @@ about widening the seam so more shipping code runs under the same lens.
 
 ## Expansion roadmap (ranked by leverage)
 
-1. **Close the sans-IO seam.** Push more of `celld/crates/celld` to be a thin
-   executor over `celld-logic`, and add a conformance check that the adapter faithfully
-   performs each `Effect` (Fence ⇒ exit, CasWrite ⇒ the right S3 call, …).
-   Highest leverage: it makes dst's confidence *transfer* to production by
-   shrinking the untested trust boundary. Step 3 of the design record (the
-   maintenance sweep) and the executor-model decision both live here.
-2. **In-process WAL capture → real storage-DST.** Move capture in-process
-   (Turso/libSQL virtual-WAL style) behind the same `Replicator` trait, keeping
-   Litestream's format/replication/restore. Turns the RPO gap from *modeled* to
-   *driven* and makes torn-frame / lost-window-on-crash DST-testable against real
-   code. Most invasive; a separate bottom-up effort already prototypes it.
+1. **Close the remaining executor seam.** Bring `RuntimeManager` registry and
+   isolate mechanics, peer-wire delivery, and process termination under a
+   deterministic adapter boundary. Step 3 of the design record and the
+   executor-model decision both live here.
+2. **Add physical storage and process-crash DST.** Extend the current
+   in-process SQLite and LTX coverage with explicit persistence boundaries,
+   torn-frame schedules, process kill, and restart from bytes that the storage
+   contract proves durable.
    *Evidence it matters:* `51d4e19` (local sticky-hibernation cache — snapshot
    committed SQLite state outside Litestream's watched path, restore local vs
    R2) is a durability-path bug the coordination sim cannot reach; its
    correctness is filesystem/SQLite/Litestream fidelity, exactly what storage-DST
    would cover. It needed a process-level test instead (see below).
-3. **A state-space coverage metric.** Today it is seed sweeps — we do not
-   *measure* which schedules we hit. Without that, "N seeds" is a number, not a
-   coverage claim. Add branch/liveness coverage over the FSM so the sweep's
-   blind spots are visible.
+3. **A state-space coverage metric.** S2 records ready-set width and selected
+   index, so its gate proves choice-sequence diversity. It does not measure
+   semantic branch, liveness, or state coverage. Add those metrics over the FSM
+   so the sweep's blind spots are visible.
 4. **Differential-test the `ObjectStore` model** against real S3/R2/minio, so
    the store-fidelity bound above is held by evidence rather than assumption.
 5. **stateright model-check the core FSM** (exhaustive, bounded) alongside the

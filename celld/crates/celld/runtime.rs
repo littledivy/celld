@@ -823,37 +823,7 @@ impl RuntimeManager {
         cell: &str,
         path: &std::path::Path,
     ) -> Option<celld_logic::RestoredAlarm> {
-        let persisted = crate::storage::persisted_alarm(&path.to_string_lossy(), cell);
-        let at_ms = match persisted {
-            Some((at_ms, ..)) => at_ms,
-            None => -1,
-        };
-        if at_ms < 0 {
-            // The durable truth this activation just restored has NO alarm —
-            // but a wake entry may still be tracked (the due scan adopts the
-            // entry that woke the cell). That entry disagrees with durable
-            // truth: an arm whose commit never replicated, or a consume whose
-            // delete was lost. Left alone it is immortal — one spurious
-            // activation per waker tick, forever (the item-6 audit's cost
-            // leak). Reconciling against the empty truth deletes it;
-            // `take_delete` re-checks at execution time, so an arm racing
-            // this activation cancels the delete.
-            if crate::js::wake_entry_tracked(cell) {
-                let cell_ = cell.to_string();
-                crate::asyncrt::op_handle().spawn(async move {
-                    crate::js::reconcile_wake_entry(&cell_, -1, true).await;
-                });
-            }
-            return None;
-        }
-        // The entry this alarm already has in the bucket was written by
-        // whoever armed it, which is not this process once the cell went
-        // inactive. Claim it now, while the alarm is in hand.
-        crate::js::adopt_wake_entry(cell, at_ms);
-        Some(celld_logic::RestoredAlarm {
-            at_ms,
-            covered: self.alarm_covered(cell, Some(at_ms)),
-        })
+        restored_alarm_from_path(cell, path, |at_ms| self.alarm_covered(cell, Some(at_ms)))
     }
 
     pub fn replication(&self) -> Option<Replication> {
@@ -1387,6 +1357,66 @@ impl RuntimeManager {
             .join(format!("e{epoch}"))
             .join("db.sqlite")
     }
+}
+
+fn restored_alarm_from_path(
+    cell: &str,
+    path: &std::path::Path,
+    covered: impl FnOnce(i64) -> bool,
+) -> Option<celld_logic::RestoredAlarm> {
+    let persisted = crate::storage::persisted_alarm(&path.to_string_lossy(), cell);
+    let at_ms = match persisted {
+        Some((at_ms, ..)) => at_ms,
+        None => -1,
+    };
+    if at_ms < 0 {
+        #[cfg(all(test, celld_internal_tests))]
+        if crate::asyncrt::sabotage_active(
+            crate::host_services::EngineSabotage::IgnoreAlarmConsumeOnRestore,
+        ) {
+            if let Some(stale_at_ms) = crate::js::tracked_wake_due_ms(cell) {
+                crate::js::adopt_wake_entry(cell, stale_at_ms);
+                return Some(celld_logic::RestoredAlarm {
+                    at_ms: stale_at_ms,
+                    covered: covered(stale_at_ms),
+                });
+            }
+        }
+        // The durable truth this activation just restored has NO alarm —
+        // but a wake entry may still be tracked (the due scan adopts the
+        // entry that woke the cell). That entry disagrees with durable
+        // truth: an arm whose commit never replicated, or a consume whose
+        // delete was lost. Left alone it is immortal — one spurious
+        // activation per waker tick, forever (the item-6 audit's cost leak).
+        // Reconciling against the empty truth deletes it; `take_delete`
+        // re-checks at execution time, so an arm racing this activation
+        // cancels the delete.
+        if crate::js::wake_entry_tracked(cell) {
+            let cell_ = cell.to_string();
+            crate::asyncrt::spawn(async move {
+                crate::js::reconcile_wake_entry(&cell_, -1, true).await;
+            })
+            .detach();
+        }
+        return None;
+    }
+    // The entry this alarm already has in the bucket was written by whoever
+    // armed it, which is not this process once the cell went inactive. Claim
+    // it now, while the alarm is in hand.
+    crate::js::adopt_wake_entry(cell, at_ms);
+    Some(celld_logic::RestoredAlarm {
+        at_ms,
+        covered: covered(at_ms),
+    })
+}
+
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn restored_alarm_for_test(
+    cell: &str,
+    path: &std::path::Path,
+    covered: bool,
+) -> Option<celld_logic::RestoredAlarm> {
+    restored_alarm_from_path(cell, path, |_| covered)
 }
 
 /// The caller's trace context, when the ingress request carried one.

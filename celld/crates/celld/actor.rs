@@ -1094,15 +1094,21 @@ pub struct ActorIdentity {
 }
 
 impl Actor {
-    /// Return the privileged O4 projection for the private deterministic World.
+    /// Return the privileged O4 projection for an internal conformance assertion.
     #[cfg(all(test, celld_internal_tests))]
     pub(crate) fn presence_snapshot_for_test(&self) -> celld_logic::PresenceSnapshot {
         self.state.presence_snapshot()
     }
 
+    /// Return the exact lifecycle phase for an internal conformance assertion.
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn phase_for_test(&self, cell: &str) -> Option<celld_logic::Phase> {
+        self.state.phase(cell).cloned()
+    }
+
     /// Report whether the real response or WebSocket barrier still owns a
-    /// request. The World uses this O1 boundary when the caller has vanished,
-    /// because task readiness can no longer reveal `ReleaseResponse`.
+    /// request. An internal conformance harness uses this O1 boundary when the
+    /// caller has vanished, because readiness cannot reveal `ReleaseResponse`.
     #[cfg(all(test, celld_internal_tests))]
     pub(crate) fn response_held_for_test(&self, request: u64) -> bool {
         self.gated_responses.contains_key(&request) || self.ws_gated.contains_key(&request)
@@ -1759,6 +1765,15 @@ impl Actor {
     fn execute(&mut self, effect: Effect, immediate: &mut VecDeque<Event>, out: &mut StepOutput) {
         match effect {
             Effect::ScheduleTimer { timer, at_mono_ms } => {
+                #[cfg(all(test, celld_internal_tests))]
+                if matches!(
+                    timer,
+                    Timer::NodeLeaseFence { .. } | Timer::CellAlarm { .. }
+                ) && crate::asyncrt::sabotage_active(
+                    crate::host_services::EngineSabotage::DropTimerArm,
+                ) {
+                    return;
+                }
                 let (arm, _) = self.timer_slots.arm(timer, at_mono_ms, ());
                 out.timers.push(arm);
             }

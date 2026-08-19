@@ -26,6 +26,10 @@ pub enum EngineSabotage {
     FreshCreateOverwrites,
     DropCompactionInput,
     HideDirtyCell,
+    DropTimerArm,
+    IgnoreTookOver,
+    SkipArmTimeWakePut,
+    IgnoreAlarmConsumeOnRestore,
 }
 
 /// One resource observation used by the pressure path.

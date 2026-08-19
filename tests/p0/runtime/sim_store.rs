@@ -475,6 +475,7 @@ enum OpResponse {
 }
 
 struct InFlightOp {
+    source: (String, u64),
     operation: Operation,
     phase: Phase,
     caller_alive: bool,
@@ -510,6 +511,7 @@ struct StoreState {
     mutations: Vec<WeakJournalMutation>,
     blobs: BTreeMap<String, Weak<[u8]>>,
     sabotages: BTreeSet<StoreSabotage>,
+    quarantined: BTreeSet<(String, u64)>,
 }
 
 impl Default for StoreState {
@@ -533,6 +535,7 @@ impl Default for StoreState {
             mutations: Vec::new(),
             blobs: BTreeMap::new(),
             sabotages: BTreeSet::new(),
+            quarantined: BTreeSet::new(),
         }
     }
 }
@@ -642,6 +645,7 @@ impl SimStore {
                 mutations: Vec::new(),
                 blobs,
                 sabotages: BTreeSet::new(),
+                quarantined: BTreeSet::new(),
             }),
             page_size: self.page_size,
         })
@@ -661,6 +665,29 @@ impl SimStore {
                 caller_alive: operation.caller_alive,
             })
             .collect()
+    }
+
+    /// Reject future facade calls from one dead incarnation while retaining
+    /// every operation that already crossed the store boundary.
+    pub fn quarantine_node(&self, node: &str, incarnation: u64) {
+        let source = (node.to_string(), incarnation);
+        let mut state = self.state.lock().unwrap();
+        state.quarantined.insert(source.clone());
+        for operation in state.in_flight.values_mut() {
+            if operation.source == source {
+                operation.caller_alive = false;
+                operation.response_waker = None;
+                operation.body_waker = None;
+            }
+        }
+    }
+
+    pub fn node_is_quarantined(&self, node: &str, incarnation: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .quarantined
+            .contains(&(node.to_string(), incarnation))
     }
 
     pub fn arm_sabotage(&self, sabotage: StoreSabotage) {
@@ -894,7 +921,12 @@ impl SimStore {
         Ok(())
     }
 
-    fn register(&self, operation: Operation) -> StoreOpId {
+    fn register(
+        &self,
+        node: &str,
+        incarnation: u64,
+        operation: Operation,
+    ) -> StoreResult<StoreOpId> {
         let submitting_task = asyncrt::current_task_id().unwrap_or_else(fallback_task);
         let class = operation.class();
         let site = SpawnSite {
@@ -903,6 +935,10 @@ impl SimStore {
             column: 0,
         };
         let mut state = self.state.lock().unwrap();
+        let source = (node.to_string(), incarnation);
+        if state.quarantined.contains(&source) {
+            return Err(generic_error("store facade is quarantined"));
+        }
         let ordinal = state
             .op_ordinals
             .entry((submitting_task.clone(), site.clone()))
@@ -920,6 +956,7 @@ impl SimStore {
             .insert(
                 id.clone(),
                 InFlightOp {
+                    source,
                     operation,
                     phase: Phase::Submitted,
                     caller_alive: true,
@@ -947,7 +984,7 @@ impl SimStore {
             observation_version: None,
             blob_sha256: None,
         });
-        id
+        Ok(id)
     }
 
     fn mark_caller_dropped(&self, id: &StoreOpId) {
@@ -1672,14 +1709,19 @@ impl fmt::Display for NodeStore {
 }
 
 impl NodeStore {
-    async fn mutation(&self, mutation: Mutation) -> OpResponse {
-        let id = self.store.register(Operation::Mutation(mutation));
+    fn register(&self, operation: Operation) -> StoreResult<StoreOpId> {
+        self.store
+            .register(&self.node, self.incarnation, operation)
+    }
+
+    async fn mutation(&self, mutation: Mutation) -> StoreResult<OpResponse> {
+        let id = self.register(Operation::Mutation(mutation))?;
         if self.auto {
             self.store.auto_mutation(&id);
         }
         let response = wait_response(self.store.clone(), id.clone()).await;
         self.store.finish(&id);
-        response
+        Ok(response)
     }
 
     async fn list_page(
@@ -1687,7 +1729,7 @@ impl NodeStore {
         prefix: Option<Path>,
         after: Option<Path>,
     ) -> StoreResult<PageResult> {
-        let id = self.store.register(Operation::ListPage { prefix, after });
+        let id = self.register(Operation::ListPage { prefix, after })?;
         if self.auto {
             self.store
                 .apply(&id, StoreStage::ListPageDelivered)
@@ -1704,7 +1746,7 @@ impl NodeStore {
     async fn multipart_part(&self, upload: u64, part: u64, body: Arc<[u8]>) -> StoreResult<()> {
         match self
             .mutation(Mutation::MultipartPart { upload, part, body })
-            .await
+            .await?
         {
             OpResponse::Unit(result) => result,
             _ => unreachable!(),
@@ -1734,7 +1776,7 @@ impl ObjectStore for NodeStore {
                 mode: options.mode,
                 attributes: options.attributes,
             })
-            .await
+            .await?
         {
             OpResponse::Put(result) => result,
             _ => unreachable!(),
@@ -1758,7 +1800,7 @@ impl ObjectStore for NodeStore {
                 key: location.clone(),
                 attributes: options.attributes,
             })
-            .await;
+            .await?;
         match response {
             OpResponse::Upload(result) => {
                 result?;
@@ -1775,10 +1817,10 @@ impl ObjectStore for NodeStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
-        let id = self.store.register(Operation::Get {
+        let id = self.register(Operation::Get {
             key: location.clone(),
             options,
-        });
+        })?;
         if self.auto {
             self.store
                 .apply(&id, StoreStage::HeadDelivered)
@@ -1820,7 +1862,7 @@ impl ObjectStore for NodeStore {
             .mutation(Mutation::Delete {
                 key: location.clone(),
             })
-            .await
+            .await?
         {
             OpResponse::Unit(result) => result,
             _ => unreachable!(),
@@ -1840,9 +1882,9 @@ impl ObjectStore for NodeStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-        let id = self.store.register(Operation::ListDelimiter {
+        let id = self.register(Operation::ListDelimiter {
             prefix: prefix.cloned(),
-        });
+        })?;
         if self.auto {
             self.store
                 .apply(&id, StoreStage::HeadDelivered)
@@ -1863,7 +1905,7 @@ impl ObjectStore for NodeStore {
                 to: to.clone(),
                 if_not_exists: false,
             })
-            .await
+            .await?
         {
             OpResponse::Put(result) => result.map(|_| ()),
             _ => unreachable!(),
@@ -1877,7 +1919,7 @@ impl ObjectStore for NodeStore {
                 to: to.clone(),
                 if_not_exists: true,
             })
-            .await
+            .await?
         {
             OpResponse::Put(result) => result.map(|_| ()),
             _ => unreachable!(),
@@ -1959,7 +2001,7 @@ impl MultipartUpload for SimMultipart {
                 upload: self.upload,
                 key: self.key.clone(),
             })
-            .await;
+            .await?;
         match response {
             OpResponse::Put(result) => {
                 self.finished = result.is_ok();
@@ -1975,7 +2017,7 @@ impl MultipartUpload for SimMultipart {
             .mutation(Mutation::MultipartAbort {
                 upload: self.upload,
             })
-            .await;
+            .await?;
         match response {
             OpResponse::Unit(result) => {
                 self.finished = result.is_ok();

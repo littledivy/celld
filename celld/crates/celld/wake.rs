@@ -106,6 +106,8 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
 /// executor, and the shadow-pin log.
 pub struct WakeFlusher {
     core: Mutex<WakeCore>,
+    #[cfg(all(test, celld_internal_tests))]
+    tracked_due: Mutex<std::collections::BTreeMap<String, i64>>,
     /// Signals each settled delete, so the `await_quiesce` waiters -- an arm
     /// on its own key, a reconcile on the whole cell -- can re-check.
     quiesce: tokio::sync::Notify,
@@ -121,6 +123,8 @@ impl WakeFlusher {
     pub fn new() -> Self {
         WakeFlusher {
             core: Mutex::new(WakeCore::new()),
+            #[cfg(all(test, celld_internal_tests))]
+            tracked_due: Mutex::new(std::collections::BTreeMap::new()),
             quiesce: tokio::sync::Notify::new(),
         }
     }
@@ -137,12 +141,23 @@ impl WakeFlusher {
         let mut core = self.core.lock().unwrap();
         if celld_logic::wake::should_adopt_hint(core.tracks(cell), due_ms) {
             core.adopt(cell, due_ms);
+            #[cfg(all(test, celld_internal_tests))]
+            self.tracked_due
+                .lock()
+                .unwrap()
+                .entry(cell.to_string())
+                .or_insert(due_ms);
         }
     }
 
     /// Is this cell's entry state already known to this process?
     pub fn tracks(&self, cell: &str) -> bool {
         self.core.lock().unwrap().tracks(cell)
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn tracked_due_ms(&self, cell: &str) -> Option<i64> {
+        self.tracked_due.lock().unwrap().get(cell).copied()
     }
 
     /// Reconcile one cell against the bucket — the async executor for `WakeCore::decide`.
@@ -183,7 +198,14 @@ impl WakeFlusher {
             match step {
                 Step::Put { key, due_ms, body } => {
                     match bucket.put(&key, body.into_bytes()).await {
-                        Ok(()) => plan.put_done(&mut self.core.lock().unwrap(), key, due_ms),
+                        Ok(()) => {
+                            plan.put_done(&mut self.core.lock().unwrap(), key, due_ms);
+                            #[cfg(all(test, celld_internal_tests))]
+                            self.tracked_due
+                                .lock()
+                                .unwrap()
+                                .insert(cell.to_string(), due_ms);
+                        }
                         Err(e) => {
                             warn!(%cell, %key, error = %e, "wake entry put failed");
                             plan.put_failed();
@@ -223,6 +245,12 @@ impl WakeFlusher {
     /// happened to settle and released it.
     fn settle_delete(&self, plan: &mut celld_logic::wake::Reconcile, key: &str) {
         plan.delete_done(&mut self.core.lock().unwrap(), key);
+        #[cfg(all(test, celld_internal_tests))]
+        if let Some((_, cell)) = celld_logic::wake::parse_entry_key(key) {
+            if !self.core.lock().unwrap().tracks(&cell) {
+                self.tracked_due.lock().unwrap().remove(&cell);
+            }
+        }
         self.quiesce.notify_waiters();
     }
 
@@ -280,6 +308,11 @@ impl WakeFlusher {
     /// An arm-time PUT landed: record the proven entry.
     pub fn confirm_arm(&self, cell: &str, due_ms: i64, key: String) {
         self.core.lock().unwrap().confirm_put(cell, due_ms, key);
+        #[cfg(all(test, celld_internal_tests))]
+        self.tracked_due
+            .lock()
+            .unwrap()
+            .insert(cell.to_string(), due_ms);
     }
 
     /// Is this exact committed alarm durably covered by a proven entry? The
@@ -298,6 +331,8 @@ impl WakeFlusher {
     /// this node's to track.
     pub fn forget(&self, cell: &str) {
         self.core.lock().unwrap().forget(cell);
+        #[cfg(all(test, celld_internal_tests))]
+        self.tracked_due.lock().unwrap().remove(cell);
     }
 }
 

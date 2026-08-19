@@ -72,8 +72,13 @@ pub(crate) mod conformance_o3_oracle {
 }
 
 #[cfg(all(test, celld_internal_tests))]
-mod conformance_world_s1_tests {
+pub(crate) mod conformance_world_s1_tests {
     include!(env!("CELLD_CONFORMANCE_WORLD_S1_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_world_s2_tests {
+    include!(env!("CELLD_CONFORMANCE_WORLD_S2_TESTS"));
 }
 
 /// Completion token for a resident-isolate reservation made by the decision

@@ -672,7 +672,12 @@ impl LtxRepl {
         // bucket. Writes always use the new name, so the old one dies out.
         let legacy = |path: &PathBuf| path.with_extension("hibernated");
         let same_epoch = dst.with_extension("evicted");
-        let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over)
+        #[cfg(all(test, celld_internal_tests))]
+        let took_over_for_reuse = took_over
+            && !asyncrt::sabotage_active(crate::host_services::EngineSabotage::IgnoreTookOver);
+        #[cfg(not(all(test, celld_internal_tests)))]
+        let took_over_for_reuse = took_over;
+        let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over_for_reuse)
             .then(|| self.db_path(cell, epoch - 1).with_extension("evicted"));
         let is_file = |path: &PathBuf| path.is_file();
         let first_present = |path: PathBuf| {

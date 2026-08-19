@@ -269,6 +269,11 @@ pub enum HostObservation {
         durable: Option<u64>,
         source: Option<String>,
     },
+    EnsureDurable {
+        cell: String,
+        epoch: u64,
+        epoch_replicated: bool,
+    },
     Escape(EscapeIntent),
     AlarmFired {
         cell: String,
@@ -332,6 +337,11 @@ impl SimCellHost {
 
     pub fn local_reload_cells(&self) -> anyhow::Result<Vec<celld_logic::LocalCell>> {
         Ok(self.inner.replication.local_cells())
+    }
+
+    pub async fn prepare_clean_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        self.stop_cell(cell, epoch, false, true).await;
+        self.inner.replication.close_for_reload(cell, epoch)
     }
 
     pub async fn restore_cell(
@@ -443,8 +453,14 @@ impl SimCellHost {
                 ));
             }
         }
+        let epoch_replicated = self.inner.replication.epoch_replicated(cell, epoch).await;
+        self.observe(HostObservation::EnsureDurable {
+            cell: cell.to_string(),
+            epoch,
+            epoch_replicated,
+        });
         anyhow::ensure!(
-            self.inner.replication.epoch_replicated(cell, epoch).await,
+            epoch_replicated,
             "no replica objects for {cell} epoch {epoch}"
         );
         Ok(())
@@ -762,6 +778,27 @@ impl SimCellHost {
             write_position(&scripted.connection)
         })
         .await
+    }
+
+    pub fn alarm_for_test(&self, cell: &str) -> anyhow::Result<Option<i64>> {
+        let cells = self.inner.cells.lock().unwrap();
+        let Some(scripted) = cells
+            .iter()
+            .find_map(|((candidate, _), scripted)| {
+                (candidate == cell && scripted.published).then_some(scripted)
+            })
+        else {
+            return Ok(None);
+        };
+        scripted
+            .connection
+            .query_row(
+                &format!("SELECT at_ms FROM {ALARM_TABLE} WHERE id = 1"),
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     async fn with_cell<T, F>(&self, cell: String, epoch: u64, operation: F) -> anyhow::Result<T>

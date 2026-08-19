@@ -78,6 +78,8 @@ protocol. [`dst-s0-boundary.md`](engine/dst-s0-boundary.md) records the
 execution-domain boundary and its zero-unclassified audit.
 [`dst-s1-single-node.md`](engine/dst-s1-single-node.md) records the real
 single-node durability World, its restore oracle, and its acceptance limits.
+[`dst-s2-logical-crash.md`](engine/dst-s2-logical-crash.md) records the local
+whole-node mechanisms and the deliberately narrow logical-crash contract.
 [`dispatch.md`](engine/dispatch.md),
 [`async-ops.md`](engine/async-ops.md) and
 [`workers-compat.md`](engine/workers-compat.md) are the request path and the

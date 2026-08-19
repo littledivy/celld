@@ -293,6 +293,24 @@ pub fn wake_entry_tracked(cell: &str) -> bool {
         .is_some_and(|gate| gate.flusher.tracks(cell))
 }
 
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn tracked_wake_due_ms(cell: &str) -> Option<i64> {
+    asyncrt::services()
+        .wake_entry()
+        .gate
+        .get()
+        .and_then(|gate| gate.flusher.tracked_due_ms(cell))
+}
+
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn wake_covered_for_test(cell: &str, due_ms: i64) -> bool {
+    asyncrt::services()
+        .wake_entry()
+        .gate
+        .get()
+        .is_some_and(|gate| gate.flusher.covered(cell, due_ms))
+}
+
 /// Drop this node's belief about `cell`'s wake entry — the cell fenced or
 /// resolved to a remote owner, so the entry is no longer ours to manage.
 /// Defined since the wake audit and now actually called (it was dead code,
@@ -335,6 +353,10 @@ pub async fn reconcile_wake_entry(cell: &str, next_alarm_ms: i64, consume_durabl
 /// and register it against the cell's output gate. No-op when the bound
 /// already covers it or no gate is configured (unit tests).
 fn spawn_arm_gate(cell: &str, at_ms: i64) {
+    #[cfg(all(test, celld_internal_tests))]
+    if asyncrt::sabotage_active(crate::host_services::EngineSabotage::SkipArmTimeWakePut) {
+        return;
+    }
     let services = asyncrt::services();
     let Some(gate) = services.wake_entry().gate.get() else {
         return;
@@ -376,6 +398,11 @@ fn spawn_arm_gate(cell: &str, at_ms: i64) {
         let _ = tx.send(result);
     })
     .detach();
+}
+
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn spawn_arm_gate_for_test(cell: &str, at_ms: i64) {
+    spawn_arm_gate(cell, at_ms);
 }
 
 /// Await the cell's pending wake-entry PUTs — the output-gate drain a

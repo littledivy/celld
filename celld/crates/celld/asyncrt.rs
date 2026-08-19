@@ -262,6 +262,7 @@ struct ProductionBackend {
 struct SimulationBackend {
     tasks: TaskTable,
     timers: TimerTable,
+    quarantined: Arc<AtomicBool>,
     wall_ms: AtomicI64,
     mono_ms: AtomicU64,
 }
@@ -316,12 +317,14 @@ impl Domain {
             ))
             .stream()
             .next_u64();
+        let quarantined = Arc::new(AtomicBool::new(false));
         Self {
             inner: Arc::new(DomainInner {
                 incarnation,
                 backend: Backend::Simulation(SimulationBackend {
-                    tasks: TaskTable::default(),
-                    timers: TimerTable::default(),
+                    tasks: TaskTable::new(quarantined.clone()),
+                    timers: TimerTable::new(quarantined.clone()),
+                    quarantined,
                     wall_ms: AtomicI64::new(wall_ms),
                     mono_ms: AtomicU64::new(mono_ms),
                 }),
@@ -487,13 +490,59 @@ impl Domain {
     pub fn tasks(&self) -> TaskTable {
         match &self.inner.backend {
             Backend::Simulation(simulation) => simulation.tasks.clone(),
-            Backend::Production(_) => panic!("the production domain has no World TaskTable"),
+            Backend::Production(_) => {
+                panic!("the production domain has no deterministic task table")
+            }
+        }
+    }
+
+    /// Remove a simulated incarnation from every scheduling view without
+    /// dropping any task or timer. The simulation retains this domain until
+    /// every observable result is final.
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn quarantine(&self) -> DomainQuarantine {
+        match &self.inner.backend {
+            Backend::Simulation(simulation) => {
+                simulation.quarantined.store(true, Ordering::SeqCst);
+                DomainQuarantine {
+                    tasks: simulation.tasks.all(),
+                    timers: simulation.timers.all(),
+                }
+            }
+            Backend::Production(_) => panic!("the production domain cannot be quarantined"),
+        }
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn is_quarantined(&self) -> bool {
+        match &self.inner.backend {
+            Backend::Simulation(simulation) => simulation.quarantined.load(Ordering::SeqCst),
+            Backend::Production(_) => false,
+        }
+    }
+
+    /// Drop a quarantined incarnation after the simulation has finalized every
+    /// observable result. This is teardown, not part of crash semantics.
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn teardown_quarantined(&self) {
+        match &self.inner.backend {
+            Backend::Simulation(simulation) => {
+                assert!(simulation.quarantined.load(Ordering::SeqCst));
+                simulation.tasks.clear();
+                simulation.timers.clear();
+            }
+            Backend::Production(_) => panic!("the production domain cannot be torn down"),
         }
     }
 
     #[cfg(all(test, celld_internal_tests))]
     pub fn poll_task(&self, id: &TaskId) -> Result<TaskPoll, Inapplicable> {
         match &self.inner.backend {
+            Backend::Simulation(simulation) if simulation.quarantined.load(Ordering::SeqCst) => {
+                Err(Inapplicable {
+                    reason: format!("incarnation {:?} is quarantined", self.incarnation()),
+                })
+            }
             Backend::Simulation(simulation) => simulation.tasks.poll(self, id),
             Backend::Production(_) => panic!("the production domain is scheduled by Tokio"),
         }
@@ -512,6 +561,11 @@ impl Domain {
     pub fn fire_timer(&self, id: &TimerId) -> Result<(), Inapplicable> {
         let now = self.mono_ms();
         match &self.inner.backend {
+            Backend::Simulation(simulation) if simulation.quarantined.load(Ordering::SeqCst) => {
+                Err(Inapplicable {
+                    reason: format!("incarnation {:?} is quarantined", self.incarnation()),
+                })
+            }
             Backend::Simulation(simulation) => simulation.timers.fire(id, now),
             Backend::Production(_) => panic!("the production domain is scheduled by Tokio"),
         }
@@ -1073,9 +1127,17 @@ pub enum TaskPoll {
 }
 
 #[cfg(all(test, celld_internal_tests))]
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainQuarantine {
+    pub tasks: Vec<TaskId>,
+    pub timers: Vec<TimerId>,
+}
+
+#[cfg(all(test, celld_internal_tests))]
+#[derive(Clone)]
 pub struct TaskTable {
     inner: Arc<Mutex<BTreeMap<TaskId, TaskEntry>>>,
+    quarantined: Arc<AtomicBool>,
 }
 
 #[cfg(all(test, celld_internal_tests))]
@@ -1101,7 +1163,15 @@ impl TaskEntry {
 
 #[cfg(all(test, celld_internal_tests))]
 impl TaskTable {
+    fn new(quarantined: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
+            quarantined,
+        }
+    }
+
     fn insert_async(&self, id: TaskId, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        assert!(!self.quarantined.load(Ordering::SeqCst));
         let entry = TaskEntry::Async {
             future,
             wake: Arc::new(TaskWake::ready()),
@@ -1110,6 +1180,7 @@ impl TaskTable {
     }
 
     fn insert_blocking(&self, id: TaskId, lane: BlockingLane) {
+        assert!(!self.quarantined.load(Ordering::SeqCst));
         let wake = lane.wake.clone().unwrap();
         let entry = TaskEntry::Blocking { lane, wake };
         assert!(self.inner.lock().unwrap().insert(id, entry).is_none());
@@ -1120,6 +1191,9 @@ impl TaskTable {
     }
 
     pub fn is_ready(&self, id: &TaskId) -> bool {
+        if self.quarantined.load(Ordering::SeqCst) {
+            return false;
+        }
         self.inner
             .lock()
             .unwrap()
@@ -1128,6 +1202,9 @@ impl TaskTable {
     }
 
     pub fn ready(&self) -> Vec<TaskId> {
+        if self.quarantined.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         self.inner
             .lock()
             .unwrap()
@@ -1138,7 +1215,19 @@ impl TaskTable {
     }
 
     pub fn cancel(&self, id: &TaskId) -> bool {
+        if self.quarantined.load(Ordering::SeqCst) {
+            return false;
+        }
         self.inner.lock().unwrap().remove(id).is_some()
+    }
+
+    fn all(&self) -> Vec<TaskId> {
+        self.inner.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn clear(&self) {
+        let entries = std::mem::take(&mut *self.inner.lock().unwrap());
+        drop(entries);
     }
 
     fn poll(&self, domain: &Domain, id: &TaskId) -> Result<TaskPoll, Inapplicable> {
@@ -1207,8 +1296,8 @@ impl Wake for TaskWake {
 
 #[cfg(all(test, celld_internal_tests))]
 struct BlockingLane {
-    resume_tx: std::sync::mpsc::SyncSender<()>,
-    event_rx: std::sync::mpsc::Receiver<LaneEvent>,
+    resume_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    event_rx: Option<std::sync::mpsc::Receiver<LaneEvent>>,
     thread: Option<std::thread::JoinHandle<()>>,
     wake: Option<Arc<TaskWake>>,
 }
@@ -1268,8 +1357,8 @@ impl BlockingLane {
             })
             .expect("spawn deterministic blocking lane");
         Self {
-            resume_tx,
-            event_rx,
+            resume_tx: Some(resume_tx),
+            event_rx: Some(event_rx),
             thread: Some(thread),
             wake: Some(wake),
         }
@@ -1278,12 +1367,25 @@ impl BlockingLane {
     fn resume(&mut self) -> Result<LaneEvent, Inapplicable> {
         let wake = self.wake.as_ref().unwrap().clone();
         CURRENT_LANE.with(|_| {});
-        self.resume_tx.send(()).map_err(|_| Inapplicable {
-            reason: "blocking lane stopped before resume".to_string(),
-        })?;
-        let event = self.event_rx.recv().map_err(|_| Inapplicable {
-            reason: "blocking lane stopped without a rendezvous".to_string(),
-        })?;
+        self.resume_tx
+            .as_ref()
+            .ok_or_else(|| Inapplicable {
+                reason: "blocking lane has already shut down".to_string(),
+            })?
+            .send(())
+            .map_err(|_| Inapplicable {
+                reason: "blocking lane stopped before resume".to_string(),
+            })?;
+        let event = self
+            .event_rx
+            .as_ref()
+            .ok_or_else(|| Inapplicable {
+                reason: "blocking lane has already shut down".to_string(),
+            })?
+            .recv()
+            .map_err(|_| Inapplicable {
+                reason: "blocking lane stopped without a rendezvous".to_string(),
+            })?;
         if event == LaneEvent::Complete {
             if let Some(thread) = self.thread.take() {
                 thread.join().map_err(|payload| Inapplicable {
@@ -1294,6 +1396,22 @@ impl BlockingLane {
             wake.ready.store(false, Ordering::SeqCst);
         }
         Ok(event)
+    }
+}
+
+#[cfg(all(test, celld_internal_tests))]
+impl Drop for BlockingLane {
+    fn drop(&mut self) {
+        // Close both sides before joining. A parked block_on lane then leaves
+        // its rendezvous, unwinds its operation, and completes every destructor
+        // before the deterministic incarnation teardown returns.
+        self.event_rx.take();
+        self.resume_tx.take();
+        if let Some(thread) = self.thread.take() {
+            if let Err(payload) = thread.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
     }
 }
 
@@ -1319,9 +1437,11 @@ where
         lane.event_tx
             .send(LaneEvent::Parked)
             .expect("World dropped a blocking lane rendezvous");
-        lane.resume_rx
-            .recv()
-            .expect("World dropped a parked blocking lane");
+        if lane.resume_rx.recv().is_err() {
+            std::panic::resume_unwind(Box::new(
+                "deterministic blocking lane shut down while parked",
+            ));
+        }
         receive
             .recv()
             .expect("block_on child stopped without an output")
@@ -1329,9 +1449,10 @@ where
 }
 
 #[cfg(all(test, celld_internal_tests))]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct TimerTable {
     inner: Arc<Mutex<BTreeMap<TimerId, TimerEntry>>>,
+    quarantined: Arc<AtomicBool>,
 }
 
 #[cfg(all(test, celld_internal_tests))]
@@ -1343,7 +1464,15 @@ struct TimerEntry {
 
 #[cfg(all(test, celld_internal_tests))]
 impl TimerTable {
+    fn new(quarantined: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
+            quarantined,
+        }
+    }
+
     fn insert(&self, id: TimerId, deadline_ms: u64, waker: Waker) {
+        assert!(!self.quarantined.load(Ordering::SeqCst));
         assert!(self
             .inner
             .lock()
@@ -1374,6 +1503,9 @@ impl TimerTable {
     }
 
     fn due(&self, now_ms: u64) -> Vec<TimerId> {
+        if self.quarantined.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         self.inner
             .lock()
             .unwrap()
@@ -1409,7 +1541,19 @@ impl TimerTable {
     }
 
     fn cancel(&self, id: &TimerId) {
+        if self.quarantined.load(Ordering::SeqCst) {
+            return;
+        }
         self.inner.lock().unwrap().remove(id);
+    }
+
+    fn all(&self) -> Vec<TimerId> {
+        self.inner.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn clear(&self) {
+        let entries = std::mem::take(&mut *self.inner.lock().unwrap());
+        drop(entries);
     }
 }
 

@@ -25,6 +25,7 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_SIM_CELL_HOST_TESTS: `${runtimeRoot}/p0/runtime/sim_cell_host.rs`,
   CELLD_CONFORMANCE_O3_ORACLE_TESTS: `${runtimeRoot}/p0/runtime/o3_oracle.rs`,
   CELLD_CONFORMANCE_WORLD_S1_TESTS: `${runtimeRoot}/p0/runtime/world_s1.rs`,
+  CELLD_CONFORMANCE_WORLD_S2_TESTS: `${runtimeRoot}/p0/runtime/world_s2.rs`,
 };
 
 // The corpus gate is a private --cfg, not a Cargo feature, so the public

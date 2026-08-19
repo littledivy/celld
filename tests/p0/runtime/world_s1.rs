@@ -19,12 +19,13 @@ use crate::conformance_sim_store::{
     OperationClass, SimStore, StoreOpId, StoreSnapshot, StoreStage, StoreVersion,
 };
 use crate::host_services::EngineSabotage;
-use crate::js::WsOut;
+use crate::js::{ArmGate, WsOut};
 use crate::ltx_repl::{CompactionConfig, LtxRepl};
 use crate::machine::DEFAULT_MAX_OUTBOUND_WEBSOCKETS;
 use crate::ownership_store::BucketOwnership;
 use crate::peer_auth::PeerAuth;
 use crate::replication::ActivationOptions;
+use crate::wake::WakeFlusher;
 use celld_logic::{RequestError, Route, Timer};
 use futures_util::FutureExt as _;
 use object_store::ObjectStore as _;
@@ -71,6 +72,13 @@ enum Step {
         label: String,
         key: String,
         body: Vec<u8>,
+        task: TaskId,
+    },
+    InjectSampleLoad {
+        task: TaskId,
+    },
+    InjectEvict {
+        cell: String,
         task: TaskId,
     },
     Poll {
@@ -285,6 +293,76 @@ impl Oracle {
     }
 }
 
+struct S2Scheduler {
+    state: u64,
+    choices: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct S2ScheduleReport {
+    pub branching: usize,
+    pub non_first: usize,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct S2ScheduledRun {
+    pub trace_hash: String,
+    pub schedule: S2ScheduleReport,
+}
+
+impl S2Scheduler {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed,
+            choices: Vec::new(),
+        }
+    }
+
+    fn choose(&mut self, width: usize) -> usize {
+        debug_assert!(width > 0);
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^= mixed >> 31;
+        let selected = (mixed % width as u64) as usize;
+        self.choices.push((width, selected));
+        selected
+    }
+
+    fn finish(self, trace_hash: String) -> S2ScheduledRun {
+        let branching = self
+            .choices
+            .iter()
+            .filter(|(width, _)| *width > 1)
+            .count();
+        let non_first = self
+            .choices
+            .iter()
+            .filter(|(width, selected)| *width > 1 && *selected > 0)
+            .count();
+        let mut hash = Sha256::new();
+        for (width, selected) in &self.choices {
+            hash.update((*width as u64).to_le_bytes());
+            hash.update((*selected as u64).to_le_bytes());
+        }
+        let fingerprint = hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        S2ScheduledRun {
+            trace_hash,
+            schedule: S2ScheduleReport {
+                branching,
+                non_first,
+                fingerprint,
+            },
+        }
+    }
+}
+
 struct MailboxReady {
     identity: ActorReady,
     message: Message,
@@ -298,6 +376,7 @@ struct World {
     actor: Actor,
     actor_out: StepOutput,
     actor_rx: mpsc::UnboundedReceiver<Message>,
+    fence_rx: mpsc::UnboundedReceiver<i32>,
     app: AppHandle,
     effect_handles: BTreeMap<TaskId, TaskHandle<CompletedEffect>>,
     completed: BTreeMap<TaskId, CompletedEffect>,
@@ -316,6 +395,7 @@ struct World {
     outcomes: Vec<DriverOutcome>,
     host_events: Vec<HostObservation>,
     runtime_stops: usize,
+    halt: Option<i32>,
     next_ws: u64,
     ws_receivers: BTreeMap<u64, mpsc::UnboundedReceiver<WsOut>>,
     ws_intents: BTreeMap<u64, (EscapeIntent, u32)>,
@@ -376,6 +456,14 @@ impl World {
             "world".to_string(),
             String::new(),
         );
+        let wake_flusher = Arc::new(WakeFlusher::new());
+        let wake_bucket = bucket.clone();
+        domain.enter(|| {
+            crate::js::set_arm_gate(ArmGate {
+                bucket: wake_bucket,
+                flusher: wake_flusher,
+            });
+        });
         let ownership = crate::actor::Ownership::Bucket(Arc::new(
             BucketOwnership::new(
                 bucket.clone(),
@@ -386,7 +474,7 @@ impl World {
             .with_lease_ttl_ms(60_000),
         ));
         let (actor_tx, actor_rx) = mpsc::unbounded_channel();
-        let (fence_tx, _fence_rx) = mpsc::unbounded_channel();
+        let (fence_tx, fence_rx) = mpsc::unbounded_channel();
         let mut actor = domain
             .enter(|| {
                 Actor::from_environment_with_scripted_host(
@@ -440,6 +528,7 @@ impl World {
             actor,
             actor_out: StepOutput::default(),
             actor_rx,
+            fence_rx,
             app,
             effect_handles: BTreeMap::new(),
             completed: BTreeMap::new(),
@@ -458,6 +547,7 @@ impl World {
             outcomes: Vec::new(),
             host_events: Vec::new(),
             runtime_stops: 0,
+            halt: None,
             next_ws: 1,
             ws_receivers: BTreeMap::new(),
             ws_intents: BTreeMap::new(),
@@ -474,6 +564,7 @@ impl World {
         self.record_o4();
         self.oracle.o4_steps += 1;
         self.drain_actor_output()?;
+        self.capture_fence()?;
         tape.steps.push(Step::ActorStart);
         Ok(())
     }
@@ -569,6 +660,45 @@ impl World {
         Ok(task)
     }
 
+    fn inject_sample_load(&mut self, tape: &mut DecisionTape) -> Result<TaskId, String> {
+        let tx = self.app.tx.clone();
+        let domain = self.domain.clone();
+        let handle = domain.enter(|| {
+            domain.spawn_root("s2/pressure/sample", async move {
+                tx.send(Message::SampleLoad)
+                    .map_err(|_| "Actor stopped before the load sample".to_string())
+            })
+        });
+        let task = handle.id().clone();
+        self.admin_handles.insert(task.clone(), handle);
+        tape.steps.push(Step::InjectSampleLoad { task: task.clone() });
+        Ok(task)
+    }
+
+    fn inject_evict(
+        &mut self,
+        cell: impl Into<String>,
+        tape: &mut DecisionTape,
+    ) -> Result<TaskId, String> {
+        let cell = cell.into();
+        let app = self.app.clone();
+        let requested = cell.clone();
+        let domain = self.domain.clone();
+        let handle = domain.enter(|| {
+            domain.spawn_root("s2/evict/request", async move {
+                app.evict(requested).await;
+                Ok(())
+            })
+        });
+        let task = handle.id().clone();
+        self.admin_handles.insert(task.clone(), handle);
+        tape.steps.push(Step::InjectEvict {
+            cell,
+            task: task.clone(),
+        });
+        Ok(task)
+    }
+
     fn apply(&mut self, step: &Step) -> Result<(), String> {
         match step {
             Step::ActorStart => {
@@ -576,7 +706,8 @@ impl World {
                 domain.enter(|| self.actor.start(&mut self.actor_out));
                 self.oracle.append("actor_start", self.domain.incarnation());
                 self.record_o4();
-                self.drain_actor_output()
+                self.drain_actor_output()?;
+                self.capture_fence()
             }
             Step::Inject {
                 label,
@@ -611,6 +742,28 @@ impl World {
                     self.inject_put(label.clone(), key.clone(), body.clone(), &mut scratch)?;
                 if &actual != task {
                     return Err(format!("admin task diverged: tape {task}, actual {actual}"));
+                }
+                Ok(())
+            }
+            Step::InjectSampleLoad { task } => {
+                let mut scratch = DecisionTape {
+                    header: tape_header(0)?,
+                    steps: Vec::new(),
+                };
+                let actual = self.inject_sample_load(&mut scratch)?;
+                if &actual != task {
+                    return Err(format!("sample task diverged: tape {task}, actual {actual}"));
+                }
+                Ok(())
+            }
+            Step::InjectEvict { cell, task } => {
+                let mut scratch = DecisionTape {
+                    header: tape_header(0)?,
+                    steps: Vec::new(),
+                };
+                let actual = self.inject_evict(cell.clone(), &mut scratch)?;
+                if &actual != task {
+                    return Err(format!("evict task diverged: tape {task}, actual {actual}"));
                 }
                 Ok(())
             }
@@ -931,6 +1084,7 @@ impl World {
             );
         }
         self.drain_actor_output()?;
+        self.capture_fence()?;
         self.capture_host();
         self.capture_ws();
         Ok(())
@@ -940,6 +1094,22 @@ impl World {
         loop {
             match self.actor_rx.try_recv() {
                 Ok(message) => {
+                    if let Message::ActivityFinished {
+                        cell,
+                        alarm_at_ms: Some(at_ms),
+                        alarm_covered,
+                        ..
+                    } = &message
+                    {
+                        self.oracle.append(
+                            "activity_alarm_coverage",
+                            serde_json::json!({
+                                "cell": cell,
+                                "at_ms": at_ms,
+                                "covered": alarm_covered,
+                            }),
+                        );
+                    }
                     let ordinal = self.send_ordinals.entry(sender.clone()).or_default();
                     let identity = ActorReady::Mailbox {
                         sender: sender.clone(),
@@ -1047,6 +1217,19 @@ impl World {
         }
     }
 
+    fn capture_fence(&mut self) -> Result<(), String> {
+        while let Ok(code) = self.fence_rx.try_recv() {
+            if self.halt.replace(code).is_some() {
+                return Err("the Actor emitted more than one process halt".to_string());
+            }
+            self.oracle.append(
+                "incarnation_halted",
+                serde_json::json!({ "code": code, "cause": "node_lease_fence" }),
+            );
+        }
+        Ok(())
+    }
+
     fn record_o4(&mut self) {
         self.oracle.append(
             "o4_presence",
@@ -1128,6 +1311,9 @@ impl World {
     }
 
     fn next_step(&self) -> Option<Step> {
+        if self.halt.is_some() {
+            return None;
+        }
         if let Some(mailbox) = self.mailbox.front() {
             return Some(Step::Actor {
                 ready: mailbox.identity.clone(),
@@ -1159,6 +1345,95 @@ impl World {
                     payload: TimerPayload::from(&arm.timer),
                 },
             })
+    }
+
+    fn s2_ready_steps(&self) -> Vec<Step> {
+        if self.halt.is_some() {
+            return Vec::new();
+        }
+        let mut steps = Vec::new();
+        if let Some(mailbox) = self.mailbox.front() {
+            steps.push(Step::Actor {
+                ready: mailbox.identity.clone(),
+            });
+        }
+        steps.extend(self.completed.keys().cloned().map(|task| Step::Actor {
+            ready: ActorReady::Completed { task },
+        }));
+        steps.extend(
+            self.domain
+                .tasks()
+                .ready()
+                .into_iter()
+                .map(|task| Step::Poll { task }),
+        );
+        for pending in self.store.pending() {
+            if self.held_ltx.as_ref() == Some(&pending.id) {
+                continue;
+            }
+            let legal = self.store.legal_stages(&pending.id);
+            if legal.is_empty() {
+                continue;
+            }
+            let ltx_put = pending.class == OperationClass::Put
+                && pending
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.contains("/ltx/") && key.ends_with(".ltx"));
+            let stage = if self.hold_next_ltx
+                && ltx_put
+                && legal.contains(&StoreStage::BodyAccepted)
+            {
+                Some(StoreStage::BodyAccepted)
+            } else {
+                [
+                    StoreStage::BodyAccepted,
+                    StoreStage::Committed,
+                    StoreStage::RejectedAtCommit,
+                    StoreStage::ResponseDelivered,
+                    StoreStage::HeadDelivered,
+                    StoreStage::BodyDelivered,
+                    StoreStage::ListPageDelivered,
+                ]
+                .into_iter()
+                .find(|stage| legal.contains(stage))
+            };
+            if let Some(stage) = stage {
+                steps.push(Step::Store {
+                    operation: pending.id,
+                    stage,
+                });
+            }
+        }
+        steps.extend(
+            self.domain
+                .due_timers()
+                .into_iter()
+                .map(|timer| Step::FireDomainTimer { timer }),
+        );
+        let mono_ms = self.mono_ms();
+        steps.extend(
+            self.actor_timers
+                .values()
+                .filter(|arm| arm.at_mono_ms <= mono_ms)
+                .map(|arm| Step::Actor {
+                    ready: ActorReady::Timer {
+                        slot: TapeTimerSlot::from(&arm.slot),
+                        ordinal: arm.ordinal,
+                        payload: TimerPayload::from(&arm.timer),
+                    },
+                }),
+        );
+        steps
+    }
+
+    fn s2_next_step(&self, scheduler: &mut S2Scheduler) -> Option<Step> {
+        let steps = self.s2_ready_steps();
+        if steps.is_empty() {
+            return None;
+        }
+        let selected = scheduler.choose(steps.len());
+        steps.into_iter().nth(selected)
     }
 
     fn next_step_avoiding(&self, avoided: &TaskId) -> Option<Step> {
@@ -1307,6 +1582,51 @@ impl World {
         Err(format!("S1 World did not quiesce in {MAX_STEPS} steps"))
     }
 
+    fn s2_drive_until(
+        &mut self,
+        tape: &mut DecisionTape,
+        scheduler: &mut S2Scheduler,
+        mut done: impl FnMut(&Self) -> bool,
+    ) -> Result<(), String> {
+        for _ in 0..MAX_STEPS {
+            if done(self) {
+                return Ok(());
+            }
+            let step = self.s2_next_step(scheduler).ok_or_else(|| {
+                format!(
+                    "S2 World stalled (pending store={:?}, ready tasks={:?}, mailbox={}, \
+                     completions={}, outcomes={:?}, last host={:?})",
+                    self.store.pending(),
+                    self.domain.tasks().ready().len(),
+                    self.mailbox.len(),
+                    self.completed.len(),
+                    self.outcomes,
+                    self.host_events.last()
+                )
+            })?;
+            self.record_step(tape, step)?;
+        }
+        Err(format!("S2 World exceeded {MAX_STEPS} scheduled steps"))
+    }
+
+    fn s2_drive_idle(
+        &mut self,
+        tape: &mut DecisionTape,
+        scheduler: &mut S2Scheduler,
+    ) -> Result<(), String> {
+        for _ in 0..MAX_STEPS {
+            let steps = self.s2_ready_steps();
+            if steps.is_empty() {
+                return Ok(());
+            }
+            let selected = scheduler.choose(steps.len());
+            self.record_step(tape, steps.into_iter().nth(selected).unwrap())?;
+        }
+        Err(format!(
+            "S2 World did not quiesce in {MAX_STEPS} scheduled steps"
+        ))
+    }
+
     fn advance(&mut self, tape: &mut DecisionTape, millis: u64) -> Result<(), String> {
         let step = Step::AdvanceTime {
             wall_ms: self
@@ -1394,6 +1714,30 @@ impl World {
     }
 }
 
+struct WorldActivityGuard {
+    tx: mpsc::UnboundedSender<Message>,
+    host: SimCellHost,
+    request: u64,
+    cell: String,
+}
+
+impl Drop for WorldActivityGuard {
+    fn drop(&mut self) {
+        let at_ms = self
+            .host
+            .alarm_for_test(&self.cell)
+            .unwrap_or_else(|error| panic!("read activity alarm for {}: {error:#}", self.cell));
+        let covered = at_ms.is_none()
+            || at_ms.is_some_and(|due| crate::js::wake_covered_for_test(&self.cell, due));
+        let _ = self.tx.send(Message::ActivityFinished {
+            request: self.request,
+            cell: self.cell.clone(),
+            alarm_at_ms: at_ms,
+            alarm_covered: covered,
+        });
+    }
+}
+
 async fn run_driver(
     app: AppHandle,
     host: SimCellHost,
@@ -1431,7 +1775,15 @@ async fn run_driver(
         request: routed.request,
         epoch,
     });
-    let _activity = app.activity(routed.request, cell.clone());
+    // The production ActivityGuard reads RuntimeManager's alarm registry.
+    // This World uses the scripted CellHost, so mirror the same ordered
+    // completion report from its real SQLite alarm row and WakeFlusher state.
+    let _activity = WorldActivityGuard {
+        tx: app.tx.clone(),
+        host: host.clone(),
+        request: routed.request,
+        cell: cell.clone(),
+    };
     let writes_before = match host.current_position(&cell, epoch).await {
         Ok(position) => position,
         Err(error) => {
@@ -1476,7 +1828,13 @@ async fn run_driver(
                     tags,
                 });
             }
-            ScriptEffect::Alarm { position: _, at_ms } => {
+            ScriptEffect::Alarm {
+                position: _,
+                at_ms,
+            } => {
+                if let Some(at_ms) = at_ms {
+                    crate::js::spawn_arm_gate_for_test(&cell, at_ms);
+                }
                 let _ = app.tx.send(Message::AlarmObserved {
                     cell: cell.clone(),
                     at_ms,
@@ -1541,6 +1899,13 @@ async fn run_driver(
             }
             ScriptEffect::Slept { .. } => {}
         }
+    }
+
+    if let Err(error) = crate::js::drain_arm_gates(&cell).await {
+        return DriverOutcome::Error {
+            request: Some(routed.request),
+            error: format!("wake-entry gate: {error}"),
+        };
     }
 
     let writes_after = match host.current_position(&cell, epoch).await {
@@ -2191,6 +2556,538 @@ fn record_six_channels_with_faults(
         trace: world.oracle.records,
         outcomes: world.outcomes,
     })
+}
+
+pub(crate) fn s2_actor_timer_contract(
+    seed: u64,
+    sabotages: &[EngineSabotage],
+) -> Result<S2ScheduledRun, String> {
+    s2_actor_timer_contract_scheduled(seed, seed ^ 0xa2a2_a2a2_a2a2_a2a2, sabotages)
+}
+
+pub(crate) fn s2_actor_timer_contract_scheduled(
+    seed: u64,
+    schedule_seed: u64,
+    sabotages: &[EngineSabotage],
+) -> Result<S2ScheduledRun, String> {
+    let mut world = World::new_with_sabotages(seed, sabotages)?;
+    let mut scheduler = S2Scheduler::new(schedule_seed);
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    world.inject(
+        "s2/timer/alarm",
+        CELL,
+        vec![CellOp::SetAlarm { in_ms: 1_000 }],
+        &mut tape,
+    )?;
+    world.s2_drive_until(&mut tape, &mut scheduler, |world| {
+        world.outcomes.len() == 1
+    })?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    let armed = |slot: &str| {
+        world.oracle.records.iter().any(|record| {
+            record.contains("actor_timer_armed") && record.contains(&format!("\"{slot}\""))
+        })
+    };
+    let missing = ["node_lease_fence", "cell_alarm"]
+        .into_iter()
+        .filter(|slot| !armed(slot))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(format!("liveness: timer arms are missing: {missing:?}"));
+    }
+    if !world.oracle.records.iter().any(|record| {
+        record.contains("activity_alarm_coverage")
+            && record.contains(&format!("\"cell\":\"{CELL}\""))
+            && record.contains("\"covered\":true")
+    }) {
+        return Err("liveness: the acknowledged alarm has no covered wake entry".to_string());
+    }
+    Ok(scheduler.finish(world.oracle.hash()))
+}
+
+pub(crate) fn s2_alarm_fire(seed: u64) -> Result<String, String> {
+    let mut world = World::new(seed)?;
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.drive_idle(&mut tape)?;
+    world.inject(
+        "s2/alarm/fire",
+        CELL,
+        vec![CellOp::SetAlarm { in_ms: 1_000 }],
+        &mut tape,
+    )?;
+    world.drive_until(&mut tape, |world| world.outcomes.len() == 1)?;
+    world.drive_idle(&mut tape)?;
+    let arm = world
+        .actor_timers
+        .values()
+        .find(|arm| matches!(&arm.slot, TimerSlot::CellAlarm(cell) if cell == CELL))
+        .cloned()
+        .ok_or_else(|| "the restored cell alarm was not armed".to_string())?;
+    world.record_step(
+        &mut tape,
+        Step::AdvanceTime {
+            wall_ms: WALL_START.saturating_add((arm.at_mono_ms - MONO_START) as i64),
+            mono_ms: arm.at_mono_ms,
+        },
+    )?;
+    world.record_step(
+        &mut tape,
+        Step::Actor {
+            ready: ActorReady::Timer {
+                slot: TapeTimerSlot::from(&arm.slot),
+                ordinal: arm.ordinal,
+                payload: TimerPayload::from(&arm.timer),
+            },
+        },
+    )?;
+    world
+        .drive_until(&mut tape, |world| {
+            world.host_events.iter().any(|event| {
+                matches!(event, HostObservation::AlarmFired { position: Some(_), .. })
+            })
+        })
+        .map_err(|error| {
+            format!(
+                "{error}; fired arm={arm:?}; phase={:?}; presence={:?}; alarm trace={:?}; trace tail={:?}",
+                world.actor.phase_for_test(CELL),
+                world.actor.presence_snapshot_for_test(),
+                world
+                    .oracle
+                    .records
+                    .iter()
+                    .filter(|record| record.contains("alarm"))
+                    .collect::<Vec<_>>(),
+                world.oracle.records.iter().rev().take(12).collect::<Vec<_>>()
+            )
+        })?;
+    world.drive_idle(&mut tape)?;
+    let remaining_alarm = world
+        .host
+        .alarm_for_test(CELL)
+        .map_err(|error| format!("read fired alarm row: {error:#}"))?;
+    if remaining_alarm.is_some() {
+        return Err(format!(
+            "the due durable alarm left its SQLite row behind: {remaining_alarm:?}"
+        ));
+    }
+    if !world.host_events.iter().any(|event| {
+        matches!(
+            event,
+            HostObservation::AlarmFired {
+                cell,
+                scheduled_ms,
+                position: Some(_),
+            } if cell == CELL && *scheduled_ms == WALL_START + 1_000
+        )
+    }) {
+        return Err("the due durable alarm did not fire and consume its row".to_string());
+    }
+    Ok(world.oracle.hash())
+}
+
+pub(crate) fn s2_pressure_eviction(seed: u64) -> Result<S2ScheduledRun, String> {
+    s2_pressure_eviction_scheduled(seed, seed ^ 0xb3b3_b3b3_b3b3_b3b3)
+}
+
+pub(crate) fn s2_pressure_eviction_scheduled(
+    seed: u64,
+    schedule_seed: u64,
+) -> Result<S2ScheduledRun, String> {
+    let mut world = World::new(seed)?;
+    let mut scheduler = S2Scheduler::new(schedule_seed);
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    world.inject(
+        "s2/pressure/resident",
+        CELL,
+        vec![CellOp::Write { rows: 1 }, CellOp::Read],
+        &mut tape,
+    )?;
+    world.s2_drive_until(&mut tape, &mut scheduler, |world| {
+        world.outcomes.len() == 1
+    })?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    world
+        .domain
+        .services()
+        .set_scripted_metrics(crate::host_services::HostMetricsSample {
+            cpu_percent_x100: 10_000,
+            rss_bytes: u64::MAX,
+            in_use_bytes: u64::MAX,
+        });
+    world.inject_sample_load(&mut tape)?;
+    world.s2_drive_until(&mut tape, &mut scheduler, |world| {
+        world.runtime_stops == 1
+    })?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    if !world.host_events.iter().any(|event| {
+        matches!(
+            event,
+            HostObservation::EnsureDurable {
+                cell,
+                epoch: 1,
+                epoch_replicated: true,
+            } if cell == CELL
+        )
+    }) {
+        return Err(
+            "R6: pressure eviction did not pass EnsureDurable + epoch_replicated".to_string(),
+        );
+    }
+    if !world
+        .oracle
+        .records
+        .iter()
+        .any(|record| record.contains("sample_load"))
+    {
+        return Err("pressure metrics did not enter the Actor mailbox".to_string());
+    }
+    if !matches!(world.outcomes.as_slice(), [DriverOutcome::Success { .. }]) {
+        return Err(format!(
+            "INV-ONCE/INV-PROGRESS: pressure request outcomes are {:?}",
+            world.outcomes
+        ));
+    }
+    Ok(scheduler.finish(world.oracle.hash()))
+}
+
+pub(crate) fn s2_local_eviction_reuse(seed: u64) -> Result<S2ScheduledRun, String> {
+    s2_local_eviction_reuse_scheduled(seed, seed ^ 0xc4c4_c4c4_c4c4_c4c4)
+}
+
+pub(crate) fn s2_local_eviction_reuse_scheduled(
+    seed: u64,
+    schedule_seed: u64,
+) -> Result<S2ScheduledRun, String> {
+    let mut world = World::new(seed)?;
+    let mut scheduler = S2Scheduler::new(schedule_seed);
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    world.inject(
+        "s2/reuse/write",
+        CELL,
+        vec![CellOp::Write { rows: 1 }, CellOp::Read],
+        &mut tape,
+    )?;
+    world.s2_drive_until(&mut tape, &mut scheduler, |world| {
+        world.outcomes.len() == 1
+    })?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    let expected = match &world.outcomes[0] {
+        DriverOutcome::Success { reads, .. } => reads.last().cloned().unwrap_or_default(),
+        outcome => return Err(format!("R6 setup failed: {outcome:?}")),
+    };
+    world.inject_evict(CELL, &mut tape)?;
+    world.s2_drive_until(&mut tape, &mut scheduler, |world| {
+        world.runtime_stops == 1
+    })?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    let snapshot = world.host.db_path(CELL, 1).with_extension("evicted");
+    if !snapshot.is_file() {
+        return Err("R6: local eviction did not retain a .evicted snapshot".to_string());
+    }
+    let restores_before = world
+        .host_events
+        .iter()
+        .filter(|event| matches!(event, HostObservation::Restored { .. }))
+        .count();
+    let journal_before = world.store.journal().len();
+    world.inject(
+        "s2/reuse/read",
+        CELL,
+        vec![CellOp::Read],
+        &mut tape,
+    )?;
+    world.s2_drive_until(&mut tape, &mut scheduler, |world| {
+        world.outcomes.len() == 2
+    })?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    let reused = world
+        .host_events
+        .iter()
+        .skip(restores_before)
+        .any(|event| matches!(event, HostObservation::Restored { restored: true, .. }));
+    if !reused {
+        return Err("R6: reactivation did not reuse the local snapshot".to_string());
+    }
+    if snapshot.is_file() {
+        return Err("R6: reactivation left the .evicted snapshot unconsumed".to_string());
+    }
+    let remote_reads = world
+        .store
+        .journal()
+        .into_iter()
+        .skip(journal_before)
+        .filter(|entry| {
+            matches!(
+                entry.class,
+                OperationClass::Get | OperationClass::ListPage | OperationClass::ListDelimiter
+            )
+        })
+        .count();
+    if remote_reads != 0 {
+        return Err(format!(
+            "R6: local snapshot reactivation issued {remote_reads} object-store reads"
+        ));
+    }
+    if !matches!(
+        &world.outcomes[1],
+        DriverOutcome::Success { reads, .. } if reads.last() == Some(&expected)
+    ) {
+        return Err(format!(
+            "R6: reused snapshot returned {:?}, expected {expected:?}",
+            world.outcomes[1]
+        ));
+    }
+    Ok(scheduler.finish(world.oracle.hash()))
+}
+
+pub(crate) fn s2_crash_during_evict(seed: u64) -> Result<String, String> {
+    let mut world = World::new(seed)?;
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.drive_idle(&mut tape)?;
+    world.inject(
+        "s2/crash-evict/resident",
+        CELL,
+        vec![CellOp::Write { rows: 1 }],
+        &mut tape,
+    )?;
+    world.drive_until(&mut tape, |world| world.outcomes.len() == 1)?;
+    world.drive_idle(&mut tape)?;
+
+    let host = world.host.clone();
+    let domain = world.domain.clone();
+    let dirty = domain.enter(|| {
+        domain.spawn_root("s2/crash-evict/dirty", async move {
+            host.execute_op(CELL, 1, CellOp::WriteBlob { bytes: 32 * 1024 })
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    });
+    let dirty_id = dirty.id().clone();
+    world.admin_handles.insert(dirty_id.clone(), dirty);
+    world.drive_until(&mut tape, |world| !world.admin_handles.contains_key(&dirty_id))?;
+    world.hold_next_ltx = true;
+    world.inject_evict(CELL, &mut tape)?;
+    world.drive_until(&mut tape, |world| world.held_ltx.is_some())?;
+    let late = world.held_ltx.clone().unwrap();
+    world.store.quarantine_node(NODE, 0);
+    let quarantine = world.domain.quarantine();
+    world.oracle.append(
+        "s2_crash_logical",
+        serde_json::json!({
+            "cause": "crash_during_evict",
+            "tasks": quarantine.tasks.len(),
+            "timers": quarantine.timers.len(),
+            "accepted_store_op": &late,
+        }),
+    );
+    if !world.store.legal_stages(&late).contains(&StoreStage::Committed) {
+        return Err("R6: the accepted eviction upload died with its caller".to_string());
+    }
+    world.store.apply(&late, StoreStage::Committed)?;
+    world
+        .oracle
+        .append("s2_late_store_commit", serde_json::json!({ "operation": late }));
+    let mut grave = std::mem::ManuallyDrop::new(world);
+    let hash = grave.oracle.hash();
+    // SAFETY: the full Actor World is taken once, after the final trace hash.
+    let world = unsafe { std::mem::ManuallyDrop::take(&mut grave) };
+    world.domain.teardown_quarantined();
+    drop(world);
+    Ok(hash)
+}
+
+pub(crate) fn s2_failed_eviction_stays_resident(seed: u64) -> Result<String, String> {
+    let mut world = World::new(seed)?;
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.drive_idle(&mut tape)?;
+    world.inject(
+        "s2/evict-fail/resident",
+        CELL,
+        vec![CellOp::Write { rows: 1 }],
+        &mut tape,
+    )?;
+    world.drive_until(&mut tape, |world| world.outcomes.len() == 1)?;
+    world.drive_idle(&mut tape)?;
+    let host = world.host.clone();
+    let domain = world.domain.clone();
+    let dirty = domain.enter(|| {
+        domain.spawn_root("s2/evict-fail/dirty", async move {
+            host.execute_op(CELL, 1, CellOp::WriteBlob { bytes: 16 * 1024 })
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    });
+    let dirty_id = dirty.id().clone();
+    world.admin_handles.insert(dirty_id.clone(), dirty);
+    world.drive_until(&mut tape, |world| !world.admin_handles.contains_key(&dirty_id))?;
+    world.hold_next_ltx = true;
+    let evict = world.inject_evict(CELL, &mut tape)?;
+    world.drive_until(&mut tape, |world| world.held_ltx.is_some())?;
+    let operation = world.held_ltx.take().unwrap();
+    world.record_step(
+        &mut tape,
+        Step::Store {
+            operation: operation.clone(),
+            stage: StoreStage::Dropped,
+        },
+    )?;
+    world.record_step(
+        &mut tape,
+        Step::Store {
+            operation,
+            stage: StoreStage::ResponseDelivered,
+        },
+    )?;
+    world.drive_until(&mut tape, |world| !world.admin_handles.contains_key(&evict))?;
+    world.drive_idle(&mut tape)?;
+    if world.runtime_stops != 0 {
+        return Err("R6: a failed final durability pass still stopped the runtime".to_string());
+    }
+    if !matches!(
+        world.actor.phase_for_test(CELL),
+        Some(celld_logic::Phase::Resident { .. })
+    ) {
+        return Err(format!(
+            "R6: failed eviction left the cell in {:?}",
+            world.actor.phase_for_test(CELL)
+        ));
+    }
+    Ok(world.oracle.hash())
+}
+
+pub(crate) fn s2_halt_terminates_incarnation(seed: u64) -> Result<String, String> {
+    let mut world = World::new(seed)?;
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.drive_idle(&mut tape)?;
+    let arm = world
+        .actor_timers
+        .values()
+        .find(|arm| matches!(arm.slot, TimerSlot::NodeLeaseFence))
+        .cloned()
+        .ok_or_else(|| "the node lease fence timer was not armed".to_string())?;
+    world.record_step(
+        &mut tape,
+        Step::AdvanceTime {
+            wall_ms: WALL_START.saturating_add((arm.at_mono_ms - MONO_START) as i64),
+            mono_ms: arm.at_mono_ms,
+        },
+    )?;
+    world.record_step(
+        &mut tape,
+        Step::Actor {
+            ready: ActorReady::Timer {
+                slot: TapeTimerSlot::from(&arm.slot),
+                ordinal: arm.ordinal,
+                payload: TimerPayload::from(&arm.timer),
+            },
+        },
+    )?;
+    if world.halt != Some(3) {
+        return Err(format!(
+            "node lease fence did not emit exit code 3: {:?}",
+            world.halt
+        ));
+    }
+    if world.next_step().is_some() {
+        return Err("the halted incarnation remained schedulable".to_string());
+    }
+    world.store.quarantine_node(NODE, 0);
+    world.domain.quarantine();
+    let mut grave = std::mem::ManuallyDrop::new(world);
+    let hash = grave.oracle.hash();
+    // SAFETY: the Actor halt has quarantined the World, and its trace hash is final.
+    let world = unsafe { std::mem::ManuallyDrop::take(&mut grave) };
+    world.domain.teardown_quarantined();
+    drop(world);
+    Ok(hash)
+}
+
+pub(crate) fn s2_executor_invariants(seed: u64) -> Result<S2ScheduledRun, String> {
+    s2_executor_invariants_scheduled(seed, seed ^ 0xd5d5_d5d5_d5d5_d5d5)
+}
+
+pub(crate) fn s2_executor_invariants_scheduled(
+    seed: u64,
+    schedule_seed: u64,
+) -> Result<S2ScheduledRun, String> {
+    let mut world = World::new(seed)?;
+    let mut scheduler = S2Scheduler::new(schedule_seed);
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    for index in 0..8 {
+        world.inject(
+            format!("s2/progress/{index}"),
+            format!("Counter:progress-{index}"),
+            vec![CellOp::Write { rows: 1 }, CellOp::Read],
+            &mut tape,
+        )?;
+    }
+    world.s2_drive_until(&mut tape, &mut scheduler, |world| {
+        world.outcomes.len() == 8
+    })?;
+    world.s2_drive_idle(&mut tape, &mut scheduler)?;
+    let requests = world
+        .outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            DriverOutcome::Success { request, .. } => Some(*request),
+            DriverOutcome::Error { .. } => None,
+        })
+        .collect::<BTreeSet<_>>();
+    if requests.len() != 8 || world.outcomes.len() != 8 {
+        return Err(format!(
+            "INV-ONCE/INV-PROGRESS: eight submissions produced {:?}",
+            world.outcomes
+        ));
+    }
+    let publishes = world
+        .host_events
+        .iter()
+        .filter(|event| matches!(event, HostObservation::Published { .. }))
+        .count();
+    if publishes != 8 {
+        return Err(format!(
+            "INV-PUBLISH: {publishes} cells published for eight local replies"
+        ));
+    }
+    Ok(scheduler.finish(world.oracle.hash()))
 }
 
 fn replay(tape: &DecisionTape) -> Result<RunArtifact, String> {
