@@ -63,8 +63,8 @@ struct Mode {
 /// the same class and prototype graph a real isolate holds.
 const OP_STUBS: &str = "for (const name of ['$$aesDecrypt','$$aesEncrypt',\
 '$$atob','$$btoa','$$digest','$$hkdf','$$hmacSign','$$hmacVerify',\
-'$$randomValues','$$textDecoderDecode','$$textDecoderFree',\
-'$$textDecoderLabel','$$textDecoderNew','$$urlParse',\
+'$$randomValues','$$textDecoderDecode','$$textDecoderDecodeOnce',\
+'$$textDecoderFree','$$textDecoderLabel','$$textDecoderNew','$$urlParse',\
 '$$urlPatternMatchInput','$$urlPatternParse'])\n\
   globalThis[name] = () => ({});\n1";
 

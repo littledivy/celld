@@ -724,8 +724,10 @@ Runtime gaps these ports found, in rough value order:
 - [x] **WHATWG legacy decoders** — landed via `encoding_rs` host ops
   (`$$textDecoder*`): all 15 ledgered `encoding-test` groups now pass, so
   the whole suite (19 groups) is green and `ENCODING_KNOWN_FAILURES` is
-  empty. The utf-8/utf-16 decode paths stay pure JS with no op calls;
-  legacy labels are the slow path with native streaming state per decoder.
+  empty. Every label, utf-8 and utf-16 included, decodes through
+  encoding_rs on the host, which keeps native streaming state per
+  decoder. `text-decoder-size-test.js` covers the same adversarial input
+  at 4 KiB and above, which the vendored suite never reaches.
 - [x] **`URLPattern`** — landed: the `urlpattern` crate (Deno's) parses
   patterns and canonicalizes match inputs behind two host ops
   (`$$urlPatternParse` / `$$urlPatternMatchInput`); a lazy-global JS

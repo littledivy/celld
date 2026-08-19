@@ -31,7 +31,8 @@ All 19 groups pass. `ENCODING_KNOWN_FAILURES` is empty.
 - [x] **WHATWG legacy decoders** (the 15 groups that were ledgered): every
   non-utf label now resolves through `encoding_rs` on the host, via four
   `$$textDecoder*` ops (label→canonical-name, new, decode, free). The
-  utf-8/utf-16 decode paths stay pure JS and gained no op calls; legacy
+  utf-8/utf-16 decode paths went to the host too in celld.dev#155, so no
+  encoding is decoded in JS any more; the host
   decoders keep native streaming state per instance (multibyte carry-over,
   ISO-2022-JP mode), freed on the final decode, on a fatal error, or by a
   FinalizationRegistry when a mid-stream decoder is abandoned.

@@ -1837,10 +1837,31 @@ const REQUEST_SIGNAL_KNOWN_FAILURES: &[&str] = &[];
 /// failure and is now fixed. See `url-cases.md`.
 const URL_KNOWN_FAILURES: &[&str] = &["urlConstructorTests"];
 
-/// All 19 groups pass since the WHATWG legacy decoders landed
-/// (encoding_rs host ops behind the pure-JS utf-8/utf-16 fast path).
+/// All 19 groups pass since the WHATWG host decoders landed. Every label,
+/// utf-8 and utf-16 included, decodes through encoding_rs host ops.
 /// See `encoding-cases.md`.
 const ENCODING_KNOWN_FAILURES: &[&str] = &[];
+
+/// celld's own TextDecoder coverage at size.
+///
+/// The vendored `encoding-test.js` above decodes nothing longer than a few
+/// bytes. That was enough while utf-8 and utf-16 had JS decoders, which
+/// treat a 3-byte buffer and a 3-megabyte one the same way. They decode
+/// through encoding_rs now, which does not — it has a bulk path, it holds
+/// state between calls, and it settles a truncated sequence on whether
+/// more input can arrive. So the adversarial input the vendored suite
+/// covers is run here at 4 KiB and above, bare, behind filler, in front of
+/// filler, and one byte at a time.
+///
+/// This exists because a decoder was correct on 3 bytes and wrong on 3
+/// kilobytes: a utf-16 buffer ending in an unpaired lead surrogate and an
+/// odd byte gave two U+FFFD below a size threshold and one above it, and
+/// the vendored suite could not see either half. See celld.dev#155.
+#[test]
+fn text_decoder_is_correct_at_size() {
+    let results = run_suite(include_str!("text-decoder-size-test.js"));
+    check_suite(&results, &[]);
+}
 
 /// celld's own asymmetric key coverage. The vendored `crypto-keys-test.js`
 /// above cannot reach this surface — its groups read PEM fixtures bound onto

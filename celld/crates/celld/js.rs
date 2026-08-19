@@ -3315,6 +3315,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "$$textDecoderLabel" => op_text_decoder_label,
         "$$textDecoderNew" => op_text_decoder_new,
         "$$textDecoderDecode" => op_text_decoder_decode,
+        "$$textDecoderDecodeOnce" => op_text_decoder_decode_once,
         "$$textDecoderFree" => op_text_decoder_free,
         "__alarm_set" => op_alarm_set,
         "__alarm_get" => op_alarm_get,
@@ -5748,28 +5749,59 @@ fn op_btoa(
     rv.set(v8::String::new(scope, &s).unwrap().into());
 }
 
-// ---- WHATWG legacy text decoders (encoding_rs) ----
+// ---- WHATWG text decoders (encoding_rs) ----
 //
-// TextDecoder's utf-8/utf-16 hot path stays pure JS in
-// src/js/text_encoding.js; these ops back every other WHATWG label
-// (windows-1252, Big5, GBK/GB18030, ISO-2022-JP, x-user-defined, …).
-// Streaming decoders live in a thread-local table keyed by id; JS frees
+// These ops back every TextDecoder decode. src/js/text_encoding.js
+// resolves the label and owns the decoder's lifetime, and encoding_rs
+// does the decoding — for utf-8 and utf-16 as much as for every other
+// WHATWG label (windows-1252, Big5, GBK/GB18030, ISO-2022-JP,
+// x-user-defined, …). utf-8 and utf-16 had JS decoders until
+// celld.dev#155; they were slower than these ops at every size measured.
+// Streaming decoders live in a per-isolate table keyed by id; JS frees
 // one on the final decode (last=true), on a fatal error (encoding_rs
 // poisons an errored decoder), or via FinalizationRegistry when a
 // mid-stream decoder is abandoned. Ids are never reused, so a late
 // finalizer free of an already-closed id is a no-op.
 
-/// Live streaming decoders, keyed by an id JS holds across awaits.
+/// Live streaming decoders for one isolate, keyed by an id JS holds across
+/// awaits.
 ///
-/// Process-wide for the same reason as [`zlib_streams`]: a `TextDecoder` in
-/// streaming mode outlives the turn that made it, and under D1 the next turn
-/// can run on a different tokio worker. A per-thread counter would also hand
-/// the same id to two requests.
-static TEXT_DECODERS: OnceLock<Mutex<HashMap<u64, encoding_rs::Decoder>>> = OnceLock::new();
+/// An isolate slot rather than a process-wide `Mutex<HashMap<..>>` like
+/// [`zlib_streams`]. The reason that one is process-wide holds here too — a
+/// `TextDecoder` in streaming mode outlives the turn that made it, and the
+/// next turn can run on a different tokio worker — but it argues against a
+/// *thread-local*, not against this. A `TextDecoder` is a JS object, so it
+/// never leaves the isolate that made it, and every op that touches its
+/// decoder runs under that isolate's `v8::Locker`. The lock the embedder
+/// already holds is what makes the access exclusive, which `&mut Isolate`
+/// on the slot then proves. A second lock inside it buys nothing.
+///
+/// This removes a ceiling rather than a measured regression, and the
+/// difference matters. In isolation the pattern does collapse: replayed on
+/// its own — remove, decode outside the lock, insert — 256-byte chunks
+/// peaked at two threads and then went *backwards*, 8 threads serving
+/// 0.46x what 1 thread served against 6.7x for the same decoding with no
+/// table. But celld end to end shows no difference between the two, at any
+/// concurrency this hardware can drive, because a chunk costs about 42us
+/// of stream and turn machinery around a lock held for about 100ns. So the
+/// mutex was not what any cell was waiting on. It was a process-wide
+/// serialisation point on a path that every stream now takes, and it went
+/// because it does not need to exist, not because it was costing anything
+/// yet.
+///
+/// Dropping the isolate drops the table, so a decoder abandoned by a cell
+/// that goes away needs no finalizer to run.
+#[derive(Default)]
+struct TextDecoders(HashMap<u64, encoding_rs::Decoder>);
+
 static TEXT_DECODER_NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn text_decoders() -> &'static Mutex<HashMap<u64, encoding_rs::Decoder>> {
-    TEXT_DECODERS.get_or_init(|| Mutex::new(HashMap::new()))
+/// The calling isolate's decoder table, created on first use.
+fn text_decoders<'a>(scope: &'a mut v8::PinScope) -> &'a mut HashMap<u64, encoding_rs::Decoder> {
+    if scope.get_slot::<TextDecoders>().is_none() {
+        scope.set_slot(TextDecoders::default());
+    }
+    &mut scope.get_slot_mut::<TextDecoders>().expect("just set").0
 }
 
 /// `$$textDecoderLabel(label)` -> canonical lowercase name, or undefined
@@ -5801,7 +5833,7 @@ fn op_text_decoder_new(
         enc.new_decoder_with_bom_removal()
     };
     let id = TEXT_DECODER_NEXT.fetch_add(1, Ordering::Relaxed);
-    text_decoders().lock().unwrap().insert(id, dec);
+    text_decoders(scope).insert(id, dec);
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -5825,37 +5857,83 @@ fn op_text_decoder_decode(
         rv.set(v8::String::empty(scope).into());
         return;
     }
-    let mut dec = text_decoders()
-        .lock()
-        .unwrap()
+    let mut dec = text_decoders(scope)
         .remove(&id)
         .expect("JS holds the only live id");
+    let Ok(out) = run_decoder(&mut dec, &bytes, fatal, last) else {
+        throw_invalid_encoded_data(scope);
+        return;
+    };
+    if !last {
+        text_decoders(scope).insert(id, dec);
+    }
+    rv.set(v8::String::new(scope, &out).unwrap().into());
+}
+
+/// `$$textDecoderDecodeOnce(name, view, fatal, ignoreBOM)` -> string, for
+/// a complete buffer.
+///
+/// The whole decode is one call, so the decoder never outlives it and
+/// never reaches [`text_decoders`]. That saves an insert and a remove,
+/// and it keeps every non-streaming decode on the node off a table that
+/// is one mutex for the whole process — which is most decodes, because
+/// `request.text()` and `response.text()` are not streams. A stream
+/// still takes that lock twice per chunk, which is a cost per chunk
+/// rather than per byte, and it has not been measured under load;
+/// sharding the table is the answer if it ever shows.
+fn op_text_decoder_decode_once(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let name = args.get(0).to_rust_string_lossy(scope);
+    let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let fatal = args.get(2).boolean_value(scope);
+    let ignore_bom = args.get(3).boolean_value(scope);
+    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let mut dec = if ignore_bom {
+        enc.new_decoder_without_bom_handling()
+    } else {
+        enc.new_decoder_with_bom_removal()
+    };
+    match run_decoder(&mut dec, &bytes, fatal, true) {
+        Ok(out) => rv.set(v8::String::new(scope, &out).unwrap().into()),
+        Err(()) => throw_invalid_encoded_data(scope),
+    }
+}
+
+/// Feeds `bytes` to `dec` and answers the text. `Err` means `fatal` was
+/// set and the input was malformed.
+fn run_decoder(
+    dec: &mut encoding_rs::Decoder,
+    bytes: &[u8],
+    fatal: bool,
+    last: bool,
+) -> Result<String, ()> {
     let mut out = String::new();
-    let ok = if fatal {
+    if fatal {
         let cap = dec
             .max_utf8_buffer_length_without_replacement(bytes.len())
             .unwrap();
         out.reserve(cap);
-        matches!(
-            dec.decode_to_string_without_replacement(&bytes, &mut out, last),
+        if !matches!(
+            dec.decode_to_string_without_replacement(bytes, &mut out, last),
             (encoding_rs::DecoderResult::InputEmpty, _),
-        )
+        ) {
+            return Err(());
+        }
     } else {
         let cap = dec.max_utf8_buffer_length(bytes.len()).unwrap();
         out.reserve(cap);
-        let _ = dec.decode_to_string(&bytes, &mut out, last);
-        true
-    };
-    if !ok {
-        let msg = v8::String::new(scope, "The encoded data was not valid.").unwrap();
-        let exc = v8::Exception::type_error(scope, msg);
-        scope.throw_exception(exc);
-        return;
+        let _ = dec.decode_to_string(bytes, &mut out, last);
     }
-    if !last {
-        text_decoders().lock().unwrap().insert(id, dec);
-    }
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    Ok(out)
+}
+
+fn throw_invalid_encoded_data(scope: &mut v8::PinScope) {
+    let msg = v8::String::new(scope, "The encoded data was not valid.").unwrap();
+    let exc = v8::Exception::type_error(scope, msg);
+    scope.throw_exception(exc);
 }
 
 /// `$$textDecoderFree(id)` — FinalizationRegistry cleanup for a decoder
@@ -5866,7 +5944,7 @@ fn op_text_decoder_free(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    text_decoders().lock().unwrap().remove(&id);
+    text_decoders(scope).remove(&id);
 }
 
 // ---- the JS harness: Web API + the DO object model ----
