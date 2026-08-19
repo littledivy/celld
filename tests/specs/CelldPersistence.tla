@@ -45,6 +45,9 @@ CONSTANTS
                               \* fence and let a stale owner write live data
     BreakMutualExclusion,     \* let a stale owner keep serving after a takeover,
                               \* i.e. assume CelldLease.tla's guarantee away
+    BreakResponseGateUsesEventDelta,
+                              \* gate a response only when the handler advances
+                              \* the write position sampled at event start
     GatedChannels,            \* C2: which egress channels hold their effect
                               \* until the state it depends on is durable.
                               \* Anything outside this set leaves immediately.
@@ -93,11 +96,14 @@ VARIABLES
     acked,          \* writes whose response was released to the caller
     issued,         \* writes handed to a cell at all
     failed,         \* writes whose durability proof came back negative
+    responseActive, \* a response handler has sampled its starting position
+    responseStart,  \* the in-memory state at that sample
     escaped         \* writes the cell's state already included when an outbound
                     \* side effect left the process -- an unretractable fact
 
 vars == << own, prefix, snap, snapHas,
-           resident, mem, memEpoch, acked, issued, escaped, failed >>
+           resident, mem, memEpoch, acked, issued, escaped, failed,
+           responseActive, responseStart >>
 
 NullOwn == [present |-> FALSE, node |-> NoNode, epoch |-> 0, ver |-> 0]
 
@@ -113,6 +119,8 @@ Init ==
     /\ issued = {}
     /\ escaped = {}
     /\ failed = {}
+    /\ responseActive = [n \in Nodes |-> FALSE]
+    /\ responseStart = [n \in Nodes |-> {}]
 
 (***************************************************************************)
 (* Restore-source selection, exactly as LtxRepl::activate resolves it.      *)
@@ -185,7 +193,8 @@ Activate(n) ==
           /\ mem' = [mem EXCEPT ![n] = RestoreSource(n, epoch, fresh, tookOver)]
           /\ memEpoch' = [memEpoch EXCEPT ![n] = epoch]
     /\ resident' = [resident EXCEPT ![n] = TRUE]
-    /\ UNCHANGED << prefix, snap, snapHas, acked, issued, escaped, failed >>
+    /\ UNCHANGED << prefix, snap, snapHas, acked, issued, escaped, failed,
+                    responseActive, responseStart >>
 
 (***************************************************************************)
 (* Serving.                                                                 *)
@@ -196,7 +205,7 @@ Write(n) ==
         /\ mem' = [mem EXCEPT ![n] = mem[n] \cup {w}]
         /\ issued' = issued \cup {w}
     /\ UNCHANGED << own, prefix, snap, snapHas, resident, memEpoch, acked,
-                    escaped, failed >>
+                    escaped, failed, responseActive, responseStart >>
 
 \* Replica::sync -- the whole current database becomes durable under THIS
 \* epoch's prefix.
@@ -206,7 +215,7 @@ Sync(n) ==
                     ![IF BreakEpochPrefixFence /\ own.epoch \in Epochs
                       THEN own.epoch ELSE memEpoch[n]] = mem[n]]
     /\ UNCHANGED << own, snap, snapHas, resident, mem, memEpoch, acked,
-                    issued, escaped, failed >>
+                    issued, escaped, failed, responseActive, responseStart >>
 
 \* What this node may safely reveal.
 \*
@@ -238,7 +247,19 @@ Ack(n) ==
         /\ "response" \notin GatedChannels \/ w \in Revealable(n)
         /\ acked' = acked \cup {w}
     /\ UNCHANGED << own, prefix, snap, snapHas, resident, mem, memEpoch,
-                    issued, escaped, failed >>
+                    issued, escaped, failed, responseActive, responseStart >>
+
+\* A response handler samples the cell's position before it runs. Several cell
+\* events can coexist, so a reader can start while an earlier write waits for
+\* durability. The shipping positional gate compares this sample with the
+\* position at response time; the abstract gate does not depend on the event.
+StartResponse(n) ==
+    /\ resident[n]
+    /\ ~responseActive[n]
+    /\ responseActive' = [responseActive EXCEPT ![n] = TRUE]
+    /\ responseStart' = [responseStart EXCEPT ![n] = mem[n]]
+    /\ UNCHANGED << own, prefix, snap, snapHas, resident, mem, memEpoch,
+                    acked, issued, escaped, failed >>
 
 \* An OUTBOUND side effect: `fetch()` to a third party, a frame on a socket the
 \* isolate opened itself, an RPC to another service. Once it leaves the
@@ -253,10 +274,15 @@ ExternalEffect(n) ==
     /\ resident[n]
     /\ mem[n] # {}
     /\ \E channel \in Channels :
-        channel \in GatedChannels => mem[n] \subseteq Revealable(n)
+        /\ channel # "response" \/ responseActive[n]
+        /\ channel \in GatedChannels =>
+             IF channel = "response" /\ BreakResponseGateUsesEventDelta
+             THEN mem[n] = responseStart[n]
+             ELSE mem[n] \subseteq Revealable(n)
     /\ escaped' = escaped \cup mem[n]
+    /\ responseActive' = [responseActive EXCEPT ![n] = FALSE]
     /\ UNCHANGED << own, prefix, snap, snapHas, resident, mem, memEpoch,
-                    acked, issued, failed >>
+                    acked, issued, failed, responseStart >>
 
 \* C3. The durability proof came back negative -- the replica could not prove
 \* the write, or C1's ownership check failed. celld today releases the response
@@ -281,7 +307,7 @@ FailedProof(n) ==
             /\ snapHas' = [snapHas EXCEPT ![n][memEpoch[n]] = FALSE]
        ELSE UNCHANGED << resident, snapHas >>
     /\ UNCHANGED << own, prefix, snap, mem, memEpoch, acked, issued,
-                    escaped >>
+                    escaped, responseActive, responseStart >>
 
 (***************************************************************************)
 (* Leaving.                                                                 *)
@@ -296,7 +322,8 @@ HibernateSticky(n) ==
     /\ snap' = [snap EXCEPT ![n][memEpoch[n]] = mem[n]]
     /\ snapHas' = [snapHas EXCEPT ![n][memEpoch[n]] = TRUE]
     /\ resident' = [resident EXCEPT ![n] = FALSE]
-    /\ UNCHANGED << own, mem, memEpoch, acked, issued, escaped, failed >>
+    /\ UNCHANGED << own, mem, memEpoch, acked, issued, escaped, failed,
+                    responseActive, responseStart >>
 
 \* Rebalancing eviction: hand the cell to the fleet. The record is released and
 \* the local database is NOT preserved.
@@ -306,7 +333,7 @@ HibernateRelease(n) ==
     /\ own' = [own EXCEPT !.node = NoNode, !.ver = own.ver + 1]
     /\ resident' = [resident EXCEPT ![n] = FALSE]
     /\ UNCHANGED << snap, snapHas, mem, memEpoch, acked, issued, escaped,
-                    failed >>
+                    failed, responseActive, responseStart >>
 
 \* Losing the cell without a clean handoff: SIGKILL, or fence_node stopping
 \* the runtime because the node lease expired. Nothing is flushed and no local
@@ -316,7 +343,7 @@ Crash(n) ==
     /\ resident[n]
     /\ resident' = [resident EXCEPT ![n] = FALSE]
     /\ UNCHANGED << own, prefix, snap, snapHas, mem, memEpoch, acked,
-                    issued, escaped, failed >>
+                    issued, escaped, failed, responseActive, responseStart >>
 
 \* THE CONTROL-PLANE / DATA-PLANE RACE.
 \*
@@ -336,13 +363,13 @@ StaleSync(n) ==
                       THEN own.epoch ELSE memEpoch[n]
        IN prefix' = [prefix EXCEPT ![target] = mem[n]]
     /\ UNCHANGED << own, snap, snapHas, resident, mem, memEpoch, acked, issued,
-                    escaped, failed >>
+                    escaped, failed, responseActive, responseStart >>
 
 Next ==
     \E n \in Nodes :
         \/ Activate(n) \/ Write(n) \/ Sync(n) \/ Ack(n)
         \/ HibernateSticky(n) \/ HibernateRelease(n) \/ Crash(n)
-        \/ StaleSync(n) \/ ExternalEffect(n) \/ FailedProof(n)
+        \/ StaleSync(n) \/ StartResponse(n) \/ ExternalEffect(n) \/ FailedProof(n)
 
 Spec == Init /\ [][Next]_vars
 

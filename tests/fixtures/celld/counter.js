@@ -30,6 +30,11 @@ export class Counter {
         headers: { "content-type": "text/plain" },
       });
     }
+    if (request && new URL(request.url).searchParams.has("peek")) {
+      return new Response(String((await this.state.storage.get("count")) ?? 0), {
+        headers: { "content-type": "text/plain" },
+      });
+    }
     const count = (await this.state.storage.get("count")) ?? 0;
     await this.state.storage.put("count", count + 1);
     return new Response(String(count + 1), {

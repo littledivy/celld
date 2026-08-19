@@ -209,6 +209,10 @@ struct GatedWrite {
     cell: CellId,
     epoch: Epoch,
     position: u64,
+    /// Read-only responses that finished after this write committed but before
+    /// its durability proof completed. They reveal the same state, so they
+    /// share the write's verdict.
+    followers: Vec<RequestId>,
 }
 
 #[derive(Clone, Debug)]
@@ -882,6 +886,14 @@ impl State {
                     "gated write op {op} for request {} is not pinned on {:?}",
                     gate.request, gate.cell
                 ));
+            }
+            for request in &gate.followers {
+                if self.active_requests.get(request) != Some(&gate.cell) {
+                    return Err(format!(
+                        "gated response {request} following op {op} is not pinned on {:?}",
+                        gate.cell
+                    ));
+                }
             }
         }
         for (id, cell) in &self.cells {
@@ -3875,7 +3887,7 @@ impl State {
         if self
             .gated_writes
             .values()
-            .any(|gate| gate.request == request)
+            .any(|gate| gate.request == request || gate.followers.contains(&request))
         {
             self.gate_pinned.insert(request);
             return;
@@ -3916,6 +3928,7 @@ impl State {
                 cell: cell.clone(),
                 epoch,
                 position,
+                followers: Vec::new(),
             },
         );
         effects.push(Effect::AwaitDurable {
@@ -3924,6 +3937,33 @@ impl State {
             epoch,
             position,
         });
+    }
+
+    /// Hold a read-only response behind the newest outstanding write on its
+    /// cell. A reader can start after that write committed, so comparing only
+    /// its own start and end positions cannot decide whether its result is
+    /// durable.
+    fn read_output(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
+        let Some(cell) = self.active_requests.get(&request).cloned() else {
+            effects.push(Effect::ReleaseResponse {
+                request,
+                result: Err(RequestError::DurabilityUnproven),
+            });
+            return;
+        };
+        if let Some((_, gate)) = self
+            .gated_writes
+            .iter_mut()
+            .rev()
+            .find(|(_, gate)| gate.cell == cell)
+        {
+            gate.followers.push(request);
+        } else {
+            effects.push(Effect::ReleaseResponse {
+                request,
+                result: Ok(()),
+            });
+        }
     }
 
     /// A gated write's durability proof completed. Acknowledge the write only
@@ -3994,6 +4034,12 @@ impl State {
             request: gate.request,
             result,
         });
+        for request in gate.followers {
+            if self.gate_pinned.remove(&request) {
+                self.activity_finished(request, effects);
+            }
+            effects.push(Effect::ReleaseResponse { request, result });
+        }
         if !proven {
             let (id, epoch) = (gate.cell.clone(), gate.epoch);
             self.reset_cell(&id, epoch, effects);
@@ -4036,6 +4082,12 @@ impl State {
                 request: gate.request,
                 result: Err(RequestError::DurabilityUnproven),
             });
+            for request in gate.followers {
+                effects.push(Effect::ReleaseResponse {
+                    request,
+                    result: Err(RequestError::DurabilityUnproven),
+                });
+            }
         }
         // Requests already running against this runtime lose it here, exactly
         // as a fence does. Leaving them in `active_requests` would leave the
@@ -4193,6 +4245,12 @@ impl State {
                 request: gate.request,
                 result: Err(RequestError::NodeFenced),
             });
+            for request in gate.followers {
+                effects.push(Effect::ReleaseResponse {
+                    request,
+                    result: Err(RequestError::NodeFenced),
+                });
+            }
         }
         let ids: Vec<CellId> = self.cells.keys().cloned().collect();
         for id in ids {
@@ -4356,6 +4414,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
         Event::Wrote { request, position } => state.wrote(request, position, &mut effects),
+        Event::ReadOutput { request } => state.read_output(request, &mut effects),
         Event::DurableReached { op, result, source } => {
             state.durable_reached(op, result, source, &mut effects)
         }

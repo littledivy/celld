@@ -410,6 +410,11 @@ pub enum Event {
         request: RequestId,
         position: u64,
     },
+    /// A read-only local response is ready. It can escape immediately only
+    /// when its cell has no outstanding write durability proof.
+    ReadOutput {
+        request: RequestId,
+    },
     /// The shell finished proving a gated write durable. `Ok(position)` reports
     /// the committed-write position the replica has *actually* proved durable;
     /// the core acknowledges only when it covers the gated write's position, so
@@ -727,7 +732,8 @@ pub enum Effect {
     },
     /// Release a withheld local write response now that its durability is
     /// decided: `Ok` acknowledges the write, `Err` fails it. Emitted only for a
-    /// request the shell held open via [`Event::Wrote`].
+    /// request the shell held open via [`Event::Wrote`] or
+    /// [`Event::ReadOutput`].
     ReleaseResponse {
         request: RequestId,
         result: Result<(), RequestError>,

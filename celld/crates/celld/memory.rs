@@ -47,7 +47,7 @@ pub fn resident_bytes() -> u64 {
     let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     let got = unsafe {
         libc::proc_pidinfo(
-            std::process::id() as libc::c_int,
+            libc::getpid(),
             libc::PROC_PIDTASKINFO,
             0,
             (&raw mut info).cast(),

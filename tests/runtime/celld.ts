@@ -3992,6 +3992,51 @@ Deno.test("celld gates every co-hosted Durable Object write, not just the first"
   }
 });
 
+Deno.test("celld holds a reader that starts inside the durability window", async () => {
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-gate-reader-" });
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const { child, origin } = await start({
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    CELLD_NODE: "gate-reader",
+    CELLD_TEST_DATA_DIR: dataDir,
+  }, args);
+  try {
+    // Warm the cell before stalling the next replica write, so only the tested
+    // write occupies the window.
+    assertEquals(await (await fetch(`${origin}/counter?name=reader`)).text(), "1");
+    s3.stallReplicaWrites = true;
+    const write = fetch(`${origin}/counter?name=reader`);
+    const deadline = Date.now() + 5_000;
+    while (s3.stalledReplicaWrites.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assertEquals(s3.stalledReplicaWrites.length, 1, "the write did not enter its durability gate");
+
+    let readerSettled = false;
+    const read = fetch(`${origin}/counter?name=reader&peek=1`).then(async (response) => {
+      readerSettled = true;
+      return await response.text();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assertEquals(readerSettled, false, "the reader escaped before the observed write was durable");
+
+    s3.releaseStalledReplicaWrites();
+    assertEquals(await (await write).text(), "2");
+    assertEquals(await read, "2");
+  } finally {
+    s3.releaseStalledReplicaWrites();
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld reactivates a hibernated chatroom from a WebSocket frame", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,

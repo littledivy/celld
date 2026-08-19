@@ -120,6 +120,9 @@ export class S3Fixture {
   /// Reject replica writes, so a cell's epoch prefix stays empty however hard
   /// the replicator tries -- the state of a cell the watcher never registered.
   failReplicaWrites = false;
+  /// Hold replica writes open after the request body arrives. This exposes the
+  /// interval in which the cell has committed a write but cannot release it.
+  stallReplicaWrites = false;
   /// Reject replica reads: a restore that cannot fetch its LTX objects must
   /// surface a failure instead of wedging or fabricating empty state.
   failReplicaReads = false;
@@ -137,6 +140,7 @@ export class S3Fixture {
   requiredSignedSessionToken: string | null = null;
   readonly stalledNodeLeaseWrites: Array<() => void> = [];
   readonly stalledWakeWrites: Array<() => void> = [];
+  readonly stalledReplicaWrites: Array<() => void> = [];
   #etag = 1;
   #upload = 1;
 
@@ -187,6 +191,10 @@ export class S3Fixture {
 
   releaseStalledNodeLeaseWrites(): void {
     for (const release of this.stalledNodeLeaseWrites.splice(0)) release();
+  }
+
+  releaseStalledReplicaWrites(): void {
+    for (const release of this.stalledReplicaWrites.splice(0)) release();
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -406,6 +414,9 @@ export class S3Fixture {
             : String(error);
         }
         throw error;
+      }
+      if (this.stallReplicaWrites && key.includes("/ltx/")) {
+        await new Promise<void>((resolve) => this.stalledReplicaWrites.push(resolve));
       }
       const completeNodeLeaseWrite = (status: number) => {
         if (!nodeLeaseWrite) return;

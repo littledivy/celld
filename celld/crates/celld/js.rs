@@ -190,12 +190,11 @@ fn enter_call_order(caller: Arc<IoContext>, cell: &str) -> CallOrder {
 /// An output-gate request for the co-hosted (same-isolate) Durable Object fast
 /// path. That path runs a resident DO's `fetch` inline, bypassing
 /// `dispatch_do_call` where the gate lives; the inline handler samples the
-/// cell's committed-write position and, on a write, asks the actor to hold the
-/// inline response here until the cell is durable. `position` is the sampled
-/// committed-write position (the same signal the routed gate uses).
+/// cell's committed-write position and asks the actor whether the response can
+/// leave. `position` is present for a write and absent for a read.
 pub struct GateReq {
     pub scope: String,
-    pub position: u64,
+    pub position: Option<u64>,
     pub reply: tokio::sync::oneshot::Sender<Result<(), celld_logic::RequestError>>,
 }
 static GATE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<GateReq>> = OnceLock::new();
@@ -798,7 +797,7 @@ async fn await_egress_gate(pending: Option<(String, u64)>) -> std::result::Resul
         .map(|gate| {
             gate.send(GateReq {
                 scope: cell,
-                position,
+                position: Some(position),
                 reply: tx,
             })
             .is_ok()
@@ -3841,22 +3840,20 @@ fn op_write_position(
     }
 }
 
-/// `__gateWrite(scope, position)` -> a promise that resolves once the cell is
-/// durable and rejects if durability cannot be proved. The co-hosted DO fast
-/// path awaits this before returning an inline write's response, so the caller
-/// never observes a write the node cannot prove durable — the routed output
-/// gate, applied where the inline write actually happens.
+/// `__gateWrite(scope, positionOrNull)` -> a promise that resolves once every
+/// write the response can reveal is durable. A null position identifies a
+/// read-only response, which trails any barrier already open for the cell.
 fn op_gate_write(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let position = args
-        .get(1)
-        .to_integer(scope)
-        .map(|n| n.value() as u64)
-        .unwrap_or(0);
+    let value = args.get(1);
+    let position = (!value.is_null_or_undefined())
+        .then(|| value.to_integer(scope).map(|n| n.value() as u64))
+        .flatten();
+    let read_only = position.is_none();
     let (tx, receive) = tokio::sync::oneshot::channel();
     let sent = GATE_TX
         .get()
@@ -3871,6 +3868,9 @@ fn op_gate_write(
         .unwrap_or(false);
     let id = asyncrt::enqueue(async move {
         if !sent {
+            if read_only {
+                return Ok(String::new());
+            }
             return Err("no output-gate channel".into());
         }
         match receive.await {

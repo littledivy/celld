@@ -2513,17 +2513,74 @@ fn resident_local(state: &mut State, request: u64, cell: &str) {
 }
 
 #[test]
-fn a_read_only_request_is_never_gated() {
+fn a_read_only_request_without_an_outstanding_write_is_released_immediately() {
     let mut state = State::new("n1", config(1));
     resident_local(&mut state, 7, "a");
-    // The shell reports a read with ActivityFinished, not Wrote: no durability
-    // effect, no latency, and the request unpins.
-    let effects = on_event(&mut state, Event::ActivityFinished { request: 7 });
-    assert!(!effects.iter().any(|effect| matches!(
-        effect,
-        Effect::AwaitDurable { .. } | Effect::ReleaseResponse { .. }
-    )));
-    assert!(!state.is_active("a"));
+    assert_eq!(
+        on_event(&mut state, Event::ReadOutput { request: 7 }),
+        vec![Effect::ReleaseResponse {
+            request: 7,
+            result: Ok(())
+        }]
+    );
+    state.validate().unwrap();
+}
+
+#[test]
+fn a_reader_starting_inside_the_durability_window_trails_the_write() {
+    let mut state = State::new("n1", config(2));
+    resident_local(&mut state, 7, "a");
+    let gate = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            position: 5,
+        },
+    ));
+    let gate_op = op(&gate);
+
+    // The write has committed but its proof has not completed. A concurrent
+    // reader starts in that window and can observe the write.
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 8,
+                cell: "a".into(),
+            },
+        ),
+        vec![Effect::Complete {
+            request: 8,
+            result: Ok(Route::Local)
+        }]
+    );
+    assert!(on_event(&mut state, Event::ReadOutput { request: 8 }).is_empty());
+    // Cancellation drops the activity while the proof is pending. The gate
+    // keeps its own pin until it settles, so the follower cannot dangle.
+    assert!(on_event(&mut state, Event::ActivityFinished { request: 8 }).is_empty());
+    state.validate().unwrap();
+
+    // One proof releases both the writer and the reader that revealed it.
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::DurableReached {
+                op: gate_op,
+                result: Ok(5),
+                source: ProofSource::Fleet,
+            },
+        ),
+        vec![
+            Effect::ReleaseResponse {
+                request: 7,
+                result: Ok(())
+            },
+            Effect::ReleaseResponse {
+                request: 8,
+                result: Ok(())
+            }
+        ]
+    );
     state.validate().unwrap();
 }
 

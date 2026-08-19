@@ -3259,7 +3259,8 @@ globalThis.__dispatchTo = async (
     // as zero — a write advances past it, a read leaves it there.
     if (inline) {
       const after = __writePosition(scope);
-      if (after !== null && after > (gateBefore ?? 0)) await __gateWrite(scope, after);
+      const wrote = after !== null && after > (gateBefore ?? 0);
+      await __gateWrite(scope, wrote ? after : null);
     }
     return response;
   } finally {

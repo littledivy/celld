@@ -368,11 +368,11 @@ pub enum Message {
         alarm_at_ms: Option<i64>,
         alarm_covered: bool,
     },
-    /// A local request whose handler advanced its cell's committed-write
-    /// position wrote: open the output gate and hold the response until durable.
+    /// A local response is ready. A write opens a durability barrier, and a
+    /// read trails the newest barrier already open on its cell.
     GateWrite {
         request: u64,
-        position: u64,
+        position: Option<u64>,
         reply: oneshot::Sender<Result<(), RequestError>>,
     },
     /// A `webSocketMessage` finished; hand its captured outbound frames to the
@@ -852,12 +852,14 @@ impl AppHandle {
         }
     }
 
-    /// The output gate. The caller invokes this only for a request whose
-    /// handler advanced the cell's committed position, so the response is held
-    /// until the core proves the cell durable; `Ok(())` releases it, `Err`
-    /// fails it. Called before the activity guard drops, so the request stays
-    /// pinned across the wait.
-    pub async fn gate_write(&self, request: u64, position: u64) -> Result<(), RequestError> {
+    /// Hold a response until every write it can reveal is durable. A write
+    /// supplies its ending position. A read supplies `None` and trails the
+    /// newest outstanding write on the same cell, if one exists.
+    pub async fn gate_output(
+        &self,
+        request: u64,
+        position: Option<u64>,
+    ) -> Result<(), RequestError> {
         let started_mono_ms = crate::asyncrt::mono_ms();
         let (reply, receive) = oneshot::channel();
         if self
@@ -880,6 +882,10 @@ impl AppHandle {
             "output gate resolved"
         );
         result
+    }
+
+    pub async fn gate_write(&self, request: u64, position: u64) -> Result<(), RequestError> {
+        self.gate_output(request, Some(position)).await
     }
 
     /// Hand a finished `webSocketMessage`'s frames to the cell's output gate.
@@ -1445,11 +1451,14 @@ impl Actor {
                 position,
                 reply,
             } => {
-                // The dispatch path only asks to gate a request whose handler
-                // advanced the cell's committed position, so this is always a
-                // write: hold the response until the core proves it durable.
                 self.gated_responses.insert(request, reply);
-                self.drive(Event::Wrote { request, position }, out);
+                self.drive(
+                    match position {
+                        Some(position) => Event::Wrote { request, position },
+                        None => Event::ReadOutput { request },
+                    },
+                    out,
+                );
             }
             Message::WsOutput {
                 request,

@@ -307,7 +307,7 @@ async fn dispatch_gate(app: AppHandle, req: celld::js::GateReq) {
     // branch does not leak the just-acquired request.
     let _activity = app.activity(routed.request, req.scope.clone());
     let result = if routed.route == Route::Local {
-        app.gate_write(routed.request, req.position).await
+        app.gate_output(routed.request, req.position).await
     } else {
         // The owning isolate should route the cell locally; if it moved off the
         // node mid-call, fail closed rather than acknowledge an unproven write.
@@ -463,13 +463,13 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // activity guard has not dropped), so it fails rather than
                     // acknowledges a write the node cannot prove durable.
                     let result = match result {
-                        Ok(response) => match response.write_position.filter(|_| app.output_gate) {
-                            Some(position) => match app.gate_write(request, position).await {
+                        Ok(response) if app.output_gate => {
+                            match app.gate_output(request, response.write_position).await {
                                 Ok(()) => Ok(response),
                                 Err(error) => Err(anyhow::Error::new(RoutedRequestError(error))),
-                            },
-                            None => Ok(response),
-                        },
+                            }
+                        }
+                        Ok(response) => Ok(response),
                         Err(error) => Err(error),
                     };
                     if let Some(timing) = websocket_timing.as_mut() {
@@ -671,8 +671,8 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     // proves the cell durable, exactly as fetch does. The
                     // activity guard is still alive, so the cell stays pinned
                     // across the wait.
-                    if let Some(position) = outcome.write_position.filter(|_| app.output_gate) {
-                        app.gate_write(request, position)
+                    if app.output_gate {
+                        app.gate_output(request, outcome.write_position)
                             .await
                             .map_err(|error| anyhow::Error::new(RoutedRequestError(error)))?;
                     }
@@ -965,10 +965,11 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                     // — the loss the takeover tests catch. The activity guard
                     // is still alive, so the request stays pinned across the
                     // wait.
-                    if let Some(position) =
-                        worker_response.write_position.filter(|_| app.output_gate)
-                    {
-                        if let Err(error) = app.gate_write(request, position).await {
+                    if app.output_gate {
+                        if let Err(error) = app
+                            .gate_output(request, worker_response.write_position)
+                            .await
+                        {
                             return peer_response(response(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 format!("durability unproven: {error:?}"),
@@ -1190,8 +1191,8 @@ async fn internal_rpc(request: Request<Incoming>, app: AppHandle, scope: String)
             // fetch path follows.
             match runtime.rpc(scope, name, rpc_method, args).await {
                 Ok(outcome) => {
-                    if let Some(position) = outcome.write_position.filter(|_| app.output_gate) {
-                        if let Err(error) = app.gate_write(request, position).await {
+                    if app.output_gate {
+                        if let Err(error) = app.gate_output(request, outcome.write_position).await {
                             return peer_response(response(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 format!("durability unproven: {error:?}"),
