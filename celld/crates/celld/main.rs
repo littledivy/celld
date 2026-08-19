@@ -781,6 +781,74 @@ async fn request_payload(
     ))
 }
 
+/// A body at or above this many bytes reaches the Worker as a stream.
+///
+/// A small body crosses as bytes. The host makes one copy, and the handler
+/// reads that copy with no asynchronous operation. A large body crosses as
+/// a stream, because one copy of a large body costs more than the
+/// operations that read it in parts. The host also streams a body that
+/// declares no length, because the host cannot know the size of that body.
+const INGRESS_STREAM_THRESHOLD: u64 = 1 << 20;
+
+/// Divide an ingress request into its metadata and a body that the Worker
+/// can read. The function streams the body if one copy of the body costs
+/// more than the operations that read it in parts.
+fn ingress_payload(
+    request: Request<Incoming>,
+    trust_forwarded_headers: bool,
+) -> (
+    String,
+    String,
+    celld::js::RequestBody,
+    Vec<(String, String)>,
+    Option<Incoming>,
+) {
+    let (parts, body) = request.into_parts();
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.to_string(), value.to_string()))
+        })
+        .collect();
+    let url = request_url(&parts, trust_forwarded_headers);
+    let method = parts.method.to_string();
+    let declared = parts
+        .headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    // A method that carries no body does not stream. There is nothing to
+    // pull, and a stream costs the handler one operation to learn this.
+    let bodyless =
+        matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD) || declared == Some(0);
+    if bodyless || declared.is_some_and(|length| length < INGRESS_STREAM_THRESHOLD) {
+        return (
+            url,
+            method,
+            celld::js::RequestBody::Bytes(Vec::new()),
+            headers,
+            Some(body),
+        );
+    }
+    let chunks = body.into_data_stream().map(|chunk| {
+        chunk
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| error.to_string())
+    });
+    let stream_id = celld::js::register_body_stream(Box::pin(chunks));
+    (
+        url,
+        method,
+        celld::js::RequestBody::Stream(stream_id),
+        headers,
+        None,
+    )
+}
+
 /// The refusal every path arm gives a cell scope that fails the charset gate.
 ///
 /// A scope taken from a URL segment reaches `db_path`, which joins it under the
@@ -1286,11 +1354,23 @@ async fn handle_ingress(
         }
     }
 
-    let (url, method, body, headers) =
-        match request_payload(request, app.trust_forwarded_headers).await {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
+    let (url, method, body, headers, held) = ingress_payload(request, app.trust_forwarded_headers);
+    // The host collects a small body here. A read failure at this point
+    // can still return status 400. A streamed body has no such point,
+    // because that body fails while the handler reads it. The failure
+    // surfaces there instead.
+    let body = match held {
+        None => body,
+        Some(held) => match held.collect().await {
+            Ok(collected) => celld::js::RequestBody::Bytes(collected.to_bytes().to_vec()),
+            Err(error) => {
+                return response(
+                    StatusCode::BAD_REQUEST,
+                    format!("request body failed: {error}"),
+                );
+            }
+        },
+    };
     match app
         .fetch_worker(url, method, body, headers, connection)
         .await

@@ -114,7 +114,7 @@ pub enum WorkerJob {
         queued_at: std::time::Instant,
         url: String,
         method: String,
-        body: Vec<u8>,
+        body: js::RequestBody,
         headers: Vec<(String, String)>,
         request_id: Option<js::RequestId>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<js::HttpResponse>>,

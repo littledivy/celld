@@ -207,9 +207,11 @@ class CelldHttpBodyStream extends ReadableStream {
     const id = Number(streamId);
     super({
       async pull(controller) {
-        const chunk = JSON.parse(await __http_stream_read(id));
-        if (chunk.done) controller.close();
-        else controller.enqueue(Uint8Array.from(chunk.bytes || []));
+        // A chunk arrives as a Uint8Array. The host moves it in without
+        // a copy. The end of the stream arrives as a string.
+        const chunk = await __http_stream_read(id);
+        if (typeof chunk === "string") controller.close();
+        else controller.enqueue(chunk);
       },
       cancel() { __http_stream_cancel(id); },
     }, { highWaterMark: 0 });
@@ -3191,10 +3193,16 @@ const __attachResponseRequestCancellation = (
 // A top-level (non-actor) request whose signal can be aborted by id, so a
 // disconnected HTTP or service-binding caller reaches the target's
 // `request.signal`.
+// A large body, or a body of unknown length, arrives as a stream id and
+// not as bytes. The handler then pulls the body off the socket as it
+// reads, so the whole body is never resident. `request.body` is a stream
+// in both cases.
 globalThis.__makeIncomingRequest = (
-  url, method, body, headersJson,
+  url, method, body, headersJson, streamId,
 ) => __makeRequest(
-  url, method, body, headersJson, undefined, true);
+  url, method,
+  streamId === undefined ? body : new CelldHttpBodyStream(streamId),
+  headersJson, undefined, true);
 globalThis.__dispatchTo = async (
   scope, url, method, body, headersJson, requestId = null, inline = false,
   callerSignal = null,

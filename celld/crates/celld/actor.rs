@@ -814,7 +814,7 @@ impl AppHandle {
         &self,
         url: String,
         method: String,
-        body: Vec<u8>,
+        body: crate::js::RequestBody,
         headers: Vec<(String, String)>,
         connection: ConnectionWorkerRequests,
     ) -> anyhow::Result<HttpResponse> {

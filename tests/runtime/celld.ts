@@ -3260,6 +3260,157 @@ Deno.test("celld carries a WebSocket upgrade across a service binding", async ()
   }
 });
 
+// An ingress body at or above a megabyte, or one that never declares its
+// length, reaches the Worker as a stream instead of as bytes. That is a
+// different construction of `request`, so the body has to survive it
+// whole, whichever way the handler reads it, and a body far larger than
+// the isolate's heap has to pass through at all -- which is the point of
+// streaming it. Below the threshold the body still crosses as bytes, so
+// the small cases here guard the branch that did not change.
+Deno.test("celld streams a large request body through the Worker", async () => {
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-ingress-" });
+  const scriptPath = `${dataDir}/stream.js`;
+  await Deno.writeTextFile(
+    scriptPath,
+    `const sum = (bytes) => {
+      let total = 0;
+      for (let i = 0; i < bytes.length; i++) total = (total + bytes[i]) % 65521;
+      return total;
+    };
+    export default {
+      async fetch(request) {
+        const mode = new URL(request.url).searchParams.get("mode");
+        if (mode === "reader") {
+          // Incremental read: never holds the whole body. spanMs is the
+          // time the handler spent reading, measured from entry -- with a
+          // collected body the handler only starts once the last byte has
+          // landed, so it spends no time waiting for one.
+          const entered = Date.now();
+          const reader = request.body.getReader();
+          let n = 0, total = 0, chunks = 0;
+          for (;;) {
+            const r = await reader.read();
+            if (r.done) break;
+            chunks++;
+            n += r.value.byteLength;
+            total = (total + sum(r.value)) % 65521;
+          }
+          return Response.json({
+            n, sum: total, chunks, spanMs: Date.now() - entered,
+          });
+        }
+        if (mode === "text") {
+          const text = await request.text();
+          return Response.json({ n: text.length, head: text.slice(0, 4) });
+        }
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        return Response.json({ n: bytes.byteLength, sum: sum(bytes) });
+      },
+    };`,
+  );
+  // A heap far smaller than the largest body proves the streamed path
+  // never materializes it.
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_V8_HEAP_LIMIT_MB: "256",
+  });
+  try {
+    const build = (length: number) => {
+      const bytes = new Uint8Array(length);
+      for (let i = 0; i < length; i++) bytes[i] = (i * 31 + 7) & 0xff;
+      return bytes;
+    };
+    const checksum = (bytes: Uint8Array) => {
+      let total = 0;
+      for (let i = 0; i < bytes.length; i++) total = (total + bytes[i]) % 65521;
+      return total;
+    };
+    // Either side of the one-megabyte threshold, so both constructions
+    // of `request` are covered.
+    for (const length of [64, 1024 * 1024 - 1, 1024 * 1024, 4 * 1024 * 1024]) {
+      const payload = build(length);
+      for (const mode of ["reader", "buffer"]) {
+        const response = await fetch(`${origin}/up?mode=${mode}`, {
+          method: "POST",
+          headers: { "content-type": "application/octet-stream" },
+          body: payload,
+        });
+        assertEquals(response.status, 200);
+        const body = await response.json() as Json;
+        assertEquals(body.n, length, `${mode} lost bytes at ${length}`);
+        if (mode === "buffer") assertEquals(body.sum, checksum(payload));
+      }
+    }
+
+    // No content-length: the host cannot know the body is small, so this
+    // streams whatever its size. It must still arrive whole.
+    const chunked = await fetch(`${origin}/up?mode=reader`, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: new ReadableStream({
+        start(controller) {
+          for (let i = 0; i < 4; i++) {
+            controller.enqueue(new Uint8Array(1024).fill(i + 1));
+          }
+          controller.close();
+        },
+      }),
+      // @ts-ignore a streaming request body requires duplex
+      duplex: "half",
+    });
+    assertEquals(chunked.status, 200);
+    assertEquals((await chunked.json() as Json).n, 4096);
+
+    // text() over a streamed body drains it through a different path
+    // than arrayBuffer(), so it gets its own case.
+    const decoded = await fetch(`${origin}/up?mode=text`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "q".repeat(2 * 1024 * 1024),
+    });
+    assertEquals((await decoded.json() as Json).n, 2 * 1024 * 1024);
+
+    // The load-bearing case. A slow sender spreads one body over about a
+    // second. A streamed handler is entered at once and spends that second
+    // inside its read loop; a collected one is not entered until the last
+    // byte arrives, and then reads it all without waiting. So the time the
+    // handler spends reading is what separates the two, and no assertion
+    // about the bytes themselves can.
+    const parts = 5;
+    const gapMs = 120;
+    const slow = await fetch(`${origin}/up?mode=reader`, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: new ReadableStream({
+        async start(controller) {
+          for (let i = 0; i < parts; i++) {
+            controller.enqueue(new Uint8Array(2 * 1024 * 1024).fill(i + 1));
+            await new Promise((resolve) => setTimeout(resolve, gapMs));
+          }
+          controller.close();
+        },
+      }),
+      // @ts-ignore a streaming request body requires duplex
+      duplex: "half",
+    });
+    assertEquals(slow.status, 200);
+    const spread = await slow.json() as Json;
+    assertEquals(spread.n, parts * 2 * 1024 * 1024);
+    // Well under the (parts * gapMs) the send takes, so a loaded box does
+    // not fail it, and far above the ~0 a collected body produces.
+    assert(
+      spread.spanMs > parts * gapMs / 2,
+      `the handler spent ${spread.spanMs}ms reading a body the client sent ` +
+        `over about ${parts * gapMs}ms, so it was collected before the ` +
+        `Worker ran rather than streamed into it`,
+    );
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 // A Worker that rewraps an incoming body -- `new Request(url, { body:
 // request.body })` -- hands the Durable Object a stream-backed request,
 // so the DO seam drains it instead of forwarding held bytes. The drain

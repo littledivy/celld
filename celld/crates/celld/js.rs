@@ -558,6 +558,13 @@ fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::onesho
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+/// What `__http_stream_read` resolves with at end of stream.
+///
+/// The reader identifies the end by type, not by value. A chunk always
+/// resolves as a `Uint8Array`, therefore body bytes can never look like
+/// this marker. The value stays distinctive, so a reader that does compare
+/// the value cannot match a plausible body.
+const HTTP_STREAM_DONE: &str = "__celld_http_stream_end__";
 enum HttpStreamSource {
     Response(reqwest::Response),
     Receiver(tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>),
@@ -2810,13 +2817,13 @@ fn start_fetch<'s>(
     fetch: v8::Local<'s, v8::Function>,
     url: &str,
     method: &str,
-    body: &[u8],
+    body: &RequestBody,
     headers: &[(String, String)],
     request_id: Option<RequestId>,
 ) -> Result<Started<'s>> {
     let req = match request_id {
         Some(_) => make_incoming_request(tc, url, method, body, headers),
-        None => make_request(tc, url, method, body, headers),
+        None => make_request(tc, url, method, body.bytes(), headers),
     }?;
     let env = harness_env(tc)?;
     let recv = v8::undefined(tc).into();
@@ -3768,7 +3775,7 @@ fn op_loader_fetch(
             queued_at: Instant::now(),
             url,
             method,
-            body,
+            body: body.into(),
             headers,
             request_id: None,
             reply,
@@ -4275,24 +4282,24 @@ fn op_http_stream_read(
         });
     let id = asyncrt::enqueue(async move {
         let Some((mut source, mut cancelled)) = source else {
-            return Ok(serde_json::json!({ "done": true }).to_string());
+            return Ok(asyncrt::OpOut::Str(HTTP_STREAM_DONE.into()));
         };
         let next = tokio::select! {
             result = next_http_stream_chunk(&mut source) => Some(result),
             _ = cancelled.changed() => None,
         };
         match next {
-            None => Ok(serde_json::json!({ "done": true }).to_string()),
+            None => Ok(asyncrt::OpOut::Str(HTTP_STREAM_DONE.into())),
             Some(Ok(Some(bytes))) => {
                 if let Some(stream) = http_streams().lock().unwrap().get_mut(&stream_id) {
                     stream.created = Instant::now();
                     stream.source = Some(source);
                 }
-                Ok(serde_json::json!({ "done": false, "bytes": bytes }).to_string())
+                Ok(asyncrt::OpOut::Bytes(bytes))
             }
             Some(Ok(None)) => {
                 http_streams().lock().unwrap().remove(&stream_id);
-                Ok(serde_json::json!({ "done": true }).to_string())
+                Ok(asyncrt::OpOut::Str(HTTP_STREAM_DONE.into()))
             }
             Some(Err(error)) => {
                 http_streams().lock().unwrap().remove(&stream_id);
@@ -4450,6 +4457,43 @@ fn op_response_stream_close(
 
 pub fn reqwest_response_stream(response: reqwest::Response) -> HttpChunkStream {
     http_chunk_stream(HttpStreamSource::Response(response))
+}
+
+/// Hand a request body to the isolate as a stream rather than as bytes.
+/// The returned id names the stream for `__http_stream_read`, so the
+/// Worker pulls each chunk off the socket as it asks for it and the host
+/// never holds the whole body.
+pub fn register_body_stream(stream: HttpChunkStream) -> u64 {
+    let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    register_http_stream(stream_id, HttpStreamSource::Stream(stream));
+    stream_id
+}
+
+/// How an incoming request body reaches the isolate.
+///
+/// A small body crosses as bytes. This costs one copy and no asynchronous
+/// operations, so a common request pays nothing for a stream that it does
+/// not need. A large body, or a body of unknown length, crosses as a
+/// stream id. The peak cost of that body is one chunk, not its length.
+pub enum RequestBody {
+    Bytes(Vec<u8>),
+    Stream(u64),
+}
+
+impl RequestBody {
+    /// The bytes already in hand, for the paths that hold a whole body.
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Stream(_) => &[],
+        }
+    }
+}
+
+impl From<Vec<u8>> for RequestBody {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(bytes)
+    }
 }
 
 /// Timer op behind `setTimeout`: a promise resolving after `ms`.
@@ -5847,7 +5891,7 @@ fn make_incoming_request<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     url: &str,
     method: &str,
-    body: &[u8],
+    body: &RequestBody,
     headers: &[(String, String)],
 ) -> Result<v8::Local<'s, v8::Value>> {
     let global = tc.get_current_context().global(tc);
@@ -5859,15 +5903,27 @@ fn make_incoming_request<'s>(
         .map_err(|_| anyhow!("not fn"))?;
     let url = v8::String::new(tc, url).unwrap();
     let method = v8::String::new(tc, method).unwrap();
-    let body = bytes_value(tc, body.to_vec());
     let headers = v8::String::new(
         tc,
         &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into()),
     )
     .unwrap();
+    // A streamed body passes its id, and the harness builds the body
+    // stream around that id. A held body passes the bytes.
+    let (body, stream_id) = match body {
+        RequestBody::Bytes(bytes) => (bytes_value(tc, bytes.clone()), v8::undefined(tc).into()),
+        RequestBody::Stream(id) => (
+            v8::undefined(tc).into(),
+            v8::Number::new(tc, *id as f64).into(),
+        ),
+    };
     let recv = v8::undefined(tc).into();
-    f.call(tc, recv, &[url.into(), method.into(), body, headers.into()])
-        .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
+    f.call(
+        tc,
+        recv,
+        &[url.into(), method.into(), body, headers.into(), stream_id],
+    )
+    .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
 }
 
 fn register_incoming_request(

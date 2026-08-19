@@ -664,7 +664,9 @@ impl RuntimeManager {
         body: Vec<u8>,
         headers: Vec<(String, String)>,
     ) -> anyhow::Result<HttpResponse> {
-        self.stateless.fetch(url, method, body, headers, None).await
+        self.stateless
+            .fetch(url, method, body.into(), headers, None)
+            .await
     }
 
     /// Dispatch a cancellable top-level Worker request to the stateless pool.
@@ -672,7 +674,7 @@ impl RuntimeManager {
         &self,
         url: String,
         method: String,
-        body: Vec<u8>,
+        body: js::RequestBody,
         headers: Vec<(String, String)>,
         request_id: js::RequestId,
     ) -> anyhow::Result<HttpResponse> {
@@ -728,7 +730,7 @@ impl RuntimeManager {
             queued_at: Instant::now(),
             url,
             method,
-            body,
+            body: body.into(),
             headers,
             request_id: Some(request_id),
             reply,
@@ -757,7 +759,7 @@ impl RuntimeManager {
             .cloned()
             .ok_or_else(|| anyhow!("no service Worker for script {script}"))?;
         let request_id = js::next_request_id();
-        let response = pool.fetch(url, method, body, headers, Some(request_id));
+        let response = pool.fetch(url, method, body.into(), headers, Some(request_id));
         match cancel {
             Some(mut cancel) => tokio::select! {
                 response = response => response,
@@ -1772,7 +1774,7 @@ impl StatelessRuntime {
         &self,
         url: String,
         method: String,
-        body: Vec<u8>,
+        body: js::RequestBody,
         headers: Vec<(String, String)>,
         request_id: Option<js::RequestId>,
     ) -> anyhow::Result<HttpResponse> {

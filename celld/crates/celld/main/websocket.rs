@@ -863,7 +863,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     let body_read_us = body_started.elapsed().as_micros() as u64;
     let worker_started = Instant::now();
     let worker_response = match runtime
-        .fetch_worker_pool(url, method, body, headers, request_id)
+        .fetch_worker_pool(url, method, body.into(), headers, request_id)
         .await
     {
         Ok(response) => response,
