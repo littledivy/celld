@@ -1,0 +1,1837 @@
+{
+  "schema_version": 1,
+  "name": "s4-planted-target-completion",
+  "design_sha": "5fb495b07fcfb808ca865a6c0d08cc5f388e2a8b",
+  "config": {
+    "node": "node-a",
+    "wall_start_ms": 1800000000000,
+    "mono_start_ms": 1000,
+    "store_page_size": 2
+  },
+  "seed": 5505026,
+  "expected_predicate": "INV-S4-PLANTED-TARGET-COMPLETION",
+  "expected_trace_hash": "18ca98c9bb79c637eed9d06d563598160c3edc4a4efcd1884eebe02575f9a93f",
+  "steps": [
+    {
+      "kind": "actor_start",
+      "incarnation": {
+        "node": "node-a",
+        "ordinal": 0
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 443,
+              "column": 9
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 452,
+              "column": 9
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 458,
+              "column": 9
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 1286,
+              "column": 5
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Get",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "head_delivered"
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "completed",
+        "task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 1
+          }
+        ]
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 1
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "body_accepted"
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 1
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "committed"
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 1
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "response_delivered"
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 1
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "completed",
+        "task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "quiesce"
+    },
+    {
+      "kind": "inject",
+      "label": "workload/s4-planted-target",
+      "cell": "Counter:alpha",
+      "script": [
+        {
+          "op": "write",
+          "rows": 1
+        },
+        {
+          "op": "read"
+        }
+      ],
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "mailbox",
+        "sender": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "workload/s4-planted-target",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 619,
+                "column": 20
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "ordinal": 0
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 2
+          }
+        ]
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 2
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Get",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "head_delivered"
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 2
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "completed",
+        "task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 3
+          }
+        ]
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 3
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "body_accepted"
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 3
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "committed"
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 3
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "response_delivered"
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 3
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "completed",
+        "task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 4
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/actor.rs",
+              "line": 2100,
+              "column": 32
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/actor.rs",
+              "line": 2100,
+              "column": 32
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 762,
+              "column": 26
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/actor.rs",
+              "line": 2100,
+              "column": 32
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/actor.rs",
+              "line": 2100,
+              "column": 32
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
+              "line": 836,
+              "column": 5
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/actor.rs",
+              "line": 2100,
+              "column": 32
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 4
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "completed",
+        "task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 5
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 5
+          },
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
+              "line": 402,
+              "column": 26
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 5
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "completed",
+        "task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
+              "line": 817,
+              "column": 9
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
+              "line": 817,
+              "column": 9
+            },
+            "ordinal": 1
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
+              "line": 817,
+              "column": 9
+            },
+            "ordinal": 2
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
+              "line": 817,
+              "column": 9
+            },
+            "ordinal": 3
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "mailbox",
+        "sender": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "workload/s4-planted-target",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 619,
+                "column": 20
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "ordinal": 1
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 6
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 443,
+              "column": 9
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 443,
+              "column": 9
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 1516,
+              "column": 13
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 443,
+              "column": 9
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 1516,
+              "column": 13
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 1176,
+              "column": 46
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 443,
+              "column": 9
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 1516,
+              "column": 13
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 452,
+              "column": 9
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "domain",
+          "path": [
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 443,
+                "column": 9
+              },
+              "ordinal": 0
+            },
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 1516,
+                "column": 13
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "body_accepted"
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "domain",
+          "path": [
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 443,
+                "column": 9
+              },
+              "ordinal": 0
+            },
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 1516,
+                "column": 13
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "committed"
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "domain",
+          "path": [
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 443,
+                "column": 9
+              },
+              "ordinal": 0
+            },
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 1516,
+                "column": 13
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "response_delivered"
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 443,
+              "column": 9
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 1516,
+              "column": 13
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "domain",
+          "path": [
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 443,
+                "column": 9
+              },
+              "ordinal": 0
+            },
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 1516,
+                "column": 13
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 1
+      },
+      "stage": {
+        "kind": "body_accepted"
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "domain",
+          "path": [
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 443,
+                "column": 9
+              },
+              "ordinal": 0
+            },
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 1516,
+                "column": 13
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 1
+      },
+      "stage": {
+        "kind": "committed"
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "domain",
+          "path": [
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 443,
+                "column": 9
+              },
+              "ordinal": 0
+            },
+            {
+              "site": {
+                "file": "crates/celld/ltx_repl.rs",
+                "line": 1516,
+                "column": 13
+              },
+              "ordinal": 0
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Put",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 1
+      },
+      "stage": {
+        "kind": "response_delivered"
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "domain",
+        "path": [
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 443,
+              "column": 9
+            },
+            "ordinal": 0
+          },
+          {
+            "site": {
+              "file": "crates/celld/ltx_repl.rs",
+              "line": 1516,
+              "column": 13
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 6
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "completed",
+        "task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 6
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 7
+          }
+        ]
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 7
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Get",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "head_delivered"
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 7
+          }
+        ]
+      }
+    },
+    {
+      "kind": "store",
+      "operation": {
+        "submitting_task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 7
+            }
+          ]
+        },
+        "site": {
+          "file": "sim_store/Get",
+          "line": 0,
+          "column": 0
+        },
+        "ordinal": 0
+      },
+      "stage": {
+        "kind": "body_delivered"
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "actor/effect",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 1321,
+              "column": 39
+            },
+            "ordinal": 7
+          }
+        ]
+      }
+    },
+    {
+      "kind": "actor",
+      "ready": {
+        "kind": "completed",
+        "task": {
+          "incarnation": {
+            "node": "node-a",
+            "ordinal": 0
+          },
+          "root": "actor/effect",
+          "path": [
+            {
+              "site": {
+                "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+                "line": 1321,
+                "column": 39
+              },
+              "ordinal": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "poll",
+      "task": {
+        "incarnation": {
+          "node": "node-a",
+          "ordinal": 0
+        },
+        "root": "workload/s4-planted-target",
+        "path": [
+          {
+            "site": {
+              "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
+              "line": 619,
+              "column": 20
+            },
+            "ordinal": 0
+          }
+        ]
+      }
+    }
+  ]
+}

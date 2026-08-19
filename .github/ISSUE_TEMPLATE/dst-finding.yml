@@ -1,0 +1,57 @@
+name: Deterministic simulation finding
+description: Record a reproduced seed or a classified decision-tape failure.
+title: "DST finding: "
+labels:
+  - dst-finding
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste a private corpus source file or a secret. Attach only the
+        portable replay bundle that the operator generated after reproduction.
+  - type: input
+    id: predicate
+    attributes:
+      label: Failure predicate
+      description: Use the exact invariant or infrastructure-P0 identifier.
+      placeholder: INV-ACKED-COVERED
+    validations:
+      required: true
+  - type: input
+    id: engine
+    attributes:
+      label: Engine commit
+      placeholder: 0123456789abcdef
+    validations:
+      required: true
+  - type: input
+    id: seed
+    attributes:
+      label: Regeneration seed and config
+      description: This regenerates a tape. The attached tape remains authoritative.
+      placeholder: seed=0x5eed; config=fleet-3
+    validations:
+      required: true
+  - type: input
+    id: trace
+    attributes:
+      label: Trace hash
+      placeholder: sha256:...
+    validations:
+      required: true
+  - type: textarea
+    id: tape
+    attributes:
+      label: Minimized tape
+      description: Paste the concise tape and attach failure.json plus replay.json.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: replay
+    attributes:
+      label: Replay result
+      description: Include the local replay command and its deterministic verdict.
+      render: shell
+    validations:
+      required: true

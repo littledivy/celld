@@ -62,10 +62,10 @@ specific binary. The `LTX and S3 compatibility` job in `ci.yml` installs the
 pinned release from a hash-verified tarball and sets
 `CELLD_LTX_LITESTREAM_REQUIRED=1`, which turns those skips into failures — a
 gate that installs an oracle and then skips every test in it is green for the
-wrong reason. That job is also the only per-push run of `celld-ltx`, because
-the workspace `cargo test` in the engine job is disabled on the rusty_v8 build
-and `celld-ltx` links no V8. The engine itself has no Litestream backend and
-reads neither `LITESTREAM_BIN` nor `CELLD_REPLICATOR`.
+wrong reason. The engine job also runs the workspace tests, but it does not
+install either external oracle. Therefore, only the compatibility job proves
+the required Litestream and S3 behavior on each push. The engine itself has no
+Litestream backend and reads neither `LITESTREAM_BIN` nor `CELLD_REPLICATOR`.
 
 Avoid repository-wide formatting with a different local Rust formatter. It can
 produce thousands of unrelated lines. Format touched Rust narrowly, inspect

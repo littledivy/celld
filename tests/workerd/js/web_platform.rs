@@ -384,7 +384,7 @@ fn spawn_extra_worker(
                                 queued_at: std::time::Instant::now(),
                                 url,
                                 method,
-                                body,
+                                body: crate::js::RequestBody::Bytes(body),
                                 headers,
                                 request_id: None,
                                 reply,

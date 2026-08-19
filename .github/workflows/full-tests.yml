@@ -32,6 +32,8 @@ jobs:
   changes:
     name: Changed since last full-tests run
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
@@ -46,8 +48,8 @@ jobs:
           fi
           last=$(gh run list --repo "${{ github.repository }}" \
             --workflow "Full private tests" --branch main \
-            --status completed --limit 1 --json headSha \
-            --jq '.[0].headSha // ""' 2>/dev/null || true)
+            --status completed --limit 1 --json headSha,conclusion \
+            --jq '.[0] | select(.conclusion == "success") | .headSha')
           if [ "$last" = "${{ github.sha }}" ]; then
             echo "main unchanged since the last full-tests run; skipping."
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -60,7 +62,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v6
 
@@ -92,10 +94,31 @@ jobs:
 
       - name: Verify control plane and private runtime corpus
         run: |
-          deno task check
-          deno task test
-          cargo test --locked --manifest-path celld/Cargo.toml
-          deno task test:private
+          set -euo pipefail
+          mkdir -p artifacts/dst
+          {
+            deno task check
+            deno task test
+            cargo test --locked --manifest-path celld/Cargo.toml
+            deno task test:private
+          } 2>&1 | tee artifacts/dst/private-gate.log
+
+      # T1 extends the same shipping Worlds and real-store/script stages that
+      # passed above. Every failing seed is double-run inside its scenario
+      # before this command returns a failure.
+      - name: Run T1 long horizons and full tooth budgets
+        run: |
+          set -euo pipefail
+          deno run -A tests/ci/dst.ts t1 2>&1 | tee artifacts/dst/t1.log
+
+      - name: Retain failing private-gate and T1 logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: dst-t1-logs-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/dst/*.log
+          if-no-files-found: ignore
+          retention-days: 30
 
       # The alarm wake cycle against real object storage and real
       # replication — hibernate, tier-2 wake, kill/restart/boot scan, and
@@ -134,7 +157,7 @@ jobs:
             const body =
               `The scheduled **Full private tests** run failed.\n\n` +
               `- Run: ${runUrl}\n- Commit: ${context.sha}\n\n` +
-              `The heavy tier is nightly + on-demand (see wiki/ci.md). ` +
+              `The heavy tier is nightly + on-demand (see wiki/release/ci.md). ` +
               `Investigate and close this once main is green again.`;
             const open = await github.rest.issues.listForRepo({
               owner: context.repo.owner,

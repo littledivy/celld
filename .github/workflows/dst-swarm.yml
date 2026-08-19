@@ -1,0 +1,71 @@
+name: DST dedicated-host swarm
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      s1_seeds:
+        description: S1 schedules in this shard
+        required: true
+        default: "10000"
+      s2_seeds:
+        description: S2 schedules in this shard
+        required: true
+        default: "10000"
+      s3_seeds:
+        description: S3 fleet schedules in this shard
+        required: true
+        default: "1000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dst-dedicated-host-swarm
+  cancel-in-progress: false
+
+jobs:
+  swarm:
+    # Activation is an operator decision. Register a Linux x64 runner with the
+    # celld-dst label, provision Rust 1.97.1 and Deno 2.9.4, reserve at least
+    # 40 GB of free disk, then set CELLD_DST_SWARM_ENABLED=true. No repository
+    # token beyond checkout and no cloud/store credential belongs on the host.
+    if: >-
+      vars.CELLD_DST_SWARM_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, celld-dst]
+    timeout-minutes: 360
+    env:
+      RUSTUP_TOOLCHAIN: 1.97.1
+      CELLD_DST_SWARM_S1_SEEDS: ${{ inputs.s1_seeds || vars.CELLD_DST_SWARM_S1_SEEDS || '10000' }}
+      CELLD_DST_SWARM_S2_SEEDS: ${{ inputs.s2_seeds || vars.CELLD_DST_SWARM_S2_SEEDS || '10000' }}
+      CELLD_DST_SWARM_S3_SEEDS: ${{ inputs.s3_seeds || vars.CELLD_DST_SWARM_S3_SEEDS || '1000' }}
+      CELLD_DST_SWARM_WORKERS: ${{ vars.CELLD_DST_SWARM_WORKERS || '8' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the dedicated host contract
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          command -v deno
+          command -v cargo
+          command -v rustup
+          test "$(df -Pk . | awk 'NR == 2 { print $4 }')" -ge 41943040
+          test "$(deno --version | awk 'NR == 1 { print $2 }')" = 2.9.4
+          rustup run "$RUSTUP_TOOLCHAIN" rustc --version
+      - name: Run one bounded swarm shard
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/dst
+          deno run -A tests/ci/dst.ts swarm 2>&1 | tee artifacts/dst/swarm.log
+      - name: Retain the failing shard log
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: dst-swarm-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/dst/swarm.log
+          if-no-files-found: ignore
+          retention-days: 30

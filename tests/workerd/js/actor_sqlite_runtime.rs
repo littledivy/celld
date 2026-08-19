@@ -432,7 +432,7 @@ fn worker_fetch(cell: &Cell, url: &str) -> anyhow::Result<super::HttpResponse> {
         queued_at: std::time::Instant::now(),
         url: url.to_string(),
         method: "GET".to_string(),
-        body: Vec::new(),
+        body: crate::js::RequestBody::Bytes(Vec::new()),
         headers: Vec::new(),
         request_id: None,
         reply,

@@ -138,7 +138,9 @@ Rejected, with the reasons worth not re-litigating:
 
 [`dev-environment.md`](release/dev-environment.md) is the build and test loop
 and the repository boundaries. [`ci.md`](release/ci.md) is the CI tiers and the
-nightly watch. [`releases.md`](release/releases.md) is the release machinery
+nightly watch. [`dst-operations.md`](release/dst-operations.md) is the World
+replay, shrinker, artifact, and T0–T2 operating contract.
+[`releases.md`](release/releases.md) is the release machinery
 and [`installation-and-updates.md`](release/installation-and-updates.md) is
 distribution. [`release-lab.md`](release/release-lab.md) is the lab method and
 the known-green envelope; [`spec-sheet.md`](release/spec-sheet.md) is the

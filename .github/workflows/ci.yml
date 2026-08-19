@@ -1,20 +1,17 @@
 name: CI
 
-# The fast tier. Runs on every push and pull request so main is never
-# quietly broken; the full corpus (private conformance, deep simulation,
-# the real-process alarm e2e, four-platform builds) runs in
-# "Private release gate" before anything is published.
+# The public tier runs on every push and pull request. Private World type-check,
+# T0, and tooth jobs run only on trusted repository pushes. The complete private
+# corpus and the long T1 horizon run in "Full private tests" before release.
 #
-# Budget: this workflow should stay under ~5 minutes. Anything slower than
-# that belongs in the release gate, not here — a slow quick tier gets
-# ignored, and an ignored gate is the same as no gate.
+# The public quick jobs target about five minutes. The bounded private DST jobs
+# have separate 45-minute timeouts because they compile the private corpus.
 #
 # A green main push can deploy the celld-dev worker once the repository's
 # explicit production-deploy gate and credentials are configured.
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -47,9 +44,8 @@ jobs:
   # is a fork of Litestream v0.5 rather than a dependency, so nothing upstream
   # catches format drift for us. This job owns both compatibility oracles: the
   # S3 dialect against pinned VersityGW, and the LTX bytes against a pinned real
-  # `litestream` binary. It is the only job that runs celld-ltx per push — the
-  # workspace `cargo test` below is disabled on the rusty_v8 build, and celld-ltx
-  # links no V8, so a per-crate invocation is the one that still works here.
+  # `litestream` binary. The workspace test also runs celld-ltx, but only this
+  # job installs both external oracles and turns their skips into failures.
   ltx-compatibility:
     name: LTX and S3 compatibility
     runs-on: ubuntu-24.04
@@ -106,7 +102,7 @@ jobs:
       - name: Create S3 fixture bucket
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if aws --endpoint-url "$CELLD_LTX_S3_ENDPOINT" s3api create-bucket \
               --bucket "$CELLD_LTX_S3_BUCKET" >/dev/null 2>&1; then
               exit 0
@@ -212,15 +208,17 @@ jobs:
           deno-version: ${{ env.DENO_VERSION }}
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
-      - uses: actions/cache@v5
+      # A pull request can restore a base-branch cache. Keep simulator compiler
+      # output in the shared runner-temporary target used by both Cargo steps.
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            tests/dst/target/
-          key: dst-${{ runner.os }}-${{ hashFiles('tests/dst/Cargo.lock') }}
-          restore-keys: dst-${{ runner.os }}-
+          key: dst-deps-${{ runner.os }}-${{ hashFiles('tests/dst/Cargo.lock') }}
+          restore-keys: dst-deps-${{ runner.os }}-
       # The deterministic sim drives the REAL celld-logic core (ownership,
       # alarm, hibernation, pressure) under fault injection. The anti-vacuity
       # teeth — each sabotage must still violate an invariant — live in the
@@ -229,7 +227,11 @@ jobs:
       # tests/dst baseline reflow landed, so drift here is a regression.
       - run: cargo fmt --manifest-path tests/dst/Cargo.toml --all --check
       - run: cargo test --locked --manifest-path tests/dst/Cargo.toml
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/dst-private-target
       - run: cargo clippy --all-targets --locked --manifest-path tests/dst/Cargo.toml -- -D warnings
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/dst-private-target
 
   engine:
     name: Engine unit tests
@@ -260,35 +262,27 @@ jobs:
       # Formatting was checked nowhere, so a fmt-only break could only be
       # found by a human running it. Seconds, and no build needed.
       - run: cargo fmt --manifest-path celld/Cargo.toml --all --check
-      # DISABLED (this step and the corpus type-check below): the engine
-      # builds against a patched sibling checkout of rusty_v8
-      # (celld/Cargo.toml [patch.crates-io]) that CI does not have.
-      # v8::Locker landed upstream on 2026-08-07 (denoland/rusty_v8#2044)
-      # but no release carries it, Send Globals (#2045) is still open, and
-      # no published prebuilt has the Locker symbols — building V8 from
-      # source fits no CI budget. Until a rusty_v8 release carries both
-      # PRs, engine compilation is covered only by the local private gate
-      # (deno task test:private), which is where these steps' coverage
-      # already ran before every push. To restore: bump v8 in
-      # celld/Cargo.toml, delete its [patch.crates-io] section, and flip
-      # these two `if` guards back on.
-      #
-      # Public tree only: the private corpus needs the conformance harness
-      # and runs in the release gate.
+      # The published rusty_v8 dependency now contains the required Locker
+      # work. The stale dark guards are gone, so public engine compilation
+      # blocks every push and pull request again.
       - run: cargo test --locked --manifest-path celld/Cargo.toml
-        if: ${{ false }} # blocked on rusty_v8 release with #2044 + #2045
-      # Type-check the private corpus against this engine. It is not *run*
-      # here — that needs the full harness and stays in the release gate —
-      # but it `include!`s engine internals, so an engine change can stop it
+      # The private corpus type-check does not run for pull_request events.
+      # Pull-request jobs still check out the monorepo, so repository access
+      # controls and the forking policy protect source confidentiality. Every
+      # repository push compiles all private include sites. The
+      # corpus `include!`s engine internals, so an engine change can stop it
       # compiling while every public test still passes. That is exactly how
       # four breaks reached main: the RPC output-gate change altered
       # `CellJob::Rpc`'s reply type, and the `_cf_*` table rename moved the
       # tables five cpp-port triggers name. Both were invisible until
       # someone ran `deno task test:private` by hand.
       - name: Type-check the private conformance corpus
-        if: ${{ false }} # blocked on rusty_v8 release with #2044 + #2045
+        if: github.event_name == 'push'
         working-directory: celld
         env:
+          # A pull request can restore a default-branch cache. Keep private
+          # include output outside the cached public engine target.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/celld-private-target
           RUSTFLAGS: --cfg celld_internal_tests
           CELLD_CONFORMANCE_ACTOR_CACHE_TESTS: ${{ github.workspace }}/tests/workerd/cpp-ports/actor_cache.rs
           CELLD_CONFORMANCE_ACTOR_SQLITE_TESTS: ${{ github.workspace }}/tests/workerd/cpp-ports/actor_sqlite.rs
@@ -298,7 +292,89 @@ jobs:
           CELLD_CONFORMANCE_STARTUP_TESTS: ${{ github.workspace }}/tests/p0/perf/listen_backlog.rs
           CELLD_CONFORMANCE_MAIN_TESTS: ${{ github.workspace }}/tests/p0/perf/pressure_hysteresis.rs
           CELLD_CONFORMANCE_NODE_LOG_TESTS: ${{ github.workspace }}/tests/p0/runtime/follower_directory_durability.rs
-          CELLD_CONFORMANCE_WORLD_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s0.rs
+          CELLD_CONFORMANCE_BUCKET_TESTS: ${{ github.workspace }}/tests/p0/runtime/bucket_backend.rs
           CELLD_CONFORMANCE_OWNERSHIP_TESTS: ${{ github.workspace }}/tests/p0/perf/capacity_lookup.rs
           CELLD_CONFORMANCE_WEBSOCKET_REGISTRY_TESTS: ${{ github.workspace }}/tests/p0/runtime/websocket_registration.rs
+          CELLD_CONFORMANCE_CALL_ORDER_TESTS: ${{ github.workspace }}/tests/p0/runtime/call_order.rs
+          CELLD_CONFORMANCE_TUNNEL_CANCEL_TESTS: ${{ github.workspace }}/tests/p0/runtime/tunnel_cancel.rs
+          CELLD_CONFORMANCE_SOCKET_CANCEL_TESTS: ${{ github.workspace }}/tests/p0/runtime/socket_cancel.rs
+          CELLD_CONFORMANCE_PRESENCE_CANCEL_TESTS: ${{ github.workspace }}/tests/p0/runtime/presence_cancel.rs
+          CELLD_CONFORMANCE_WAKE_GATE_TESTS: ${{ github.workspace }}/tests/p0/runtime/wake_gate.rs
+          CELLD_CONFORMANCE_WORLD_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s0.rs
+          CELLD_CONFORMANCE_SIM_STORE_TESTS: ${{ github.workspace }}/tests/p0/runtime/sim_store.rs
+          CELLD_CONFORMANCE_SIM_CELL_HOST_TESTS: ${{ github.workspace }}/tests/p0/runtime/sim_cell_host.rs
+          CELLD_CONFORMANCE_O3_ORACLE_TESTS: ${{ github.workspace }}/tests/p0/runtime/o3_oracle.rs
+          CELLD_CONFORMANCE_WORLD_S1_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s1.rs
+          CELLD_CONFORMANCE_WORLD_S2_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s2.rs
+          CELLD_CONFORMANCE_WORLD_S3_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s3.rs
+          CELLD_CONFORMANCE_WORLD_S4_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s4.rs
         run: cargo check --locked -p celld --all-targets
+
+  dst-t0:
+    name: World T0 replay and short horizons
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: dst-t0-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock') }}
+          restore-keys: dst-t0-${{ runner.os }}-
+      - name: Run pinned replay and double-run horizons
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/dst
+          deno run -A tests/ci/dst.ts t0 2>&1 | tee artifacts/dst/t0.log
+      - name: Retain a failing T0 log
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: dst-t0-log-${{ github.sha }}
+          path: artifacts/dst/t0.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  tooth-sweep:
+    name: World and decision-core tooth sweep
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: dst-teeth-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock', 'tests/dst/Cargo.lock') }}
+          restore-keys: dst-teeth-${{ runner.os }}-
+      - name: Require every registered sabotage to redden
+        run: deno run -A tests/ci/dst.ts tooth-sweep

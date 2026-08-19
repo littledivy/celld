@@ -1,5 +1,20 @@
 # v2 CI: what it has to cover
 
+## S4 deterministic tiers (2026-08-16)
+
+S4 adds the decision-tape operational layer to the two historical CI tiers.
+Trusted pushes run the World T0 and a separate tooth sweep. The nightly runs
+T1 after the complete private gate. The dated TLA+ snapshot remains an
+on-demand complement, not a CI gate. The T2 workflow stays disabled until an
+operator provisions and enables a dedicated host. These lanes retain failure
+logs. The planted S4 test exercises the portable bundle schema, but the lanes
+do not yet shrink an arbitrary S1-S3 failure into that bundle.
+
+The replay commands, artifact schema, red rules, ownership, privacy boundary,
+and external activation gates are in
+[`dst-operations.md`](dst-operations.md). The sections below retain the
+historical baseline and the broader release policy.
+
 **Summary.** v1's CI was `cargo test` at the repo root plus multi-node
 integration tests, and it found concurrency bugs by failing intermittently — the
 `flaky_test` macro, `wait_for_cluster_settle`, "does this make it less flaky on
@@ -10,43 +25,37 @@ invisible** — the ones that pass every functional test while silently costing
 money or losing data. A third job is new: **CI produces the published spec
 sheet**, so the datasheet is generated evidence rather than a claim.
 
-## Two tiers (2026-07-25)
+## Current repository tiers (updated 2026-08-19)
 
-Until today the only automated test execution was the release cron, so
-`main` could sit broken for fifteen minutes before anything noticed, and
-nothing ran on a pull request at all. CI is now tiered by cost:
+The automated repository checks have three cost and trust boundaries:
 
-- **Quick — `.github/workflows/ci.yml`, every push and pull request.**
-  Control-plane check + worker tests, engine unit tests, and the
-  simulator at 1,000 seeds *including the teeth meta-test*. The workflow also
-  runs the `celld-ltx` compatibility gate: the S3 dialect against a pinned
-  VersityGW fixture, and the LTX format against a pinned real `litestream`
-  binary (see the 2026-08-18 note below). Budget: five minutes. Anything slower
-  belongs in the release gate — a slow quick tier gets ignored, and an ignored
-  gate is the same as no gate.
-- **Full — `full-tests.yml`, nightly (08:00 UTC) and on demand
-  (`workflow_dispatch`); dispatch before staging a release. (Was
-  per-`main`-push through 2026-07-30; see the 2026-07-31 note below.)**
-  Everything
-  above plus the private conformance corpus, the deep simulation
-  (40,000 seeds — the faithful entry model needs ~2,050 steps per seed
-  against the old ~850, so this explores about as many total schedules as
-  100,000 did before, at 3.6 min instead of 8.7), and the alarm wake
-  end-to-end against pinned VersityGW v1.7.0 and the in-process `celld-ltx`
-  replicator. This real-process E2E exercises hibernation, SIGKILL recovery,
-  a boot scan, and entry cleanup, so it runs in Linux CI. It remains
-  non-blocking because its process timing is not a deterministic correctness
-  gate.
+- **Public CI — `.github/workflows/ci.yml`, every push and pull request.**
+  The workflow runs the control-plane and Worker checks, the public engine
+  workspace, the public ownership simulator, and both `celld-ltx`
+  compatibility oracles. A pull request does not execute the private World
+  corpus.
+- **Trusted-push DST — `.github/workflows/ci.yml`, every branch push.**
+  T0 replays S0 and the named S4 tape, then runs eight-seed S1 and S2 horizons
+  and the fixed 30-seed S3 horizon. A separate job runs every registered
+  private and decision-core tooth. Each job has a 45-minute hard timeout.
+- **Full — `full-tests.yml`, nightly at 08:00 UTC and on demand.**
+  The workflow runs the complete private gate, then T1 with 1,000 S1 seeds,
+  1,000 S2 seeds, 300 S3 seeds, and the complete tooth manifest. The
+  real-process alarm E2E remains non-blocking because process timing is not a
+  deterministic correctness gate. Dispatch this workflow on the exact release
+  commit before staging a release.
 
 ### Nightly cadence and watching it (2026-07-31)
 
 The full tier moved from per-`main`-push to **nightly (08:00 UTC) +
-`workflow_dispatch`**. It is ~20 minutes and was running on essentially
-every engine/test commit (and, with `cancel-in-progress: false`, queuing
-one full run per push) — CI minutes are not free. Determinism means a
-nightly cadence still catches regressions; the fast `ci.yml` tier still
-runs on every push and PR. Real distributed-systems validation lives in
-the on-demand real-fleet `tests/lab`, not here. The scheduled run
+`workflow_dispatch`**. Before S4 it took about 20 minutes and ran on
+essentially every engine/test commit (and, with `cancel-in-progress: false`,
+queued one full run per push) — CI minutes are not free. The current workflow
+has a six-hour hard timeout because T1 extends the complete private gate.
+Determinism means a nightly cadence still catches regressions; the public
+`ci.yml` jobs still run on every push and pull request. Real
+distributed-systems validation lives in the on-demand real-fleet `tests/lab`,
+not here. The scheduled run
 also skips itself when `main` is unchanged since the last full-tests run
 (a `changes` gate compares SHAs), so quiet days cost nothing.
 
@@ -72,8 +81,8 @@ load, and one engine lib-test run died with SIGTRAP mid-panic with the
 message lost to a truncated log — capture full corpus output when
 chasing it.
 
-The teeth meta-test deserves its place in the *quick* tier despite being
-a simulation of a simulation: it is what stands between the project and
+The teeth sweep deserves its per-trusted-push lane despite being a simulation
+of a simulation: it is what stands between the project and
 a corpus that certifies everything because it can no longer fail
 ([[test-vacuity-2026-07-25]]). It requires an actual violation line, not
 merely a non-zero exit — a compile error must not read as a caught bug.
@@ -92,8 +101,8 @@ rather than `cargo test` — so the README's claim that "the release gate builds
 the pinned binary and runs the real oracle" described nothing. Worse, the
 golden fixtures and the byte-exact v0.5.2 encoder/compactor/lz4 vectors live in
 `--lib`, and the only per-push `celld-ltx` invocation was `--test
-integration_s3`, so those ran nightly at best. (The engine job's workspace
-`cargo test` has been `if: ${{ false }}` since the rusty_v8 patch.)
+integration_s3`, so those ran nightly at best. At that time, the engine job's
+workspace `cargo test` was disabled by the temporary rusty_v8 patch.
 
 The `ltx-compatibility` job now installs litestream v0.5.16 from its published
 tarball, pinned by sha256 literal the way VersityGW is pinned by OCI digest,
@@ -158,10 +167,12 @@ Public and private CI have deliberately different jobs:
   repository's own `Release` workflow builds, attests, and drafts from the
   candidate ref ([[releases]]); nothing publishes from private CI.
 
-Both workflows cache Cargo downloads without caching the multi-gigabyte
-`target/` tree. The hidden tests run only after code reaches trusted `main`;
-running arbitrary pull-request code beside the private corpus would make the
-test source readable to that code.
+The private conformance, T0, tooth, and simulator steps keep their compiler
+output outside the Cargo caches. The public engine cache contains its public
+target only because the private type-check uses a separate temporary target.
+Pull-request jobs check out the monorepo, so repository access controls and the
+forking policy protect source confidentiality. Pull requests receive no
+deployment secrets and do not execute the private World targets.
 
 This is the green baseline, not the finished Tier 1 design. The quick workflow
 runs the provider-neutral `celld-ltx` S3 integration gate against VersityGW

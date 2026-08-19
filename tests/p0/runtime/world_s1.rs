@@ -41,7 +41,7 @@ const CELL: &str = "Counter:alpha";
 const WALL_START: i64 = 1_800_000_000_000;
 const MONO_START: u64 = 1_000;
 const MAX_STEPS: usize = 20_000;
-const TAPE_VERSION: u32 = 1;
+const TAPE_VERSION: u32 = 2;
 const DESIGN_SHA: &str = "5fb495b07fcfb808ca865a6c0d08cc5f388e2a8b";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +49,27 @@ struct TapeHeader {
     version: u32,
     engine_sha: String,
     design_sha: String,
+    config: TapeConfig,
     seed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TapeConfig {
+    node: String,
+    wall_start_ms: i64,
+    mono_start_ms: u64,
+    store_page_size: usize,
+}
+
+impl TapeConfig {
+    fn s1() -> Self {
+        Self {
+            node: NODE.to_string(),
+            wall_start_ms: WALL_START,
+            mono_start_ms: MONO_START,
+            store_page_size: 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +81,9 @@ struct DecisionTape {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Step {
-    ActorStart,
+    ActorStart {
+        incarnation: IncarnationId,
+    },
     Inject {
         label: String,
         cell: String,
@@ -105,6 +127,7 @@ enum Step {
         version: StoreVersion,
         observed_rows: Vec<String>,
     },
+    Quiesce,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -558,6 +581,7 @@ impl World {
     }
 
     fn start(&mut self, tape: &mut DecisionTape) -> Result<(), String> {
+        let incarnation = self.domain.incarnation().clone();
         let domain = self.domain.clone();
         domain.enter(|| self.actor.start(&mut self.actor_out));
         self.oracle.append("actor_start", self.domain.incarnation());
@@ -565,7 +589,7 @@ impl World {
         self.oracle.o4_steps += 1;
         self.drain_actor_output()?;
         self.capture_fence()?;
-        tape.steps.push(Step::ActorStart);
+        tape.steps.push(Step::ActorStart { incarnation });
         Ok(())
     }
 
@@ -701,7 +725,13 @@ impl World {
 
     fn apply(&mut self, step: &Step) -> Result<(), String> {
         match step {
-            Step::ActorStart => {
+            Step::ActorStart { incarnation } => {
+                if self.domain.incarnation() != incarnation {
+                    return Err(format!(
+                        "Actor incarnation diverged: tape {incarnation:?}, actual {:?}",
+                        self.domain.incarnation()
+                    ));
+                }
                 let domain = self.domain.clone();
                 domain.enter(|| self.actor.start(&mut self.actor_out));
                 self.oracle.append("actor_start", self.domain.incarnation());
@@ -829,6 +859,15 @@ impl World {
                 version,
                 observed_rows,
             } => self.run_o3_check(*version, observed_rows),
+            Step::Quiesce => {
+                if let Some(ready) = self.next_step() {
+                    return Err(format!(
+                        "World is not quiescent; next ready step is {ready:?}"
+                    ));
+                }
+                self.oracle.append("quiesce", ());
+                Ok(())
+            }
         }
     }
 
@@ -3103,6 +3142,13 @@ fn replay(tape: &DecisionTape) -> Result<RunArtifact, String> {
             tape.header.design_sha
         ));
     }
+    let config = TapeConfig::s1();
+    if tape.header.config != config {
+        return Err(format!(
+            "tape config {:?} does not match {config:?}",
+            tape.header.config
+        ));
+    }
     let engine_sha = engine_sha()?;
     if tape.header.engine_sha != engine_sha {
         return Err(format!(
@@ -3129,6 +3175,7 @@ fn tape_header(seed: u64) -> Result<TapeHeader, String> {
         version: TAPE_VERSION,
         engine_sha: engine_sha()?,
         design_sha: DESIGN_SHA.to_string(),
+        config: TapeConfig::s1(),
         seed,
     })
 }
@@ -4312,7 +4359,10 @@ fn record_websocket_failure_closure(seed: u64) -> Result<RunArtifact, String> {
 #[test]
 fn s1_world_records_replays_and_double_runs_the_real_single_node_path() {
     let first = record_smoke(0x51_5eed).expect("record the first S1 World");
-    assert!(matches!(first.tape.steps.first(), Some(Step::ActorStart)));
+    assert!(matches!(
+        first.tape.steps.first(),
+        Some(Step::ActorStart { .. })
+    ));
     assert!(matches!(
         first.outcomes.as_slice(),
         [DriverOutcome::Success { reads, .. }] if reads.iter().flatten().count() == 1
@@ -4866,18 +4916,52 @@ fn run_s1_sweep_seed(offset: u64) {
     let r5_seed = 0x55_1000_0000_u64.saturating_add(offset);
     let r1 = record_r1(r1_seed, client_order, restore_cut)
         .unwrap_or_else(|error| panic!("R1 seed {r1_seed:#x}: {error}"));
+    let r1_repeat = record_r1(r1_seed, client_order, restore_cut)
+        .unwrap_or_else(|error| panic!("repeat R1 seed {r1_seed:#x}: {error}"));
+    assert_same_s1_sweep_run("R1", r1_seed, &r1, &r1_repeat);
     assert!(r1
         .trace
         .iter()
         .any(|record| record.contains("runtime_stopped")));
     let r4 = record_r4(r4_seed).unwrap_or_else(|error| panic!("R4 seed {r4_seed:#x}: {error}"));
+    let r4_repeat =
+        record_r4(r4_seed).unwrap_or_else(|error| panic!("repeat R4 seed {r4_seed:#x}: {error}"));
+    assert_same_s1_sweep_run("R4", r4_seed, &r4, &r4_repeat);
     assert!(r4
         .trace
         .iter()
         .any(|record| record.contains("runtime_stopped")));
     let r5 = record_r5(r5_seed).unwrap_or_else(|error| panic!("R5 seed {r5_seed:#x}: {error}"));
+    let r5_repeat =
+        record_r5(r5_seed).unwrap_or_else(|error| panic!("repeat R5 seed {r5_seed:#x}: {error}"));
+    assert_same_s1_sweep_run("R5", r5_seed, &r5, &r5_repeat);
     assert!(r5
         .trace
         .iter()
         .any(|record| record.contains("runtime_stopped")));
+}
+
+fn assert_same_s1_sweep_run(
+    family: &str,
+    seed: u64,
+    first: &RunArtifact,
+    second: &RunArtifact,
+) {
+    assert_eq!(second.tape, first.tape, "{family} seed {seed:#x} tape");
+    assert_eq!(
+        second.trace_hash, first.trace_hash,
+        "{family} seed {seed:#x} trace hash"
+    );
+    assert_eq!(
+        second.trace, first.trace,
+        "{family} seed {seed:#x} trace"
+    );
+    assert_eq!(
+        second.outcomes, first.outcomes,
+        "{family} seed {seed:#x} outcomes"
+    );
+}
+
+mod s4 {
+    include!(env!("CELLD_CONFORMANCE_WORLD_S4_TESTS"));
 }
