@@ -58,6 +58,17 @@ export class Counter {
       });
       return new Response(null, { status: 101, webSocket: pair[1] });
     }
+    // The hibernatable counterpart of the socket above. The host accepts this
+    // one, so its frames are captured and released from the cell's barrier
+    // queue rather than held by an in-handler durability ticket, and its
+    // messages arrive at `webSocketMessage` below. The connect handler writes
+    // nothing, so the frames that handler later sends are the only thing that
+    // can reveal a write another request is still proving durable.
+    if (request && new URL(request.url).searchParams.has("ws-hibernatable")) {
+      const pair = new WebSocketPair();
+      this.state.acceptWebSocket(pair[0]);
+      return new Response(null, { status: 101, webSocket: pair[1] });
+    }
     // A read-only handler that reveals what it read through an outbound
     // fetch. It writes nothing, so only a gate that trails the cell's newest
     // pending write -- rather than this event's own write position -- can hold
@@ -77,6 +88,14 @@ export class Counter {
     return new Response(String(count + 1), {
       headers: { "content-type": "text/plain" },
     });
+  }
+
+  // Reads and answers, writing nothing. Whatever this frame carries has left
+  // the process for good.
+  async webSocketMessage(ws, message) {
+    if (String(message) === "peek") {
+      ws.send(String((await this.state.storage.get("count")) ?? 0));
+    }
   }
 }
 

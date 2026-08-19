@@ -29,6 +29,13 @@ these are the exhaustive-small-config complement.
 - _Alarm-consume ordering_ (2026-08-06): the FireAlarm path proves the consuming commit durable
   (plus the ownership re-read) before the core settles the alarm. Alarms are outside the model's
   scope entirely.
+- _Hibernatable WebSocket gate_ (2026-08-19): the runtime held hibernatable frames behind a
+  websocket-only queue that only a `webSocketMessage` handler's own write ever filled, so a write
+  from HTTP, RPC, or a peer did not hold them (#145). The model always forbade this —
+  `ws_hibernatable` is a gated channel in `Proposed.cfg` — but no config could express the shape, so
+  the checker had nothing to lose when the runtime diverged. `BreakWsGateUsesEventDelta` and
+  `BrokenWsEventDelta.cfg` are that tooth, the `ws_hibernatable` analogue of
+  `BreakResponseGateUsesEventDelta` for #138.
 - `CelldPersistence.cfg`'s README table below predates the proposal-stage invariants: the default
   config models the **pre-C1/C2/C3** protocol and now fails `FailedIsNotServed` by design (that is
   C3's bug). `Proposed.cfg` / `ProposedSplitBrain.cfg` are the configs that model what shipped. The
@@ -37,7 +44,7 @@ these are the exhaustive-small-config complement.
   tooth that had already fallen out. `BrokenPreviousEpochReuse` now **passes**, demonstrating
   upstream's analysis that the `took_over` snapshot guard is belt and braces, not load-bearing.
 
-`check.sh` pins every config's expected verdict (36 fast configs in ~30 s; `--full` adds two
+`check.sh` pins every config's expected verdict (42 fast configs in ~30 s; `--full` adds two
 exhaustive ones, minutes to much longer) and fails on any drift from the table.
 
 ## CelldAckFence.tla — a design-stage spec (2026-08-13, ours)

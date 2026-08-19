@@ -4478,6 +4478,62 @@ Deno.test("celld holds a read-only WebSocket frame that reveals a pending write"
   }
 });
 
+Deno.test(
+  "celld holds a hibernatable WebSocket frame behind another channel's pending write",
+  async () => {
+    // The `ws_hibernatable` channel of the same property, and the one case the
+    // other two cannot reach. The host accepts this socket, so its frames are
+    // captured and handed to the cell's barrier queue instead of taking an
+    // in-handler durability ticket. That queue only ever held writes a
+    // `webSocketMessage` handler made itself, so a write from any other
+    // channel was invisible to it -- here an ordinary HTTP request, whose
+    // value this frame reads and reveals.
+    const context = await startGatedSocket("gate-ws-hibernatable", "ws-hib");
+    const { s3, origin } = context;
+    const socket = new WebSocket(
+      `${origin.replace("http://", "ws://")}/counter?name=ws-hib&ws-hibernatable=1`,
+    );
+    let write: Promise<Response> | undefined;
+    try {
+      await socketEvent(socket, "open");
+      // Warmed after the socket is open, so the connect handler cannot leave a
+      // barrier of its own and the only pending write is the parked one below.
+      assertEquals(await (await fetch(`${origin}/counter?name=ws-hib`)).text(), "1");
+
+      const parked = await parkWrite(s3, `${origin}/counter?name=ws-hib`);
+      write = parked.write;
+      // Collected rather than latched: a single slot cannot tell one frame
+      // from two, and the gate must preserve how many frames leave and in
+      // what order, not merely that something eventually arrives.
+      const frames: string[] = [];
+      socket.addEventListener("message", (event) => {
+        frames.push(String((event as MessageEvent).data));
+      });
+      socket.send("peek");
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assertEquals(frames, [], "a WebSocket frame revealed a write that was not yet durable");
+      // Non-vacuous: a gate that closed the socket instead of holding the
+      // frame would satisfy the assertion above for the wrong reason.
+      assertEquals(
+        socket.readyState,
+        WebSocket.OPEN,
+        "the gate closed the socket instead of holding its frame",
+      );
+
+      s3.releaseStalledReplicaWrites();
+      assertEquals(await (await parked.write).text(), "2");
+      const deadline = Date.now() + 5_000;
+      while (frames.length === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assertEquals(frames, ["2"]);
+    } finally {
+      await write?.then((response) => response.text()).catch(() => {});
+      await stopGatedSocket(context, socket);
+    }
+  },
+);
+
 Deno.test("celld delivers the close reason a read-only close handler chose", async () => {
   // The close frame is the one frame whose destination dies with it: the
   // socket task drains the handler's output and then decides whether to echo

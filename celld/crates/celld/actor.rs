@@ -1015,11 +1015,16 @@ struct WsGate {
     barriers: VecDeque<WsBarrier>,
 }
 
-/// A gated write and the outbound frames held behind it. `settled` is `None`
-/// while the write's durability is unproven, `Some(true)` once proven (its
-/// frames may flush when it reaches the front), `Some(false)` on failure (the
-/// gate breaks). Frames from later non-writing messages accrete onto the
-/// newest barrier's `frames`, so they never overtake the write they trail.
+/// One `webSocketMessage` batch and the outbound frames held behind it.
+/// `settled` is `None` while the verdict is outstanding, `Some(true)` once the
+/// core proved every write the frames can reveal (they may flush when this
+/// barrier reaches the front), `Some(false)` on failure (the gate breaks).
+///
+/// Every batch gets its own barrier, including one that wrote nothing: the core
+/// decides what it trails, because only the core knows the writes other
+/// channels have outstanding on this cell. The queue keeps them in arrival
+/// order and drains only from the front, so a barrier settled early cannot
+/// overtake one still waiting.
 struct WsBarrier {
     request: u64,
     settled: Option<bool>,
@@ -1480,31 +1485,43 @@ impl Actor {
                 write_position,
                 reply,
             } => {
-                match write_position {
-                    // The handler wrote: open a barrier holding these frames and
-                    // gate on durability. A later `ReleaseResponse` settles it.
-                    Some(position) => {
-                        self.ws_gates
-                            .entry(scope.clone())
-                            .or_default()
-                            .barriers
-                            .push_back(WsBarrier {
-                                request,
-                                settled: None,
-                                frames,
-                            });
-                        self.ws_gated.insert(request, scope);
-                        self.drive(Event::Wrote { request, position }, out);
-                    }
-                    // No write: trail the newest pending write if one is open,
-                    // else the gate is open — flush now.
-                    None => match self.ws_gates.get_mut(&scope) {
-                        Some(gate) if !gate.barriers.is_empty() => {
-                            gate.barriers.back_mut().unwrap().frames.extend(frames);
-                        }
-                        _ => crate::js::ws_emit_batch(frames),
+                // Open a barrier for every batch, then let the core decide
+                // what it trails: its own write when the handler wrote, and
+                // otherwise the newest write still outstanding on this cell,
+                // whichever channel made it. The queue consulted here before
+                // was filled in one place -- the arm below that writes -- so it
+                // held only writes a `webSocketMessage` handler made itself,
+                // and an HTTP, RPC, or peer write on the same cell was
+                // invisible to a batch that only read.
+                //
+                // Both registrations happen before the drive, and must: `drive`
+                // runs the effects it produces synchronously, so a read with no
+                // barrier open on its cell is released inside the call below.
+                // Moved after it, that `Effect::ReleaseResponse` would find no
+                // `ws_gated` entry, fall through to the `gated_responses` map,
+                // match nothing, and strand these frames behind a barrier that
+                // nothing will ever settle.
+                self.ws_gates
+                    .entry(scope.clone())
+                    .or_default()
+                    .barriers
+                    .push_back(WsBarrier {
+                        request,
+                        settled: None,
+                        frames,
+                    });
+                self.ws_gated.insert(request, scope);
+                self.drive(
+                    match write_position {
+                        Some(position) => Event::Wrote { request, position },
+                        // A known gap remains on the other side of this
+                        // question: an alarm handler proves its own write
+                        // durable inline and registers no barrier with the
+                        // core, so a frame revealing one is released early.
+                        None => Event::ReadOutput { request },
                     },
-                }
+                    out,
+                );
                 let _ = reply.send(());
             }
             Message::ActivityFinished {

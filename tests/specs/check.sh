@@ -41,6 +41,7 @@ FAST_SET=(
   "BrokenLeaseGcDeletesOpenLog.cfg CelldLease.tla       fail" # dead-lease GC must tombstone a folded record, never delete it
   "Proposed.cfg              CelldPersistence.tla    pass"  # C1+C2+C3 (shipped 2026-08-06)
   "BrokenResponseEventDelta.cfg CelldPersistence.tla fail"  # #138: a reader starts inside the durability window
+  "BrokenWsEventDelta.cfg    CelldPersistence.tla    fail"  # #145: a hibernatable frame trails only its own handler's write
   "ProposedSplitBrain.cfg    CelldPersistence.tla    pass"  # ... even under split brain
   "CelldPersistence.cfg      CelldPersistence.tla    fail"  # pre-C1/C2/C3 defaults: FailedIsNotServed
   "GateOnlySplitBrain.cfg    CelldPersistence.tla    fail"

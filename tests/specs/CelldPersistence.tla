@@ -48,6 +48,11 @@ CONSTANTS
     BreakResponseGateUsesEventDelta,
                               \* gate a response only when the handler advances
                               \* the write position sampled at event start
+    BreakWsGateUsesEventDelta,
+                              \* the same break on the hibernatable WebSocket
+                              \* channel: hold a batch of frames only when the
+                              \* message handler itself wrote, so a write from
+                              \* any other channel does not hold them
     GatedChannels,            \* C2: which egress channels hold their effect
                               \* until the state it depends on is durable.
                               \* Anything outside this set leaves immediately.
@@ -270,13 +275,21 @@ StartResponse(n) ==
 \* hibernatable WebSocket handlers. `op_fetch` consults no write position at
 \* all: it enqueues the request immediately. GateOutboundEffects = FALSE is
 \* that behaviour.
+\*
+\* Holding a channel is not the same as holding it correctly. Both event-delta
+\* breaks below model a gate that is present and asks the wrong question: it
+\* compares the event's own start snapshot instead of what the cell holds, so
+\* an effect raised by a handler that only read leaves while another channel's
+\* write is still unproven. #138 was that shape on the response, #145 the same
+\* shape on hibernatable frames.
 ExternalEffect(n) ==
     /\ resident[n]
     /\ mem[n] # {}
     /\ \E channel \in Channels :
         /\ channel # "response" \/ responseActive[n]
         /\ channel \in GatedChannels =>
-             IF channel = "response" /\ BreakResponseGateUsesEventDelta
+             IF \/ channel = "response" /\ BreakResponseGateUsesEventDelta
+                \/ channel = "ws_hibernatable" /\ BreakWsGateUsesEventDelta
              THEN mem[n] = responseStart[n]
              ELSE mem[n] \subseteq Revealable(n)
     /\ escaped' = escaped \cup mem[n]

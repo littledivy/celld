@@ -2585,6 +2585,204 @@ fn a_reader_starting_inside_the_durability_window_trails_the_write() {
 }
 
 #[test]
+fn a_reader_follows_the_newest_of_two_open_gates_on_one_cell() {
+    // Two writes can be outstanding on one cell at once -- the DO contract
+    // permits concurrent requests, and logic/gate.rs says so outright. A read
+    // that starts after both must trail the NEWER one: the older proof says
+    // nothing about a position beyond it, so releasing on the older verdict
+    // would acknowledge state that is still unproven.
+    let mut state = State::new("n1", config(2));
+    resident_local(&mut state, 7, "a");
+    let first = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            position: 5,
+        },
+    ));
+    let first_op = op(&first);
+
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 8,
+                cell: "a".into(),
+            },
+        ),
+        vec![Effect::Complete {
+            request: 8,
+            result: Ok(Route::Local)
+        }]
+    );
+    let second = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 8,
+            position: 9,
+        },
+    ));
+    let second_op = op(&second);
+
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 9,
+                cell: "a".into(),
+            },
+        ),
+        vec![Effect::Complete {
+            request: 9,
+            result: Ok(Route::Local)
+        }]
+    );
+    assert!(on_event(&mut state, Event::ReadOutput { request: 9 }).is_empty());
+
+    // The older proof releases its own writer and nobody else. A reader bound
+    // to the oldest gate rather than the newest would come out here instead,
+    // one proof early and carrying a value position 5 does not cover.
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::DurableReached {
+                op: first_op,
+                result: Ok(5),
+                source: ProofSource::Fleet,
+            },
+        ),
+        vec![Effect::ReleaseResponse {
+            request: 7,
+            result: Ok(())
+        }]
+    );
+    state.validate().unwrap();
+
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::DurableReached {
+                op: second_op,
+                result: Ok(9),
+                source: ProofSource::Fleet,
+            },
+        ),
+        vec![
+            Effect::ReleaseResponse {
+                request: 8,
+                result: Ok(())
+            },
+            Effect::ReleaseResponse {
+                request: 9,
+                result: Ok(())
+            }
+        ]
+    );
+    state.validate().unwrap();
+}
+
+#[test]
+fn a_reset_from_one_gate_fails_the_follower_of_another() {
+    // A failed proof dooms every gate on the cell at that epoch, not only its
+    // own. That coupling is what makes "follow only the newest" sound: a
+    // reader bound to the newest gate is still failed when an OLDER write on
+    // the same cell cannot be proven, because the cell is reset out from under
+    // both. Lose the coupling and the shortcut in read_output becomes a hole.
+    let mut state = State::new("n1", config(2));
+    resident_local(&mut state, 7, "a");
+    let first = one(on_event(
+        &mut state,
+        Event::Wrote {
+            request: 7,
+            position: 5,
+        },
+    ));
+
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 8,
+                cell: "a".into(),
+            },
+        ),
+        vec![Effect::Complete {
+            request: 8,
+            result: Ok(Route::Local)
+        }]
+    );
+    assert!(!on_event(
+        &mut state,
+        Event::Wrote {
+            request: 8,
+            position: 9,
+        },
+    )
+    .is_empty());
+
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 9,
+                cell: "a".into(),
+            },
+        ),
+        vec![Effect::Complete {
+            request: 9,
+            result: Ok(Route::Local)
+        }]
+    );
+    assert!(on_event(&mut state, Event::ReadOutput { request: 9 }).is_empty());
+    // The reader's activity ends while both proofs are pending. Its gate pin
+    // outlives the activity, so the reset below still has it to fail.
+    assert!(on_event(&mut state, Event::ActivityFinished { request: 9 }).is_empty());
+    state.validate().unwrap();
+
+    let effects = on_event(
+        &mut state,
+        Event::DurableReached {
+            op: op(&first),
+            result: Err(Failure::Ambiguous),
+            source: ProofSource::Fleet,
+        },
+    );
+    assert_eq!(
+        effects[0],
+        Effect::ReleaseResponse {
+            request: 7,
+            result: Err(RequestError::DurabilityUnproven)
+        }
+    );
+    assert_eq!(
+        effects[1],
+        Effect::ReleaseResponse {
+            request: 8,
+            result: Err(RequestError::DurabilityUnproven)
+        }
+    );
+    assert_eq!(
+        effects[2],
+        Effect::ReleaseResponse {
+            request: 9,
+            result: Err(RequestError::DurabilityUnproven)
+        }
+    );
+    assert!(
+        matches!(
+            effects[3],
+            Effect::StopRuntime {
+                cause: StopCause::Reset,
+                ..
+            }
+        ),
+        "the doomed cell must stop its runtime: {effects:?}"
+    );
+    assert_eq!(effects.len(), 4);
+    state.validate().unwrap();
+}
+
+#[test]
 fn a_write_response_is_withheld_until_durable() {
     let mut state = State::new("n1", config(1));
     resident_local(&mut state, 7, "a");

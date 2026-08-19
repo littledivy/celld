@@ -288,11 +288,50 @@ struct Oracle {
     o1_client_observed: Vec<DriverOutcome>,
     o2_escapes: Vec<(EscapeChannel, BTreeSet<String>, CancellationContract)>,
     successful_gates: BTreeSet<(u64, u64)>,
+    committed_unproven: BTreeSet<u64>,
     pre_gate_escapes: Vec<(u64, EscapeChannel, u64)>,
     o4_steps: u64,
 }
 
 impl Oracle {
+    /// Record a local commit as unproven. This is the CELL's state, not any
+    /// one request's.
+    ///
+    /// The escape guard below used to ask whether the ESCAPING request had
+    /// written -- exactly the event-delta question the runtime got wrong in
+    /// #138 and #145. A handler that only reads has an empty write set, so
+    /// "escaped implies durable" held vacuously and a read-only escape
+    /// revealing another channel's pending write was invisible to this
+    /// harness. It is the reason the World did not catch #145.
+    ///
+    /// Every commit recorded here comes from a routed request's script, and
+    /// every such request takes a gate, so the set drains. An alarm handler's
+    /// write would not, because it proves durability inline and takes no gate
+    /// (#159) -- but the World models an alarm as an arm, `ScriptEffect::Alarm`,
+    /// never as a handler that commits, so no such entry can be created. If
+    /// that ever changes, exclude it here rather than letting it stick.
+    fn commit_unproven(&mut self, position: u64) {
+        self.committed_unproven.insert(position);
+    }
+
+    /// A proof covers every position at or below the one it proved, which is
+    /// the same rule `durable_reached` applies to a gated write. Fed from the
+    /// store's own proof observation, so the oracle does not depend on when the
+    /// driver notices.
+    fn proven_through(&mut self, position: u64) {
+        self.committed_unproven.retain(|pending| *pending > position);
+    }
+
+    /// A failed proof resets the cell and discards what it could not prove, so
+    /// nothing that survives can reveal those writes.
+    fn discard_unproven(&mut self) {
+        self.committed_unproven.clear();
+    }
+
+    fn holds_unproven_commit(&self) -> bool {
+        !self.committed_unproven.is_empty()
+    }
+
     fn append(&mut self, observation: &str, payload: impl Serialize) {
         let record = TraceRecord {
             sequence: self.records.len() as u64,
@@ -421,7 +460,7 @@ struct World {
     halt: Option<i32>,
     next_ws: u64,
     ws_receivers: BTreeMap<u64, mpsc::UnboundedReceiver<WsOut>>,
-    ws_intents: BTreeMap<u64, (EscapeIntent, u32)>,
+    ws_intents: BTreeMap<u64, (u64, EscapeIntent, u32)>,
     model_sabotages: BTreeSet<ModelSabotage>,
     harness_sabotages: BTreeSet<HarnessSabotage>,
     oracle: Oracle,
@@ -1183,6 +1222,7 @@ impl World {
                     position,
                     transformation,
                 } => {
+                    self.oracle.commit_unproven(*position);
                     self.oracle
                         .o1_local_commits
                         .push((*request, *position, transformation.clone()))
@@ -1201,6 +1241,8 @@ impl World {
                     self.released_waiters.remove(request);
                     if *ok {
                         self.oracle.successful_gates.insert((*request, *position));
+                    } else {
+                        self.oracle.discard_unproven();
                     }
                 }
                 DriverObservation::Escape {
@@ -1210,12 +1252,7 @@ impl World {
                     position,
                     cancellation,
                 } => {
-                    if !write_set.is_empty()
-                        && !self
-                            .oracle
-                            .successful_gates
-                            .contains(&(*request, *position))
-                    {
+                    if self.oracle.holds_unproven_commit() {
                         self.oracle
                             .pre_gate_escapes
                             .push((*request, channel.clone(), *position));
@@ -1235,7 +1272,7 @@ impl World {
                     self.gate_waiters.insert(*request, sender.clone());
                     self.released_waiters.remove(request);
                     self.ws_intents
-                        .insert(*socket, (intent.clone(), intent.frames));
+                        .insert(*socket, (*request, intent.clone(), intent.frames));
                 }
             }
             self.oracle.append(
@@ -1248,6 +1285,20 @@ impl World {
     fn capture_host(&mut self) {
         for observation in self.host.take_observations() {
             self.oracle.append("cell_host", &observation);
+            // The store's own proof, not the driver's view of it. A gate return
+            // reaches the driver only when its task is polled again, which is
+            // after the Actor has already released and flushed everything the
+            // proof covered -- including a WebSocket barrier, whose frames leave
+            // inside that same step. Clearing on the driver's return would flag
+            // those frames as escaping unproven when the proof that released
+            // them had already landed.
+            if let HostObservation::DurabilityProof {
+                durable: Some(position),
+                ..
+            } = &observation
+            {
+                self.oracle.proven_through(*position);
+            }
             if matches!(&observation, HostObservation::Stopped { .. }) {
                 self.runtime_stops = self.runtime_stops.saturating_add(1);
                 self.oracle.append("runtime_stopped", &observation);
@@ -1285,10 +1336,25 @@ impl World {
                             "ws_frame_delivered",
                             serde_json::json!({ "socket": socket, "kind": "text", "text": text }),
                         );
-                        if let Some((intent, remaining)) = self.ws_intents.get_mut(socket) {
-                            *remaining = remaining.saturating_sub(1);
-                            if *remaining == 0 {
-                                let intent = intent.clone();
+                        let escape = self.ws_intents.get_mut(socket).and_then(
+                            |(request, intent, remaining)| {
+                                *remaining = remaining.saturating_sub(1);
+                                (*remaining == 0).then(|| (*request, intent.clone()))
+                            },
+                        );
+                        if let Some((request, intent)) = escape {
+                            {
+                                // A delivered frame is an escape like any
+                                // other. It reaches the outside world through
+                                // the Actor's own queue rather than a driver
+                                // gate, so it never passed the guard above.
+                                if self.oracle.holds_unproven_commit() {
+                                    self.oracle.pre_gate_escapes.push((
+                                        request,
+                                        intent.channel.clone(),
+                                        intent.position,
+                                    ));
+                                }
                                 self.oracle
                                     .o2_escapes
                                     .push((
@@ -1311,7 +1377,7 @@ impl World {
                 }
             }
         }
-        self.ws_intents.retain(|_, (_, remaining)| *remaining > 0);
+        self.ws_intents.retain(|_, (_, _, remaining)| *remaining > 0);
     }
 
     fn drain_actor_output(&mut self) -> Result<(), String> {
@@ -2223,6 +2289,15 @@ fn gate_return_count(world: &World) -> usize {
         .count()
 }
 
+fn ws_frames_delivered(world: &World) -> usize {
+    world
+        .oracle
+        .records
+        .iter()
+        .filter(|record| record.contains("ws_frame_delivered"))
+        .count()
+}
+
 fn stage_overlapping_write(
     world: &mut World,
     tape: &mut DecisionTape,
@@ -2384,26 +2459,14 @@ fn record_request_write_set_isolation(seed: u64) -> Result<RunArtifact, String> 
     let gates_before = world.oracle.successful_gates.len();
     let escapes_before = world.oracle.o2_escapes.len();
     let returns_before = gate_return_count(&world);
-    let frames_before = world
-        .oracle
-        .records
-        .iter()
-        .filter(|record| record.contains("ws_frame_delivered"))
-        .count();
+    let frames_before = ws_frames_delivered(&world);
     stage_overlapping_write(
         &mut world,
         &mut tape,
         "overlap-websocket",
         vec![CellOp::WsSend { frames: 1 }],
     )?;
-    if world
-        .oracle
-        .records
-        .iter()
-        .filter(|record| record.contains("ws_frame_delivered"))
-        .count()
-        != frames_before
-    {
+    if ws_frames_delivered(&world) != frames_before {
         return Err("an overlapping WebSocket frame crossed before its gate".to_string());
     }
     world.release_held_ltx(&mut tape, false)?;
@@ -2424,6 +2487,62 @@ fn record_request_write_set_isolation(seed: u64) -> Result<RunArtifact, String> 
     if gate_return_count(&world) != returns_before + 1 {
         return Err("the overlapping WebSocket writer did not revalidate".to_string());
     }
+
+    // #145: a hibernatable frame from a request that starts AFTER the write
+    // commits. Its own positional delta is empty, so only a gate that trails
+    // the CELL's newest pending write can hold it.
+    //
+    // stage_overlapping_write cannot reach this shape. It injects the waiting
+    // request FIRST, so the write lands inside that request's event and its
+    // delta is non-zero -- the #138 shape, which the websocket-only queue
+    // happened to hold correctly. The order of the two injections is the whole
+    // difference between the bug the World caught and the one it did not.
+    //
+    // Every count here is relative. A hibernatable escape registers a gate
+    // waiter and never emits GateReturned, so `gate_waiters` keeps entries from
+    // earlier stages and an absolute count would compare against the wrong base.
+    let outcomes_before = world.outcomes.len();
+    let frames_before = ws_frames_delivered(&world);
+    let waiters_before = world.gate_waiters.len();
+    world.hold_next_ltx = true;
+    world.inject(
+        "workload/write-set/late-websocket/writer",
+        CELL,
+        vec![CellOp::Write { rows: 1 }],
+        &mut tape,
+    )?;
+    world.drive_until(&mut tape, |world| {
+        world.held_ltx.is_some() && world.gate_waiters.len() == waiters_before + 1
+    })?;
+    world.inject(
+        "workload/write-set/late-websocket/reader",
+        CELL,
+        vec![CellOp::WsSend { frames: 1 }],
+        &mut tape,
+    )?;
+    // Driven to the reader's completion, not to idle: the writer's upload is
+    // still parked, so the World does not quiesce with it outstanding.
+    world.drive_until(&mut tape, |world| {
+        world.outcomes.len() == outcomes_before + 1
+    })?;
+    if ws_frames_delivered(&world) != frames_before {
+        return Err(
+            "a hibernatable frame revealed a write another request had not proven".to_string(),
+        );
+    }
+    world.release_held_ltx(&mut tape, false)?;
+    world.drive_until(&mut tape, |world| {
+        world.outcomes.len() == outcomes_before + 2
+            && ws_frames_delivered(world) == frames_before + 1
+    })?;
+    world.drive_idle(&mut tape)?;
+    if !world.oracle.pre_gate_escapes.is_empty() {
+        return Err(format!(
+            "an escape crossed before the write it reveals was proven: {:?}",
+            world.oracle.pre_gate_escapes
+        ));
+    }
+
     Ok(RunArtifact {
         tape,
         trace_hash: world.oracle.hash(),
