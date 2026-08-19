@@ -34,7 +34,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjPath;
 use object_store::{
     Attribute, AttributeValue, Attributes, ClientOptions, ObjectStore, PutMultipartOpts,
-    PutOptions, PutPayload,
+    PutOptions, PutPayload, RetryConfig,
 };
 
 use crate::error::{Error, Result};
@@ -48,6 +48,26 @@ use super::ReplicaClient;
 
 /// The standard Litestream S3 metadata key for an LTX header timestamp.
 const METADATA_KEY_TIMESTAMP: &str = "litestream-timestamp";
+
+/// The retry policy every replica store uses.
+///
+/// object_store defaults to 10 retries under a 180-second ceiling. That suits
+/// a client whose caller has nowhere else to go. A replica store always has
+/// somewhere else to go: a failed segment read is retried by the restore that
+/// asked for it, and a failed upload is retried by the next replication turn,
+/// so a long ladder inside one request buys nothing and delays the answer.
+///
+/// The ceiling matters most on a request a person is waiting for. A read-only
+/// cell inspection reaches this store, and a definite failure under the
+/// default policy takes seconds of pure backoff before the caller learns
+/// anything. Three attempts still absorb an ordinary transient error.
+pub fn replica_retry_config() -> RetryConfig {
+    RetryConfig {
+        max_retries: 3,
+        retry_timeout: std::time::Duration::from_secs(30),
+        ..RetryConfig::default()
+    }
+}
 
 /// The same key with an underscore, for Azure Blob Storage. An Azure blob
 /// metadata name must be a C# identifier, so it cannot hold a hyphen, and
@@ -271,6 +291,7 @@ impl ObjectStoreConfig {
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&self.bucket)
             .with_region(region)
+            .with_retry(replica_retry_config())
             // Path-style ⇔ NOT virtual-hosted-style (s3/replica_client.go:258-263).
             .with_virtual_hosted_style_request(!self.force_path_style)
             // object_store disables S3 conditional puts by default. Keep the

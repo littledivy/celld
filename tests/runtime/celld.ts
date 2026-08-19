@@ -776,7 +776,6 @@ function s3Environment(s3: S3Fixture, node: string): Record<string, string> {
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
 }
 
@@ -918,7 +917,6 @@ const bucketBootCredentials = {
   AWS_SECRET_ACCESS_KEY: "fixture-secret",
   AWS_REGION: "auto",
   AWS_EC2_METADATA_DISABLED: "true",
-  AWS_MAX_ATTEMPTS: "1",
 };
 
 Deno.test("celld serves a deployed wasm module as a compiled import", async () => {
@@ -1031,6 +1029,13 @@ async function waitForReplica(s3: S3Fixture): Promise<void> {
   throw new Error("the replicator did not publish a replica");
 }
 
+/** How many times the replica lane has fetched an LTX object. */
+function ltxObjectReads(s3: S3Fixture): number {
+  return s3.requests.filter(
+    (request) => request.method === "GET" && request.key.includes("/ltx/"),
+  ).length;
+}
+
 Deno.test("celld enrolls and serves with managed storage credentials", async () => {
   const s3 = new S3Fixture();
   s3.requiredSignedAccessKey = "managed-access";
@@ -1075,7 +1080,6 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
     AWS_REGION: "poisoned-region",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   }, ["--control-plane"]);
   try {
     const servingDeadline = Date.now() + 5_000;
@@ -1196,6 +1200,11 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
       activeResult.preview.rows[0],
     );
     s3.failReplicaReads = true;
+    // Count the attempts, not the elapsed time. The retry policy is what
+    // bounds this path, and a count is exact where a stopwatch is a race:
+    // the store answers at once, so every extra attempt is pure backoff the
+    // caller waits through. The default policy sent eleven.
+    const ltxReadsBefore = ltxObjectReads(s3);
     const hungInspection = control.explorer({
       operation: "inspect_cell",
       cell_id: resident.id,
@@ -1211,9 +1220,45 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
       const failedInspection = await hungInspection;
       assertEquals(failedInspection.ok, false);
       assertEquals(failedInspection.error, "inspection_failed");
+      const attempts = ltxObjectReads(s3) - ltxReadsBefore;
+      assert(
+        attempts <= 6,
+        `a definite replica read must stop retrying; it made ${attempts} attempts`,
+      );
     } finally {
       s3.failReplicaReads = false;
     }
+
+    // A store that answers with an error is bounded by the replica retry
+    // policy. A store that stops answering is not, so the exploration carries
+    // a deadline of its own. Without it this request never completes, and the
+    // presence loop runs the handler inline, so every later message waits
+    // behind it.
+    s3.stallReplicaReads = true;
+    const stalledInspection = control.explorer({
+      operation: "inspect_cell",
+      cell_id: resident.id,
+      table: "notes",
+    });
+    try {
+      const startedAtMs = Date.now();
+      const timedOut = await stalledInspection;
+      const elapsedMs = Date.now() - startedAtMs;
+      assertEquals(timedOut.ok, false);
+      assertEquals(
+        timedOut.error,
+        "inspection_timed_out",
+        "a stalled store must end the exploration with a deadline, not silence",
+      );
+      assert(
+        elapsedMs < 7_000,
+        `the deadline must land before the caller gives up; took ${elapsedMs}ms`,
+      );
+    } finally {
+      s3.stallReplicaReads = false;
+      s3.releaseStalledReplicaReads();
+    }
+
     assertEquals(
       await (await fetch(`${managed.origin}/counter?name=managed`)).text(),
       "2",
@@ -1262,7 +1307,6 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
       AWS_SESSION_TOKEN: "poisoned-ambient-session",
       AWS_REGION: "poisoned-region",
       AWS_EC2_METADATA_DISABLED: "true",
-      AWS_MAX_ATTEMPTS: "1",
     });
     assert(diagnosed.success, diagnosed.stderr);
     assert(diagnosed.stdout.includes("ok peer node-managed"));
@@ -1303,7 +1347,6 @@ Deno.test("celld accepts a supported managed SQLite migration", async () => {
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
     AWS_REGION: "poisoned-region",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   }, ["--control-plane"]);
   try {
     const completion = await waitForManagedCommandCompletion(control);
@@ -1357,7 +1400,6 @@ async function assertManagedDeploymentRefused(
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
     AWS_REGION: "poisoned-region",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   }, ["--control-plane"]);
   try {
     assertEquals(await (await fetch(`${managed.origin}/`)).text(), "existing-deployment");
@@ -1463,7 +1505,6 @@ Deno.test("celld reloads a live managed deployment notification", async () => {
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
     AWS_REGION: "poisoned-region",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   }, ["--control-plane"]);
   try {
     const initial = await (await fetch(`${managed.origin}/`)).json() as Record<string, unknown>;
@@ -1592,7 +1633,6 @@ Deno.test("celld rebuilds every managed adapter after a live credential rotation
     AWS_SESSION_TOKEN: "poisoned-ambient-session",
     AWS_REGION: "poisoned-region",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   }, ["--control-plane"]);
   try {
     assertEquals(await (await fetch(`${managed.origin}/`)).text(), expectedBody);
@@ -1691,7 +1731,6 @@ Deno.test("celld restores a taken-over cell through the production replicator", 
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -1755,7 +1794,6 @@ Deno.test("celld redispatches around a dead owner without running a request twic
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
 
@@ -1973,7 +2011,6 @@ Deno.test("celld renews its node lease while the diagnostic sink is blocked", as
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -2196,7 +2233,6 @@ Deno.test("celld halts instead of resurrecting a node lease a request flood star
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -2423,7 +2459,6 @@ Deno.test("celld streams a forwarded response instead of buffering it", async ()
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const owner = await start(
@@ -2482,7 +2517,6 @@ Deno.test("celld deploys and serves the existing lab Worker through the fleet CL
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const deployed = await new Deno.Command(binary, {
     args: [
@@ -2564,7 +2598,6 @@ const probeCredentials = {
   AWS_SECRET_ACCESS_KEY: "fixture-secret",
   AWS_REGION: "auto",
   AWS_EC2_METADATA_DISABLED: "true",
-  AWS_MAX_ATTEMPTS: "1",
 };
 
 function probeBucketArgs(s3: S3Fixture, extra: string[] = []) {
@@ -2774,7 +2807,6 @@ Deno.test("a managed node reports why it refused to serve", async () => {
       CELLD_NODE: "node-managed-violation",
       CELLD_PRESENCE_HEARTBEAT_MS: "50",
       AWS_EC2_METADATA_DISABLED: "true",
-      AWS_MAX_ATTEMPTS: "1",
     },
     stdout: "piped",
     stderr: "piped",
@@ -2853,7 +2885,6 @@ Deno.test("celld serves deployed assets, Worker-first routes, and the assets bin
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -2933,7 +2964,6 @@ Deno.test("celld serves an asset-only deployment without a user Worker", async (
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -3044,7 +3074,6 @@ Deno.test("celld co-hosts deployed service fetch, RPC, vars, and Durable Objects
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -3156,7 +3185,6 @@ Deno.test("celld carries a WebSocket upgrade across a service binding", async ()
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -3958,7 +3986,6 @@ Deno.test("celld gates every co-hosted Durable Object write, not just the first"
       AWS_SECRET_ACCESS_KEY: "fixture-secret",
       AWS_REGION: "auto",
       AWS_EC2_METADATA_DISABLED: "true",
-      AWS_MAX_ATTEMPTS: "1",
       CELLD_NODE: "gate-cohost",
       CELLD_TEST_DATA_DIR: dataDir,
     },
@@ -4502,7 +4529,6 @@ Deno.test("celld hibernates a covered alarm and wakes it without a request", asy
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -4585,7 +4611,6 @@ async function evictionUnderSync(sync: string): Promise<{ before: number; after:
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const { child, origin } = await start(
@@ -4637,7 +4662,6 @@ Deno.test("celld refuses to hibernate a cell with no replica objects", async () 
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const { child, origin } = await start(
@@ -4701,7 +4725,6 @@ Deno.test("celld resets a cell rather than keep state it cannot prove durable", 
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const { child, origin } = await start(
@@ -4782,7 +4805,6 @@ Deno.test("celld withholds the alarm acknowledgement until the wake entry lands"
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -4865,7 +4887,6 @@ Deno.test("celld fires an alarm the caller was promised even if the node is kill
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -4952,7 +4973,6 @@ Deno.test("celld cold-restores acknowledged writes made by an RPC method", async
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -5041,7 +5061,6 @@ Deno.test("celld cold-restores every acknowledged write after a SIGKILL", async 
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {
@@ -5123,7 +5142,6 @@ Deno.test("celld holds an acknowledged deleteAll to the same durability bar", as
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const first = await start(
@@ -5171,7 +5189,6 @@ Deno.test("celld boot scan restores and fires a hibernated alarm", async () => {
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = [
     "--bucket",
@@ -6256,7 +6273,6 @@ Deno.test("a cron fires once per fleet, not once per node", async () => {
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
   };
   const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
   const deployed = await new Deno.Command(binary, {

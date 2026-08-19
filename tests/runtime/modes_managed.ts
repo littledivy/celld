@@ -77,7 +77,6 @@ export async function managedStartupFailureStatesAreSpecific(): Promise<void> {
         CELLD_CONFIG_DIR: configDirectory,
         TMPDIR: runtimeDirectory,
         AWS_EC2_METADATA_DISABLED: "true",
-        AWS_MAX_ATTEMPTS: "1",
         RUST_LOG: "celld=info",
       },
       stdout: "piped",

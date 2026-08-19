@@ -126,6 +126,11 @@ export class S3Fixture {
   /// Reject replica reads: a restore that cannot fetch its LTX objects must
   /// surface a failure instead of wedging or fabricating empty state.
   failReplicaReads = false;
+  /// Hang replica reads instead of answering them. A store that stops
+  /// answering cannot be distinguished from a slow one by retrying, so the
+  /// caller needs a deadline of its own. Release with
+  /// `releaseStalledReplicaReads`.
+  stallReplicaReads = false;
   /// Accept `If-Match` / `If-None-Match` and then ignore them: every write
   /// applies and answers a fresh etag. This is DigitalOcean Spaces
   /// (denoland/celld#137), the failure the conformance probe exists for --
@@ -141,6 +146,7 @@ export class S3Fixture {
   readonly stalledNodeLeaseWrites: Array<() => void> = [];
   readonly stalledWakeWrites: Array<() => void> = [];
   readonly stalledReplicaWrites: Array<() => void> = [];
+  readonly stalledReplicaReads: Array<() => void> = [];
   #etag = 1;
   #upload = 1;
 
@@ -195,6 +201,10 @@ export class S3Fixture {
 
   releaseStalledReplicaWrites(): void {
     for (const release of this.stalledReplicaWrites.splice(0)) release();
+  }
+
+  releaseStalledReplicaReads(): void {
+    for (const release of this.stalledReplicaReads.splice(0)) release();
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -282,6 +292,9 @@ export class S3Fixture {
       });
     }
     if (request.method === "GET") {
+      if (this.stallReplicaReads && key.includes("/ltx/")) {
+        await new Promise<void>((resolve) => this.stalledReplicaReads.push(resolve));
+      }
       if (this.failReplicaReads && key.includes("/ltx/")) {
         return new Response("<Error><Code>InternalError</Code></Error>", {
           status: 500,

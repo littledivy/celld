@@ -803,9 +803,8 @@ pub(crate) enum CasVerdict {
 /// The replica-lane store for a `gs://` fleet bucket: its own transport
 /// and connection pool, authenticated like [`Bucket::open`]'s gs:// path
 /// (OAuth via Application Default Credentials or the `GOOGLE_*` env),
-/// with the same default retry policy the S3 replica lane gets from its
-/// litestream-ported config in `ltx_repl`. Replica writes are plain puts,
-/// so retries stay on.
+/// with the same bounded retry policy the S3 replica lane uses. Replica
+/// writes are plain puts, so retries stay on.
 pub(crate) fn gcs_replica_store(bucket: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
     gcs_replica_store_with_builder(GoogleCloudStorageBuilder::from_env(), bucket)
 }
@@ -819,6 +818,7 @@ fn gcs_replica_store_with_builder(
     Ok(Arc::new(
         builder
             .with_bucket_name(bucket)
+            .with_retry(celld_ltx::client::object_store::replica_retry_config())
             .build()
             .context("build gcs replica store")?,
     ))
@@ -826,9 +826,8 @@ fn gcs_replica_store_with_builder(
 
 /// The replica-lane store for an `az://` fleet bucket: its own transport
 /// and connection pool, authenticated like [`Bucket::open`]'s az:// path,
-/// with the same default retry policy the S3 replica lane gets from its
-/// litestream-ported config in `ltx_repl`. Replica writes are plain puts,
-/// so retries stay on.
+/// with the same bounded retry policy the S3 replica lane uses. Replica
+/// writes are plain puts, so retries stay on.
 pub(crate) fn azure_replica_store(container: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
     azure_replica_store_with_env(&AzureEnv::from_process(), container)
 }
@@ -841,6 +840,7 @@ fn azure_replica_store_with_env(
 ) -> anyhow::Result<Arc<dyn ObjectStore>> {
     Ok(Arc::new(
         azure_builder_for(env, container)?
+            .with_retry(celld_ltx::client::object_store::replica_retry_config())
             .build()
             .context("build azure replica store")?,
     ))

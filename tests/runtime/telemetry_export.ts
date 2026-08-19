@@ -209,7 +209,6 @@ async function parquetLeg(duckdbBin: string): Promise<void> {
     AWS_SECRET_ACCESS_KEY: "fixture-secret",
     AWS_REGION: "auto",
     AWS_EC2_METADATA_DISABLED: "true",
-    AWS_MAX_ATTEMPTS: "1",
     CELLD_TEST_SCRIPT_PATH: `${work}/app.js`,
     CELLD_TEST_DO_CLASSES: "Probe",
     CELLD_TEST_DO_BINDINGS: "PROBE=Probe",

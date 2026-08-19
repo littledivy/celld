@@ -1165,6 +1165,16 @@ async fn lease_shadow_observation(runtime: &PresenceRuntime) -> serde_json::Valu
     }
 }
 
+/// How long a read-only exploration can spend in object storage.
+///
+/// A person waits for this answer in the Managed Control Plane, and the
+/// presence read loop runs the handler inline, so an exploration that never
+/// finishes holds every later presence message behind it. The bounded replica
+/// retry policy already keeps an ordinary failure well under this, therefore
+/// reaching this deadline means the store stopped answering rather than
+/// answering with an error.
+const EXPLORER_STORAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn handle_explorer_request(
     message: &serde_json::Value,
     runtime: &PresenceRuntime,
@@ -1190,7 +1200,23 @@ async fn handle_explorer_request(
                 }
                 _ => return explorer_error(request_id, "invalid_request"),
             };
-            list_durable_cells(&runtime.s3, cursor).await
+            match tokio::time::timeout(
+                EXPLORER_STORAGE_DEADLINE,
+                list_durable_cells(&runtime.s3, cursor),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    warn!(
+                        event = "control_plane_explorer_deadline",
+                        request_id,
+                        operation = "list_cells",
+                        "read-only exploration passed its storage deadline"
+                    );
+                    return explorer_error(request_id, "inspection_timed_out");
+                }
+            }
         }
         Some("inspect_cell") => {
             let Some(cell) = message
@@ -1238,7 +1264,25 @@ async fn handle_explorer_request(
                     Err(error) => Err(anyhow!("active inspection task failed: {error}")),
                 }
             } else {
-                match replication.restore_snapshot(cell).await {
+                let restored = match tokio::time::timeout(
+                    EXPLORER_STORAGE_DEADLINE,
+                    replication.restore_snapshot(cell),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        warn!(
+                            event = "control_plane_explorer_deadline",
+                            request_id,
+                            operation = "inspect_cell",
+                            cell,
+                            "read-only exploration passed its storage deadline"
+                        );
+                        return explorer_error(request_id, "inspection_timed_out");
+                    }
+                };
+                match restored {
                     Ok(Some(snapshot)) => {
                         let cell = cell.to_string();
                         match tokio::task::spawn_blocking(move || {
