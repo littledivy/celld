@@ -353,6 +353,22 @@ impl Default for Cell {
     }
 }
 
+/// The last cut the walk down took, and what the node looked like when it did.
+///
+/// The measurement travels with the value because the two are not comparable.
+/// When the latches change, so does the number the walk down reads, and
+/// comparing a fresh resident set size against a stale in-use figure finds them
+/// flat by coincidence.
+#[derive(Clone, Copy, Debug)]
+struct ShedCut {
+    /// The measurement `bytes` was read from.
+    metric: pressure::Metric,
+    /// What that measurement said at the cut.
+    bytes: u64,
+    /// The residency the cut was taken at.
+    cells: usize,
+}
+
 /// All authoritative coordination state for the first vertical slice.
 pub struct State {
     node: NodeId,
@@ -467,15 +483,10 @@ pub struct State {
     /// last measured rather than aiming at a cell count that means nothing to
     /// it.
     shed_floor: usize,
-    /// The measurement the current shed floor was set from, and its value. A
-    /// later latched sample compares against this: a completed cut that left
-    /// the number flat makes another cut futile.
-    ///
-    /// The measurement travels with the value because the two are not
-    /// comparable. When the latches change, so does the number the walk down
-    /// reads, and comparing a fresh resident set size against a stale in-use
-    /// figure finds them flat by coincidence.
-    shed_cut: Option<(pressure::Metric, u64, usize)>,
+    /// The cut the current shed floor was set from. A later latched sample
+    /// compares against this: a completed cut that left the number flat makes
+    /// another cut futile.
+    shed_cut: Option<ShedCut>,
     /// Which ceilings are latched. Held apart from `shed_reason`, which names
     /// only the more serious crossing.
     latches: pressure::Latches,
@@ -3736,23 +3747,17 @@ impl State {
             pressure::Metric::InUse => load.in_use_bytes,
             pressure::Metric::Rss => load.rss_bytes,
         };
-        if self
-            .shed_cut
-            .is_some_and(|(previous, _, _)| previous != metric)
-        {
+        if self.shed_cut.is_some_and(|cut| cut.metric != metric) {
             self.shed_cut = None;
         }
-        if let Some((_, cut_bytes, cut_cells)) = self.shed_cut {
+        if let Some(cut) = self.shed_cut {
             let cut_landed = self.occupied() <= self.shed_floor && self.eviction_permits.is_empty();
             // A rising sample re-arms the walk down: the projection was built
             // from a measurement that no longer describes the node, so take a
             // fresh baseline. The band absorbs the jitter of a live sample and
             // decides nothing about what a cut must achieve.
-            let rose = sample_bytes > cut_bytes.saturating_add(cut_bytes / 100);
-            if cut_landed
-                && !rose
-                && !self.shedding_can_reach_resume_line(metric, sample_bytes, cut_bytes, cut_cells)
-            {
+            let rose = sample_bytes > cut.bytes.saturating_add(cut.bytes / 100);
+            if cut_landed && !rose && !self.shedding_can_reach_resume_line(cut, sample_bytes) {
                 return;
             }
         }
@@ -3760,7 +3765,11 @@ impl State {
         // of what was just measured, because the effect of an eviction on the
         // sample is not visible until the next one.
         self.shed_floor = pressure::PressureConfig::release_target(load.resident_cells);
-        self.shed_cut = Some((metric, sample_bytes, load.resident_cells));
+        self.shed_cut = Some(ShedCut {
+            metric,
+            bytes: sample_bytes,
+            cells: load.resident_cells,
+        });
         self.shed_toward_floor(effects);
     }
 
@@ -3803,16 +3812,10 @@ impl State {
     /// working set is the right answer there. A lagging sample under-reports
     /// the yield for a sample or two, and the walk down survives that because
     /// a stop takes no fresh baseline: the sample keeps falling against the
-    /// `cut_bytes` of the last cut until the memory that came back late has
-    /// landed against it.
-    fn shedding_can_reach_resume_line(
-        &self,
-        metric: pressure::Metric,
-        sample_bytes: u64,
-        cut_bytes: u64,
-        cut_cells: usize,
-    ) -> bool {
-        let Some(resume_line) = self.config.pressure.resume_line(metric) else {
+    /// bytes of the last cut until the memory that came back late has landed
+    /// against it.
+    fn shedding_can_reach_resume_line(&self, cut: ShedCut, sample_bytes: u64) -> bool {
+        let Some(resume_line) = self.config.pressure.resume_line(cut.metric) else {
             // Unreachable: `walk_metric` only names a measurement whose ceiling
             // is configured. With no line, the safe answer is that shedding
             // buys nothing, so the caller keeps the working set.
@@ -3827,11 +3830,11 @@ impl State {
         if self.can_empty_an_isolate() {
             return true;
         }
-        let removed = cut_cells.saturating_sub(self.occupied());
+        let removed = cut.cells.saturating_sub(self.occupied());
         if removed == 0 {
             // Only a node holding nothing arrives here. Reaching this call
-            // means `occupied` is at or below `release_target(cut_cells)`,
-            // which sits strictly below `cut_cells` for any residency but
+            // means `occupied` is at or below `release_target(cut.cells)`,
+            // which sits strictly below `cut.cells` for any residency but
             // zero, so zero is the one residency where a cut can vacate
             // nothing and still be measured. It vacated nothing because there
             // was nothing to vacate, so there is no yield to project and the
@@ -3844,7 +3847,7 @@ impl State {
             // down carry on, the way the isolate arm above does.
             return true;
         }
-        let returned = cut_bytes.saturating_sub(sample_bytes);
+        let returned = cut.bytes.saturating_sub(sample_bytes);
         // One division, at the end: a per-cell yield rounded to a whole number
         // first is zero for any cell worth less than a byte more than the
         // rounding, which reports every walk down on a large node as futile.
