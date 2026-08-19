@@ -359,8 +359,8 @@ where
 /// loses the header. The next read then treats a payload byte as a frame header
 /// and the stream never realigns. Earlier versions of both callers read the
 /// socket in the same `tokio::select!` as the cell's outbound queue, which drops
-/// the losing future on every iteration; `tests/p0/runtime/socket_cancel.rs`
-/// fails against that shape.
+/// the losing future on every iteration; a test that cancels a read
+/// mid-payload fails against that shape.
 ///
 /// One async block therefore owns each direction. The halves are split so that
 /// the writer can write while the reader reads, and the writer stops on a signal
@@ -656,8 +656,8 @@ where
 /// advanced and loses the header. The next read then treats a payload byte as
 /// a frame header and the stream never realigns. An earlier version of this
 /// function ran both reads in one `tokio::select!`, which drops the losing
-/// future on every iteration; `tests/p0/runtime/tunnel_cancel.rs` fails against
-/// that shape.
+/// future on every iteration; a test that cancels a read mid-payload fails
+/// against that shape.
 ///
 /// One task therefore owns each direction. The halves are split so that a task
 /// can write to a socket while the other task reads it, and neither read is

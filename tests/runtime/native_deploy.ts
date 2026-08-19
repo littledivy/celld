@@ -774,6 +774,180 @@ const wasmAgain = await deploy(wasmProject, esbuild, s3.origin());
 assert.equal(wasmAgain.code, 0, wasmAgain.output);
 assert.match(wasmAgain.output, new RegExp(`Current Version ID: ${wasmVersion}`));
 
+// ---- D1 -----------------------------------------------------------------
+// A D1 database is a cell of the runtime-supplied __D1Database class, so
+// declaring the binding is the whole configuration: no durable_objects entry
+// and no migrations. The deploy side has to synthesize both.
+const d1Project = `${workspace}/d1-project`;
+await Deno.mkdir(d1Project, { recursive: true });
+await Deno.writeTextFile(
+  `${d1Project}/index.js`,
+  `export default {
+     async fetch(_request, env) {
+       return Response.json(await env.DB.prepare("SELECT 1 AS n").first());
+     },
+   };`,
+);
+const writeD1Config = (config: unknown) =>
+  Deno.writeTextFile(
+    `${d1Project}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "d1-demo",
+      main: "index.js",
+      compatibility_date: "2026-08-12",
+      ...(config as Record<string, unknown>),
+    }),
+  );
+
+await writeD1Config({
+  d1_databases: [
+    {
+      binding: "DB",
+      database_name: "ledger",
+      // Accepted and ignored: celld has no account to scope an id to.
+      database_id: "00000000-0000-0000-0000-000000000000",
+    },
+    // A second binding onto the same database must not duplicate the class.
+    { binding: "ALIAS", database_name: "ledger" },
+    { binding: "OTHER", database_name: "audit" },
+  ],
+});
+const d1Deploy = await deploy(d1Project, esbuild, s3.origin());
+assert.equal(d1Deploy.code, 0, d1Deploy.output);
+const d1Version = d1Deploy.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];
+assert.ok(d1Version, d1Deploy.output);
+const d1Manifest = JSON.parse(s3.text(`deploy/d1-demo/${d1Version}/manifest.json`));
+
+// The reserved class is declared exactly once however many bindings there
+// are, and it is SQLite-backed so the cell gets a database.
+assert.deepEqual(d1Manifest.do_classes, ["__D1Database"]);
+assert.deepEqual(d1Manifest.sqlite_classes, ["__D1Database"]);
+
+// A D1 deployment names its capability (celld#29 review, N3), the cron-v1
+// pattern: a node without the reserved class must reject the manifest at
+// deploy rather than fail every env.DB call at request time.
+assert.ok(
+  (d1Manifest.required_features as string[]).includes("d1-v1"),
+  `required_features must carry d1-v1: ${JSON.stringify(d1Manifest.required_features)}`,
+);
+assert.deepEqual(d1Manifest.raw_metadata.migrations, {
+  new_sqlite_classes: ["__D1Database"],
+});
+
+// The binding metadata carries the name that addresses the cell, and drops
+// database_id rather than passing it through as if it meant something.
+const d1Bindings = (d1Manifest.raw_metadata.bindings as Array<
+  Record<string, string>
+>).filter((binding) => binding.type === "d1");
+assert.deepEqual(d1Bindings, [
+  { type: "d1", name: "DB", database_name: "ledger" },
+  { type: "d1", name: "ALIAS", database_name: "ledger" },
+  { type: "d1", name: "OTHER", database_name: "audit" },
+]);
+
+// A malformed D1 config must be refused before anything reaches the bucket.
+const writesBeforeD1Refusals = s3.writes.length;
+const invalidD1: Array<{ label: string; config: unknown; error: RegExp }> = [
+  {
+    label: "non-array",
+    config: { d1_databases: { binding: "DB", database_name: "ledger" } },
+    error: /config `d1_databases` must be an array/,
+  },
+  {
+    label: "no binding",
+    config: { d1_databases: [{ database_name: "ledger" }] },
+    error: /d1 database has no `binding`/,
+  },
+  {
+    label: "invalid binding name",
+    config: { d1_databases: [{ binding: "9bad", database_name: "ledger" }] },
+    error: /invalid d1 binding name: "9bad"/,
+  },
+  {
+    // The whole point of decision 2: a config copied from a Cloudflare
+    // account carries only database_id, and celld must say so rather than
+    // silently address a cell named by a UUID.
+    label: "database_id without database_name",
+    config: {
+      d1_databases: [{ binding: "DB", database_id: "abc-123" }],
+    },
+    error: /has no `database_name`.*not by `database_id`/s,
+  },
+  {
+    label: "empty database_name",
+    config: { d1_databases: [{ binding: "DB", database_name: "" }] },
+    error: /has an empty `database_name`/,
+  },
+  {
+    label: "reserved class in durable_objects",
+    config: {
+      d1_databases: [{ binding: "DB", database_name: "ledger" }],
+      durable_objects: {
+        bindings: [{ name: "SHADOW", class_name: "__D1Database" }],
+      },
+    },
+    error: /`__D1Database` is reserved for D1/,
+  },
+  {
+    label: "reserved class in migrations",
+    config: {
+      d1_databases: [{ binding: "DB", database_name: "ledger" }],
+      migrations: [{ tag: "v1", new_sqlite_classes: ["__D1Database"] }],
+    },
+    error: /`__D1Database` is reserved for D1/,
+  },
+  {
+    // The refusal must not depend on `d1_databases` being present: the
+    // harness registers the reserved class in every isolate, so this binding
+    // would silently resolve to a D1 database cell, not to SHADOW.
+    label: "reserved class in durable_objects without d1_databases",
+    config: {
+      durable_objects: {
+        bindings: [{ name: "SHADOW", class_name: "__D1Database" }],
+      },
+    },
+    error: /`__D1Database` is reserved for D1/,
+  },
+  {
+    // Configs get copied and hand-edited; the second DB would otherwise win
+    // silently by env assignment order.
+    label: "duplicate d1 binding name",
+    config: {
+      d1_databases: [
+        { binding: "DB", database_name: "ledger" },
+        { binding: "DB", database_name: "audit" },
+      ],
+    },
+    error: /duplicate d1 binding name: "DB"/,
+  },
+  {
+    // A name in both d1_databases and another binding table deployed
+    // cleanly, and env assignment order decided which object the Worker got
+    // (celld#29 review follow-up, S1). Cross-type collisions among the
+    // other binding types are still unchecked; wiki/designs/d1.md records
+    // the gap.
+    label: "d1 binding name shared with a durable object binding",
+    config: {
+      d1_databases: [{ binding: "DB", database_name: "ledger" }],
+      durable_objects: {
+        bindings: [{ name: "DB", class_name: "Counter" }],
+      },
+    },
+    error: /binding name "DB" is declared both in `d1_databases`/,
+  },
+];
+for (const invalid of invalidD1) {
+  await writeD1Config(invalid.config);
+  const result = await deploy(d1Project, esbuild, s3.origin());
+  assert.equal(result.code, 1, `${invalid.label} was accepted:\n${result.output}`);
+  assert.match(result.output, invalid.error, invalid.label);
+}
+assert.equal(
+  s3.writes.length,
+  writesBeforeD1Refusals,
+  "a refused D1 config must not write to the bucket",
+);
+
 await s3.server.shutdown();
 await Deno.remove(workspace, { recursive: true });
 await Deno.remove(runtime, { recursive: true });

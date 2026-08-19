@@ -42,7 +42,7 @@ pub(crate) struct NodeLeaseWire {
     pub(crate) peer_protocol: u16,
     #[serde(default, rename = "ownership_index_generation")]
     pub(crate) generation: String,
-    /// The folded node log (wiki/designs/lease-fold.md): absent until the
+    /// The folded node log: absent until the
     /// session's first fleet open. Every writer of this record carries it
     /// through unchanged except the log tier itself and recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,8 +127,8 @@ pub struct BucketOwnership {
     probe_public_key: String,
     live: Arc<LiveLoad>,
     lease_ttl_ms: u64,
-    /// The full folded log object this node's OWN lease record carries
-    /// (wiki/designs/lease-fold.md), tagged with a publish sequence.
+    /// The full folded log object this node's OWN lease record carries,
+    /// tagged with a publish sequence.
     /// Renewals snapshot (seq, object) ONCE when they serialize the wire
     /// body, and the applied notification reports the seq of the body
     /// that actually landed — never a re-read of this slot, which is what

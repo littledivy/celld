@@ -1,0 +1,16 @@
+{
+  "name": "d1-durability",
+  "main": "./index.js",
+  "compatibility_date": "2026-08-12",
+  // No `durable_objects` and no `migrations`: the D1 database is a cell of a
+  // runtime-supplied class, so declaring the binding is the whole
+  // configuration. `database_id` is accepted and ignored, exactly as a config
+  // copied from a Cloudflare account would carry it.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ledger",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}

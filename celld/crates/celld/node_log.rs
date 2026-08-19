@@ -104,8 +104,8 @@ pub fn eviction_policy_from_env() -> anyhow::Result<celld_logic::log_evict::Evic
 
 // ── The record ──────────────────────────────────────────────────────────────
 //
-// Since the lease-fold (wiki/designs/lease-fold.md) the log record LIVES in
-// the node lease record: nodes/<node>.json carries a folded `log` object
+// Since the lease-fold, the log record LIVES in the node lease record:
+// nodes/<node>.json carries a folded `log` object
 // beside its authority fields, and a session's identity is the record's
 // generation. Reading "session X/G" means reading X's lease and answering
 // None unless it still carries generation G — a replaced record is a

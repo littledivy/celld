@@ -128,6 +128,8 @@ compactor, retention, and epoch-GC plan),
 [`zero-downtime-upgrades.md`](designs/zero-downtime-upgrades.md) (portable
 binary replacement and live application-version transition),
 [`wake-entry-consume.md`](designs/wake-entry-consume.md),
+[`d1.md`](designs/d1.md) (a SQL binding onto a reserved cell, and the five
+parts of it that are not thin),
 [`github-pr-previews.md`](designs/github-pr-previews.md).
 
 Rejected, with the reasons worth not re-litigating:

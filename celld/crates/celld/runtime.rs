@@ -538,8 +538,20 @@ impl RuntimeManager {
         let region: Arc<str> = Arc::from(region);
         let primary_script = worker.script_name.clone();
         let primary_classes = worker.do_classes.clone();
+        // Only classes the user declared can be a bare-id default. The
+        // runtime-supplied `__D1Database` rides in `do_classes` so that its
+        // namespace key is minted, and counting it here made adding any D1
+        // binding flip a one-class project past the `len == 1` test — every
+        // `/do/<bare-id>` request then failed with "requires exactly one
+        // configured Durable Object class" for a config that still declared
+        // exactly one.
+        let user_classes: Vec<&String> = worker
+            .do_classes
+            .iter()
+            .filter(|class| class.as_str() != crate::deploy::D1_CLASS)
+            .collect();
         let default_do_class =
-            (worker.do_classes.len() == 1).then(|| Arc::from(worker.do_classes[0].as_str()));
+            (user_classes.len() == 1).then(|| Arc::from(user_classes[0].as_str()));
         let config = Arc::new(
             WorkerConfig::new(worker)
                 .with_services(services)

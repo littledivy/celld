@@ -14,6 +14,7 @@ pub mod assets;
 pub mod asyncrt;
 pub mod bucket;
 pub mod control_plane;
+pub mod d1_cli;
 pub mod dead_node_gc;
 pub mod deploy;
 pub mod env_vars;

@@ -1036,7 +1036,7 @@ async fn presence_session(
 /// loses the header. The next read then treats a payload byte as a frame header
 /// and the stream never realigns. An earlier version of this session read the
 /// socket in the same `tokio::select!` as the heartbeat timer, so every tick
-/// dropped a read in progress; `tests/p0/runtime/presence_cancel.rs` fails
+/// dropped a read in progress; a test that cancels a read mid-payload fails
 /// against that shape.
 ///
 /// One async block therefore owns each direction, and the socket is split so

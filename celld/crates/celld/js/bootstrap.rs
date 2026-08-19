@@ -200,7 +200,7 @@ pub(super) fn inject_namespace_keys(
     cell.set(scope, script_key.into(), script_value.into());
     for class_name in do_classes {
         let class_key = v8::String::new(scope, class_name).unwrap();
-        let namespace_key = format!("cells:v1:{}:{script_name}:{class_name}", script_name.len(),);
+        let namespace_key = super::namespace_key(script_name, class_name);
         let namespace_key = v8::String::new(scope, &namespace_key).unwrap();
         if !keys
             .set(scope, class_key.into(), namespace_key.into())
@@ -279,6 +279,7 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
     let script_name = config.script_name.as_str();
     let bindings = config.bindings.as_slice();
     let r2_bindings = config.r2_bindings.as_slice();
+    let d1_bindings = config.d1_bindings.as_slice();
     let ai_binding = config.ai_binding.as_deref();
     let vars = config.vars.as_slice();
     let services = config.services.as_slice();
@@ -294,6 +295,12 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         }
         for name in r2_bindings {
             lines.push_str(&format!("e[{:?}] = __makeR2Bucket({:?});\n", name, name));
+        }
+        for (name, database) in d1_bindings {
+            lines.push_str(&format!(
+                "e[{:?}] = __makeD1Database({:?});\n",
+                name, database
+            ));
         }
         if let (Some(name), Ok(url)) = (ai_binding, std::env::var("CELLD_AI_URL")) {
             lines.push_str(&format!("e[{:?}] = __makeAiBinding({:?});\n", name, url));

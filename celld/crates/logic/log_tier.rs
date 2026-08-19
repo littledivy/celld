@@ -219,13 +219,12 @@ pub fn takeover_gate(record: Option<&LogRecord>) -> TakeoverGate {
 }
 
 /// What the maintenance loop must do with its OWN session's record before
-/// it may open a fleet ensemble. The record is keyed by (node, generation)
-/// — wiki/designs/spec-driven-simplification.md, finding 1 — so the only
-/// record this session can ever read here is one it wrote itself: absent
-/// on the session's first open, present for a within-session
-/// reconfiguration. A predecessor session's record is a dead session's
-/// record like any other, recovered by the sweep or the takeover
-/// interlock, never stepped past here — which is what deleted the
+/// it may open a fleet ensemble. The record is keyed by (node,
+/// generation), so the only record this session can ever read here is one
+/// it wrote itself: absent on the session's first open, present for a
+/// within-session reconfiguration. A predecessor session's record is a
+/// dead session's record like any other, recovered by the sweep or the
+/// takeover interlock, never stepped past here — which is what deleted the
 /// RecoverFirst arm, the revive/reopen guard, and the recovery epoch pin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaintainStep {

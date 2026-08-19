@@ -152,10 +152,9 @@ pub struct NodeLeaseRecord {
     /// Per-process generation; production stores this in
     /// `ownership_index_generation`.
     pub generation: String,
-    /// The folded node-log state (wiki/designs/lease-fold.md): `None`
-    /// means this session never opened a fleet log — it never acked past
-    /// the bucket. Anything not sealed gates a takeover of this node's
-    /// cells behind node-log recovery.
+    /// The folded node-log state: `None` means this session never opened
+    /// a fleet log — it never acked past the bucket. Anything not sealed
+    /// gates a takeover of this node's cells behind node-log recovery.
     pub log_state: Option<crate::log_tier::LogState>,
     /// Object version observed by the read. Empty only in synthetic events.
     pub etag: String,
@@ -293,7 +292,7 @@ pub enum Timer {
 /// Which mechanism proved a gated write durable. The fences differ: the
 /// fleet's follower ensemble arbitrates (a takeover seals a member first),
 /// the bucket only stores — so bucket proofs verify ownership before any
-/// reveal and fleet proofs need not (`tests/specs/CelldAckFence.tla`).
+/// reveal and fleet proofs need not; a TLA+ spec checks the pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofSource {
     Fleet,

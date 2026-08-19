@@ -709,8 +709,7 @@ impl LtxRepl {
             restored = true;
         } else if !fresh {
             // Restore the newest durable epoch's full contiguous chain. The
-            // epoch seal that once capped this read is deleted
-            // (wiki/designs/spec-driven-simplification.md, finding 2): the
+            // epoch seal that once capped this read is deleted: the
             // cut it fixed defended only never-acked resurrection — not a
             // promise anyone holds — and under the log tier late arrival of
             // ACKED rows into a per-cell prefix is normal (recovery gathers,

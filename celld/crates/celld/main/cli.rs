@@ -35,6 +35,7 @@ pub(crate) enum Action {
         read_only: bool,
     },
     Deploy(Vec<String>),
+    D1(Vec<String>),
     Connect(Vec<String>),
     Credentials(Vec<String>),
     Token(Vec<String>),
@@ -49,6 +50,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         let arguments = arguments[1..].to_vec();
         match action {
             "deploy" => return Ok(Action::Deploy(arguments)),
+            "d1" => return Ok(Action::D1(arguments)),
             "connect" => return Ok(Action::Connect(arguments)),
             "credentials" => return Ok(Action::Credentials(arguments)),
             "token" => return Ok(Action::Token(arguments)),
@@ -224,6 +226,8 @@ pub(crate) fn print_help() {
 USAGE:
   celld --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+  celld d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
+  celld d1 execute DATABASE --command SQL [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
   celld diagnose --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
 
 Production install: celld --bucket s3://NAME [OPTIONS]

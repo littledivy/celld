@@ -127,6 +127,14 @@ const stages: Record<string, () => Promise<void>> = {
       cwd: celldRepo,
       env: privateTestEnv,
     }),
+  // The D1 differential oracle: the same matrix Worker under celld and under
+  // workerd's real D1 (miniflare, pinned), reports deep-compared. First run
+  // downloads miniflare and workerd into Deno's global cache.
+  d1: () =>
+    run("deno", ["test", "-A", `${runtimeRoot}/runtime/d1_differential.ts`, "--", celld], {
+      cwd: celldRepo,
+      env: privateTestEnv,
+    }),
   assets: () => harness("assets_runtime"),
   modes: () => harness("runtime_modes"),
   // Real-consumer gates for both telemetry exports: DuckDB reads the

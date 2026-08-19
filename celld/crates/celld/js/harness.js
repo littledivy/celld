@@ -3721,6 +3721,288 @@ globalThis.__cell = {
   makeNamespace,
   release: __cellRelease,
 };
+// ---- D1 -----------------------------------------------------------------
+// A D1 database is a cell of a runtime-supplied Durable Object class, so it
+// inherits ownership, fencing, LTX replication, RPO=0 acknowledgement and
+// pressure shedding from the cell it already is. This half is the server;
+// `__makeD1Database` below is the client the binding hands to a Worker.
+//
+// Everything SQL goes through the one `__d1_run` op. The engine owns the
+// statement walk, the row and byte caps, and the meta snapshot, all inside
+// one execution — the previous shape assembled these from the general
+// SqlStorage ops, and every seam between them was a contract only convention
+// enforced.
+
+// The error families applications match on. A message that already carries
+// one must pass through unwrapped: wrapping again would bury the family the
+// application is matching under a second D1_ERROR prefix.
+const __d1IsFamilyError = (message) =>
+  /^D1_([A-Z]+_)*(ERROR|NOTFOUND): /.test(String(message));
+
+const __d1Error = (message, cause) => {
+  const error = new Error("D1_ERROR: " + String(message));
+  error.cause = cause !== undefined ? cause : new Error(String(message));
+  return error;
+};
+
+// A typed refusal from the engine: `{family, message}` becomes the Error the
+// application sees, with `.cause` carrying the bare message as upstream does.
+const __d1Failure = (failure) => {
+  const error = new Error(failure.family + ": " + failure.message);
+  error.cause = new Error(failure.message);
+  return error;
+};
+
+const __d1Run = (scope, request) => {
+  const response = JSON.parse(__d1_run(scope, JSON.stringify(request)));
+  if (response.error) throw __d1Failure(response.error);
+  return response.ok;
+};
+
+class __D1DatabaseCell {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+  // Takes an array so that `batch()` can ride this same method, and the
+  // same turn, when it lands.
+  __d1Query(statements) {
+    const scope = this.ctx.storage.sql._scope;
+    return statements.map((statement) =>
+      __d1Run(scope, {
+        mode: "prepared",
+        sql: String(statement.sql),
+        params: statement.params || [],
+        first: !!statement.first,
+      })
+    );
+  }
+  // The CLI's way in. `celld d1` signs each request with the fleet secret
+  // and sends it to a live node's `/__d1/<scope>` route, which verifies the
+  // signature and then forwards to the owner over the same dispatch `/do/`
+  // uses — so the CLI needs no ownership logic and the database is reached
+  // the way a Worker reaches it. The unauthenticated `/do/` route refuses a
+  // D1 scope outright: this cell answers arbitrary SQL, and its scope is an
+  // HMAC over names that sit in the project's config, so the scope itself
+  // is no secret.
+  async fetch(request) {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ error: "D1_ERROR: invalid request body" }, { status: 400 });
+    }
+    try {
+      let result;
+      if (body.migrate !== undefined) {
+        result = this.__d1Migrate(
+          String(body.migrate.name),
+          String(body.migrate.sql),
+          String(body.migrate.table || "d1_migrations"),
+        );
+      } else if (body.exec !== undefined) {
+        // The CLI asks for rows; the Worker binding's exec() never does.
+        result = __d1Run(this.ctx.storage.sql._scope, {
+          mode: "exec",
+          sql: String(body.exec.sql),
+          rows: !!body.exec.rows,
+        });
+      } else {
+        result = this.__d1Query(body.statements || []);
+      }
+      return Response.json({ result });
+    } catch (error) {
+      return Response.json({ error: String(error && error.message || error) }, { status: 400 });
+    }
+  }
+  __d1Exec(source) {
+    const result = __d1Run(this.ctx.storage.sql._scope, {
+      mode: "exec",
+      sql: String(source),
+      rows: false,
+    });
+    return { count: result.count, duration: result.duration };
+  }
+  // Apply one migration and record it. The engine runs the file, the
+  // bookkeeping insert (the name is a bound parameter, so a file name never
+  // reaches SQL text) and the BEGIN IMMEDIATE .. COMMIT bracket in one
+  // request, so a migration that fails part-way rolls back whole and the
+  // operator fixes the file and re-runs. Without the transaction the
+  // statements that DID land are exactly the ones a re-run trips over.
+  __d1Migrate(name, source, table) {
+    return __d1Run(this.ctx.storage.sql._scope, {
+      mode: "migrate",
+      name,
+      sql: source,
+      table,
+    });
+  }
+}
+
+__cell.classes.__D1Database = __D1DatabaseCell;
+// RPC on a stub needs `extends DurableObject` or the js_rpc flag. This class
+// is the runtime's own, so grant it here instead of making every D1 user set
+// a compatibility flag to reach their database.
+__cell.doExports.__D1Database = true;
+
+// Validate and encode bind values once, at the public boundary, exactly as
+// upstream does (workerd d1-api.ts). Byte-shaped values become byte arrays —
+// the wire format for a BLOB bind — and anything unsupported throws
+// D1_TYPE_ERROR here, before any SQL runs. The first version deferred this
+// to a JSON round-trip whose fallthrough was SQL NULL, so a Uint8Array bind
+// stored NULL and nothing said so.
+const __d1BindValue = (value) => {
+  const kind = typeof value;
+  if (kind === "number") {
+    // A non-finite number has no JSON form, so it crosses as null and
+    // stores SQL NULL. Upstream does the same (bind(NaN) selects typeof
+    // "null"); making it explicit here turns the conversion from an
+    // accident of JSON.stringify into a pinned decision.
+    return Number.isFinite(value) ? value : null;
+  }
+  if (kind === "string") return value;
+  if (kind === "boolean") return value ? 1 : 0;
+  if (kind === "object") {
+    if (value === null) return value;
+    if (
+      Array.isArray(value) &&
+      value.every((byte) => typeof byte === "number" && byte >= 0 && byte < 256)
+    ) {
+      return value;
+    }
+    if (value instanceof ArrayBuffer) {
+      return Array.from(new Uint8Array(value));
+    }
+    // A typed view binds its ELEMENT values, each truncated to a byte —
+    // Int8Array([-1]) stores 0xff, Float32Array([1.5]) stores 0x01 — not
+    // its underlying byte window, so Uint16Array([65, 66]) stores 2 bytes
+    // and not 4. Upstream behaves this way (verified against workerd's D1;
+    // the differential suite pins it), and the bare Array.from that
+    // preceded this produced elements the engine then refused as bytes.
+    if (ArrayBuffer.isView(value)) return Array.from(Uint8Array.from(value));
+  }
+  const error = new Error(
+    `D1_TYPE_ERROR: Type '${kind}' not supported for value '${value}'`,
+  );
+  error.cause = new Error(`Type '${kind}' not supported for value '${value}'`);
+  throw error;
+};
+
+class D1PreparedStatement {
+  constructor(database, sql, params) {
+    Object.defineProperty(this, "_database", { value: database });
+    Object.defineProperty(this, "_sql", { value: sql });
+    Object.defineProperty(this, "_params", { value: params });
+  }
+  bind(...values) {
+    return new D1PreparedStatement(
+      this._database,
+      this._sql,
+      values.map(__d1BindValue),
+    );
+  }
+  async _run(first) {
+    const results = await this._database._query([
+      { sql: this._sql, params: this._params, first },
+    ]);
+    return results[0];
+  }
+  async all() {
+    const result = await this._run();
+    return {
+      success: true,
+      meta: result.meta,
+      results: result.rows.map((row) => __d1Shape(result.columns, row)),
+    };
+  }
+  async run() {
+    return await this.all();
+  }
+  async first(column) {
+    // `first: true` keeps one row on the cell side, so only that row crosses
+    // the isolate boundary and the row cap cannot fire for a first().
+    const result = await this._run(true);
+    if (result.rows.length === 0) return null;
+    const row = __d1Shape(result.columns, result.rows[0]);
+    if (column === undefined) return row;
+    // The check runs on the shaped object, as upstream's does, so a column
+    // named like an Object.prototype member behaves the same here as there.
+    if (row[column] === undefined) {
+      const error = new Error(
+        `D1_COLUMN_NOTFOUND: Column not found (${column})`,
+      );
+      error.cause = new Error("Column not found");
+      throw error;
+    }
+    return row[column];
+  }
+  async raw(options) {
+    const result = await this._run();
+    return options && options.columnNames
+      ? [result.columns, ...result.rows]
+      : result.rows;
+  }
+}
+
+// Object.fromEntries, not property assignment: assigning to a column named
+// `__proto__` would walk the prototype chain and silently drop the value,
+// while fromEntries defines an own property whatever the name.
+const __d1Shape = (columns, row) =>
+  Object.fromEntries(row.map((value, index) => [columns[index], value]));
+
+// Named so SDKs that sniff a binding by `constructor.name` recognise it.
+class D1Database {
+  constructor(databaseName) {
+    Object.defineProperty(this, "_databaseName", { value: databaseName });
+  }
+  // Resolved per call rather than cached: a cell can move between calls, and
+  // `getByName` is the same cost the Durable Object path already pays.
+  get _stub() {
+    return __cell.makeNamespace("__D1Database").getByName(this._databaseName);
+  }
+  async _query(statements) {
+    try {
+      return await this._stub.__d1Query(statements);
+    } catch (error) {
+      if (__d1IsFamilyError(error && error.message)) throw error;
+      throw __d1Error(String(error && error.message || error), error);
+    }
+  }
+  prepare(sql) {
+    return new D1PreparedStatement(this, String(sql), []);
+  }
+  async exec(sql) {
+    try {
+      return await this._stub.__d1Exec(String(sql));
+    } catch (error) {
+      if (__d1IsFamilyError(error && error.message)) throw error;
+      throw __d1Error(String(error && error.message || error), error);
+    }
+  }
+  // batch() and dump() are async on Cloudflare, so they reject rather than
+  // throw: `db.batch(...).catch(handler)` must reach its handler. withSession()
+  // returns a session synchronously upstream, so it throws synchronously —
+  // rejecting would surface as `session.prepare is not a function` instead.
+  async batch() {
+    throw __d1Error(
+      "batch() is not implemented in celld yet; it must run as one " +
+        "transaction with one durable acknowledgement, and that is not built",
+    );
+  }
+  withSession() {
+    throw __d1Error(
+      "withSession() is not implemented in celld yet; a celld D1 database " +
+        "is one cell with one writer and no read replicas",
+    );
+  }
+  async dump() {
+    throw __d1Error(
+      "dump() is not implemented in celld; the database is a SQLite file in " +
+        "your own bucket",
+    );
+  }
+}
+
+globalThis.__makeD1Database = (databaseName) => new D1Database(databaseName);
 // `cloudflare:workers` module surface. The DO base class sets ctx/env the
 // way `class X extends DurableObject` expects; env aliases the cell env.
 globalThis.__cf = {

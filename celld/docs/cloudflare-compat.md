@@ -23,10 +23,10 @@ gaps have marks below.
 | **Durable Objects** | The stateful core. SQLite storage, alarms, inbound hibernatable WebSockets, outbound `ws:`/`wss:` WebSocket clients (constructor and `fetch()` upgrade), one writer for each cell, names as addresses, RPC methods on stubs. |
 | **Static assets** | Immutable files, served from the fleet bucket: `assets.directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, plus `_headers` and `_redirects`. An asset-only project deploys without a Worker. |
 | **Worker Loader (Code Mode)** | Experimental. Bind a loader with `CELLD_WORKER_LOADER`. A Worker can then start sandboxed isolates at runtime. See [Dynamic Worker loading](#dynamic-worker-loading-code-mode). |
+| **D1** | Partial. `d1_databases` bindings give `prepare`, `bind`, `all`, `first`, `run`, `raw` and `exec`. The `celld d1` command runs SQL and migrations. See [D1](#d1). |
 
-Planned: **D1** (a D1 database is a Durable Object with a SQL API; celld
-already has the hard part), **Workflows** (durable execution over cells
-and alarms), **Queues** (a Durable Object shape; if demand appears).
+Planned: **Workflows** (durable execution over cells and alarms),
+**Queues** (a Durable Object shape; if demand appears).
 
 A note on durable execution, because the two terms are close. A
 durable-execution engine (Temporal, Restate, Azure Durable Functions)
@@ -57,7 +57,7 @@ by category:
 | API | status |
 | --- | --- |
 | Fetch, Request, Response, Headers | **Yes.** Gaps: `Response.redirect()`, `Response.error()`, and the `cache` request option are missing. |
-| Bindings (`env`) | **Yes** for Durable Objects, service bindings, `vars`, assets. Other binding types are out of scope (see Services). |
+| Bindings (`env`) | **Yes** for Durable Objects, service bindings, `vars`, assets, and D1. Other binding types are out of scope (see Services). |
 | Context (`ctx`) | **Yes**: `waitUntil`, `props`, `exports`. `passThroughOnException()` is accepted but has no effect. There is no CDN behind it. `ctx.facets` is absent (see Facets). |
 | Handlers | `fetch`, `alarm`, `scheduled` (cron), `webSocketMessage`/`Close`/`Error`, RPC methods. **No** `queue`, `tail`, or `email` handlers. See [cron triggers](#cron-triggers). |
 | RPC | **Yes**, for most of the surface. See [RPC](#rpc). |
@@ -102,6 +102,114 @@ boundaries yet`. Callbacks, `RpcTarget` instances and promise pipelining
 all work through `ctx.exports`, which shares the isolate. The
 [`rpc` example](https://github.com/denoland/celld/tree/main/examples/rpc)
 shows each of these.
+
+## D1
+
+A D1 database is a cell. The cell holds one SQLite database, and celld
+replicates that database to the fleet bucket. Therefore a D1 database
+gets the fencing, the replication, and the durable write acknowledgement
+of a Durable Object.
+
+Declare a database with the `d1_databases` key:
+
+```jsonc
+{
+  "d1_databases": [
+    { "binding": "DB", "database_name": "ledger" }
+  ]
+}
+```
+
+The `database_name` value is the address of the cell. celld accepts a
+`database_id` value and ignores it, because celld has no account to hold
+an identifier. Two bindings with one `database_name` value therefore
+reach one database.
+
+These methods are available: `prepare()`, `bind()`, `all()`, `first()`,
+`run()`, `raw()`, and `exec()`. A statement result carries `meta` with
+`duration`, `rows_read`, `rows_written`, `last_row_id`, `changes`,
+`changed_db`, and `size_after`. A failure throws an error with a `cause`
+property, and the message prefix names the family as on Cloudflare: a SQL
+failure gives `D1_ERROR:`, a bind value of an unsupported type gives
+`D1_TYPE_ERROR:`, an `exec()` failure gives `D1_EXEC_ERROR:`, and
+`first(column)` with a column that the result does not contain gives
+`D1_COLUMN_NOTFOUND:`. `bind()` accepts a number, a string, a boolean, a
+null, an `ArrayBuffer`, a typed array, or an array of bytes, and it
+converts a boolean to `1` or `0` as Cloudflare does. An `ArrayBuffer`
+stores its bytes as a BLOB. A typed array stores its element values, and
+each element truncates to one byte, so `Uint16Array([65, 66])` stores the
+two bytes `0x41 0x42` and `Int8Array([-1])` stores `0xff`. Cloudflare
+converts a typed array in the same way. A number that is `NaN` or
+`Infinity` has no JSON form, so `bind()` stores SQL `NULL`, as Cloudflare
+does.
+
+**One database has one writer.** A celld fleet gets more capacity from
+more databases, and not from a larger database. Cloudflare gives the same
+advice for the same reason.
+
+A query through a binding must hold its full result in memory, because
+the result crosses an isolate boundary. celld refuses a result of more
+than 100,000 rows, and it refuses a result of more than 32 MiB. The
+statement completes before the refusal, so the writes of an
+`INSERT ... RETURNING` statement land even when the result is refused. A
+Durable Object can read a larger result, because the cursor in a cell
+streams the rows.
+
+These parts are not available, and each one throws: `batch()` (it must
+run as one transaction with one durable acknowledgement),
+`withSession()` (celld has one writer and no read replica), `dump()`,
+and Time Travel. The `wrangler d1` commands and the D1 REST API do not
+operate against celld. Use `celld d1` instead.
+
+### The celld d1 command
+
+`celld d1` runs SQL and migrations against a database that is deployed.
+A database is a cell, so the command needs a running fleet. It finds a
+node through the node leases in the bucket. That node then sends the work
+to the node that owns the database. celld signs each request with the
+fleet secret in the bucket, therefore the command needs the same bucket
+credentials that `celld deploy` needs.
+
+```sh
+celld d1 migrations apply ledger --bucket s3://my-cells-bucket
+celld d1 migrations list  ledger --bucket s3://my-cells-bucket
+celld d1 execute ledger --command "SELECT count(*) FROM accounts;" \
+  --bucket s3://my-cells-bucket
+```
+
+The command reads the project for the script name, because the script
+name addresses the cell. Give the project directory as an argument, or
+run the command in that directory.
+
+A migration is a `NNNN_description.sql` file in `migrations/`, and celld
+applies the files in the order of their numeric prefixes, as wrangler
+does. A file without a numeric prefix stops the command, because celld
+cannot place the file in that order. Give the `d1_databases` entry a
+`migrations_dir` value to move the directory, and a `migrations_table`
+value to rename the bookkeeping table. celld records an applied migration
+in that table, `d1_migrations` by default, and the table and the columns
+match the table `wrangler d1 migrations` writes.
+
+A project that moves from Cloudflare therefore does not apply a migration
+twice, on one condition: the migration history must arrive with the data.
+Export the database with `wrangler d1 export`, and import the file with
+`celld d1 execute DATABASE --file export.sql`. The import runs as one
+`exec()` call in one transaction with a 120-second budget, so a failed
+import rolls back whole, and a very large export can need a split into
+several files.
+
+The cell applies a migration and records it in one transaction, so a
+migration that fails part-way rolls back whole. The database therefore
+keeps neither a partial schema nor a record of work that did not land,
+and you can correct the file and run the command again. A failure stops
+the run, so the migrations after the failure do not run.
+
+An `exec()` call runs in one transaction, so a call that fails part-way
+rolls back whole. celld refuses SQL that ends in an incomplete statement
+— an open quote, or a statement cut in the middle of a token — because
+the engine does not run such a statement. A complete final statement does
+not need a semicolon, and a comment after the last statement is
+permitted.
 
 ## Dynamic Worker loading (Code Mode)
 
@@ -248,10 +356,11 @@ rather than reported as enabled, and celld accepts it without effect.
 and accepts `wrangler.jsonc` or `wrangler.json`, not `wrangler.toml`.
 The available config keys are `name`, `main`,
 `compatibility_date`, `compatibility_flags`, `durable_objects`,
-`migrations`, `assets`, `services`, `triggers`, and `vars`. An asset-only
-project can omit `main`. celld refuses symlinks and special files in the
-asset directory, and `.assetsignore` still needs Wrangler. Each other key —
-`routes`, `kv_namespaces`, and the rest — stops the deploy
+`migrations`, `assets`, `services`, `triggers`, `vars`, and
+`d1_databases`. An asset-only project can omit `main`. celld refuses
+symlinks and special files in the asset directory, and `.assetsignore`
+still needs Wrangler. Each other key — `routes`, `kv_namespaces`, and the
+rest — stops the deploy
 with an error that names the key: remove the key, or deploy that project
 with Wrangler.
 

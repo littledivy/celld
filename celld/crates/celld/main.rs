@@ -904,6 +904,75 @@ fn request_url(parts: &hyper::http::request::Parts, trust_forwarded_headers: boo
     format!("{scheme}://{host}{path_and_query}")
 }
 
+/// Send a fetch to a cell through the dispatcher a Durable Object call from
+/// inside a Worker goes through.
+///
+/// Public ingress used to resolve the route itself and, on finding another
+/// owner, answer with a 307 and a JSON description of where the cell lived --
+/// with no Location header, so nothing could follow it. A fleet behind a load
+/// balancer serves a cell only from the node that happens to own it, which is
+/// to say it does not serve a fleet at all.
+///
+/// Going through `dispatch_do_call` also inherits the redispatch policy and
+/// the cancellation channel, so a client that hangs up reaches the owner
+/// rather than only the node it connected to. `/do/` and `/__d1/` share this:
+/// they differ in what they authenticate, not in how they reach a cell.
+async fn dispatch_cell_fetch(
+    cell: String,
+    url: String,
+    method: String,
+    body: Vec<u8>,
+    headers: Vec<(String, String)>,
+) -> HttpReply {
+    let (reply, receive) = oneshot::channel();
+    let (cancel_tx, cancel) = oneshot::channel();
+    let accepted = celld::js::submit_do_call(celld::js::DoCallReq {
+        // Named, and named here: the abort fires only for a call that carries
+        // both an id and a cancel signal, so leaving this None silently costs
+        // the cancellation rather than failing.
+        request_id: Some(celld::js::next_request_id()),
+        cancel: Some(cancel),
+        deliver_abort_to_handler: false,
+        scope: cell,
+        name: None,
+        url,
+        method,
+        body,
+        headers,
+        reply,
+        // An ingress call has no caller in this process to be ordered against.
+        order: None,
+        // A direct-DO ingress caller's traceparent joins with the cross-node
+        // propagation work (otel.md phase 2), which is where remote parents of
+        // cell spans get their sampling decision.
+        parent: None,
+    });
+    if !accepted {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"error\":\"dispatcher unavailable\"}",
+        );
+    }
+    let _hangup = HangUp(Some(cancel_tx));
+    match receive.await {
+        Ok(Ok(worker_response)) => runtime_response(worker_response),
+        Ok(Err(error)) => match error.downcast_ref::<RoutedRequestError>() {
+            Some(error) => response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("{{\"error\":\"{:?}\"}}", error.0),
+            ),
+            None => response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("cell Worker failed: {error:#}"),
+            ),
+        },
+        Err(_) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"error\":\"dispatcher dropped the call\"}",
+        ),
+    }
+}
+
 async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) -> HttpReply {
     let method = request.method().clone();
     let path_and_query = request
@@ -1662,6 +1731,59 @@ async fn handle_internal(
                 peer_response(malformed_scope())
             }
         }
+        // `celld d1`'s way in: the same forwarding dispatch `/do/` uses, with
+        // the peer authentication `/do/` does not have. A D1 database holds
+        // application data and answers arbitrary SQL, so it must not be
+        // reachable from an unauthenticated operator route; `/do/` refuses a
+        // D1 scope below and sends the caller here.
+        _ if path.starts_with("/__d1/") && app.runtime.is_some() => {
+            let scope = path[6..].to_string();
+            if !celld_logic::cell::valid_cell_scope(&scope) {
+                return Ok(peer_response(malformed_scope()));
+            }
+            // The mirror of `/do/`'s refusal: that route serves everything
+            // but D1, this one serves nothing but D1. Without the check, a
+            // signed request could drive an ordinary Durable Object through
+            // a route whose only documented contract is SQL to a database.
+            if !celld::deploy::is_d1_scope(&scope) {
+                return Ok(peer_response(response(
+                    StatusCode::FORBIDDEN,
+                    "{\"error\":\"only a D1 database is served on /__d1/; use /do/ for a Durable Object\"}",
+                )));
+            }
+            let method = request.method().clone();
+            let path_and_query = request
+                .uri()
+                .path_and_query()
+                .map_or_else(|| request.uri().path().to_string(), ToString::to_string);
+            let request_headers = request.headers().clone();
+            let body = match request.into_body().collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(error) => {
+                    return Ok(peer_response(response(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid body: {error}"),
+                    )));
+                }
+            };
+            if let Err(error) = app.peer_auth.verify(
+                &method,
+                &path_and_query,
+                &request_headers,
+                &body,
+                app.peer_auth.source(),
+            ) {
+                return Ok(peer_response(response(error.status(), error.message())));
+            }
+            dispatch_cell_fetch(
+                scope,
+                "http://cell/".to_string(),
+                "POST".to_string(),
+                body.to_vec(),
+                vec![("content-type".to_string(), "application/json".to_string())],
+            )
+            .await
+        }
         _ if path.starts_with("/do/") && app.runtime.is_some() => {
             let runtime = app.runtime.as_ref().expect("checked runtime");
             let cell = match runtime.cell_scope(&path[4..]) {
@@ -1670,71 +1792,22 @@ async fn handle_internal(
                     return Ok(response(StatusCode::BAD_REQUEST, format!("{error:#}")));
                 }
             };
+            // This route has no authentication, so it must not reach a D1
+            // database: the cell answers arbitrary SQL, and its scope is an
+            // HMAC over the script and database names, both of which sit in
+            // the project's config. `/__d1/` serves D1 and is authenticated.
+            if celld::deploy::is_d1_scope(&cell) {
+                return Ok(response(
+                    StatusCode::FORBIDDEN,
+                    "{\"error\":\"a D1 database is not reachable over /do/; use `celld d1`\"}",
+                ));
+            }
             let (url, method, body, headers) =
                 match request_payload(request, app.trust_forwarded_headers).await {
                     Ok(payload) => payload,
                     Err(response) => return Ok(response),
                 };
-            // The same dispatcher a Durable Object call from inside a Worker
-            // goes through. Public ingress used to resolve the route itself
-            // and, on finding another owner, answer with a 307 and a JSON
-            // description of where the cell lived -- with no Location header,
-            // so nothing could follow it. A fleet behind a load balancer
-            // serves a cell only from the node that happens to own it, which
-            // is to say it does not serve a fleet at all.
-            //
-            // Going through `dispatch_do_call` also inherits the redispatch
-            // policy and the cancellation channel, so a client that hangs up
-            // reaches the owner rather than only the node it connected to.
-            let (reply, receive) = oneshot::channel();
-            let (cancel_tx, cancel) = oneshot::channel();
-            let accepted = celld::js::submit_do_call(celld::js::DoCallReq {
-                // Named, and named here: the abort fires only for a call that
-                // carries both an id and a cancel signal, so leaving this None
-                // silently costs the cancellation rather than failing.
-                request_id: Some(celld::js::next_request_id()),
-                cancel: Some(cancel),
-                deliver_abort_to_handler: false,
-                scope: cell,
-                name: None,
-                url,
-                method,
-                body,
-                headers,
-                reply,
-                // An ingress call has no caller in this process to be
-                // ordered against.
-                order: None,
-                // A direct-DO ingress caller's traceparent joins with the
-                // cross-node propagation work (otel.md phase 2), which is
-                // where remote parents of cell spans get their sampling
-                // decision.
-                parent: None,
-            });
-            if !accepted {
-                return Ok(response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "{\"error\":\"dispatcher unavailable\"}",
-                ));
-            }
-            let _hangup = HangUp(Some(cancel_tx));
-            match receive.await {
-                Ok(Ok(worker_response)) => runtime_response(worker_response),
-                Ok(Err(error)) => match error.downcast_ref::<RoutedRequestError>() {
-                    Some(error) => response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!("{{\"error\":\"{:?}\"}}", error.0),
-                    ),
-                    None => response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!("cell Worker failed: {error:#}"),
-                    ),
-                },
-                Err(_) => response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "{\"error\":\"dispatcher dropped the call\"}",
-                ),
-            }
+            dispatch_cell_fetch(cell, url, method, body, headers).await
         }
         _ if path.starts_with("/cell/") && !celld_logic::cell::valid_cell_scope(&path[6..]) => {
             malformed_scope()
@@ -1933,6 +2006,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     celld::memory::tune_allocator();
     let mut settings = match action_from_process()? {
         Action::Deploy(arguments) => return fleet::run_deploy(arguments).await,
+        Action::D1(arguments) => return celld::d1_cli::run(arguments).await,
         Action::Connect(arguments) => {
             return celld::control_plane::handle_connect_command(arguments).await
         }
@@ -2278,6 +2352,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             .map(|(name, class)| (name.trim().to_string(), class.trim().to_string()))
             .filter(|(name, class)| !name.is_empty() && !class.is_empty())
             .collect();
+        // `BINDING=database` pairs, the local-script equivalent of
+        // `d1_databases` in a deployed project.
+        let d1_bindings: Vec<(String, String)> = std::env::var("CELLD_TEST_D1_BINDINGS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|value| value.split_once('='))
+            .map(|(name, database)| (name.trim().to_string(), database.trim().to_string()))
+            .filter(|(name, database)| !name.is_empty() && !database.is_empty())
+            .collect();
+        let mut do_classes: Vec<String> = do_classes;
+        if !d1_bindings.is_empty() {
+            do_classes.push(celld::deploy::D1_CLASS.to_string());
+        }
         let crons: Vec<String> = std::env::var("CELLD_TEST_CRONS")
             .unwrap_or_default()
             .split(';')
@@ -2291,6 +2378,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             do_classes,
             bindings,
             r2_bindings: Vec::new(),
+            d1_bindings,
             ai_binding: fleet::configured_ai_binding(None),
             vars: Vec::new(),
             node: node.clone(),

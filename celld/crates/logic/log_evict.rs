@@ -5,7 +5,7 @@
 //! leader evicts on suspicion and the empty-join reconfiguration makes a
 //! false positive cost one flush plus one CAS.
 //!
-//! The decision, per wiki/designs/optimizing-writes.md: evict a follower
+//! The decision: evict a follower
 //! whose windowed append-latency tail exceeds
 //! `max(absolute budget, k x sibling median)` sustained for a short
 //! window, or whose single append has been outstanding past a hard

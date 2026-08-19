@@ -1233,6 +1233,9 @@ pub struct WorkerConfig {
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
     r2_bindings: Vec<String>,
+    /// `d1_databases`: (env name, database name). The database name addresses
+    /// the cell that holds it; see [[d1]].
+    d1_bindings: Vec<(String, String)>,
     ai_binding: Option<String>,
     vars: Vec<(String, String)>,
     node: String,
@@ -1262,6 +1265,7 @@ pub struct WorkerConfigOptions {
     pub do_classes: Vec<String>,
     pub bindings: Vec<(String, String)>,
     pub r2_bindings: Vec<String>,
+    pub d1_bindings: Vec<(String, String)>,
     pub ai_binding: Option<String>,
     pub vars: Vec<(String, String)>,
     pub node: String,
@@ -1277,6 +1281,7 @@ impl WorkerConfig {
             do_classes,
             bindings,
             r2_bindings,
+            d1_bindings,
             ai_binding,
             vars,
             node,
@@ -1289,6 +1294,7 @@ impl WorkerConfig {
             do_classes,
             bindings,
             r2_bindings,
+            d1_bindings,
             ai_binding,
             vars,
             node,
@@ -3028,6 +3034,13 @@ impl Worker {
 
             // register each exported DO class into the harness registry
             for cn in do_classes {
+                // The D1 class is the runtime's own and is never a worker
+                // export. It is in `do_classes` so that it gets a namespace
+                // key; reading it off the module namespace would find
+                // `undefined` and overwrite the harness's registration.
+                if cn == crate::deploy::D1_CLASS {
+                    continue;
+                }
                 let key = v8::String::new(scope, cn).unwrap();
                 let cls = ns
                     .get(scope, key.into())
@@ -3334,6 +3347,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__sql_cursor_next" => storage_ops::op_sql_cursor_next,
         "__sql_cursor_close" => storage_ops::op_sql_cursor_close,
         "__sql_database_size" => storage_ops::op_sql_database_size,
+        "__d1_run" => storage_ops::op_d1_run,
         "__storage_transaction_control" => storage_ops::op_storage_transaction_control,
         "__log" => op_log,
         "__storage_put" => storage_ops::op_storage_put,
@@ -3771,6 +3785,9 @@ fn op_loader_load(
             do_classes: Vec::new(),
             bindings: Vec::new(),
             r2_bindings: Vec::new(),
+            // A loaded worker reaches D1 only if its parent injects a stub;
+            // ambient bindings are exactly what Code Mode withholds.
+            d1_bindings: Vec::new(),
             ai_binding: None,
             vars: Vec::new(),
             node: String::new(),
@@ -4780,6 +4797,25 @@ fn durable_object_id_for_name(namespace_key: &str, name: &str) -> [u8; 32] {
         ids.insert((namespace_key.to_string(), name.to_string()), id);
     });
     id
+}
+
+/// The key a Durable Object namespace derives its IDs from. `bootstrap.rs`
+/// registers it into each isolate and [`d1_cell_scope`] rebuilds it outside
+/// one, so it lives here rather than in either caller: the two must agree
+/// exactly, and a second spelling of this format would address a second,
+/// empty cell rather than fail.
+pub(crate) fn namespace_key(script_name: &str, class_name: &str) -> String {
+    format!("cells:v1:{}:{script_name}:{class_name}", script_name.len())
+}
+
+/// The cell scope a D1 database lives at, for a caller outside any isolate.
+/// `celld d1` addresses a database over the operator route, which takes a
+/// scope, so this derives what `getByName` derives in the harness, from the
+/// same key and the same HMAC.
+pub fn d1_cell_scope(script_name: &str, database_name: &str) -> String {
+    let key = namespace_key(script_name, crate::deploy::D1_CLASS);
+    let id = durable_object_id_for_name(&key, database_name);
+    format!("{}:{}", crate::deploy::D1_CLASS, durable_object_id_hex(&id))
 }
 
 fn durable_object_id_hex(bytes: &[u8; 32]) -> String {

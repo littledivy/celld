@@ -168,6 +168,14 @@ and incompatible protocols. It also prints each node's coarse resident-cell,
 WebSocket, RSS, CPU, file-descriptor, pressure, and shedding sample. Pass one
 or more `--peer NODE_ID` options to restrict the check.
 
+`celld d1` runs SQL and migrations against a deployed D1 database. It finds a
+node through the same node leases, and that node sends the work to the node
+that owns the database:
+
+```sh
+celld d1 migrations apply ledger --bucket s3://my-cells-bucket
+```
+
 Set a hard resident-cell limit on each loaded node:
 
 ```sh

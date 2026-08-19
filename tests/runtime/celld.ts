@@ -1132,7 +1132,7 @@ Deno.test("celld enrolls and serves with managed storage credentials", async () 
     // enforces them, so this string moves whenever a feature lands.
     assertEquals(
       presence.capabilities,
-      "assets-v1,cron-v1,sqlite-vec-v1,wasm-v1,sqlite-explorer-v1,sqlite-explorer-v2",
+      "assets-v1,cron-v1,d1-v1,sqlite-vec-v1,wasm-v1,sqlite-explorer-v1,sqlite-explorer-v2",
     );
     assert(presence.hostname);
 
@@ -6998,5 +6998,1640 @@ Deno.test("a failing cron gets its retries back at the next occurrence", async (
     );
   } finally {
     await Deno.remove(data, { recursive: true });
+  }
+});
+
+Deno.test("celld serves the D1 binding over a cell's SQLite", async () => {
+  // A D1 database is a cell of the runtime-supplied __D1Database class. The
+  // worker here is stateless, so every call crosses into that cell's own
+  // isolate and back through the structured-clone RPC transport.
+  //
+  // Remove the D1_CLASS skip in js.rs's do_classes registration loop and every
+  // case below fails with "no DO class __D1Database": the loader reads the
+  // class off the module namespace, finds undefined because it is not a worker
+  // export, and overwrites the harness's own registration.
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/d1.js", import.meta.url).pathname,
+  );
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_D1_BINDINGS: "DB=testdb",
+  });
+  const json = async (path: string) => {
+    const response = await fetch(`${origin}${path}`);
+    const body = await response.text();
+    assertEquals(response.status, 200, `${path} failed: ${body}`);
+    return JSON.parse(body);
+  };
+  try {
+    // exec() runs multiple statements and reports how many.
+    assertEquals(await json("/exec"), { count: 2 });
+
+    // run() reports last_row_id and changes, which are read from SQLite
+    // itself rather than inferred from the cursor.
+    assertEquals(await json("/insert?name=ada&score=10"), {
+      success: true,
+      last_row_id: 1,
+      changes: 1,
+      changed_db: true,
+      rows_written: 1,
+    });
+    assertEquals(await json("/insert?name=grace&score=20"), {
+      success: true,
+      last_row_id: 2,
+      changes: 1,
+      changed_db: true,
+      rows_written: 1,
+    });
+
+    assertEquals(await json("/all"), {
+      success: true,
+      results: [{ name: "grace", score: 20 }, { name: "ada", score: 10 }],
+      served_by_primary: true,
+    });
+
+    // first() shapes a row, first(column) reads one value, and a query with
+    // no rows is null rather than undefined or a throw.
+    assertEquals(await json("/first"), {
+      row: { name: "grace", score: 20 },
+      name: "grace",
+      missing: null,
+    });
+
+    // raw() stays positional; columnNames prepends the header row.
+    assertEquals(await json("/raw"), {
+      rows: [["grace", 20], ["ada", 10]],
+      withNames: [["name", "score"], ["grace", 20], ["ada", 10]],
+    });
+
+    // bind() returns a new statement. If it mutated the receiver instead,
+    // the second read would repeat the first.
+    assertEquals(await json("/bind-reuse"), { first: 10, second: 20 });
+
+    // A BLOB survives the bind encoding and the isolate boundary.
+    assertEquals(await json("/blob"), { bytes: [1, 2, 3] });
+
+    // Applications match on the D1_ERROR prefix and read .cause. The message
+    // is SQLite's own text with no internal step name in front of it: the
+    // adapter rework (celld#29 review) made the engine report the failure
+    // exactly as upstream D1 does, because applications match the text too.
+    const failure = await json("/sql-error") as {
+      message: string;
+      hasCause: boolean;
+    };
+    assertEquals(
+      failure.message,
+      "D1_ERROR: no such table: does_not_exist",
+    );
+    assert(failure.hasCause, "a D1 error must carry its cause");
+
+    // What is not built must say so, rather than fail quietly or half-work.
+    const unimplemented = await json("/unimplemented") as Record<string, string>;
+    for (const method of ["batch", "withSession", "dump"]) {
+      assert(
+        unimplemented[method].startsWith("D1_ERROR: ") &&
+          unimplemented[method].includes(method),
+        `${method}() must refuse loudly: ${unimplemented[method]}`,
+      );
+    }
+
+    // Byte-shaped binds store BLOBs (celld#29 review, N1). Before the typed
+    // boundary, a Uint8Array bind fell through the JSON round-trip to SQL
+    // NULL: this call answered kind "null" and bytes [] for both rows.
+    assertEquals(await json("/bind-bytes"), {
+      stored: [
+        { kind: "blob", bytes: [4, 5, 6] },
+        { kind: "blob", bytes: [7, 8] },
+      ],
+    });
+
+    // Unsupported binds throw D1_TYPE_ERROR at bind(), with upstream's exact
+    // message shape and a cause (celld#29 review, N1); they used to bind NULL.
+    const invalid = await json("/bind-invalid") as Record<
+      string,
+      { message: string; hasCause: boolean }
+    >;
+    assertEquals(
+      invalid.object.message,
+      "D1_TYPE_ERROR: Type 'object' not supported for value '[object Object]'",
+    );
+    assertEquals(
+      invalid.undefined.message,
+      "D1_TYPE_ERROR: Type 'undefined' not supported for value 'undefined'",
+    );
+    assert(
+      invalid.function.message.startsWith(
+        "D1_TYPE_ERROR: Type 'function' not supported",
+      ),
+      `a function bind must be a type error: ${invalid.function.message}`,
+    );
+    for (const attempt of Object.values(invalid)) {
+      assert(attempt.hasCause, "a D1_TYPE_ERROR must carry its cause");
+    }
+
+    // changed_db is SQLite's statement-readonly answer, not a rows_written
+    // inference: a DROP TABLE writes no rows and still changes the database
+    // (celld#29 review, N6; upstream's own test pins DDL at changed_db true).
+    assertEquals(await json("/ddl-meta"), {
+      create: true,
+      drop: true,
+      drop_rows_written: 0,
+      read: false,
+    });
+
+    // A result column named __proto__ survives shaping (celld#29 review, N8).
+    assertEquals(await json("/proto-column"), { proto: 1, plain: 2 });
+
+    // first() on an absent column is its own family with a cause (celld#29
+    // review, N9), matching upstream's message exactly.
+    assertEquals(await json("/missing-column"), {
+      message: "D1_COLUMN_NOTFOUND: Column not found (absent)",
+      hasCause: true,
+    });
+
+    // The row cap refuses the result, never the statement: every INSERT of
+    // an over-cap INSERT ... RETURNING lands before the refusal (celld#29
+    // review, M1). An adapter that stopped stepping at the cap loses the row
+    // past it and answers n: 100000 here.
+    const drained = await json("/returning-drain") as {
+      message: string;
+      n: number;
+    };
+    assert(
+      drained.message.startsWith("D1_ERROR: query returned more than 100000"),
+      `the row cap must fire as itself: ${drained.message}`,
+    );
+    assertEquals(drained.n, 100002, "a capped statement must still complete");
+
+    // Wide rows hit the byte bound with its own message, and the binding
+    // still serves the next query (celld#29 review, NA: bounded bytes as
+    // well as rows).
+    const byteCap = await json("/byte-cap") as { message: string; after: number };
+    assert(
+      byteCap.message.startsWith("D1_ERROR: query result exceeds"),
+      `the byte cap must fire as itself: ${byteCap.message}`,
+    );
+    assertEquals(byteCap.after, 1);
+
+    // exec() without a trailing semicolon is valid, as upstream tests it
+    // (celld#29 review, N5). The JS remainder parser used to refuse it.
+    assertEquals(await json("/exec-no-semicolon"), { count: 1 });
+  } finally {
+    await stop(child, origin);
+  }
+});
+
+Deno.test("celld cold-restores acknowledged D1 writes", async () => {
+  // D1 inherits RPO=0 from the cell it is: the binding calls a Durable Object
+  // RPC method, so an acknowledged write is already behind the output gate.
+  // This test is what proves the inheritance is real rather than assumed, and
+  // it also covers `celld deploy` accepting `d1_databases` end to end.
+  const s3 = new S3Fixture();
+  const project = decodeURIComponent(
+    new URL("../lab/d1-durability", import.meta.url).pathname,
+  );
+  const firstData = await Deno.makeTempDir({ prefix: "celld-d1-durable-a-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-d1-durable-b-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", project, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  const first = await start({
+    ...credentials,
+    CELLD_NODE: "d1-durable-a",
+    CELLD_TEST_DATA_DIR: firstData,
+    CELLD_MAX_COHOSTED: "0",
+  }, args);
+  // Issued concurrently: the database is one cell with one writer, so the
+  // increments must serialize into exactly 1..WRITES with no duplicate and no
+  // gap, however they interleave on the way in.
+  const WRITES = 10;
+  const counts = await Promise.all(
+    Array.from({ length: WRITES }, async () => {
+      const response = await fetch(`${first.origin}/`);
+      assertEquals(response.status, 200);
+      return ((await response.json()) as { count: number }).count;
+    }),
+  );
+  assertEquals(
+    [...counts].sort((a, b) => a - b),
+    Array.from({ length: WRITES }, (_, i) => i + 1),
+    `concurrent D1 writes did not serialize: ${JSON.stringify(counts)}`,
+  );
+
+  // Nothing evicted, nothing flushed: only the output gate can have made
+  // these durable.
+  first.child.kill("SIGKILL");
+  await first.child.status;
+
+  const lease = s3.read("nodes/d1-durable-a.json");
+  s3.seed("nodes/d1-durable-a.json", { ...lease, expires_ms: Date.now() - 1 });
+
+  const second = await start({
+    ...credentials,
+    CELLD_NODE: "d1-durable-b",
+    CELLD_TEST_DATA_DIR: secondData,
+    CELLD_MAX_COHOSTED: "0",
+  }, args);
+  try {
+    const response = await fetch(`${second.origin}/`);
+    assertEquals(response.status, 200);
+    const body = (await response.json()) as { count: number };
+    assertEquals(
+      body.count,
+      WRITES + 1,
+      `cold restore answered count=${body.count}: ` +
+        `${WRITES + 1 - body.count} acknowledged D1 write(s) never reached ` +
+        "the bucket",
+    );
+  } finally {
+    await stop(second.child, second.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
+Deno.test("celld addresses D1 databases by name and isolates them", async () => {
+  // CELLD_MAX_COHOSTED=0 forces every database into its own isolate, so these
+  // calls take the cross-isolate RPC path rather than the same-isolate fast
+  // path. Co-hosted, a broken structured-clone shape would go unnoticed.
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/d1.js", import.meta.url).pathname,
+  );
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_D1_BINDINGS: "DB=testdb,ALIAS=testdb,OTHER=other",
+    CELLD_TEST_DO_CLASSES: "Probe",
+    CELLD_TEST_DO_BINDINGS: "PROBE=Probe",
+    CELLD_MAX_RESIDENT_CELLS: "8",
+    CELLD_MAX_COHOSTED: "0",
+  });
+  const json = async (path: string) => {
+    const response = await fetch(`${origin}${path}`);
+    const body = await response.text();
+    assertEquals(response.status, 200, `${path} failed: ${body}`);
+    return JSON.parse(body);
+  };
+  try {
+    // Two bindings naming one database_name are one cell. If the binding
+    // addressed by env name instead, ALIAS would read an empty database.
+    assertEquals(await json("/alias"), { throughAlias: "written-through-DB" });
+
+    // A different database_name is a different cell with its own file.
+    assertEquals(await json("/isolation"), { db: "DB", other: "OTHER" });
+
+    // SQLite types survive the bind encoding and the structured clone, and a
+    // bound boolean arrives as an integer because SQLite has no boolean.
+    assertEquals(await json("/types"), {
+      i: 42,
+      r: 1.5,
+      t: "text",
+      n: null,
+      b: 1,
+    });
+
+    // meta is populated for a read, not only for a write. The /types route
+    // above wrote through this same cell, so last_row_id and changes at zero
+    // prove a read reports zeroes rather than that write's leftovers.
+    assertEquals(await json("/meta"), {
+      rows_read: 1,
+      changed_db: false,
+      last_row_id: 0,
+      changes: 0,
+      durationIsNumber: true,
+      sizeIsNumber: true,
+      served_by: "celld",
+    });
+
+    // The result cap is a documented behavior, and it must not be reported as
+    // an out-of-memory failure.
+    const capped = await json("/too-many") as { message: string };
+    assert(
+      capped.message.startsWith("D1_ERROR: query returned more than 100000 rows"),
+      `the row cap must fail as itself: ${capped.message}`,
+    );
+
+    // first() over the same over-cap result set keeps one row on the cell
+    // side, so it must answer rather than trip the cap.
+    assertEquals(await json("/first-large"), { x: 1 });
+
+    // exec() failures carry their own family, as upstream: an application
+    // that matches D1_EXEC_ERROR must see it here too (celld#29 review, N9).
+    const execFailure = await json("/exec-error") as { message: string };
+    assert(
+      execFailure.message.startsWith("D1_EXEC_ERROR: "),
+      `exec() must fail as a D1 exec error: ${execFailure.message}`,
+    );
+
+    // A Durable Object reaching D1 is a cell calling a cell. It must work,
+    // and it must persist across calls like any other cell.
+    assertEquals(await json("/from-do"), { n: 1 });
+    assertEquals(await json("/from-do"), { n: 2 });
+  } finally {
+    await stop(child, origin);
+  }
+});
+
+// ---- celld d1: the migration CLI -----------------------------------------
+// A D1 database is a cell, so the CLI cannot open the SQLite file: it walks
+// the bucket's node leases, sends SQL to a live node, and that node forwards
+// to the owner. These tests drive the real binary against a real fleet, so
+// they cover the reach as well as the migration bookkeeping.
+
+const D1_CREDENTIALS = {
+  AWS_ACCESS_KEY_ID: "fixture-access",
+  AWS_SECRET_ACCESS_KEY: "fixture-secret",
+  AWS_REGION: "auto",
+  AWS_EC2_METADATA_DISABLED: "true",
+  AWS_MAX_ATTEMPTS: "1",
+};
+
+/// The Worker under every migration test: it reports what the schema holds,
+/// so a migration is proven by a Worker reading it rather than by the CLI
+/// reporting its own success.
+const D1_MIGRATION_WORKER = `
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname === "/migrations") {
+        const { results } = await env.DB
+          .prepare("SELECT name FROM d1_migrations ORDER BY id").all();
+        return Response.json(results.map((row) => row.name));
+      }
+      if (url.pathname === "/columns") {
+        const { results } = await env.DB
+          .prepare("PRAGMA table_info(widgets)").all();
+        return Response.json(results.map((row) => row.name));
+      }
+      if (url.pathname === "/rows") {
+        const { results } = await env.DB
+          .prepare("SELECT * FROM widgets ORDER BY id").all();
+        return Response.json(results);
+      }
+      if (url.pathname === "/history") {
+        // The renamed bookkeeping table (migrations_table), read through the
+        // Worker so the test proves where the rows actually landed.
+        const { results } = await env.DB
+          .prepare("SELECT name FROM history ORDER BY id").all();
+        return Response.json(results.map((row) => row.name));
+      }
+      if (url.pathname === "/count-trivia") {
+        const n = await env.DB.prepare("SELECT count(*) AS n FROM trivia").first("n");
+        return Response.json({ n });
+      }
+      if (url.pathname === "/other") {
+        const { results } = await env.OTHER
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' " +
+              "AND substr(name, 1, 1) <> '_' ORDER BY name",
+          )
+          .all();
+        return Response.json(results.map((row) => row.name));
+      }
+      return Response.json({ ok: true });
+    } catch (error) {
+      return Response.json({ error: String(error.message) }, { status: 500 });
+    }
+  },
+};
+`;
+
+type MigrationFixture = {
+  project: string;
+  s3: S3Fixture;
+  args: string[];
+  child: Deno.ChildProcess;
+  origin: string;
+  /// Run `celld d1 ...`, with the bucket flags already appended.
+  d1: (...args: string[]) => Promise<{ code: number; out: string; err: string }>;
+  /// Write or overwrite a migration file.
+  write: (name: string, sql: string) => void;
+  /// GET a path on the Worker and decode the JSON.
+  json: (path: string) => Promise<unknown>;
+  done: () => Promise<void>;
+};
+
+async function d1Fixture(options: {
+  migrations?: Record<string, string>;
+  migrationsDir?: string;
+  /// One `migrations_dir` per database name, for the case where sharing one
+  /// directory across databases would be the defect under test.
+  perDatabaseMigrationsDir?: Record<string, string>;
+  /// Files per directory, keyed the same way as `perDatabaseMigrationsDir`.
+  migrationsByDir?: Record<string, Record<string, string>>;
+  databases?: Array<
+    { binding: string; database_name: string; migrations_table?: string }
+  >;
+  node?: string;
+} = {}): Promise<MigrationFixture> {
+  // Everything that needs releasing is pushed here as soon as it exists, so a
+  // throw part-way through setup does not leak a temp directory, an S3 server,
+  // or a started node -- Deno's resource sanitizer would report that leak as a
+  // second failure and hide the real one.
+  const cleanup: Array<() => Promise<void>> = [];
+  const release = async () => {
+    let failure;
+    for (const step of cleanup.reverse()) {
+      try {
+        await step();
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure) throw failure;
+  };
+  try {
+    const project = await Deno.makeTempDir({ prefix: "celld-d1-migrate-" });
+    cleanup.push(() => Deno.remove(project, { recursive: true }));
+    const databases = options.databases ??
+      [{ binding: "DB", database_name: "widgets" }];
+    await Deno.writeTextFile(
+      `${project}/wrangler.jsonc`,
+      JSON.stringify({
+        name: "d1-migrate",
+        main: "index.js",
+        compatibility_date: "2026-08-12",
+        d1_databases: databases.map((database, index) => {
+          const scoped = options.perDatabaseMigrationsDir?.[database.database_name];
+          if (scoped) return { ...database, migrations_dir: scoped };
+          return index === 0 && options.migrationsDir
+            ? { ...database, migrations_dir: options.migrationsDir }
+            : database;
+        }),
+      }),
+    );
+    await Deno.writeTextFile(`${project}/index.js`, D1_MIGRATION_WORKER);
+    const directory = `${project}/${options.migrationsDir ?? "migrations"}`;
+    await Deno.mkdir(directory, { recursive: true });
+    const write = (name: string, sql: string) =>
+      Deno.writeTextFileSync(`${directory}/${name}`, sql);
+    for (const [name, sql] of Object.entries(options.migrations ?? {})) {
+      write(name, sql);
+    }
+    for (const [dir, files] of Object.entries(options.migrationsByDir ?? {})) {
+      await Deno.mkdir(`${project}/${dir}`, { recursive: true });
+      for (const [name, sql] of Object.entries(files)) {
+        await Deno.writeTextFile(`${project}/${dir}/${name}`, sql);
+      }
+    }
+
+    const s3 = new S3Fixture();
+    cleanup.push(() => s3.server.shutdown());
+    const args = [
+      "--bucket",
+      "s3://managed-test",
+      "--endpoint",
+      s3.origin(),
+      "--region",
+      "auto",
+    ];
+    const deployed = await new Deno.Command(binary, {
+      args: ["deploy", project, ...args],
+      env: { ...Deno.env.toObject(), ...D1_CREDENTIALS },
+      stdout: "null",
+      stderr: "piped",
+    }).output();
+    assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+    const data = await Deno.makeTempDir({ prefix: "celld-d1-migrate-data-" });
+    cleanup.push(() => Deno.remove(data, { recursive: true }));
+    const { child, origin } = await start({
+      ...D1_CREDENTIALS,
+      CELLD_NODE: options.node ?? "d1-migrate-node",
+      CELLD_TEST_DATA_DIR: data,
+      CELLD_MAX_RESIDENT_CELLS: "8",
+    }, args);
+    cleanup.push(() => stop(child, origin));
+
+    const d1 = async (...extra: string[]) => {
+      const output = await new Deno.Command(binary, {
+        args: ["d1", ...extra, project, ...args],
+        env: { ...Deno.env.toObject(), ...D1_CREDENTIALS },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      return {
+        code: output.code,
+        out: new TextDecoder().decode(output.stdout),
+        err: new TextDecoder().decode(output.stderr),
+      };
+    };
+    const json = async (path: string) => {
+      const response = await fetch(`${origin}${path}`);
+      return await response.json();
+    };
+    return { project, s3, args, child, origin, d1, write, json, done: release };
+  } catch (error) {
+    // Setup threw, so nothing returned a `done` for the caller to run.
+    await release().catch(() => {});
+    throw error;
+  }
+}
+
+Deno.test("celld d1 migrations apply runs pending migrations in file order", async () => {
+  // The numbers are deliberately out of insertion order in the object and
+  // include a two-digit jump, because the ordering contract is the file name
+  // sorted lexically -- which is what makes zero-padded wrangler names work.
+  const fixture = await d1Fixture({
+    migrations: {
+      "0010_third.sql": "ALTER TABLE widgets ADD COLUMN colour TEXT;",
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT);",
+      "0002_second.sql": "ALTER TABLE widgets ADD COLUMN size INTEGER;",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(applied.code, 0, applied.err);
+    // 0010 alters a table 0001 creates, so any other order fails outright.
+    assertEquals(
+      await fixture.json("/migrations"),
+      ["0001_first.sql", "0002_second.sql", "0010_third.sql"],
+    );
+    // The Worker reads the schema the CLI built: the CLI reporting success is
+    // not evidence that the database changed.
+    assertEquals(
+      await fixture.json("/columns"),
+      ["id", "name", "size", "colour"],
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations apply is idempotent and applies only what is new", async () => {
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT);",
+    },
+  });
+  try {
+    assertEquals((await fixture.d1("migrations", "apply", "widgets")).code, 0);
+    // A second apply must be a no-op. Re-running 0001 would fail on the
+    // CREATE, so "no migrations" is the only outcome that is both silent and
+    // correct.
+    const again = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(again.code, 0, again.err);
+    assert(
+      again.out.includes("No migrations to apply"),
+      `second apply reported: ${again.out}`,
+    );
+    assertEquals(await fixture.json("/migrations"), ["0001_first.sql"]);
+
+    // A migration added after a first apply is the ordinary case, and only it
+    // must run.
+    fixture.write("0002_second.sql", "ALTER TABLE widgets ADD COLUMN size INTEGER;");
+    const second = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(second.code, 0, second.err);
+    assert(
+      second.out.includes("Applied 0002_second.sql") &&
+        !second.out.includes("Applied 0001_first.sql"),
+      `apply re-ran an applied migration: ${second.out}`,
+    );
+    assertEquals(await fixture.json("/columns"), ["id", "name", "size"]);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations list reports pending work and changes nothing", async () => {
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+      "0002_second.sql": "ALTER TABLE widgets ADD COLUMN name TEXT;",
+    },
+  });
+  try {
+    const listed = await fixture.d1("migrations", "list", "widgets");
+    assertEquals(listed.code, 0, listed.err);
+    assert(
+      listed.out.includes("0001_first.sql") && listed.out.includes("0002_second.sql"),
+      `list did not report both migrations: ${listed.out}`,
+    );
+    // list creates the bookkeeping table, because it must read it. It must
+    // not create the schema: a list that applied would be a trap.
+    assertEquals(await fixture.json("/migrations"), []);
+    assertEquals(await fixture.json("/columns"), []);
+
+    assertEquals((await fixture.d1("migrations", "apply", "widgets")).code, 0);
+    const empty = await fixture.d1("migrations", "list", "widgets");
+    assert(
+      empty.out.includes("No migrations to apply"),
+      `list after apply reported: ${empty.out}`,
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations records applied work in wrangler's table", async () => {
+  // The point of matching wrangler's table name and columns is that a project
+  // migrated on Cloudflare and then pointed at celld does not re-run
+  // everything it has already applied.
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+      "0002_second.sql": "ALTER TABLE widgets ADD COLUMN name TEXT;",
+    },
+  });
+  try {
+    // Stand in for a database whose 0001 was applied elsewhere.
+    const seeded = await fixture.d1(
+      "execute",
+      "widgets",
+      "--command",
+      "CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+        "name TEXT UNIQUE, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP); " +
+        "CREATE TABLE widgets (id INTEGER PRIMARY KEY); " +
+        "INSERT INTO d1_migrations (name) VALUES ('0001_first.sql');",
+    );
+    assertEquals(seeded.code, 0, seeded.err);
+
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(applied.code, 0, applied.err);
+    assert(
+      !applied.out.includes("0001_first.sql"),
+      `apply re-ran a migration recorded by another tool: ${applied.out}`,
+    );
+    assertEquals(
+      await fixture.json("/migrations"),
+      ["0001_first.sql", "0002_second.sql"],
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations apply stops on a failing migration", async () => {
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+      "0002_broken.sql": "ALTER TABLE widgets ADD COLUMN;",
+      "0003_third.sql": "ALTER TABLE widgets ADD COLUMN name TEXT;",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assert(applied.code !== 0, `a broken migration must fail the run: ${applied.out}`);
+    assert(
+      applied.err.includes("0002_broken.sql"),
+      `the failure must name the file: ${applied.err}`,
+    );
+    // 0001 stays applied, 0002 is not recorded, and 0003 never ran: a run that
+    // continued past a failure would apply migrations out of order.
+    assertEquals(await fixture.json("/migrations"), ["0001_first.sql"]);
+    assertEquals(await fixture.json("/columns"), ["id"]);
+
+    // The failure is recoverable: fixing the file and re-running picks up
+    // exactly where it stopped.
+    fixture.write("0002_broken.sql", "ALTER TABLE widgets ADD COLUMN size INTEGER;");
+    const retried = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(retried.code, 0, retried.err);
+    assertEquals(
+      await fixture.json("/migrations"),
+      ["0001_first.sql", "0002_broken.sql", "0003_third.sql"],
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations apply records nothing when the migration fails", async () => {
+  // The migration and its bookkeeping row go to the cell in one exec, so they
+  // run in one turn. A migration whose later statement fails must leave no
+  // d1_migrations row behind, or a re-run would skip work that never landed.
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);\n" +
+        "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assert(applied.code !== 0, `a failing migration must fail the run: ${applied.out}`);
+    assertEquals(await fixture.json("/migrations"), []);
+    const pending = await fixture.d1("migrations", "list", "widgets");
+    assert(
+      pending.out.includes("0001_first.sql"),
+      `a failed migration must stay pending: ${pending.out}`,
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations reads only .sql files, in the configured directory", async () => {
+  const fixture = await d1Fixture({
+    migrationsDir: "db/schema",
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+      // Neither of these is a migration. A tool that ran the .bak would apply
+      // a superseded schema, and one that ran README.md would fail outright.
+      "0002_second.sql.bak": "DROP TABLE widgets;",
+      "README.md": "not SQL",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(applied.code, 0, applied.err);
+    assertEquals(await fixture.json("/migrations"), ["0001_first.sql"]);
+    assertEquals(await fixture.json("/columns"), ["id"]);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations applies to the named database only", async () => {
+  // Two databases in one project. Addressing is by name, so a migration must
+  // reach the cell it names and leave the other one empty.
+  const fixture = await d1Fixture({
+    databases: [
+      { binding: "DB", database_name: "widgets" },
+      { binding: "OTHER", database_name: "spare" },
+    ],
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+    },
+  });
+  try {
+    assertEquals((await fixture.d1("migrations", "apply", "widgets")).code, 0);
+    assertEquals(await fixture.json("/columns"), ["id"]);
+    // The other database never saw the migration, so it holds no tables at
+    // all -- not even the bookkeeping one.
+    assertEquals(await fixture.json("/other"), []);
+
+    // The same migration directory applied to the other database is a
+    // separate, independent run.
+    const other = await fixture.d1("migrations", "apply", "spare");
+    assertEquals(other.code, 0, other.err);
+    assert(
+      other.out.includes("Applied 0001_first.sql"),
+      `the second database must start with no migrations applied: ${other.out}`,
+    );
+    // sqlite_sequence comes from d1_migrations' AUTOINCREMENT, so its
+    // presence is more evidence that the bookkeeping table is wrangler's.
+    assertEquals(await fixture.json("/other"), [
+      "d1_migrations",
+      "sqlite_sequence",
+      "widgets",
+    ]);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 execute runs SQL from a flag and from a file", async () => {
+  const fixture = await d1Fixture();
+  try {
+    const created = await fixture.d1(
+      "execute",
+      "widgets",
+      "--command",
+      "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT); " +
+        "INSERT INTO widgets (id, name) VALUES (1, 'bolt');",
+    );
+    assertEquals(created.code, 0, created.err);
+    assert(
+      created.out.includes("2 statement(s)"),
+      `execute must report the statement count: ${created.out}`,
+    );
+    assertEquals(await fixture.json("/rows"), [{ id: 1, name: "bolt" }]);
+
+    const path = `${fixture.project}/insert.sql`;
+    await Deno.writeTextFile(
+      path,
+      "INSERT INTO widgets (id, name) VALUES (2, 'nut');",
+    );
+    const fromFile = await fixture.d1("execute", "widgets", "--file", path);
+    assertEquals(fromFile.code, 0, fromFile.err);
+    assertEquals(await fixture.json("/rows"), [
+      { id: 1, name: "bolt" },
+      { id: 2, name: "nut" },
+    ]);
+
+    // A SELECT prints its rows (celld#29 review, N4). The first version ran
+    // it, discarded the result, and reported only a statement count — the
+    // operator's query answered nothing.
+    const selected = await fixture.d1(
+      "execute",
+      "widgets",
+      "--command",
+      "SELECT name FROM widgets ORDER BY id;",
+    );
+    assertEquals(selected.code, 0, selected.err);
+    assert(
+      selected.out.includes('"bolt"') && selected.out.includes('"nut"'),
+      `execute must print the query rows: ${selected.out}`,
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 execute reports a SQL failure as a D1 exec error", async () => {
+  // Upstream exec() failures carry the D1_EXEC_ERROR family, not the plain
+  // D1_ERROR one (workerd d1-api.ts; nathanwhit's review of celld#29), and
+  // applications distinguish the two.
+  const fixture = await d1Fixture();
+  try {
+    const failed = await fixture.d1(
+      "execute",
+      "widgets",
+      "--command",
+      "SELECT * FROM does_not_exist;",
+    );
+    assert(failed.code !== 0, `bad SQL must fail the command: ${failed.out}`);
+    assert(
+      failed.err.includes("D1_EXEC_ERROR:") && failed.err.includes("does_not_exist"),
+      `the error must carry the D1 exec family and the cause: ${failed.err}`,
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 refuses a database the project does not declare", async () => {
+  // Addressing is by name, and an unknown name would otherwise reach a new,
+  // empty cell: a typo would silently migrate the wrong database.
+  const fixture = await d1Fixture({
+    migrations: { "0001_first.sql": "CREATE TABLE widgets (id INTEGER);" },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "wigets");
+    assert(applied.code !== 0, "a misspelled database must not be created");
+    assert(
+      applied.err.includes("wigets") && applied.err.includes("widgets"),
+      `the refusal must name both the typo and the real database: ${applied.err}`,
+    );
+    // Nothing ran anywhere. The refusal happens before the CLI reaches a
+    // node, so even the bookkeeping table the real database would have got
+    // from a `list` is absent.
+    assertEquals(await fixture.json("/migrations"), {
+      error: "D1_ERROR: no such table: d1_migrations",
+    });
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 refuses a missing migrations directory", async () => {
+  const fixture = await d1Fixture();
+  try {
+    await Deno.remove(`${fixture.project}/migrations`, { recursive: true });
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assert(applied.code !== 0, "a missing directory must fail rather than no-op");
+    assert(
+      applied.err.includes("migrations_dir"),
+      `the refusal must say how to move the directory: ${applied.err}`,
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 refuses malformed invocations before it reaches a fleet", async () => {
+  // These refusals must not need a bucket, a node, or a deployment: an
+  // operator who mistypes a command has to learn that from the message, not
+  // from a connection timeout.
+  const project = await Deno.makeTempDir({ prefix: "celld-d1-args-" });
+  await Deno.writeTextFile(
+    `${project}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "d1-args",
+      main: "index.js",
+      compatibility_date: "2026-08-12",
+      d1_databases: [{ binding: "DB", database_name: "widgets" }],
+    }),
+  );
+  await Deno.writeTextFile(`${project}/index.js`, "export default {};");
+  const d1 = async (...args: string[]) => {
+    const output = await new Deno.Command(binary, {
+      args: ["d1", ...args],
+      env: { ...Deno.env.toObject(), ...D1_CREDENTIALS, CELLD_BUCKET: "" },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    return {
+      code: output.code,
+      out: new TextDecoder().decode(output.stdout),
+      err: new TextDecoder().decode(output.stderr),
+    };
+  };
+  const bucket = ["--bucket", "s3://managed-test"];
+  try {
+    const help = await d1("--help");
+    assertEquals(help.code, 0, help.err);
+    assert(
+      help.out.includes("celld d1 migrations apply"),
+      `help must document the migration commands: ${help.out}`,
+    );
+    // A bare `celld d1` is a request for help, not an error.
+    assertEquals((await d1()).code, 0);
+
+    const unknown = await d1("migrate", "widgets", ...bucket);
+    assert(unknown.code !== 0, "an unknown subcommand must fail");
+    assert(
+      unknown.err.includes("migrate"),
+      `the refusal must name the subcommand: ${unknown.err}`,
+    );
+
+    const bareMigrations = await d1("migrations", ...bucket);
+    assert(bareMigrations.code !== 0, "`migrations` alone must fail");
+    assert(
+      bareMigrations.err.includes("apply") && bareMigrations.err.includes("list"),
+      `the refusal must name both subcommands: ${bareMigrations.err}`,
+    );
+
+    const noSql = await d1("execute", "widgets", project, ...bucket);
+    assert(noSql.code !== 0, "execute with no SQL must fail");
+    assert(
+      noSql.err.includes("--command") && noSql.err.includes("--file"),
+      `the refusal must name both ways to pass SQL: ${noSql.err}`,
+    );
+
+    // Both at once is ambiguous rather than a merge, so it is refused.
+    const bothSql = await d1(
+      "execute",
+      "widgets",
+      "--command",
+      "SELECT 1;",
+      "--file",
+      `${project}/wrangler.jsonc`,
+      project,
+      ...bucket,
+    );
+    assert(bothSql.code !== 0, "execute with both --command and --file must fail");
+    assert(
+      bothSql.err.includes("exactly one"),
+      `the refusal must say only one is permitted: ${bothSql.err}`,
+    );
+
+    const noBucket = await d1("migrations", "list", "widgets", project);
+    assert(noBucket.code !== 0, "a missing bucket must fail");
+    assert(
+      noBucket.err.includes("--bucket"),
+      `the refusal must name the missing flag: ${noBucket.err}`,
+    );
+
+    const unknownFlag = await d1("migrations", "list", "widgets", "--nope", ...bucket);
+    assert(unknownFlag.code !== 0, "an unknown option must fail");
+    assert(
+      unknownFlag.err.includes("--nope"),
+      `the refusal must name the option: ${unknownFlag.err}`,
+    );
+
+    // No project at all: the script name addresses the cell, so celld cannot
+    // guess it.
+    const noProject = await d1(
+      "migrations",
+      "list",
+      "widgets",
+      `${project}/missing`,
+      ...bucket,
+    );
+    assert(noProject.code !== 0, "a missing project must fail");
+    assert(
+      noProject.err.toLowerCase().includes("wrangler"),
+      `the refusal must name the config it wanted: ${noProject.err}`,
+    );
+  } finally {
+    await Deno.remove(project, { recursive: true });
+  }
+});
+
+Deno.test("celld d1 refuses a fleet with no live node", async () => {
+  // The CLI reaches a database through a node. With every lease expired there
+  // is nothing to reach, and it must say so rather than hang or -- worse --
+  // report success having done nothing.
+  const fixture = await d1Fixture({
+    migrations: { "0001_first.sql": "CREATE TABLE widgets (id INTEGER);" },
+    node: "d1-expiring-node",
+  });
+  try {
+    const lease = fixture.s3.read("nodes/d1-expiring-node.json");
+    fixture.s3.seed("nodes/d1-expiring-node.json", {
+      ...lease,
+      expires_ms: Date.now() - 1,
+    });
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assert(applied.code !== 0, `an expired fleet must fail: ${applied.out}`);
+    assert(
+      applied.err.includes("reachable") || applied.err.includes("expired"),
+      `the refusal must explain that no node answered: ${applied.err}`,
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations apply rolls a failed migration back whole", async () => {
+  // A migration is a file, not a statement, and a file that fails part-way
+  // must leave nothing behind: the statements that did land are exactly the
+  // ones a re-run would trip over, so a partial apply is unrecoverable
+  // without hand-editing the database. The cell runs the file and its
+  // bookkeeping row in one transaction, so this asserts the rollback and then
+  // asserts the operator can recover by fixing the file.
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);\n" +
+        "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+    },
+  });
+  try {
+    const failed = await fixture.d1("migrations", "apply", "widgets");
+    assert(failed.code !== 0, `a failing migration must fail the run: ${failed.out}`);
+    assertEquals(await fixture.json("/migrations"), []);
+    // The first CREATE ran before the second one failed. Without the
+    // transaction it stays, and every later run fails on it forever.
+    assertEquals(await fixture.json("/columns"), []);
+
+    fixture.write("0001_first.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY);");
+    const retried = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(retried.code, 0, retried.err);
+    assertEquals(await fixture.json("/migrations"), ["0001_first.sql"]);
+    assertEquals(await fixture.json("/columns"), ["id"]);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 refuses SQL that ends in an incomplete statement", async () => {
+  // SQLite reports a trailing incomplete statement as a remainder rather than
+  // as an error, so a truncated file would otherwise apply in part and report
+  // success -- and then record itself as applied, making the loss permanent.
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT);\n" +
+        "INSERT INTO widgets (id, name) VALUES (1, 'bolt",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assert(applied.code !== 0, `a truncated migration must fail: ${applied.out}`);
+    assert(
+      applied.err.includes("incomplete statement"),
+      `the refusal must name the cause: ${applied.err}`,
+    );
+    assertEquals(await fixture.json("/migrations"), []);
+    assertEquals(await fixture.json("/columns"), []);
+
+    // env.DB.exec() shares the refusal, because it is the same ingest path.
+    const truncated = await fixture.d1(
+      "execute",
+      "widgets",
+      "--command",
+      "CREATE TABLE widgets (id INTEGER); INSERT INTO widgets VALUES (1",
+    );
+    assert(truncated.code !== 0, `a truncated exec must fail: ${truncated.out}`);
+    assert(
+      truncated.err.includes("incomplete statement"),
+      `exec must name the cause too: ${truncated.err}`,
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 applies a migration that ends in a comment", async () => {
+  // The file is sent whole and the bookkeeping row is a separate bound
+  // statement, so nothing appends a terminator to the file's last line. A
+  // guess there would put a `;` inside the comment and fail with an error
+  // naming SQL the operator never wrote.
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);\n-- the id is the key",
+      "0002_second.sql":
+        "/* the display name */\nALTER TABLE widgets ADD COLUMN name TEXT;\n-- done",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(applied.code, 0, applied.err);
+    assertEquals(
+      await fixture.json("/migrations"),
+      ["0001_first.sql", "0002_second.sql"],
+    );
+    assertEquals(await fixture.json("/columns"), ["id", "name"]);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 migrations reads each database's own migrations_dir", async () => {
+  // Wrangler scopes `migrations_dir` to the binding. Reading it from the
+  // first entry that declares one would apply this database's migrations to
+  // every other database in the project.
+  const fixture = await d1Fixture({
+    databases: [
+      { binding: "DB", database_name: "widgets" },
+      { binding: "OTHER", database_name: "spare" },
+    ],
+    perDatabaseMigrationsDir: { widgets: "db/widgets", spare: "db/spare" },
+    migrationsByDir: {
+      "db/widgets": {
+        "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+      },
+      "db/spare": {
+        "0001_first.sql": "CREATE TABLE spares (id INTEGER PRIMARY KEY);",
+      },
+    },
+  });
+  try {
+    assertEquals((await fixture.d1("migrations", "apply", "spare")).code, 0);
+    // `spare` got its own migration, and none of `widgets`'s.
+    assertEquals(await fixture.json("/other"), [
+      "d1_migrations",
+      "spares",
+      "sqlite_sequence",
+    ]);
+    assertEquals(await fixture.json("/columns"), []);
+
+    assertEquals((await fixture.d1("migrations", "apply", "widgets")).code, 0);
+    assertEquals(await fixture.json("/columns"), ["id"]);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 moves past a draining node to one that can serve", async () => {
+  // A draining node keeps its lease while it refuses every operator request,
+  // so the first live lease is not always a usable entrance. The command must
+  // try the next one rather than fail a migration a healthy node could run.
+  const fixture = await d1Fixture({
+    migrations: { "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);" },
+    node: "d1-drain-a",
+  });
+  let second;
+  try {
+    // A second node, then a lease for a node that is gone. Its address points
+    // at a closed port, so it refuses at connect -- the same "provably did not
+    // run" case as a drain, and the one a test can create deterministically.
+    second = await start({
+      ...D1_CREDENTIALS,
+      CELLD_NODE: "d1-drain-b",
+      CELLD_TEST_DATA_DIR: await Deno.makeTempDir({ prefix: "celld-d1-drain-b-" }),
+    }, fixture.args);
+    const alive = fixture.s3.read("nodes/d1-drain-a.json") as { addr: string };
+    fixture.s3.seed("nodes/d1-drain-aaa.json", {
+      ...alive,
+      node: "d1-drain-aaa",
+      // Sorts before both real nodes, so it is tried first.
+      addr: `127.0.0.1:${freePort()}`,
+      expires_ms: Date.now() + 60_000,
+    });
+
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(applied.code, 0, applied.err);
+    assertEquals(await fixture.json("/migrations"), ["0001_first.sql"]);
+  } finally {
+    if (second) await stop(second.child, second.origin);
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 separates trailing trivia from a dropped statement", async () => {
+  // A behavior table for exec()'s tail handling, decided by SQLite's own
+  // tokenizer since the adapter rework (celld#29 review): the JS remainder
+  // parser that used to re-derive statement boundaries beside SQLite is
+  // gone, and with it the defect that refused `exec("select 1")` -- input
+  // upstream D1 accepts, because exec input is whole and a complete final
+  // statement does not need its semicolon.
+  //
+  // Trivia must be accepted, because a file that ends in a comment is
+  // ordinary. A parseable final statement must run. Only a tail SQLite
+  // cannot parse into a statement is refused, because silently dropping it
+  // is how a truncated migration once recorded itself as applied.
+  const TRIVIA: Array<[string, string]> = [
+    ["nothing at all", ""],
+    ["whitespace", "   \n\t\n "],
+    ["a line comment with no newline", "-- note"],
+    ["a line comment with a newline", "-- note\n"],
+    ["several line comments", "-- one\n-- two\n"],
+    ["a block comment", "/* note */"],
+    ["a block comment then whitespace", "/* note */\n\n"],
+    ["an unclosed block comment", "/* note"],
+    ["an unclosed block comment holding SQL", "/* SELECT 1"],
+    ["a block comment then a line comment", "/* a */ -- b"],
+    ["a line comment holding a block open", "-- /* not a block\n"],
+    ["a comment holding a semicolon", "-- DROP TABLE t;\n"],
+  ];
+  // Statements without a trailing semicolon, which SQLite parses whole and
+  // which therefore run (upstream tests `DB.exec("select 1")` as valid).
+  const UNTERMINATED_BUT_WHOLE: Array<[string, string]> = [
+    ["a bare final statement", "SELECT 1"],
+    ["a final statement after a comment", "-- note\nSELECT 1"],
+    ["a final statement after a block comment", "/* a */ SELECT 1"],
+    ["a final statement ended by a block comment", "SELECT 1 /* end */"],
+  ];
+  const DROPPED: Array<[string, string]> = [
+    ["an unclosed string", "INSERT INTO trivia VALUES ('bolt"],
+    ["an unclosed string holding a comment", "INSERT INTO trivia VALUES ('-- x"],
+    ["a statement cut mid-token", "CREATE TABL"],
+    ["a bare identifier", "trivia"],
+  ];
+
+  const fixture = await d1Fixture();
+  try {
+    // Every case runs against the same database, so an accepted case must
+    // also prove it ran its prefix rather than being accepted by doing
+    // nothing. The prefix is an INSERT and the row count is the witness.
+    assertEquals(
+      (await fixture.d1(
+        "execute",
+        "widgets",
+        "--command",
+        "CREATE TABLE trivia (id INTEGER PRIMARY KEY AUTOINCREMENT);",
+      )).code,
+      0,
+    );
+    let expected = 0;
+    for (const [label, tail] of TRIVIA) {
+      const result = await fixture.d1(
+        "execute",
+        "widgets",
+        "--command",
+        `INSERT INTO trivia DEFAULT VALUES;${tail}`,
+      );
+      assertEquals(result.code, 0, `${label} must be accepted: ${result.err}`);
+      expected++;
+    }
+    // The accepted cases all ran their INSERT: trivia is not silently eating
+    // the statement in front of it.
+    assertEquals(
+      await fixture.json("/count-trivia"),
+      { n: expected },
+      "an accepted tail dropped the statement before it",
+    );
+
+    for (const [label, tail] of UNTERMINATED_BUT_WHOLE) {
+      const result = await fixture.d1(
+        "execute",
+        "widgets",
+        "--command",
+        `INSERT INTO trivia DEFAULT VALUES;${tail}`,
+      );
+      assertEquals(result.code, 0, `${label} must run: ${result.err}`);
+      assert(
+        result.out.includes("2 statement(s)"),
+        `${label} must count as a second statement: ${result.out}`,
+      );
+      expected++;
+    }
+    assertEquals(
+      await fixture.json("/count-trivia"),
+      { n: expected },
+      "a whole final statement dropped the statement before it",
+    );
+
+    for (const [label, tail] of DROPPED) {
+      const result = await fixture.d1(
+        "execute",
+        "widgets",
+        "--command",
+        `INSERT INTO trivia DEFAULT VALUES;${tail}`,
+      );
+      assert(result.code !== 0, `${label} must be refused: ${result.out}`);
+      assert(
+        result.err.includes("incomplete statement"),
+        `${label} must be refused as incomplete: ${result.err}`,
+      );
+    }
+    // A refused exec leaves nothing behind: the whole call runs in one
+    // transaction, as upstream D1 runs it (verified against workerd's D1
+    // under miniflare — a failing line rolls the call back whole). The first
+    // celld adapter ran the prefix statements and then refused the tail, so
+    // "the exec failed" and "half the exec happened" were both true at once.
+    assertEquals(
+      await fixture.json("/count-trivia"),
+      { n: expected },
+      "a refused tail must roll back the statement before it",
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld refuses D1 to an unauthenticated caller", async () => {
+  // A D1 database holds application data and answers arbitrary SQL, so the
+  // operator listener must not serve it without the fleet secret. The scope is
+  // an HMAC over the script and database names, and both sit in the project's
+  // config, so it is derivable offline and is not itself a defence.
+  const fixture = await d1Fixture({
+    migrations: { "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);" },
+  });
+  try {
+    assertEquals((await fixture.d1("migrations", "apply", "widgets")).code, 0);
+    const internal = childInternalOrigin.get(fixture.child);
+    assert(internal, "the node did not report an internal listener");
+
+    // The same scope the CLI just used, taken from the node's own state so the
+    // test cannot pass by addressing a cell that does not exist.
+    const state = await (await fetch(`${internal}/state`)).json() as {
+      residents?: string[];
+    };
+    const scope = (state.residents ?? [])
+      .find((value) => value.startsWith("__D1Database:"));
+    assert(scope, `no D1 cell in ${JSON.stringify(state).slice(0, 400)}`);
+
+    // /do/ is unauthenticated, so it must refuse a D1 scope outright.
+    const viaDo = await fetch(`${internal}/do/${scope}`, {
+      method: "POST",
+      body: JSON.stringify({ statements: [{ sql: "SELECT 1", params: [] }] }),
+    });
+    assertEquals(viaDo.status, 403);
+    assert(
+      (await viaDo.text()).includes("celld d1"),
+      "the refusal must point at the command that does work",
+    );
+
+    // /__d1/ is authenticated, so an unsigned request must not reach SQL.
+    const viaD1 = await fetch(`${internal}/__d1/${scope}`, {
+      method: "POST",
+      body: JSON.stringify({ statements: [{ sql: "SELECT 1", params: [] }] }),
+    });
+    assert(
+      viaD1.status === 401 || viaD1.status === 403,
+      `an unsigned D1 request must be refused, got ${viaD1.status}`,
+    );
+    const body = await viaD1.text();
+    assert(
+      !body.includes('"rows"'),
+      `an unsigned D1 request reached SQL: ${body}`,
+    );
+
+    // A signature with the wrong secret must not pass either.
+    const forged = await fetch(`${internal}/__d1/${scope}`, {
+      method: "POST",
+      headers: {
+        "cells-peer-source": "d1",
+        "cells-peer-target": "d1-migrate-node",
+        "cells-peer-timestamp": String(Date.now()),
+        "cells-peer-nonce": "0".repeat(32),
+        "cells-peer-body-sha256": "0".repeat(64),
+        "cells-peer-signature": "0".repeat(64),
+      },
+      body: JSON.stringify({ statements: [{ sql: "SELECT 1", params: [] }] }),
+    });
+    assert(
+      forged.status === 401 || forged.status === 403,
+      `a forged signature must be refused, got ${forged.status}`,
+    );
+
+    // The database still works for the CLI, so the gate refuses the caller and
+    // not the feature.
+    const listed = await fixture.d1("migrations", "list", "widgets");
+    assertEquals(listed.code, 0, listed.err);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld still serves a non-D1 cell over /do/", async () => {
+  // The refusal must be scoped to the D1 class. `/do/` is how an operator
+  // reaches an ordinary Durable Object, and that must keep working.
+  const fixture = await d1Fixture();
+  try {
+    const internal = childInternalOrigin.get(fixture.child);
+    assert(internal, "the node did not report an internal listener");
+    const response = await fetch(`${internal}/do/Counter:abc`, {
+      method: "POST",
+      body: "{}",
+    });
+    // The project declares no Counter class, so this fails on the class and
+    // not on the 403 the D1 scope earns.
+    assert(response.status !== 403, "an ordinary cell must not hit the D1 refusal");
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld keeps the bare-id /do/ default when a project adds a D1 binding", async () => {
+  // magurotuna's blocker on celld#29: the runtime chose the bare-id default
+  // class with `do_classes.len() == 1`, and the reserved `__D1Database`
+  // class rides in that list so its namespace key is minted. One user class
+  // plus any D1 binding therefore counted as two, and every `/do/<bare-id>`
+  // request failed with "requires exactly one configured Durable Object
+  // class" for a config that still declared exactly one.
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/d1.js", import.meta.url).pathname,
+  );
+  const { child, origin, internalOrigin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Probe",
+    CELLD_TEST_DO_BINDINGS: "PROBE=Probe",
+    CELLD_TEST_D1_BINDINGS: "DB=testdb",
+    // Two cells live at once here: the Probe the bare id names, and the D1
+    // database it reads.
+    CELLD_MAX_RESIDENT_CELLS: "8",
+  });
+  try {
+    const response = await fetch(`${internalOrigin}/do/bare-id-probe`);
+    const body = await response.text();
+    assertEquals(response.status, 200, `bare-id /do/ failed: ${body}`);
+    // Probe's fetch reaches D1 and answers a count, so this also proves the
+    // bare id resolved to the user's class and not to the reserved one.
+    assertEquals(JSON.parse(body), { n: 1 });
+  } finally {
+    await stop(child, origin);
+  }
+});
+
+Deno.test("celld refuses a non-D1 cell over /__d1/", async () => {
+  // The mirror of the /do/ refusal (celld#29 review, M2): /__d1/ exists to
+  // carry SQL to a database, so a signed caller must not be able to drive an
+  // ordinary Durable Object through it. Without the check the two routes
+  // together would serve every class on both, and the /do/ refusal would
+  // guard only half the door.
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/d1.js", import.meta.url).pathname,
+  );
+  const { child, origin, internalOrigin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Probe",
+    CELLD_TEST_DO_BINDINGS: "PROBE=Probe",
+    CELLD_TEST_D1_BINDINGS: "DB=testdb",
+  });
+  try {
+    const response = await fetch(`${internalOrigin}/__d1/Probe:abc`, {
+      method: "POST",
+      body: JSON.stringify({ statements: [{ sql: "SELECT 1", params: [] }] }),
+    });
+    assertEquals(response.status, 403);
+    assert(
+      (await response.text()).includes("/do/"),
+      "the refusal must point at the route that serves a Durable Object",
+    );
+  } finally {
+    await stop(child, origin);
+  }
+});
+
+Deno.test("celld d1 migrations honors a configured migrations_table", async () => {
+  // Wrangler scopes `migrations_table` to the binding (celld#29 review, N2).
+  // Hard-coding `d1_migrations` made celld read an empty table on a project
+  // that had renamed it, so every already-applied migration re-ran.
+  const fixture = await d1Fixture({
+    databases: [
+      { binding: "DB", database_name: "widgets", migrations_table: "history" },
+    ],
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(applied.code, 0, applied.err);
+    assertEquals(await fixture.json("/history"), ["0001_first.sql"]);
+    // The default table must not exist: rows in both would split the record.
+    assertEquals(await fixture.json("/migrations"), {
+      error: "D1_ERROR: no such table: d1_migrations",
+    });
+    // The record is read from the same table, so a re-run is a no-op.
+    const again = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(again.code, 0, again.err);
+    assert(
+      again.out.includes("No migrations to apply"),
+      `the configured table must feed the pending check: ${again.out}`,
+    );
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 refuses migration config it cannot honor", async () => {
+  // A knob celld reads half of is worse than one it refuses: honoring
+  // `migrations_dir` while silently ignoring `migrations_table` or
+  // `migrations_pattern` applies the wrong bookkeeping to the right files
+  // (celld#29 review, N2/N7).
+  const project = await Deno.makeTempDir({ prefix: "celld-d1-refuse-" });
+  const write = (databases: unknown) =>
+    Deno.writeTextFile(
+      `${project}/wrangler.jsonc`,
+      JSON.stringify({
+        name: "d1-refuse",
+        main: "index.js",
+        compatibility_date: "2026-08-12",
+        d1_databases: databases,
+      }),
+    );
+  await Deno.writeTextFile(`${project}/index.js`, "export default {};");
+  const d1 = async (...args: string[]) => {
+    const output = await new Deno.Command(binary, {
+      args: ["d1", ...args, project, "--bucket", "s3://managed-test"],
+      env: { ...Deno.env.toObject(), ...D1_CREDENTIALS },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    return { code: output.code, err: new TextDecoder().decode(output.stderr) };
+  };
+  try {
+    await write([
+      { binding: "DB", database_name: "widgets", migrations_table: "bad-name" },
+    ]);
+    const badTable = await d1("migrations", "list", "widgets");
+    assert(badTable.code !== 0, "a non-identifier migrations_table must fail");
+    assert(
+      badTable.err.includes("bad-name"),
+      `the refusal must name the table: ${badTable.err}`,
+    );
+
+    await write([
+      { binding: "DB", database_name: "widgets", migrations_pattern: "*.sql" },
+    ]);
+    const pattern = await d1("migrations", "list", "widgets");
+    assert(pattern.code !== 0, "migrations_pattern must be refused, not ignored");
+    assert(
+      pattern.err.includes("migrations_pattern"),
+      `the refusal must name the knob: ${pattern.err}`,
+    );
+  } finally {
+    await Deno.remove(project, { recursive: true });
+  }
+});
+
+Deno.test("celld d1 migrations orders by numeric prefix, not by name", async () => {
+  // Wrangler sorts migrations by the number in front, so `10_` runs after
+  // `9_`. A lexical sort runs `10_` first (celld#29 review, N7) — here that
+  // order fails outright, because 10 alters the table 9 creates.
+  const fixture = await d1Fixture({
+    migrations: {
+      "10_alter.sql": "ALTER TABLE widgets ADD COLUMN name TEXT;",
+      "9_create.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assertEquals(applied.code, 0, applied.err);
+    assertEquals(
+      await fixture.json("/migrations"),
+      ["9_create.sql", "10_alter.sql"],
+    );
+    assertEquals(await fixture.json("/columns"), ["id", "name"]);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 refuses a migration without a numeric prefix", async () => {
+  // A file with no number has no place in wrangler's order. Guessing a
+  // position could run it before the schema it depends on, so the command
+  // stops and names the file.
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+      "seed.sql": "INSERT INTO widgets DEFAULT VALUES;",
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assert(applied.code !== 0, "an unnumbered migration must fail the run");
+    assert(
+      applied.err.includes("seed.sql") && applied.err.includes("numeric prefix"),
+      `the refusal must name the file and the rule: ${applied.err}`,
+    );
+    // Nothing ran: the order is unknowable, so no subset of it is safe.
+    assertEquals(await fixture.json("/columns"), []);
+  } finally {
+    await fixture.done();
+  }
+});
+
+Deno.test("celld d1 refuses a nested migrations layout", async () => {
+  // celld reads a flat directory. Skipping a subdirectory that holds .sql
+  // files would silently apply half a schema, so the nested layout is a loud
+  // refusal instead (celld#29 review, N7).
+  const fixture = await d1Fixture({
+    migrations: {
+      "0001_first.sql": "CREATE TABLE widgets (id INTEGER PRIMARY KEY);",
+    },
+    migrationsByDir: {
+      "migrations/archive": {
+        "0002_second.sql": "ALTER TABLE widgets ADD COLUMN name TEXT;",
+      },
+    },
+  });
+  try {
+    const applied = await fixture.d1("migrations", "apply", "widgets");
+    assert(applied.code !== 0, "a nested layout must fail rather than half-apply");
+    assert(
+      applied.err.includes("archive") && applied.err.includes("flat"),
+      `the refusal must name the directory and the rule: ${applied.err}`,
+    );
+    assertEquals(await fixture.json("/columns"), []);
+  } finally {
+    await fixture.done();
   }
 });

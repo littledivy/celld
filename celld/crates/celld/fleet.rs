@@ -219,7 +219,7 @@ pub async fn diagnose(
 
     let enumerated = peers.is_empty();
     let peers = if enumerated {
-        let peers = diagnostic_node_ids(bucket).await?;
+        let peers = node_lease_ids(bucket).await?;
         println!("ok fleet {} node lease(s) enumerated", peers.len());
         peers
     } else {
@@ -241,7 +241,7 @@ pub async fn diagnose(
     let mut failures = 0_usize;
     let mut expired = 0_usize;
     for peer in peers {
-        let node = match diagnostic_node(bucket, &peer).await {
+        let node = match live_node_lease(bucket, &peer).await {
             Ok(Some(node)) => node,
             Ok(None) if enumerated => {
                 expired += 1;
@@ -335,7 +335,10 @@ pub async fn diagnose(
     Ok(())
 }
 
-async fn diagnostic_node(bucket: &Bucket, peer: &str) -> anyhow::Result<Option<NodeLeaseWire>> {
+pub(crate) async fn live_node_lease(
+    bucket: &Bucket,
+    peer: &str,
+) -> anyhow::Result<Option<NodeLeaseWire>> {
     let key = format!("nodes/{peer}.json");
     let node: NodeLeaseWire = serde_json::from_str(&get_string(bucket, &key).await?)
         .with_context(|| format!("decode {}://{}/{key}", bucket.scheme(), bucket.name))?;
@@ -354,7 +357,7 @@ async fn diagnostic_node(bucket: &Bucket, peer: &str) -> anyhow::Result<Option<N
     Ok(Some(node))
 }
 
-async fn diagnostic_node_ids(bucket: &Bucket) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn node_lease_ids(bucket: &Bucket) -> anyhow::Result<Vec<String>> {
     let mut nodes = Vec::new();
     for object in bucket
         .list("nodes/")
@@ -528,6 +531,16 @@ async fn load_worker_from_pointer(
     let r2_bindings = bindings(&manifest, "r2_bucket")
         .filter_map(|binding| binding.get("name")?.as_str().map(str::to_string))
         .collect();
+    // (env name, database name). The database name is the cell name, so two
+    // bindings naming one database address one cell.
+    let d1_bindings = bindings(&manifest, "d1")
+        .filter_map(|binding| {
+            Some((
+                binding.get("name")?.as_str()?.to_string(),
+                binding.get("database_name")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
     let ai_binding = configured_ai_binding(
         bindings(&manifest, "ai")
             .find_map(|binding| binding.get("name")?.as_str().map(str::to_string)),
@@ -560,6 +573,7 @@ async fn load_worker_from_pointer(
             do_classes: manifest.do_classes,
             bindings: do_bindings,
             r2_bindings,
+            d1_bindings,
             ai_binding,
             vars,
             node,

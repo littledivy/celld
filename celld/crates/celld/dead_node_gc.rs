@@ -25,7 +25,7 @@ struct NodeWire {
     expires_ms: u64,
     #[serde(default, rename = "ownership_index_generation")]
     generation: String,
-    /// The folded node log (wiki/designs/lease-fold.md): this record IS
+    /// The folded node log: this record IS
     /// the fleet log's root of truth, so retirement must respect its
     /// state and the tombstone must carry it through unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
