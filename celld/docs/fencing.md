@@ -184,8 +184,8 @@ Azure's own committed block list shows the parts.
 What that qualification does not cover: a managed identity on Azure App
 Service or Azure Container Apps (see [limitations](limitations.md)),
 per-blob write rate limits shaping lease cadence under sustained load,
-and multi-node contention. `wiki/designs/azure-support.md` records the
-runs.
+and multi-node contention. Each run was single-node, and its conditions
+are recorded with it.
 
 Some S3-compatible stores do not qualify. MinIO (the community
 edition), Backblaze B2, Hetzner Object Storage, and DigitalOcean
