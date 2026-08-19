@@ -866,6 +866,121 @@ mod tests {
         );
     }
 
+    /// The geometry of a walk down. The cases below differ only in this and in
+    /// what they assert, so the loop that drives them is `walk_down` and not a
+    /// shape each case repeats.
+    struct WalkDown {
+        /// The pressure ceiling. The latch releases at the resume line the
+        /// ceiling derives, which is 80% of it.
+        ceiling: u64,
+        /// How many idle cells the node holds before the first sample.
+        cells: usize,
+        /// The part of the sample no eviction returns.
+        fixed: u64,
+        /// What one cell holds.
+        per_cell: u64,
+        /// How late the evicted memory comes back. The sample gives back a
+        /// `1/lag` share of what the evicted cells still owe it on each round,
+        /// so a lag of 1 is the instantaneous return.
+        lag: u64,
+        /// How many samples to feed before the walk down is called stuck.
+        rounds: u64,
+    }
+
+    /// What a walk down left behind.
+    struct Walked {
+        state: State,
+        /// What the node holds at the end.
+        held: usize,
+        /// The sample that residency implies, for a failure message.
+        sample: u64,
+        /// Whether the latch released.
+        released: bool,
+        /// What the node held after its first round, which is the one cut a
+        /// ceiling out of reach is allowed to buy.
+        after_first_cut: usize,
+        /// How many rounds fed a sample, stayed shedding, and vacated nothing.
+        /// A round like that is the stopping condition firing, but only
+        /// because of what these geometries are: the node holds cells, every
+        /// one of them is idle, and `settle` carries each eviction through to
+        /// its vacancy. A node with nothing to evict, a cell eviction refuses,
+        /// or a durability proof that fails would each vacate nothing for a
+        /// reason of its own, and this count would not tell them apart.
+        stalled: usize,
+    }
+
+    /// Fill a node and walk it down against a sample of the given geometry.
+    ///
+    /// Every case here models a sample that follows residency, either at once
+    /// or late. A real allocator returns pages on its own schedule, so `lag`
+    /// carries how far the sample trails what the node actually holds. `lag` is
+    /// a stress value and not a measurement. A node that yields little
+    /// *permanently* is instead a fixed part above the line.
+    fn walk_down(geometry: WalkDown) -> Walked {
+        let WalkDown {
+            ceiling,
+            cells,
+            fixed,
+            per_cell,
+            lag,
+            rounds,
+        } = geometry;
+        let mut state = State::new(
+            "n1",
+            Config {
+                pressure: PressureConfig {
+                    high_bytes: Some(ceiling),
+                    rss_hard_bytes: None,
+                },
+                ..config(300)
+            },
+        );
+        for i in 0..cells {
+            resident_and_idle(&mut state, i as u64, &format!("c{i:03}"));
+        }
+
+        // What the sample still counts as cell-owned, in cells. It starts
+        // honest and then trails residency down.
+        let mut reported = cells;
+        let mut after_first_cut = None;
+        let mut released = false;
+        let mut stalled = 0;
+        for round in 0..rounds {
+            let occupied = state.occupied();
+            // At least one cell a round, so a gap smaller than `lag` still
+            // closes rather than rounding to a standstill.
+            reported -= (reported - occupied).div_ceil(lag as usize);
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(occupied, fixed + reported as u64 * per_cell),
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+            after_first_cut.get_or_insert_with(|| state.occupied());
+            if !state.shedding() {
+                released = true;
+                break;
+            }
+            // `settle` carries every eviction through to its vacancy, so a
+            // round that still holds what it started with started no cut.
+            if state.occupied() == occupied {
+                stalled += 1;
+            }
+        }
+
+        let held = state.occupied();
+        Walked {
+            state,
+            held,
+            sample: fixed + held as u64 * per_cell,
+            released,
+            after_first_cut: after_first_cut.expect("a walk down feeds a sample"),
+            stalled,
+        }
+    }
+
     /// The same wedge, at the ratio a narrower band moves it to.
     ///
     /// The node holds much more fixed memory than one cell holds. A cut of 10%
@@ -874,46 +989,24 @@ mod tests {
     /// band stops at 225. The line is 800, and 37 cells clear it.
     #[test]
     fn a_node_reaches_its_resume_line_when_the_fixed_part_dominates() {
-        let mut state = State::new(
-            "n1",
-            Config {
-                pressure: PressureConfig {
-                    high_bytes: Some(1_000),
-                    rss_hard_bytes: None,
-                },
-                ..config(300)
-            },
-        );
-        for i in 0..250 {
-            resident_and_idle(&mut state, i, &format!("c{i:03}"));
-        }
-        // 760 of fixed memory no eviction returns, plus one byte per cell.
-        let in_use = |cells: usize| 760 + cells as u64;
-
-        for round in 0..80u64 {
-            let occupied = state.occupied();
-            let effects = on_event(
-                &mut state,
-                Event::LoadSampled {
-                    load: rss_load(occupied, in_use(occupied)),
-                    now_mono_ms: round * 1_000,
-                },
-            );
-            settle(&mut state, effects);
-            if !state.shedding() {
-                break;
-            }
-        }
+        let walked = walk_down(WalkDown {
+            ceiling: 1_000,
+            cells: 250,
+            // 760 of fixed memory no eviction returns, plus one byte per cell.
+            fixed: 760,
+            per_cell: 1,
+            lag: 1,
+            rounds: 80,
+        });
 
         assert!(
-            !state.shedding(),
+            walked.released,
             "WEDGE: the node holds {} cells and a sample of {} against a resume \
              line of 800, and it has stopped shedding. Every one of those cells \
              is idle and evictable, and 37 of them clear the line.",
-            state.occupied(),
-            in_use(state.occupied()),
+            walked.held, walked.sample,
         );
-        state.validate().unwrap();
+        walked.state.validate().unwrap();
     }
 
     /// The same wedge at the boundary: a projection that lands *on* the line.
@@ -926,45 +1019,23 @@ mod tests {
     /// The fixed part is exactly the line, so the node must shed every cell.
     #[test]
     fn a_node_walks_down_to_a_resume_line_its_projection_lands_exactly_on() {
-        let mut state = State::new(
-            "n1",
-            Config {
-                pressure: PressureConfig {
-                    high_bytes: Some(1_000),
-                    rss_hard_bytes: None,
-                },
-                ..config(300)
-            },
-        );
-        for i in 0..250 {
-            resident_and_idle(&mut state, i, &format!("c{i:03}"));
-        }
-        let in_use = |cells: usize| 800 + cells as u64;
-
-        for round in 0..80u64 {
-            let occupied = state.occupied();
-            let effects = on_event(
-                &mut state,
-                Event::LoadSampled {
-                    load: rss_load(occupied, in_use(occupied)),
-                    now_mono_ms: round * 1_000,
-                },
-            );
-            settle(&mut state, effects);
-            if !state.shedding() {
-                break;
-            }
-        }
+        let walked = walk_down(WalkDown {
+            ceiling: 1_000,
+            cells: 250,
+            fixed: 800,
+            per_cell: 1,
+            lag: 1,
+            rounds: 80,
+        });
 
         assert!(
-            !state.shedding(),
+            walked.released,
             "WEDGE: the node holds {} cells and a sample of {} against a resume \
              line of 800 that shedding lands exactly on, and it has stopped \
              shedding. Every one of those cells is idle and evictable.",
-            state.occupied(),
-            in_use(state.occupied()),
+            walked.held, walked.sample,
         );
-        state.validate().unwrap();
+        walked.state.validate().unwrap();
     }
 
     /// The other half: a ceiling shedding cannot reach must not drain the node.
@@ -980,124 +1051,65 @@ mod tests {
     /// case covers.
     #[test]
     fn an_unsatisfiable_ceiling_holds_its_cells_though_every_cut_returns_memory() {
-        let mut state = State::new(
-            "n1",
-            Config {
-                pressure: PressureConfig {
-                    high_bytes: Some(500),
-                    rss_hard_bytes: None,
-                },
-                ..config(300)
-            },
-        );
-        for i in 0..250 {
-            resident_and_idle(&mut state, i, &format!("c{i:03}"));
-        }
-        // The floor is 600, above the ceiling of 500. No number of evictions
-        // brings this node under its ceiling, let alone to its resume line.
-        let in_use = |cells: usize| 600 + cells as u64;
-
-        let mut after_first_cut = None;
-        for round in 0..80u64 {
-            let occupied = state.occupied();
-            let effects = on_event(
-                &mut state,
-                Event::LoadSampled {
-                    load: rss_load(occupied, in_use(occupied)),
-                    now_mono_ms: round * 1_000,
-                },
-            );
-            settle(&mut state, effects);
-            after_first_cut.get_or_insert_with(|| state.occupied());
-        }
+        let walked = walk_down(WalkDown {
+            ceiling: 500,
+            cells: 250,
+            // The floor is 600, above the ceiling of 500. No number of
+            // evictions brings this node under its ceiling, let alone to its
+            // resume line.
+            fixed: 600,
+            per_cell: 1,
+            lag: 1,
+            rounds: 80,
+        });
 
         assert!(
-            state.shedding(),
+            !walked.released,
             "the node is still genuinely over a ceiling it cannot clear"
         );
         assert_eq!(
-            state.occupied(),
-            after_first_cut.unwrap(),
+            walked.held, walked.after_first_cut,
             "the node drained its working set against a ceiling eviction cannot \
              satisfy: it holds {} of the 250 cells it started with, and every \
              cut it spent them on returned real memory that never reached the \
              line",
-            state.occupied(),
+            walked.held,
         );
-        state.validate().unwrap();
-    }
-
-    /// Drive a node whose evicted memory comes back *late*.
-    ///
-    /// Every other case models a sample that follows residency exactly. A real
-    /// allocator returns pages on its own schedule, so the sample can trail
-    /// residency. Here it gives back a `1/lag` share of the memory the evicted
-    /// cells still owe it on each round. A `lag` of 1 is the instantaneous
-    /// return the other cases assume.
-    ///
-    /// `lag` is a stress value and not a measurement. A node that yields little
-    /// *permanently* is the unsatisfiable case above.
-    ///
-    /// Returns what the node holds, and whether the latch released.
-    fn walk_down_with_a_late_return(
-        state: &mut State,
-        cells: usize,
-        fixed: u64,
-        per_cell: u64,
-        lag: u64,
-        rounds: u64,
-    ) -> (usize, bool) {
-        // What the sample still counts as cell-owned, in cells. It starts
-        // honest and then trails residency down.
-        let mut reported = cells;
-        for round in 0..rounds {
-            let occupied = state.occupied();
-            // At least one cell a round, so a gap smaller than `lag` still
-            // closes rather than rounding to a standstill.
-            reported -= (reported - occupied).div_ceil(lag as usize);
-            let bytes = fixed + reported as u64 * per_cell;
-            let effects = on_event(
-                state,
-                Event::LoadSampled {
-                    load: rss_load(occupied, bytes),
-                    now_mono_ms: round * 1_000,
-                },
-            );
-            settle(state, effects);
-            if !state.shedding() {
-                return (state.occupied(), true);
-            }
-        }
-        (state.occupied(), false)
+        walked.state.validate().unwrap();
     }
 
     /// A line the node can reach is still reached when the memory comes back
     /// late.
     ///
     /// A sample that trails residency makes the yield read low, so the stop
-    /// fires early. The node must not stay stopped, and it does not. A stop
-    /// starts no cut, so the next sample finds the residency the baseline
-    /// recorded, `removed` is zero, and the walk down stays alive. This case
-    /// fails if an edit ever reads that arm as "no progress, so hold".
+    /// fires early and then repeatedly. The node must not stay stopped, and it
+    /// does not, because a stop takes no fresh baseline. The sample keeps
+    /// falling against the `cut_bytes` the last cut recorded, so the memory
+    /// that comes back late accumulates against that one number until the
+    /// projection reads the whole yield and the walk down takes its next cut.
+    ///
+    /// `stalled` counts those stops, and this case asserts them rather than
+    /// assuming them. A geometry that never stops is the instantaneous case
+    /// above wearing a lag, and it proves nothing about a late return that has
+    /// to survive a stop.
     ///
     /// The line is 80_000 and 66 cells clear it.
     #[test]
     fn a_late_return_still_walks_the_node_down_to_a_line_it_can_reach() {
-        let mut state = State::new(
-            "n1",
-            Config {
-                pressure: PressureConfig {
-                    high_bytes: Some(100_000),
-                    rss_hard_bytes: None,
-                },
-                ..config(300)
-            },
-        );
-        for i in 0..200 {
-            resident_and_idle(&mut state, i, &format!("c{i:03}"));
-        }
-
-        let (held, released) = walk_down_with_a_late_return(&mut state, 200, 60_000, 300, 7, 2_000);
+        let Walked {
+            state,
+            held,
+            released,
+            stalled,
+            ..
+        } = walk_down(WalkDown {
+            ceiling: 100_000,
+            cells: 200,
+            fixed: 60_000,
+            per_cell: 300,
+            lag: 7,
+            rounds: 2_000,
+        });
 
         assert!(
             released,
@@ -1113,6 +1125,68 @@ mod tests {
             "the node kept {held} cells, which is more than the 66 the line \
              allows -- the latch cannot have released"
         );
+        assert!(
+            stalled > 0,
+            "the walk down never stopped, so this case is the instantaneous \
+             one and covers no late return: the node reached its line in \
+             cuts alone"
+        );
+        state.validate().unwrap();
+    }
+
+    /// A node with nothing resident, over a ceiling it cannot do anything
+    /// about.
+    ///
+    /// The one node that reaches the `removed == 0` arm of the projection.
+    /// Every other walk down arrives there with a cut that vacated at least
+    /// one cell, because the projection is only consulted once residency is at
+    /// or below the floor the cut set, and that floor sits below the residency
+    /// the cut measured. A residency of zero is where the two meet, so the cut
+    /// vacated nothing and the projection has a zero to divide by.
+    ///
+    /// The node holds no cell and its memory is all memory no cell owns, so
+    /// nothing shedding does relieves it. What it must do is keep taking
+    /// samples without faulting on one, which is the whole of what this case
+    /// holds. The projection has to stay defined for the one node that gets
+    /// there.
+    ///
+    /// Two things it does not hold, so that nobody reads them into it. It does
+    /// not hold which answer that arm gives: the node has no cell whose fate
+    /// the answer changes, so both answers leave the same node behind and only
+    /// the panic tells the arm apart from its absence. And it does not hold
+    /// that the node can still be relieved. Relief is folded from the sample
+    /// before the walk down is consulted at all, so no stopping condition can
+    /// strand a node against a falling sample, and `pressure_units` next door
+    /// owns that.
+    #[test]
+    fn a_node_over_its_ceiling_with_nothing_resident_keeps_sampling() {
+        let mut state = State::new(
+            "n1",
+            Config {
+                pressure: PressureConfig {
+                    high_bytes: Some(1_000),
+                    rss_hard_bytes: None,
+                },
+                ..config(300)
+            },
+        );
+
+        for round in 0..8u64 {
+            let effects = on_event(
+                &mut state,
+                Event::LoadSampled {
+                    load: rss_load(0, 5_000),
+                    now_mono_ms: round * 1_000,
+                },
+            );
+            settle(&mut state, effects);
+        }
+
+        assert!(
+            state.shedding(),
+            "the node is over a ceiling that no eviction can bring it under, \
+             so every sample above reached the walk down rather than relief"
+        );
         state.validate().unwrap();
     }
 
@@ -1125,23 +1199,21 @@ mod tests {
     /// here. The fixed part stays above the line however late the memory lands.
     #[test]
     fn a_late_return_does_not_drain_a_node_under_an_unsatisfiable_ceiling() {
-        let mut state = State::new(
-            "n1",
-            Config {
-                pressure: PressureConfig {
-                    high_bytes: Some(100_000),
-                    rss_hard_bytes: None,
-                },
-                ..config(300)
-            },
-        );
-        for i in 0..200 {
-            resident_and_idle(&mut state, i, &format!("c{i:03}"));
-        }
-
-        // 102_000 of fixed memory, above the line of 80_000: no eviction
-        // reaches it.
-        let (held, released) = walk_down_with_a_late_return(&mut state, 200, 102_000, 90, 7, 2_000);
+        let Walked {
+            state,
+            held,
+            released,
+            ..
+        } = walk_down(WalkDown {
+            ceiling: 100_000,
+            cells: 200,
+            // 102_000 of fixed memory, above the line of 80_000: no eviction
+            // reaches it.
+            fixed: 102_000,
+            per_cell: 90,
+            lag: 7,
+            rounds: 2_000,
+        });
 
         assert!(!released, "no eviction clears a floor above the ceiling");
         assert_eq!(

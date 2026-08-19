@@ -3764,19 +3764,6 @@ impl State {
         self.shed_toward_floor(effects);
     }
 
-    /// Can shedding still get the sample down to the resume line?
-    ///
-    /// Do not replace this with a band on the last two samples, at any width.
-    /// A cut is a proportion of the cells while the sample also holds memory no
-    /// cell owns, so once that fixed part dominates, a cut that helps moves the
-    /// sample by less than the band and the walk down stops above a line it
-    /// could reach. That is #50, and 5% and 1% both had it.
-    ///
-    /// The yield is wanted honest, not corrected: a node that keeps part of a
-    /// stopped cell really does return less per eviction, and holding the
-    /// working set is the right answer there. A lagging sample under-reports it
-    /// for a sample or two, which the `removed == 0` arm below absorbs -- that
-    /// arm is load-bearing, not defensive.
     /// Is there a heap this walk down can still take back whole?
     ///
     /// True when some isolate holds only evictable cells and it is not the
@@ -3803,6 +3790,21 @@ impl State {
         evictable.len() > 1 && evictable.values().any(|all_evictable| *all_evictable)
     }
 
+    /// Can shedding still get the sample down to the resume line?
+    ///
+    /// Do not replace this with a band on the last two samples, at any width.
+    /// A cut is a proportion of the cells while the sample also holds memory no
+    /// cell owns, so once that fixed part dominates, a cut that helps moves the
+    /// sample by less than the band and the walk down stops above a line it
+    /// could reach. That is #50, and 5% and 1% both had it.
+    ///
+    /// The yield is wanted honest, not corrected: a node that keeps part of a
+    /// stopped cell really does return less per eviction, and holding the
+    /// working set is the right answer there. A lagging sample under-reports
+    /// the yield for a sample or two, and the walk down survives that because
+    /// a stop takes no fresh baseline: the sample keeps falling against the
+    /// `cut_bytes` of the last cut until the memory that came back late has
+    /// landed against it.
     fn shedding_can_reach_resume_line(
         &self,
         metric: pressure::Metric,
@@ -3827,9 +3829,19 @@ impl State {
         }
         let removed = cut_cells.saturating_sub(self.occupied());
         if removed == 0 {
-            // The cut vacated nothing, so it measured nothing. There is no
-            // yield to project, and reading that as "cannot reach" would make
-            // a stopped walk down hold because it held.
+            // Only a node holding nothing arrives here. Reaching this call
+            // means `occupied` is at or below `release_target(cut_cells)`,
+            // which sits strictly below `cut_cells` for any residency but
+            // zero, so zero is the one residency where a cut can vacate
+            // nothing and still be measured. It vacated nothing because there
+            // was nothing to vacate, so there is no yield to project and the
+            // division below would be by zero.
+            //
+            // Such a node is over its ceiling on memory no cell owns, and it
+            // holds no cell to spend on the crossing. The two answers here
+            // therefore differ only in which sample the baseline remembers,
+            // and neither changes what the node does. This one lets the walk
+            // down carry on, the way the isolate arm above does.
             return true;
         }
         let returned = cut_bytes.saturating_sub(sample_bytes);
