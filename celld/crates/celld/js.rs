@@ -802,28 +802,74 @@ pub fn egress_gate_enter(cell: &str, position: Option<u64>) -> EgressGateScope {
     EgressGateScope
 }
 
-/// What an outbound effect must wait for, if the running handler has written
-/// anything this event. `None` means there is nothing outstanding and the
-/// effect may go straight out -- the ordinary read-only case, which must not
-/// pay a durability round trip.
-fn egress_gate_pending() -> Option<(String, u64)> {
-    let context = current_context();
-    let stack = context.egress.lock().unwrap();
-    let (cell, before) = stack.last()?;
-    let position = storage::write_position(cell)?;
-    (position > *before).then(|| (cell.clone(), position))
+/// What an outbound effect must trail before it leaves the process.
+///
+/// The three cases are named rather than nested inside one another because
+/// two of them once shared a representation, and that is what issue #144 was:
+/// a reader that starts after another request committed samples the new
+/// position as its own baseline and advances nothing, so a two-state gate read
+/// it as code that owns no cell at all and let its side effect out ungated.
+/// A variant per case makes the distinction one the compiler keeps.
+enum EgressGate {
+    /// No cell event is running. Stateless Worker code owns no cell state, so
+    /// its egress reveals nothing that can still be lost and leaves directly.
+    NoCell,
+    /// This event wrote through the position. The effect waits for that write.
+    Wrote(String, u64),
+    /// A read-only output. It reveals whatever the cell holds, so it trails
+    /// the newest write barrier still open on the cell. Only the core knows
+    /// which writes are outstanding, so this asks rather than guesses.
+    ReadOnly(String),
 }
 
-/// Wait for the cell's outstanding write to be proven durable before an
-/// outbound effect leaves the process.
+impl EgressGate {
+    /// Whether the effect must consult the gate before it leaves. True for a
+    /// read as well as a write: a read whose cell has no barrier is released
+    /// at once, but only the core can say so.
+    fn is_gated(&self) -> bool {
+        !matches!(self, EgressGate::NoCell)
+    }
+}
+
+/// Sample what the running handler's outbound effects must trail. Answers for
+/// every active cell event, including a read whose core lookup can settle
+/// immediately.
+fn egress_gate_request() -> EgressGate {
+    let context = current_context();
+    let stack = context.egress.lock().unwrap();
+    let Some((cell, before)) = stack.last() else {
+        return EgressGate::NoCell;
+    };
+    match storage::write_position(cell).filter(|position| position > before) {
+        Some(position) => EgressGate::Wrote(cell.clone(), position),
+        // A read-only output in a process that configured no output gate has
+        // nothing to trail. Such a process cannot acknowledge a write either
+        // -- `op_gate_write` refuses one for want of the same channel -- so no
+        // committed-but-unproven write exists for a read to reveal. Answer as
+        // if no cell event were running, which keeps the effect on the direct,
+        // synchronous path it has always taken; a WebSocket frame in
+        // particular must not join a deferred queue whose flush needs a gate
+        // to release it. A write still takes a ticket and still fails closed.
+        None if GATE_TX.get().is_none() => EgressGate::NoCell,
+        None => EgressGate::ReadOnly(cell.clone()),
+    }
+}
+
+/// Wait for the writes an outbound effect can reveal to be proven durable
+/// before it leaves the process.
 ///
 /// This is the output gate applied to egress rather than to the response.
 /// It cannot deadlock the handler that is awaiting it: the ticket is served by
 /// `dispatch_gate` on the host's own loop and resolved by the replicator's
 /// independent task, neither of which needs the isolate's event loop to run.
-async fn await_egress_gate(pending: Option<(String, u64)>) -> std::result::Result<(), String> {
-    let Some((cell, position)) = pending else {
-        return Ok(());
+/// A read-only ticket carries `None` and the core releases it at once when the
+/// cell has no barrier open, so an ordinary read pays one actor hop and no
+/// replica write.
+async fn await_egress_gate(gate: EgressGate) -> std::result::Result<(), String> {
+    let (cell, position) = match gate {
+        EgressGate::NoCell => return Ok(()),
+        EgressGate::Wrote(cell, position) => (cell, Some(position)),
+        EgressGate::ReadOnly(cell) => (cell, None),
     };
     let (tx, receive) = tokio::sync::oneshot::channel();
     let sent = GATE_TX
@@ -831,7 +877,7 @@ async fn await_egress_gate(pending: Option<(String, u64)>) -> std::result::Resul
         .map(|gate| {
             gate.send(GateReq {
                 scope: cell,
-                position: Some(position),
+                position,
                 reply: tx,
             })
             .is_ok()
@@ -857,7 +903,7 @@ async fn await_egress_gate(pending: Option<(String, u64)>) -> std::result::Resul
 /// leave first -- the request would already be on its way while the caller
 /// waited for a durability answer that no longer decides anything.
 async fn gated_channel_send<T>(
-    gate: Option<(String, u64)>,
+    gate: EgressGate,
     channel: &'static OnceLock<tokio::sync::mpsc::UnboundedSender<T>>,
     request: T,
     missing: &'static str,
@@ -3422,7 +3468,7 @@ fn op_svc_rpc(
     let method = args.get(2).to_rust_string_lossy(scope);
     let call_args = view_bytes(args.get(3)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let gate = egress_gate_pending();
+    let gate = egress_gate_request();
     let request = SvcRpcReq {
         script,
         entrypoint,
@@ -3490,7 +3536,7 @@ fn op_svc_call_impl(
     } else {
         (None, None, None)
     };
-    let gate = egress_gate_pending();
+    let gate = egress_gate_request();
     let request = SvcCallReq {
         cancel,
         script,
@@ -3961,7 +4007,7 @@ fn op_do_call_impl(
         .unwrap()
         .insert(request_id, cancel_sender);
     let mut cancel_guard = DoCallCancelGuard::new(request_id);
-    let gate = egress_gate_pending();
+    let gate = egress_gate_request();
     let request = DoCallReq {
         request_id: Some(request_id),
         cancel: Some(cancel),
@@ -4024,7 +4070,7 @@ fn op_rpc_call(
     let method = args.get(2).to_rust_string_lossy(scope);
     let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default());
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let gate = egress_gate_pending();
+    let gate = egress_gate_request();
     let request = RpcCallReq {
         scope: cell,
         name,
@@ -4094,10 +4140,11 @@ fn op_fetch(
         }
     }
     let span_url = trace.as_ref().map(|_| url.clone());
-    // Whatever this handler has written must be durable before the request
-    // leaves: a third party that has acted on a write celld then loses cannot
-    // be told to un-act.
-    let gate = egress_gate_pending();
+    // Whatever this request can reveal must be durable before it leaves: a
+    // third party that has acted on a write celld then loses cannot be told to
+    // un-act. That covers a write this handler made and a value it only read,
+    // because the third party cannot tell the two apart.
+    let gate = egress_gate_request();
     let id = asyncrt::enqueue(async move {
         let span_started = trace.as_ref().map(|_| crate::telemetry::now_unix_us());
         let mut span = trace.as_ref().zip(child).map(|(parent, child)| {

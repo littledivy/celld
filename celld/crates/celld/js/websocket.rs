@@ -395,6 +395,67 @@ fn ws_deferred() -> &'static std::sync::Mutex<HashMap<u64, Vec<WsOut>>> {
     WS_DEFERRED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+static WS_FLUSHES: OnceLock<std::sync::Mutex<HashMap<u64, usize>>> = OnceLock::new();
+
+/// How many flushes still hold frames for a socket. A count, not a flag: one
+/// flush can finish and drain its queue while a later frame starts another.
+fn ws_flushes() -> &'static std::sync::Mutex<HashMap<u64, usize>> {
+    WS_FLUSHES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+static WS_FLUSH_DONE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+fn ws_flush_done() -> &'static tokio::sync::Notify {
+    WS_FLUSH_DONE.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Counts one flush out on every exit path, including the ones that run no
+/// code: a flush spawned onto a runtime that is already shutting down is
+/// dropped unpolled, and a panic unwinds through it. A count left behind by
+/// either would park the socket's teardown. Held by the flush, so the count
+/// falls whether it finished, failed, or never ran. It cannot help a flush
+/// that is merely parked -- nothing drops, so nothing runs -- which is what
+/// the teardown wait is bounded for.
+struct WsFlushGuard(u64);
+
+impl Drop for WsFlushGuard {
+    fn drop(&mut self) {
+        {
+            let mut flushes = ws_flushes().lock().unwrap();
+            if let Some(count) = flushes.get_mut(&self.0) {
+                *count -= 1;
+                if *count == 0 {
+                    flushes.remove(&self.0);
+                }
+            }
+        }
+        ws_flush_done().notify_waiters();
+    }
+}
+
+/// Wait until no flush holds frames for `id` any more.
+///
+/// The socket's own teardown calls this. Closing reads the handler's output
+/// with a non-blocking drain and, finding none, answers the peer with the
+/// protocol echo of the close the peer itself sent -- so a close frame still
+/// behind the gate is not merely late, it is replaced. The wait is bounded by
+/// the gate: a cell with no barrier answers at once, a barrier settles when
+/// its proof does, and an unprovable one still resolves the flush through its
+/// fail-closed arm.
+pub async fn ws_await_flushes(id: u64) {
+    loop {
+        // Registered before the count is read. A flush that finishes in
+        // between must find a waiter to wake, or this parks forever on a
+        // notification that already happened.
+        let notified = ws_flush_done().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !ws_flushes().lock().unwrap().contains_key(&id) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 fn ws_emit(id: u64, out: WsOut) {
     let context = current_context();
     let mut capture = context.ws_capture.lock().unwrap();
@@ -409,15 +470,23 @@ fn ws_emit(id: u64, out: WsOut) {
     // held. Waiting on the DURABILITY ticket instead has no such cycle -- it
     // is resolved by the replicator, which does not need this event loop -- so
     // the frame can be held without deadlocking the script that sent it.
-    let pending = egress_gate_pending();
+    let gate = egress_gate_request();
     // Held until this frame is either queued or sent. A flush runs on another
     // thread, so releasing here would let it drain its queue between the test
     // below and the send, putting a later frame ahead of an earlier one.
     let mut deferred = ws_deferred().lock().unwrap();
     let already_deferring = deferred.contains_key(&id);
-    if pending.is_some() || already_deferring {
+    // Gated for a read-only frame as well, and deliberately: the frame reveals
+    // what the cell holds, so it has to ask the core whether a barrier is open
+    // rather than assume its own event opened one. A cell with nothing
+    // outstanding answers at once and the queue flushes on the same tick.
+    if gate.is_gated() || already_deferring {
         deferred.entry(id).or_default().push(out);
         if !already_deferring {
+            // Counted in while `deferred` is held, so a teardown that reads
+            // the count cannot observe a queued frame with no flush behind it.
+            *ws_flushes().lock().unwrap().entry(id).or_default() += 1;
+            let counted = WsFlushGuard(id);
             // Detached onto the HOST runtime (`op_handle`) deliberately:
             // this flush exists precisely to outlive the dispatch that
             // produced the frames — a writing connect handler's ready frame,
@@ -429,7 +498,8 @@ fn ws_emit(id: u64, out: WsOut) {
             // dispatch returns. Either way the frames never left the
             // process.
             asyncrt::op_handle().spawn(async move {
-                let held = await_egress_gate(pending).await;
+                let _counted = counted;
+                let held = await_egress_gate(gate).await;
                 let mut deferred = ws_deferred().lock().unwrap();
                 let frames = deferred.remove(&id).unwrap_or_default();
                 match held {

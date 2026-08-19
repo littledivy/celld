@@ -521,6 +521,38 @@ async fn websocket_task<S>(
     // The close handler is allowed to choose the response code and reason.
     // Its output is queued while dispatch_ws_closed drives V8, so flush it
     // before unregistering the socket or considering a protocol-level echo.
+    //
+    // Its output can also still be behind the output gate: the handler may
+    // read, and what it reads can belong to a write another request has not
+    // proved durable yet. The drain below does not block, so a frame still in
+    // flight leaves `handler_sent_close` false and the peer is answered with
+    // the echo of its own close -- a clean close carrying the wrong reason,
+    // which is indistinguishable from the handler choosing it.
+    //
+    // Bounded, and skipped outright on a draining node. The drain loop polls
+    // the gate calls it already dispatched but never receives a new one: it
+    // has no `gate_rx` arm. A ticket taken after the main loop broke is sent
+    // to a live but unread channel and parks for good, so waiting on it here
+    // would hold the socket task open until the drain hits its deadline. The
+    // bound covers the same park reached the other way: `is_draining` is read
+    // once, and shutdown can begin between that read and the wait. Giving up
+    // costs the reason the handler chose, never a frame the gate has not
+    // cleared -- the drain below still finds nothing, the echo still answers
+    // the peer, and a frame released later lands on a socket that is gone.
+    if !app.is_draining() {
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            celld::js::ws_await_flushes(target.id),
+        )
+        .await;
+        if waited.is_err() {
+            tracing::warn!(
+                scope = %target.scope,
+                websocket = target.id,
+                "gave up waiting for the close handler's frames"
+            );
+        }
+    }
     let mut handler_sent_close = false;
     while let Ok(output) = outputs.try_recv() {
         handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));

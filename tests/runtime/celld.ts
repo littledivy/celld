@@ -4301,6 +4301,267 @@ Deno.test("celld holds a reader that starts inside the durability window", async
   }
 });
 
+Deno.test("celld holds read-only egress that starts inside the durability window", async () => {
+  // The in-handler counterpart to the reader test above. That test observes
+  // only the final response, so it cannot see a side effect leaving the
+  // process from inside the handler. A read-only handler advances no write
+  // position of its own, so a gate that compares this event's own position
+  // against its start snapshot lets the outbound fetch escape while another
+  // request's write is still unproven.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-gate-egress-" });
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const received: string[] = [];
+  const collector = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (request) => {
+      received.push(await request.text());
+      return new Response("ok");
+    },
+  );
+  const collectorAddress = collector.addr as Deno.NetAddr;
+  const sink = encodeURIComponent(
+    `http://${collectorAddress.hostname}:${collectorAddress.port}`,
+  );
+  const { child, origin } = await start({
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    CELLD_NODE: "gate-egress",
+    CELLD_TEST_DATA_DIR: dataDir,
+  }, args);
+  // Both in-flight requests are settled in `finally` too. An assertion that
+  // fails before the awaits below would otherwise leave a rejected promise
+  // behind, and the unhandled rejection would mask the assertion.
+  let write: Promise<Response> | undefined;
+  let read: Promise<string> | undefined;
+  try {
+    // Warm the cell before stalling the next replica write, so only the tested
+    // write occupies the window.
+    assertEquals(await (await fetch(`${origin}/counter?name=reader-egress`)).text(), "1");
+    s3.stallReplicaWrites = true;
+    write = fetch(`${origin}/counter?name=reader-egress`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    const deadline = Date.now() + 5_000;
+    while (s3.stalledReplicaWrites.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assertEquals(s3.stalledReplicaWrites.length, 1, "the write did not enter its durability gate");
+
+    read = fetch(`${origin}/counter?name=reader-egress&peek-fetch=1&sink=${sink}`, {
+      signal: AbortSignal.timeout(10_000),
+    }).then(async (response) => {
+      const body = await response.text();
+      assert(response.ok, body);
+      return body;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assertEquals(received, [], "read-only egress escaped before the observed write was durable");
+
+    s3.releaseStalledReplicaWrites();
+    assertEquals(await (await write).text(), "2");
+    assertEquals(await read, "2");
+    // The held egress must resume, not vanish. Without this the assertion
+    // above would also pass against a broken route or a dropped request.
+    const collectorDeadline = Date.now() + 5_000;
+    while (received.length === 0 && Date.now() < collectorDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assertEquals(received, ["2"]);
+  } finally {
+    s3.releaseStalledReplicaWrites();
+    await write?.then((response) => response.text()).catch(() => {});
+    await read?.catch(() => {});
+    await stop(child, origin);
+    await collector.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+/// Bring up one celld against the fake S3 with the counter deployment, warm
+/// the named cell to `1`, and open a socket the isolate accepts itself. The
+/// socket is opened before any stall: the upgrade's own 101 is a read-only
+/// response and the response gate holds it too, so a socket opened inside the
+/// window would prove nothing about the frames this suite is about.
+async function startGatedSocket(node: string, cell: string) {
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const dataDir = await Deno.makeTempDir({ prefix: `celld-${node}-` });
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const { child, origin } = await start({
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+    AWS_MAX_ATTEMPTS: "1",
+    CELLD_NODE: node,
+    CELLD_TEST_DATA_DIR: dataDir,
+  }, args);
+  return { s3, dataDir, child, origin, cell };
+}
+
+async function stopGatedSocket(
+  context: { s3: S3Fixture; dataDir: string; child: Deno.ChildProcess; origin: string },
+  socket: WebSocket,
+) {
+  context.s3.releaseStalledReplicaWrites();
+  if (socket.readyState < WebSocket.CLOSING) {
+    // Closed and awaited before the node is stopped. The close dispatch
+    // raises gated frames and teardown waits for them, so racing `stop`
+    // against that wait exercises the window the wait's own bound covers --
+    // which makes teardown pay that bound, at random, in a test that is not
+    // about it.
+    const closed = socketEvent(socket, "close", 10_000).catch(() => {});
+    socket.close();
+    await closed;
+  }
+  await stop(context.child, context.origin);
+  await context.s3.server.shutdown();
+  await Deno.remove(context.dataDir, { recursive: true });
+}
+
+/// Park a write on the cell's durability gate and answer once it is there, so
+/// a frame raised afterwards is raised inside the window.
+async function parkWrite(s3: S3Fixture, url: string) {
+  s3.stallReplicaWrites = true;
+  const write = fetch(url, { signal: AbortSignal.timeout(10_000) });
+  const deadline = Date.now() + 5_000;
+  while (s3.stalledReplicaWrites.length === 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assertEquals(s3.stalledReplicaWrites.length, 1, "the write did not enter its durability gate");
+  // Wrapped, never returned bare: an async function flattens a promise it
+  // returns, so `await parkWrite(...)` would wait for the parked write.
+  return { write };
+}
+
+Deno.test("celld holds a read-only WebSocket frame that reveals a pending write", async () => {
+  // The `ws_self` channel of the same property the fetch test covers. The
+  // message handler writes nothing, so the frame it sends can only be held by
+  // a gate that trails the cell's newest pending write rather than this
+  // event's own write position.
+  const context = await startGatedSocket("gate-ws-read", "ws-reader");
+  const { s3, origin } = context;
+  const socket = new WebSocket(`${origin.replace("http://", "ws://")}/counter?name=ws-reader&ws=1`);
+  let write: Promise<Response> | undefined;
+  try {
+    await socketEvent(socket, "open");
+    assertEquals(await (await fetch(`${origin}/counter?name=ws-reader`)).text(), "1");
+
+    const parked = await parkWrite(s3, `${origin}/counter?name=ws-reader`);
+    write = parked.write;
+    let frame: string | null = null;
+    socket.addEventListener("message", (event) => {
+      frame = String((event as MessageEvent).data);
+    }, { once: true });
+    socket.send("peek");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assertEquals(frame, null, "a WebSocket frame revealed a write that was not yet durable");
+
+    s3.releaseStalledReplicaWrites();
+    assertEquals(await (await parked.write).text(), "2");
+    const deadline = Date.now() + 5_000;
+    while (frame === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    // Non-vacuous: the held frame resumes rather than vanishing, so the
+    // assertion above proves an ordering and not a broken route.
+    assertEquals(frame, "2");
+  } finally {
+    await write?.then((response) => response.text()).catch(() => {});
+    await stopGatedSocket(context, socket);
+  }
+});
+
+Deno.test("celld delivers the close reason a read-only close handler chose", async () => {
+  // The close frame is the one frame whose destination dies with it: the
+  // socket task drains the handler's output and then decides whether to echo
+  // the peer's own close instead. A close held past that drain is replaced by
+  // the peer's reason, which reads as a clean close of the wrong shape.
+  const context = await startGatedSocket("gate-ws-close", "ws-closer");
+  const { origin } = context;
+  const socket = new WebSocket(`${origin.replace("http://", "ws://")}/counter?name=ws-closer&ws=1`);
+  try {
+    await socketEvent(socket, "open");
+    assertEquals(await (await fetch(`${origin}/counter?name=ws-closer`)).text(), "1");
+
+    const closed = socketEvent(socket, "close");
+    socket.close(1000, "client is done");
+    const close = await closed as CloseEvent;
+    assertEquals(close.code, 1000);
+    assertEquals(close.reason, "closed at 1");
+  } finally {
+    await stopGatedSocket(context, socket);
+  }
+});
+
+Deno.test("celld closes a WebSocket behind the frames it already held", async () => {
+  // A close raised while frames are still held must not overtake them: a
+  // WebSocket is an ordered stream, and a peer that sees the close first
+  // reads the held frames as belonging to a connection that already ended.
+  // Releasing the close early is therefore not a fix for holding it late.
+  const context = await startGatedSocket("gate-ws-order", "ws-order");
+  const { s3, origin } = context;
+  const socket = new WebSocket(`${origin.replace("http://", "ws://")}/counter?name=ws-order&ws=1`);
+  let write: Promise<Response> | undefined;
+  try {
+    await socketEvent(socket, "open");
+    assertEquals(await (await fetch(`${origin}/counter?name=ws-order`)).text(), "1");
+
+    const parked = await parkWrite(s3, `${origin}/counter?name=ws-order`);
+    write = parked.write;
+    const seen: string[] = [];
+    socket.addEventListener("message", (event) => {
+      seen.push(String((event as MessageEvent).data));
+    });
+    const closed = socketEvent(socket, "close", 10_000);
+    socket.send("peek");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assertEquals(seen, [], "a WebSocket frame revealed a write that was not yet durable");
+    socket.close(1000, "client is done");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assertEquals(seen, [], "the close released frames the gate still held");
+
+    s3.releaseStalledReplicaWrites();
+    assertEquals(await (await parked.write).text(), "2");
+    const close = await closed as CloseEvent;
+    assertEquals(seen, ["2"], "the held frame did not arrive before the close");
+    assertEquals(close.reason, "closed at 2");
+  } finally {
+    await write?.then((response) => response.text()).catch(() => {});
+    await stopGatedSocket(context, socket);
+  }
+});
+
+Deno.test("celld delivers the close reason a writing close handler chose", async () => {
+  // The same delivery, for a close handler that writes. This one has been
+  // broken since the gate could hold a frame at all: the write opens a
+  // barrier, the frame waits for it, and the socket task has already decided
+  // to echo the peer's close by the time the barrier settles.
+  const context = await startGatedSocket("gate-ws-write-close", "ws-write-closer");
+  const { origin } = context;
+  const socket = new WebSocket(
+    `${origin.replace("http://", "ws://")}/counter?name=ws-write-closer&ws=1&write-on-close=1`,
+  );
+  try {
+    await socketEvent(socket, "open");
+    assertEquals(await (await fetch(`${origin}/counter?name=ws-write-closer`)).text(), "1");
+
+    const closed = socketEvent(socket, "close", 10_000);
+    socket.close(1000, "client is done");
+    const close = await closed as CloseEvent;
+    assertEquals(close.code, 1000);
+    assertEquals(close.reason, "closed at 1");
+  } finally {
+    await stopGatedSocket(context, socket);
+  }
+});
+
 Deno.test("celld reactivates a hibernated chatroom from a WebSocket frame", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../lab/chatroom/index.js", import.meta.url).pathname,

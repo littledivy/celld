@@ -35,6 +35,43 @@ export class Counter {
         headers: { "content-type": "text/plain" },
       });
     }
+    // A socket the isolate accepts itself, so the output gate may hold its
+    // frames rather than capture them. Its message handler only reads, so
+    // the frames it sends can only be held by a gate that trails the cell's
+    // newest pending write. Its close handler chooses a reason, which the
+    // peer sees only if that frame outlives the close dispatch.
+    if (request && new URL(request.url).searchParams.has("ws")) {
+      const writeOnClose = new URL(request.url).searchParams.has("write-on-close");
+      const pair = new WebSocketPair();
+      const server = pair[0];
+      server.accept();
+      server.addEventListener("message", async () => {
+        server.send(String((await this.state.storage.get("count")) ?? 0));
+      });
+      server.addEventListener("close", async () => {
+        if (writeOnClose) {
+          const closes = ((await this.state.storage.get("closes")) ?? 0) + 1;
+          await this.state.storage.put("closes", closes);
+        }
+        const count = (await this.state.storage.get("count")) ?? 0;
+        server.close(1000, `closed at ${count}`);
+      });
+      return new Response(null, { status: 101, webSocket: pair[1] });
+    }
+    // A read-only handler that reveals what it read through an outbound
+    // fetch. It writes nothing, so only a gate that trails the cell's newest
+    // pending write -- rather than this event's own write position -- can hold
+    // the collector request back.
+    if (request && new URL(request.url).searchParams.has("peek-fetch")) {
+      const sink = new URL(request.url).searchParams.get("sink");
+      if (!sink) return new Response("missing sink", { status: 400 });
+      const count = (await this.state.storage.get("count")) ?? 0;
+      const collected = await fetch(sink, { method: "POST", body: String(count) });
+      if (!collected.ok) throw new Error(`collector returned ${collected.status}`);
+      return new Response(String(count), {
+        headers: { "content-type": "text/plain" },
+      });
+    }
     const count = (await this.state.storage.get("count")) ?? 0;
     await this.state.storage.put("count", count + 1);
     return new Response(String(count + 1), {
