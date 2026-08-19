@@ -35,6 +35,8 @@
 //! - `checkpoint_if_needed`: the 3-tier policy + the three anti-feedback flags
 //!   (`synced_since_checkpoint`/`synced_to_wal_end`/`last_synced_wal_offset`,
 //!   issues #896/#927/#997, footgun F-5).
+//! - Litestream #1292 / celld #150: seal passive checkpoints with a writer
+//!   barrier, retain database-growth pages, and snapshot truncate boundaries.
 //! - `crc64`, `pos` (cached + `LTXError` mapping), `reset_local_state`,
 //!   `snapshot_to_writer`.
 //!
@@ -103,6 +105,8 @@ struct SyncInfo {
     offset: i64,
     salt1: u32,
     salt2: u32,
+    /// Database page count recorded by the previous LTX file.
+    prev_commit: u32,
     /// If true, a full snapshot is required.
     snapshotting: bool,
     /// Reason for the snapshot (for logging / test assertions).
@@ -163,6 +167,11 @@ pub struct Db {
     pos_cache: Option<Pos>,
     /// Last L0 `FileInfo` (db.go:99-102; only L0 is tracked in the one-shot).
     max_l0_file_info: Option<ltx::FileInfo>,
+
+    /// Unit-test hook that runs while the passive checkpoint writer barrier is
+    /// held and immediately before the checkpoint PRAGMA.
+    #[cfg(test)]
+    passive_checkpoint_barrier_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Db {
@@ -267,6 +276,8 @@ impl Db {
             last_synced_wal_offset: 0,
             pos_cache: None,
             max_l0_file_info: None,
+            #[cfg(test)]
+            passive_checkpoint_barrier_hook: None,
         };
 
         // Start the long-running read transaction (db.go:867-871).
@@ -669,6 +680,7 @@ impl Db {
         info.offset = hdr.wal_offset + hdr.wal_size;
         info.salt1 = hdr.wal_salt1;
         info.salt2 = hdr.wal_salt2;
+        info.prev_commit = hdr.commit;
 
         // If the LTX WAL offset exceeds the real WAL size, the WAL was truncated.
         let wal_size = self.wal_file_size()?;
@@ -871,7 +883,7 @@ impl Db {
         let pages: Vec<(u32, Vec<u8>)> = if info.snapshotting {
             self.collect_snapshot_pages(&wal_bytes, &page_map, commit)?
         } else {
-            self.collect_wal_pages(&wal_bytes, &page_map)?
+            self.collect_wal_pages(&wal_bytes, &page_map, info.prev_commit, commit)?
         };
 
         let header = ltx::Header {
@@ -929,20 +941,43 @@ impl Db {
         Ok(true)
     }
 
-    /// Collects the page set for an incremental (WAL-only) sync, in ascending
-    /// page-number order. Ported from `DB.writeLTXFromWAL` (db.go:1772-1799).
+    /// Collects the page set for an incremental sync, in ascending page-number
+    /// order. Pages absent from the WAL growth range come from the database file
+    /// (Litestream #1292 / celld #150).
     fn collect_wal_pages(
         &self,
         wal_bytes: &[u8],
         page_map: &HashMap<u32, i64>,
+        prev_commit: u32,
+        commit: u32,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
         let mut pgnos: Vec<u32> = page_map.keys().copied().collect();
+        let lock = lock_pgno(self.page_size);
+        if commit > prev_commit {
+            for pgno in (prev_commit + 1)..=commit {
+                if pgno != lock && !page_map.contains_key(&pgno) {
+                    pgnos.push(pgno);
+                }
+            }
+        }
         pgnos.sort_unstable();
 
         let mut out = Vec::with_capacity(pgnos.len());
+        let mut db_file: Option<std::fs::File> = None;
         for pgno in pgnos {
-            let offset = page_map[&pgno];
-            let data = read_wal_page(wal_bytes, offset, self.page_size)?;
+            let data = if let Some(&offset) = page_map.get(&pgno) {
+                read_wal_page(wal_bytes, offset, self.page_size)?
+            } else {
+                let f = match &mut db_file {
+                    Some(f) => f,
+                    None => {
+                        db_file = Some(std::fs::File::open(&self.path)?);
+                        db_file.as_mut().unwrap()
+                    }
+                };
+                let offset = (pgno as i64 - 1) * self.page_size as i64;
+                read_file_at(f, offset, self.page_size as usize)?
+            };
             out.push((pgno, data));
         }
         Ok(out)
@@ -1036,9 +1071,9 @@ impl Db {
     /// Performs a checkpoint on the WAL.
     ///
     /// Ported from `DB.Checkpoint`/`DB.checkpoint` (db.go:1801-1873, footgun F-9).
-    /// Two-phase: copy the WAL tail, `exec_checkpoint`, force a fresh WAL page,
-    /// and — if the WAL restarted — grab a write lock and copy the post-checkpoint
-    /// tail before rolling back.
+    /// A passive checkpoint seals the WAL under a short writer barrier before
+    /// it runs. If any checkpoint restarts the WAL, a post-checkpoint write lock
+    /// protects either an incremental sync or a full boundary snapshot.
     ///
     /// NOTE: the upstream `chkMu.TryLock` snapshot-vs-checkpoint gate (footgun F-3)
     /// is unnecessary in the synchronous `Db` — `&mut self` already serializes
@@ -1052,8 +1087,25 @@ impl Db {
         // possible (db.go:1823-1826).
         self.verify_and_sync()?;
 
-        // Execute the checkpoint, then force a write so a new WAL page exists.
-        self.exec_checkpoint(mode)?;
+        let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
+        let pre_checkpoint_frame_n = if self.last_synced_wal_offset > WAL_HEADER_SIZE as i64 {
+            (self.last_synced_wal_offset - WAL_HEADER_SIZE as i64) / frame_size
+        } else {
+            0
+        };
+
+        // A passive checkpoint does not acquire SQLite's writer lock. Hold a
+        // short write transaction on the dedicated read-lock connection, then
+        // sync again to seal every commit before running the checkpoint on the
+        // main connection. Keep the barrier until the checkpoint completes.
+        let wal_frame_n = if mode == CheckpointMode::Passive {
+            self.exec_passive_checkpoint_with_barrier()?
+        } else {
+            self.exec_checkpoint(mode)?
+        };
+
+        // Force a write so a restarted WAL has a new header and at least one
+        // frame that verify can read.
         self.conn
             .execute_batch(
                 "INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) \
@@ -1068,15 +1120,31 @@ impl Db {
             return Ok(());
         }
 
-        // The WAL restarted. Grab the write lock (via an INSERT into the lock
-        // table inside a transaction that always rolls back, db.go:1844-1857), copy
-        // anything written after the checkpoint, then release.
+        // The WAL restarted. Grab the write lock, then either copy the new WAL
+        // tail or take a complete boundary image. TRUNCATE always needs the
+        // boundary image because SQLite reports zero frames after resetting the
+        // WAL. A forced checkpoint also needs one if it covered more frames than
+        // the sealed pre-checkpoint sync observed.
         self.conn.execute_batch("BEGIN").map_err(sql_err)?;
         let post = (|| -> Result<()> {
             self.conn
                 .execute_batch("INSERT INTO _litestream_lock (id) VALUES (1)")
                 .map_err(sql_err)?;
-            self.verify_and_sync()?;
+            if mode == CheckpointMode::Truncate
+                || (mode != CheckpointMode::Passive && wal_frame_n > pre_checkpoint_frame_n)
+            {
+                let info = SyncInfo {
+                    offset: WAL_HEADER_SIZE as i64,
+                    salt1: be_u32(&other[16..]),
+                    salt2: be_u32(&other[20..]),
+                    snapshotting: true,
+                    reason: "checkpoint boundary snapshot".to_string(),
+                    ..Default::default()
+                };
+                self.sync_inner(info)?;
+            } else {
+                self.verify_and_sync()?;
+            }
             Ok(())
         })();
         // Always roll back the write transaction (db.go:1849,1867).
@@ -1088,12 +1156,51 @@ impl Db {
         Ok(())
     }
 
+    /// Seals and runs a passive checkpoint while holding SQLite's writer lock.
+    ///
+    /// The long-lived read transaction uses `rtx_conn`, so this method releases
+    /// that read lock and temporarily reuses the same connection for the writer
+    /// barrier. The checkpoint itself runs through `conn`, as SQLite does not
+    /// permit a checkpoint on the connection that owns the write transaction.
+    fn exec_passive_checkpoint_with_barrier(&mut self) -> Result<i64> {
+        self.release_read_lock()?;
+
+        let result = (|| -> Result<i64> {
+            self.rtx_conn.execute_batch("BEGIN").map_err(sql_err)?;
+            self.rtx_conn
+                .execute_batch("INSERT INTO _litestream_lock (id) VALUES (1)")
+                .map_err(sql_err)?;
+
+            // Commits can land between the earlier sync and acquisition of the
+            // barrier. This second sync seals them before the checkpoint.
+            self.verify_and_sync()?;
+            #[cfg(test)]
+            if let Some(hook) = self.passive_checkpoint_barrier_hook.take() {
+                hook();
+            }
+            self.run_checkpoint_pragma(CheckpointMode::Passive)
+        })();
+
+        // Release the writer barrier before restoring the long-lived read lock.
+        // Preserve the operation error if both the operation and cleanup fail.
+        let rollback_result = rollback(&self.rtx_conn);
+        let reacquire_result = self.acquire_read_lock();
+        match result {
+            Err(error) => Err(error),
+            Ok(wal_frame_n) => {
+                rollback_result?;
+                reacquire_result?;
+                Ok(wal_frame_n)
+            }
+        }
+    }
+
     /// Releases the read lock, runs `PRAGMA wal_checkpoint(<mode>)`, and
     /// re-acquires the read lock — re-acquiring even on error.
     ///
     /// Ported from `DB.execCheckpoint` (db.go:1875-1919, footgun F-1). The exact
     /// release→checkpoint→re-acquire sequence is load-bearing.
-    fn exec_checkpoint(&mut self, mode: CheckpointMode) -> Result<()> {
+    fn exec_checkpoint(&mut self, mode: CheckpointMode) -> Result<i64> {
         // Ensure the read lock is removed before the checkpoint; defer the
         // re-acquire so it runs even on early return.
         self.release_read_lock()?;
@@ -1105,16 +1212,17 @@ impl Db {
         // error; otherwise surface the original pragma error.
         let reacquire = self.acquire_read_lock();
         match (result, reacquire) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Ok(()), Err(e)) => Err(e),
+            (Ok(wal_frame_n), Ok(())) => Ok(wal_frame_n),
+            (Ok(_), Err(e)) => Err(e),
             (Err(e), _) => Err(e),
         }
     }
 
     /// Runs the raw `PRAGMA wal_checkpoint(<mode>)` and reads its 3-int result.
-    fn run_checkpoint_pragma(&self, mode: CheckpointMode) -> Result<()> {
+    fn run_checkpoint_pragma(&self, mode: CheckpointMode) -> Result<i64> {
         let sql = format!("PRAGMA wal_checkpoint({mode})");
-        self.conn
+        let (_, wal_frame_n, _): (i64, i64, i64) = self
+            .conn
             .query_row(&sql, [], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -1123,7 +1231,7 @@ impl Db {
                 ))
             })
             .map_err(sql_err)?;
-        Ok(())
+        Ok(wal_frame_n)
     }
 
     // ── CRC64 ──────────────────────────────────────────────────────────────
@@ -1424,6 +1532,21 @@ mod tests {
         w
     }
 
+    fn assert_ltx_covers_commit(db: &Db, txid: TXID) {
+        let bytes = std::fs::read(db.ltx_path(0, txid, txid)).unwrap();
+        let decoded = ltx::decode_file(&bytes).expect("LTX decodes and verifies");
+        let present: std::collections::BTreeSet<u32> = decoded.pgnos.iter().copied().collect();
+        let lock = lock_pgno(db.page_size);
+        let missing: Vec<u32> = (1..=decoded.header.commit)
+            .filter(|pgno| *pgno != lock && !present.contains(pgno))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "LTX {txid} does not cover commit {}: missing {missing:?}",
+            decoded.header.commit
+        );
+    }
+
     /// Counts whole WAL frames currently in the WAL file (the Go
     /// `walPageCountForTest` helper, db_test.go:488-506).
     fn wal_page_count(db: &Db) -> i64 {
@@ -1648,7 +1771,7 @@ mod tests {
         let bytes = std::fs::read(db.ltx_path(0, pos2.txid, pos2.txid)).unwrap();
         let new_commit = ltx::Header::parse(&bytes).unwrap().commit;
         let decoded = ltx::decode_file(&bytes).expect("decodes + verifies");
-        let present: std::collections::HashSet<u32> = decoded.pgnos.iter().copied().collect();
+        let present: std::collections::BTreeSet<u32> = decoded.pgnos.iter().copied().collect();
 
         let lock = lock_pgno(db.page_size);
         let mut missing = Vec::new();
@@ -1663,6 +1786,73 @@ mod tests {
         assert!(
             missing.is_empty(),
             "pages missing from incremental LTX: {missing:?} (prev={prev_commit}, new={new_commit})"
+        );
+    }
+
+    #[test]
+    fn incremental_ltx_fills_checkpointed_growth_pages_from_database() {
+        let (_dir, mut db, w) = open_dbs();
+        w.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)")
+            .unwrap();
+        for i in 0..10 {
+            w.execute(
+                "INSERT INTO t VALUES (?, ?)",
+                rusqlite::params![i, vec![0u8; 100]],
+            )
+            .unwrap();
+        }
+        db.sync().unwrap();
+        let previous = db.pos().unwrap();
+        let previous_header = ltx::Header::parse(
+            &std::fs::read(db.ltx_path(0, previous.txid, previous.txid)).unwrap(),
+        )
+        .unwrap();
+
+        // Move database growth out of the old WAL, then create a small restarted
+        // WAL. verify() treats this as an expected checkpoint and performs an
+        // incremental capture, so pages absent from the new WAL must come from
+        // the database file.
+        db.release_read_lock().unwrap();
+        for i in 10..310 {
+            w.execute(
+                "INSERT INTO t VALUES (?, ?)",
+                rusqlite::params![i, vec![i as u8; 4000]],
+            )
+            .unwrap();
+        }
+        let (busy, wal_frames, checkpointed): (i64, i64, i64) = w
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(wal_frames, checkpointed);
+        w.execute(
+            "INSERT INTO t VALUES (?, ?)",
+            rusqlite::params![310, vec![1u8; 32]],
+        )
+        .unwrap();
+        db.acquire_read_lock().unwrap();
+
+        let info = db.verify().unwrap();
+        assert!(
+            !info.snapshotting,
+            "expected incremental checkpoint recovery"
+        );
+        assert_eq!(info.prev_commit, previous_header.commit);
+        assert!(db.sync_inner(info).unwrap());
+
+        let current = db.pos().unwrap();
+        let bytes = std::fs::read(db.ltx_path(0, current.txid, current.txid)).unwrap();
+        let decoded = ltx::decode_file(&bytes).unwrap();
+        let present: std::collections::HashSet<u32> = decoded.pgnos.iter().copied().collect();
+        let lock = lock_pgno(db.page_size);
+        let missing: Vec<u32> = ((previous_header.commit + 1)..=decoded.header.commit)
+            .filter(|pgno| *pgno != lock && !present.contains(pgno))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "incremental LTX omitted checkpointed growth pages: {missing:?}"
         );
     }
 
@@ -1796,6 +1986,61 @@ mod tests {
     #[test]
     fn checkpoint_does_not_trigger_snapshot_passive() {
         checkpoint_does_not_trigger_snapshot(CheckpointMode::Passive);
+    }
+
+    #[test]
+    fn passive_checkpoint_holds_writer_barrier_through_pragma() {
+        let (_dir, mut db, w) = open_dbs();
+        w.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)")
+            .unwrap();
+        w.execute("INSERT INTO t VALUES (1, zeroblob(4096))", [])
+            .unwrap();
+        db.sync().unwrap();
+        drop(w);
+
+        let path = db.path.clone();
+        db.passive_checkpoint_barrier_hook = Some(Box::new(move || {
+            let w = open_writer(&path);
+            w.busy_timeout(Duration::ZERO).unwrap();
+            let blocked = match w.execute("INSERT INTO t VALUES (2, zeroblob(4096))", []) {
+                Ok(_) => false,
+                Err(error) => matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                        | Some(rusqlite::ErrorCode::DatabaseLocked)
+                ),
+            };
+            assert!(
+                blocked,
+                "a writer was not blocked while the passive checkpoint barrier was held"
+            );
+        }));
+        db.checkpoint(CheckpointMode::Passive).unwrap();
+
+        // The barrier transaction rolls back after the checkpoint.
+        let w = open_writer(db.path());
+        w.execute("INSERT INTO t VALUES (3, zeroblob(4096))", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn truncate_checkpoint_writes_complete_boundary_ltx() {
+        let (_dir, mut db, w) = open_dbs();
+        w.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)")
+            .unwrap();
+        db.sync().unwrap();
+        for i in 0..200 {
+            w.execute(
+                "INSERT INTO t VALUES (?, ?)",
+                rusqlite::params![i, vec![i as u8; 4000]],
+            )
+            .unwrap();
+        }
+
+        db.checkpoint(CheckpointMode::Truncate).unwrap();
+
+        let pos = db.pos().unwrap();
+        assert_ltx_covers_commit(&db, pos.txid);
     }
 
     // TestDB_MultipleCheckpointsWithWrites (db_internal_test.go:989-1061): repeated
