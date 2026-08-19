@@ -3514,6 +3514,27 @@ Deno.test("celld serves a response from the production V8 adapter", async () => 
   }
 });
 
+Deno.test("celld repeats and cancels a Worker's setInterval", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/set-interval.js", import.meta.url).pathname,
+  );
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+  });
+  try {
+    assertEquals(await (await fetch(`${origin}/detect`)).text(), "function:function");
+    assertEquals(await (await fetch(`${origin}/repeat`)).text(), "ticks:3");
+    assertEquals(await (await fetch(`${origin}/cleared`)).text(), "ticks:0");
+    assertEquals(await (await fetch(`${origin}/cross-clear`)).text(), "callbacks:0");
+    assertEquals(await (await fetch(`${origin}/throwing`)).text(), "survived");
+    const heartbeat = await fetch(`${origin}/heartbeat`);
+    assertEquals(heartbeat.headers.get("content-type"), "text/event-stream");
+    assertEquals(await heartbeat.text(), "beat 1\nbeat 2\nbeat 3\n");
+  } finally {
+    await stop(child, origin);
+  }
+});
+
 Deno.test("celld ignores untrusted forwarded and request-target authorities", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/request-url.js", import.meta.url).pathname,

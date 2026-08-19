@@ -588,24 +588,50 @@ globalThis.__makeAiBinding = (url) => ({
     return response.json();
   },
 });
+// A host timer op resolves once, so an interval arms a new one after every
+// round. `__timers` maps the id the caller holds to the op that is armed
+// right now: for a timeout that is the same id, and for an interval it is a
+// fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
+const __clearTimer = (id) => {
+  const armed = __timers.get(id);
+  if (armed === undefined) return;
+  __timers.delete(id);
+  __timer_cancel(armed);
+};
 globalThis.setTimeout = (cb, ms, ...a) => {
   const id = __timer_alloc();
-  __timers.set(id, true);
+  __timers.set(id, id);
   __op_timer(id, ms | 0).then(() => {
     if (!__timers.delete(id)) return;
     cb(...a);
   });
   return id;
 };
-globalThis.clearTimeout = (id) => {
-  if (!__timers.delete(id)) return;
-  __timer_cancel(id);
+globalThis.setInterval = (cb, ms, ...a) => {
+  const id = __timer_alloc();
+  const delay = ms | 0;
+  const arm = (armed) => {
+    __timers.set(id, armed);
+    __op_timer(armed, delay).then(() => {
+      // Cancelling drops the entry and cancelling then re-arming replaces
+      // it, so a round whose op is no longer the armed one is dead and
+      // stops here. A cancelled op still resolves, which is why this test
+      // is on identity and not on the op alone.
+      if (__timers.get(id) !== armed) return;
+      // Arm the next round before the callback runs. A `clearInterval`
+      // inside the callback must end the interval, and arming after the
+      // callback would undo it.
+      arm(__timer_alloc());
+      cb(...a);
+    });
+  };
+  arm(id);
+  return id;
 };
-globalThis.setInterval = () => {
-  throw new Error("setInterval is not implemented in celld");
-};
-globalThis.clearInterval = () => {};
+// One id space and one cancel, because a caller can cross the two.
+globalThis.clearTimeout = __clearTimer;
+globalThis.clearInterval = __clearTimer;
 
 const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
   ? new FinalizationRegistry((cursorId) => __sql_cursor_close(cursorId))
