@@ -153,7 +153,9 @@ async function __drainBody(target) {
     offset += chunk.byteLength;
   }
   target._bodyBytes = bytes;
-  target._body = new TextDecoder().decode(bytes);
+  // text() memoizes into _body on demand. Decoding here charges every
+  // binary passthrough the cost of a string it never reads.
+  target._body = undefined;
   return bytes;
 }
 class CelldBodyStream extends ReadableStream {

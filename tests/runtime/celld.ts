@@ -3260,6 +3260,92 @@ Deno.test("celld carries a WebSocket upgrade across a service binding", async ()
   }
 });
 
+// A Worker that rewraps an incoming body -- `new Request(url, { body:
+// request.body })` -- hands the Durable Object a stream-backed request,
+// so the DO seam drains it instead of forwarding held bytes. The drain
+// used to decode every body to text on the way past, and celld's pure-JS
+// UTF-8 decoder builds that string one character at a time, so the cost
+// grew faster than the payload: a 64 MiB push exhausted a 1 GiB node.
+// Both forwarding shapes must preserve the bytes, and the rewrapped one
+// must stay close to the bytes-backed one in time.
+Deno.test("celld forwards a rewrapped binary body without decoding it", async () => {
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-rewrap-" });
+  const scriptPath = `${dataDir}/rewrap.js`;
+  await Deno.writeTextFile(
+    scriptPath,
+    `export class Probe {
+      async fetch(request) {
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        let sum = 0;
+        for (let i = 0; i < bytes.length; i++) sum = (sum + bytes[i]) % 65521;
+        return Response.json({ bytes: bytes.byteLength, sum });
+      }
+    }
+    export default {
+      async fetch(request, env) {
+        const forwarded =
+          new URL(request.url).searchParams.get("mode") === "stream"
+            ? new Request(request.url, {
+              method: request.method,
+              headers: request.headers,
+              body: request.body,
+            })
+            : request;
+        return env.PROBE.get(env.PROBE.idFromName("probe")).fetch(forwarded);
+      },
+    };`,
+  );
+  const { child, origin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Probe",
+    CELLD_TEST_DO_BINDINGS: "PROBE=Probe",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  try {
+    // Non-UTF-8 bytes: a decode of this payload is pure waste, and it is
+    // what made the old path expensive.
+    const payload = new Uint8Array(8 * 1024 * 1024);
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 128) & 0xff;
+    let expected = 0;
+    for (let i = 0; i < payload.length; i++) {
+      expected = (expected + payload[i]) % 65521;
+    }
+    const send = async (mode: string) => {
+      const started = performance.now();
+      const response = await fetch(`${origin}/probe?mode=${mode}`, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: payload,
+      });
+      assertEquals(response.status, 200);
+      return {
+        body: await response.json() as Json,
+        ms: performance.now() - started,
+      };
+    };
+    const direct = await send("direct");
+    assertEquals(direct.body.bytes, payload.byteLength);
+    assertEquals(direct.body.sum, expected);
+
+    const stream = await send("stream");
+    assertEquals(stream.body.bytes, payload.byteLength);
+    assertEquals(stream.body.sum, expected);
+
+    // The eager decode cost this payload roughly a second, against a few
+    // milliseconds for the bytes-backed path. A generous ceiling still
+    // fails loudly if the decode returns, and absorbs a loaded CI box.
+    assert(
+      stream.ms < 500 + direct.ms * 8,
+      `the rewrapped body took ${stream.ms.toFixed(0)}ms against ` +
+        `${direct.ms.toFixed(0)}ms for the same bytes held directly, so the ` +
+        `drain is decoding the body again`,
+    );
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 Deno.test("celld serves a response from the production V8 adapter", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/hello.js", import.meta.url).pathname,
