@@ -356,12 +356,6 @@ function classifyGlobal(
       reason: "the value is immutable startup configuration shared by all incarnations",
     };
   }
-  if (path === "celld/crates/celld/fault.rs") {
-    return {
-      status: "outside-with-reason",
-      reason: "the existing SQLite fault shim stays outside S0 and the callback host arrives in S1",
-    };
-  }
   const route = rawRoutes.find((candidate) => candidate.matches(path));
   return route && { status: route.status, reason: route.reason };
 }

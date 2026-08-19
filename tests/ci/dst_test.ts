@@ -1,4 +1,5 @@
 import {
+  excludeIgnoredTests,
   parseListedTests,
   renderOfflineIssue,
   requireExactRustTest,
@@ -19,6 +20,24 @@ Deno.test("an exact private test must still exist", () => {
   })();
   if (!(error instanceof Error) || !error.message.includes("world::renamed")) {
     throw new Error("a renamed exact test did not make the lane red");
+  }
+});
+
+Deno.test("an ignored private test is not runnable without the ignored lane", () => {
+  const runnable = excludeIgnoredTests(
+    new Set(["world::runnable", "world::ignored"]),
+    new Set(["world::ignored"]),
+  );
+  requireExactRustTest("world::runnable", runnable);
+  const error = (() => {
+    try {
+      requireExactRustTest("world::ignored", runnable);
+    } catch (error) {
+      return error;
+    }
+  })();
+  if (!(error instanceof Error) || !error.message.includes("world::ignored")) {
+    throw new Error("an ignored exact test did not make the ordinary lane red");
   }
 });
 

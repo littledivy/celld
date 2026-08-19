@@ -400,7 +400,7 @@ impl SimCellHost {
         let path = self.db_path(&cell, epoch);
         let path_text = path.to_string_lossy().into_owned();
         let connection = asyncrt::blocking(move || -> anyhow::Result<Connection> {
-            let connection = crate::fault::open_host_database(&path_text)
+            let connection = crate::fault::open_host_database_as(&path_text, "scripted_writer")
                 .with_context(|| format!("open scripted cell database {path_text}"))?;
             connection.busy_timeout(Duration::from_secs(1))?;
             initialize_schema(&connection)?;
@@ -834,7 +834,7 @@ impl SimCellHost {
 async fn read_alarm(path: PathBuf) -> anyhow::Result<Option<i64>> {
     let path = path.to_string_lossy().into_owned();
     asyncrt::blocking(move || {
-        let connection = crate::fault::open_host_database(&path)?;
+        let connection = crate::fault::open_host_database_as(&path, "scripted_alarm_reader")?;
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
             params![ALARM_TABLE],

@@ -17,14 +17,15 @@ pub mod control_plane;
 pub mod dead_node_gc;
 pub mod deploy;
 pub mod env_vars;
-/// Test-only SQLite fault injection, ported from celld unchanged.
+/// Test-only SQLite VFS fault and persistence instrumentation.
 ///
-/// Gated to an external conformance build rather than merely `#[cfg(test)]`:
-/// celld reaches it only from `open_with_fault_vfs_for_test`, which carries
-/// the same gate, so an ordinary build compiles none of it and offers no seam
-/// for it.
+/// The external conformance build owns every caller, and the same gate covers
+/// each test control. An ordinary build compiles none of this module and
+/// offers no control seam.
 #[cfg(all(test, celld_internal_tests))]
-mod fault;
+mod fault {
+    include!(env!("CELLD_INTERNAL_SQLITE_FAULT"));
+}
 pub mod fleet;
 pub mod host_services;
 pub mod js;
@@ -84,6 +85,11 @@ mod conformance_world_s2_tests {
 #[cfg(all(test, celld_internal_tests))]
 mod conformance_world_s3_tests {
     include!(env!("CELLD_CONFORMANCE_WORLD_S3_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod conformance_world_s5a_tests {
+    include!(env!("CELLD_CONFORMANCE_WORLD_S5A_TESTS"));
 }
 
 /// Completion token for a resident-isolate reservation made by the decision

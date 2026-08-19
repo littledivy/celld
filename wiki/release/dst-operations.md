@@ -1,8 +1,8 @@
 # Deterministic simulation operations
 
-Status: S4 is implemented on 2026-08-16. This page describes the repository
-contract. It does not claim that an external runner or a week-long observation
-already exists.
+Status: S4 and S5a are implemented on 2026-08-19. This page describes the
+repository contract. It does not claim that an external runner or a week-long
+observation already exists.
 
 ## Ownership and red rules
 
@@ -28,7 +28,7 @@ Do not retry, bless, skip, or update a hash to clear one of these results.
 
 | lane | trigger | repository command | content |
 | --- | --- | --- | --- |
-| T0 | every repository branch push | `deno run -A tests/ci/dst.ts t0` | the S0 replay, the named S4 replay, short S1 and S2 horizons, and the fixed 30-seed S3 fleet horizon; every seed runs twice |
+| T0 | every repository branch push | `deno run -A tests/ci/dst.ts t0` | the S0 replay, the named S4 replay, short S1 and S2 horizons, the fixed 30-seed S3 fleet horizon, and all eight S5a persistence-order cases; every seeded horizon runs twice |
 | teeth | every repository branch push | `deno run -A tests/ci/dst.ts tooth-sweep` | the static private and decision-core tooth manifests; deletion, rename, compile failure, and a sabotage that stays green all fail |
 | T1 | nightly and manual | `deno run -A tests/ci/dst.ts t1` | long S1–S3 horizons and full tooth budgets after the private corpus, script matrices, SimStore checks, and the Versity differential |
 | T2 | six-hour bounded shards on an enabled dedicated host | `deno run -A tests/ci/dst.ts swarm` | configurable S1–S3 horizons on one serialized self-hosted runner |

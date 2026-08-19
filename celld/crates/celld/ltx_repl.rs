@@ -761,10 +761,11 @@ impl LtxRepl {
         let vfs_name = self.vfs_name.clone();
         let (db, seed) = asyncrt::blocking(move || {
             #[cfg(all(test, celld_internal_tests))]
-            let mut db = match vfs_name.as_deref() {
-                Some(vfs_name) => Db::open_with_host_and_vfs(&dst_, ltx_host, vfs_name)?,
-                None => Db::open_with_host(&dst_, ltx_host)?,
-            };
+            let mut db =
+                crate::fault::with_connection_role("celld_ltx_db", || match vfs_name.as_deref() {
+                    Some(vfs_name) => Db::open_with_host_and_vfs(&dst_, ltx_host, vfs_name),
+                    None => Db::open_with_host(&dst_, ltx_host),
+                })?;
             #[cfg(not(all(test, celld_internal_tests)))]
             let mut db = {
                 debug_assert!(vfs_name.is_none());
@@ -1018,7 +1019,7 @@ impl LtxRepl {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory)?;
         let path = directory.join("db.sqlite");
-        sqlite_snapshot(&source, &path)?;
+        sqlite_snapshot(&source, &path, self.vfs_name.as_deref())?;
         Ok(Some(RestoredSnapshot::new(epoch, path, directory)))
     }
 
@@ -1146,8 +1147,7 @@ impl LtxRepl {
         Ok(stale.len())
     }
 
-    /// No external process to watch: the in-process replicator is healthy as
-    /// long as celld is running.
+    /// There is no external process, so the in-process replicator is healthy while celld runs.
     pub fn process_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         Ok(None)
     }

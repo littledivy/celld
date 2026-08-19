@@ -22,7 +22,13 @@
     "conformance_world_s3_tests::s3_follower_seal_rejection_is_load_bearing",
     "conformance_world_s3_tests::s3_recovery_gathers_retained_bundles_across_record_epochs",
     "conformance_world_s3_tests::s3_amnesiac_active_ensemble_writes_a_loss_record_before_sealing",
-    "conformance_world_s3_tests::s3_activation_fence_cas_is_load_bearing"
+    "conformance_world_s3_tests::s3_activation_fence_cas_is_load_bearing",
+    "conformance_world_s5a_tests::s5a_legal_image_checker_qualifies_small_histories_and_teeth",
+    "conformance_world_s5a_tests::s5a_checker_rejects_vfs_and_common_mode_bypasses",
+    "conformance_world_s5a_tests::s5a_callback_ownership_tooth_detects_ambient_entropy",
+    "conformance_world_s5a_tests::s5a_busy_timeout_sleep_and_truncate_ioerr_are_scheduled",
+    "conformance_world_s5a_tests::s5a_trace_hash_covers_every_sqlite_and_ltx_object",
+    "conformance_world_s5a_tests::s5a_visible_bytes_wait_for_a_persistence_choice"
   ],
   "logic": [
     "admission::tests::a_waiter_asserting_node_pressure_is_caught",

@@ -82,6 +82,9 @@ single-node durability World, its restore oracle, and its acceptance limits.
 whole-node mechanisms and the deliberately narrow logical-crash contract.
 [`dst-s3-fleet-world.md`](engine/dst-s3-fleet-world.md) records the shipping
 fleet World, frozen log transport, proof fallback, and recovery limits.
+[`dst-s5a-sqlite.md`](engine/dst-s5a-sqlite.md) records the SQLite-only
+persistence-order model, its independent legal-image checker, and the remaining
+whole-filesystem boundary.
 [`dispatch.md`](engine/dispatch.md),
 [`async-ops.md`](engine/async-ops.md) and
 [`workers-compat.md`](engine/workers-compat.md) are the request path and the

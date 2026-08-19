@@ -225,13 +225,49 @@ fn modified_ms(meta: &std::fs::Metadata) -> i64 {
 pub(crate) fn sqlite_snapshot(
     source: &std::path::Path,
     destination: &std::path::Path,
+    vfs: Option<&str>,
 ) -> anyhow::Result<()> {
     {
-        let source =
-            Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut destination = Connection::open(destination)?;
+        let open = |path: &std::path::Path, flags, role| {
+            #[cfg(all(test, celld_internal_tests))]
+            {
+                match vfs {
+                    Some(vfs) => crate::fault::with_connection_role(role, || {
+                        Connection::open_with_flags_and_vfs(path, flags, vfs)
+                    }),
+                    None => Connection::open_with_flags(path, flags),
+                }
+            }
+            #[cfg(not(all(test, celld_internal_tests)))]
+            {
+                let _ = role;
+                debug_assert!(vfs.is_none());
+                Connection::open_with_flags(path, flags)
+            }
+        };
+        let source = open(
+            source,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            "sqlite_snapshot_source",
+        )?;
+        let mut destination = open(
+            destination,
+            rusqlite::OpenFlags::default(),
+            "sqlite_snapshot_destination",
+        )?;
         let backup = rusqlite::backup::Backup::new(&source, &mut destination)?;
         backup.run_to_completion(64, Duration::from_millis(5), None)?;
     }
     Ok(())
+}
+
+/// Exercise the shipping snapshot helper through a named VFS in a
+/// persistence-order test. Ordinary callers keep `None` through `LtxRepl`.
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn sqlite_snapshot_on_vfs_for_test(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    vfs: &str,
+) -> anyhow::Result<()> {
+    sqlite_snapshot(source, destination, Some(vfs))
 }

@@ -15,6 +15,13 @@ export function parseListedTests(output: string): Set<string> {
   );
 }
 
+export function excludeIgnoredTests(
+  all: Set<string>,
+  ignored: Set<string>,
+): Set<string> {
+  return new Set([...all].filter((name) => !ignored.has(name)));
+}
+
 export function requireExactRustTest(name: string, available: Set<string>): void {
   if (!available.has(name)) {
     throw new Error(`exact private test is not executable: ${name}`);
@@ -134,8 +141,15 @@ async function listPrivateTests(ignoredOnly = false): Promise<Set<string>> {
       "conformance_",
       "--list",
     ];
-    if (ignoredOnly) args.push("--ignored");
-    listing = command("deno", args, { capture: true }).then(parseListedTests);
+    if (ignoredOnly) {
+      args.push("--ignored");
+      listing = command("deno", args, { capture: true }).then(parseListedTests);
+    } else {
+      listing = Promise.all([
+        command("deno", args, { capture: true }).then(parseListedTests),
+        listPrivateTests(true),
+      ]).then(([all, ignored]) => excludeIgnoredTests(all, ignored));
+    }
     privateTestListings.set(ignoredOnly, listing);
   }
   return await listing;
@@ -163,17 +177,25 @@ async function readManifest(): Promise<ToothManifest> {
 }
 
 async function listTests(): Promise<{ private: Set<string>; logic: Set<string> }> {
-  const [privateTests, logicOutput] = await Promise.all([
+  const logicArgs = [
+    "test",
+    "--locked",
+    "--manifest-path",
+    "tests/dst/Cargo.toml",
+    "--",
+    "--list",
+  ];
+  const [privateTests, logicOutput, ignoredLogicOutput] = await Promise.all([
     listPrivateTests(),
-    command(
-      "cargo",
-      ["test", "--locked", "--manifest-path", "tests/dst/Cargo.toml", "--", "--list"],
-      { capture: true },
-    ),
+    command("cargo", logicArgs, { capture: true }),
+    command("cargo", [...logicArgs, "--ignored"], { capture: true }),
   ]);
   return {
     private: privateTests,
-    logic: parseListedTests(logicOutput),
+    logic: excludeIgnoredTests(
+      parseListedTests(logicOutput),
+      parseListedTests(ignoredLogicOutput),
+    ),
   };
 }
 
@@ -245,6 +267,20 @@ async function t0(dryRun: boolean): Promise<void> {
     { CELLD_S3_SEEDS: "30" },
     dryRun,
   );
+  for (
+    const name of [
+      "conformance_world_s5a_tests::s5a_clean_capture_snapshot_restore_is_byte_identical",
+      "conformance_world_s5a_tests::s5a_seeded_torn_wal_and_ioerr_corpus_is_replayable",
+      "conformance_world_s5a_tests::s5a_legal_image_checker_qualifies_small_histories_and_teeth",
+      "conformance_world_s5a_tests::s5a_checker_rejects_vfs_and_common_mode_bypasses",
+      "conformance_world_s5a_tests::s5a_callback_ownership_tooth_detects_ambient_entropy",
+      "conformance_world_s5a_tests::s5a_busy_timeout_sleep_and_truncate_ioerr_are_scheduled",
+      "conformance_world_s5a_tests::s5a_trace_hash_covers_every_sqlite_and_ltx_object",
+      "conformance_world_s5a_tests::s5a_visible_bytes_wait_for_a_persistence_choice",
+    ]
+  ) {
+    await rustFilter(name, ["--exact", "--nocapture"], {}, dryRun);
+  }
 }
 
 async function t1(dryRun: boolean): Promise<void> {

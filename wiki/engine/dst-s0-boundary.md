@@ -10,7 +10,7 @@ real Actor.
 The executable inventory is
 [`tests/dst/boundary_audit.ts`](../../tests/dst/boundary_audit.ts). `deno task
 check` runs it. The inventory scans both Rust crates and fails when a site has
-no classification. Its current verdict is 417 classified sites and zero
+no classification. Its current verdict is 405 classified sites and zero
 unclassified sites.
 
 ## Boundary
@@ -166,11 +166,13 @@ not the four Actor-visible WebSocket globals extracted in S0.
 
 ## SQLite callback inventory
 
-The existing SQLite fault VFS delegates `xRandomness`, `xSleep`,
-`xCurrentTime`, and `xCurrentTimeInt64` to the default VFS. S0 classifies all
-eight declarations and table entries as outside-with-reason. The domain-backed
-callback VFS and its `Db::open` selector are frozen S1 changes, so S0 does not
-add them or claim SQLite byte-level determinism.
+The SQLite fault VFS delegates `xRandomness`, `xSleep`, `xCurrentTime`, and
+`xCurrentTimeInt64` to the default VFS. S0 classified all eight declarations
+and table entries as outside-with-reason. S5a moved that VFS into the private
+corpus, so the classifier no longer scans those sites and the category is
+absent from the verdict below. The domain-backed callback VFS and its
+`Db::open` selector are frozen S1 changes, so S0 does not claim SQLite
+byte-level determinism.
 
 `LtxHost` covers the S0 lower-crate surface only: LTX wall timestamps, file age,
 the compactor input read, and its blocking dispatch. Direct filesystem and VFS
@@ -182,17 +184,18 @@ The current classification totals are:
 
 | category | migrated | replaced | outside-with-reason |
 | --- | ---: | ---: | ---: |
-| spawn and blocking | 29 | 0 | 50 |
-| time | 74 | 0 | 85 |
-| RNG | 5 | 0 | 19 |
+| spawn and blocking | 28 | 0 | 50 |
+| time | 71 | 0 | 86 |
+| RNG | 4 | 0 | 19 |
 | process identity | 4 | 0 | 5 |
 | select | 7 | 1 | 15 |
 | iterated containers | 0 | 0 | 31 |
 | process globals | 23 | 4 | 51 |
-| SQLite callbacks | 0 | 0 | 8 |
 | member transport | 5 | 1 | 0 |
-| **total** | **147** | **6** | **264** |
+| **total** | **142** | **6** | **257** |
 
-The sum is 417, and the unclassified count is zero. These counts describe a
-boundary inventory, not test coverage. An intentional boundary expansion must
-update the executable classifier and this page in the same change.
+The sum is 405, and the unclassified count is zero. These counts describe a
+boundary inventory, not test coverage. An intentional boundary expansion or
+contraction must update the executable classifier and this page in the same
+change. The SQLite callback sites left this inventory when the fault VFS moved
+into the private corpus, so that category no longer appears.
