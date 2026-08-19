@@ -58,8 +58,14 @@ public upstream-port tests live with the public LTX implementation; the celld
 runtime corpus remains under `tests/`. The differential tests use a real
 `litestream` binary (pinned tag v0.5.16) as their oracle. They self-skip when
 the binary is absent or the wrong era; `LITESTREAM_BIN` points those tests at a
-specific binary. The engine itself has no Litestream backend and reads neither
-`LITESTREAM_BIN` nor `CELLD_REPLICATOR`.
+specific binary. The `LTX and S3 compatibility` job in `ci.yml` installs the
+pinned release from a hash-verified tarball and sets
+`CELLD_LTX_LITESTREAM_REQUIRED=1`, which turns those skips into failures — a
+gate that installs an oracle and then skips every test in it is green for the
+wrong reason. That job is also the only per-push run of `celld-ltx`, because
+the workspace `cargo test` in the engine job is disabled on the rusty_v8 build
+and `celld-ltx` links no V8. The engine itself has no Litestream backend and
+reads neither `LITESTREAM_BIN` nor `CELLD_REPLICATOR`.
 
 Avoid repository-wide formatting with a different local Rust formatter. It can
 produce thousands of unrelated lines. Format touched Rust narrowly, inspect

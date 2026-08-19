@@ -19,9 +19,11 @@ nothing ran on a pull request at all. CI is now tiered by cost:
 - **Quick — `.github/workflows/ci.yml`, every push and pull request.**
   Control-plane check + worker tests, engine unit tests, and the
   simulator at 1,000 seeds *including the teeth meta-test*. The workflow also
-  runs the `celld-ltx` S3 compatibility gate against a pinned VersityGW
-  fixture. Budget: five minutes. Anything slower belongs in the release gate —
-  a slow quick tier gets ignored, and an ignored gate is the same as no gate.
+  runs the `celld-ltx` compatibility gate: the S3 dialect against a pinned
+  VersityGW fixture, and the LTX format against a pinned real `litestream`
+  binary (see the 2026-08-18 note below). Budget: five minutes. Anything slower
+  belongs in the release gate — a slow quick tier gets ignored, and an ignored
+  gate is the same as no gate.
 - **Full — `full-tests.yml`, nightly (08:00 UTC) and on demand
   (`workflow_dispatch`); dispatch before staging a release. (Was
   per-`main`-push through 2026-07-30; see the 2026-07-31 note below.)**
@@ -76,6 +78,75 @@ a corpus that certifies everything because it can no longer fail
 ([[test-vacuity-2026-07-25]]). It requires an actual violation line, not
 merely a non-zero exit — a compile error must not read as a caught bug.
 
+### The LTX differential oracle actually runs (2026-08-18)
+
+`celld-ltx` is a Rust fork of Litestream v0.5 and the superfly/ltx format, not
+a dependency on either, so no upstream CI catches format drift on our behalf.
+`differential_xtool` is the oracle for that: it drives a real `litestream`
+binary in three directions (we write / it restores, it writes / we restore, and
+both restore the same replica to byte-identical files).
+
+It was running nowhere. The tests self-skip when the binary is absent, `ci.yml`
+installed no binary, and `scripts/release.sh` runs the black-box runtime suites
+rather than `cargo test` — so the README's claim that "the release gate builds
+the pinned binary and runs the real oracle" described nothing. Worse, the
+golden fixtures and the byte-exact v0.5.2 encoder/compactor/lz4 vectors live in
+`--lib`, and the only per-push `celld-ltx` invocation was `--test
+integration_s3`, so those ran nightly at best. (The engine job's workspace
+`cargo test` has been `if: ${{ false }}` since the rusty_v8 patch.)
+
+The `ltx-compatibility` job now installs litestream v0.5.16 from its published
+tarball, pinned by sha256 literal the way VersityGW is pinned by OCI digest,
+and runs `--lib --test integration_s3 --test differential_xtool --test
+integration_file`. One compile of the crate's dependency graph covers all four;
+the fuzz, property, and fault suites stay nightly because they test our own
+invariants, not upstream compatibility.
+
+The load-bearing part is `CELLD_LTX_LITESTREAM_REQUIRED=1`, mirroring the
+existing `CELLD_LTX_S3_REQUIRED`. It turns every skip in those two files into a
+failure. Without it a botched install would leave the job green having verified
+nothing — the same vacuity the teeth meta-test exists to prevent on the
+simulator side. Verified both ways before landing: with the wrong-era binary on
+PATH the five differential tests fail with the required-mode message, and
+against a real v0.5.16 binary all 114 tests pass.
+
+v0.5.16 is the pin because it carries superfly/ltx v0.5.2, so it reads both the
+frame layout our L0 writer emits and the block layout our compactor emits. A
+version bump is manual by design: it means porting work, new byte fixtures, and
+a new sha256, none of which a bot can do.
+
+Three follow-ups landed with it.
+
+**D4 closes the compaction hole.** D1 only ever exercised the L0 writer, which
+still emits the pre-v0.5.2 frame representation. The compactor emits the block
+representation, and nothing made a real reader look at one: the crate compared
+its encoder against bytes from Go, then decoded its own compaction output with
+its own decoder. "Litestream v0.5.16 reads our block files" was a README claim,
+not a test, and the compaction scheduler is on by default. D4 publishes one L1
+object over a prefix of the L0 tree — the tail stays at L0 on purpose, so the
+restore plan has to interleave both representations — and hands the tree to
+the real binary. Proven non-vacuous before landing: corrupting the L1 payload
+makes the real binary fail with `decompress block: lz4`, so it is genuinely
+reading our block file rather than falling back to the L0 objects underneath.
+
+**`tests/conformance.rs` is gone.** It was a stub carried over from the
+rustyriver seeding commit, containing one comment pointing at a `PLAN.md` this
+repository never had. It ran zero tests while its name suggested it held the
+conformance corpus; the real coverage is in `litestream_helpers.rs` and the
+`--lib` byte fixtures. (46 other references to `rustyriver`, `PLAN.md`,
+`AGENTS.md`, and `OPEN_QUESTIONS.md` still ship inside `celld/` — a separate
+cleanup, and the same category as #63.)
+
+**The version pin has one home.** It was in three: the workflow env, a string
+comparison in the test, and README prose. `PINNED_LITESTREAM_VERSION` in
+`differential_xtool.rs` is now the only one, and the install step reads the
+constant rather than repeating it. The sha256 stays a literal in the workflow
+because it is a different fact — a claim about the published artifact, not
+about which version the tests demand. That split is deliberate: moving the
+constant without re-pinning the hash fails the checksum, so a bump cannot
+quietly swap the oracle. The constant cannot live outside `celld/` and the
+workflow cannot live inside it, because `celld/` ships verbatim.
+
 ## Implemented baseline (2026-07-24)
 
 Public and private CI have deliberately different jobs:
@@ -125,6 +196,7 @@ leads: months of intermittent failures and a three-commit bisect series titled
 | `core` purity                                | zero I/O deps, build-enforced               | class 5 is only closed while the core stays sans-IO. A dependency creeping in is the regression to catch                   |
 | Unit tests                                   | pass                                        |                                                                                                                            |
 | S3 compatibility vs pinned **VersityGW**     | `integration_s3` passes                     | a local S3 fixture proves the adapter contract without cloud credentials                                                   |
+| LTX compatibility vs pinned **litestream** | `differential_xtool` D1–D4, `integration_file`, and the `--lib` byte fixtures pass | `celld-ltx` is a fork, not a dependency, so nothing upstream catches format drift for us. D4 is the only case a real reader sees a compacted block file |
 | Static musl build                            | artifact produced                           | the install story depends on one self-contained binary                                                                     |
 | `deno fmt` / `clippy`                        | clean                                       |                                                                                                                            |
 
