@@ -817,3 +817,44 @@ fn the_replica_store_builds_for_an_az_container() {
         "error names the fabric endpoint: {error:#}"
     );
 }
+
+// Env mutation is process-global, so the cases run in one test body
+// rather than racing each other across the harness's threads. No other
+// test in this binary mutates these variables.
+#[test]
+fn env_endpoint_resolves_the_aws_sdk_variables() {
+    let vars = ["AWS_ENDPOINT_URL", "AWS_ENDPOINT"];
+    let saved: Vec<_> = vars.iter().map(|v| (*v, std::env::var(v).ok())).collect();
+    for v in vars {
+        std::env::remove_var(v);
+    }
+
+    assert_eq!(super::resolve_env_endpoint(), None);
+
+    std::env::set_var("AWS_ENDPOINT", "http://older:9000");
+    assert_eq!(
+        super::resolve_env_endpoint().as_deref(),
+        Some("http://older:9000")
+    );
+
+    std::env::set_var("AWS_ENDPOINT_URL", "http://standard:9000");
+    assert_eq!(
+        super::resolve_env_endpoint().as_deref(),
+        Some("http://standard:9000"),
+        "AWS_ENDPOINT_URL outranks AWS_ENDPOINT"
+    );
+
+    std::env::set_var("AWS_ENDPOINT_URL", "");
+    assert_eq!(
+        super::resolve_env_endpoint().as_deref(),
+        Some("http://older:9000"),
+        "an empty variable is not an endpoint"
+    );
+
+    for (v, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(v, value),
+            None => std::env::remove_var(v),
+        }
+    }
+}

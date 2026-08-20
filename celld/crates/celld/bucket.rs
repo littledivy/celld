@@ -182,6 +182,17 @@ fn split_spec(spec: &str) -> (StorageBackend, &str, String) {
     )
 }
 
+/// The S3 endpoint the environment supplies when no explicit one was
+/// given: the AWS SDK's standard `AWS_ENDPOINT_URL`, then the older
+/// `AWS_ENDPOINT` — the same variables `AmazonS3Builder::from_env`
+/// injects into the client. Resolved here so the path-style decision and
+/// the client always agree about whether an endpoint is in play.
+fn resolve_env_endpoint() -> Option<String> {
+    ["AWS_ENDPOINT_URL", "AWS_ENDPOINT"]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|value| !value.is_empty()))
+}
+
 impl Bucket {
     /// Builds a bucket over injected ordinary and conditional-write stores.
     #[cfg(all(test, celld_internal_tests))]
@@ -286,13 +297,24 @@ impl Bucket {
         };
         let (store, cas_store): (Arc<dyn ObjectStore>, Arc<dyn ObjectStore>) = match backend {
             StorageBackend::S3 => {
+                // An endpoint can also arrive through the environment:
+                // `AmazonS3Builder::from_env` reads the AWS SDK's standard
+                // AWS_ENDPOINT_URL / AWS_ENDPOINT into the client. The
+                // path-style decision below must see that endpoint too —
+                // an env-supplied endpoint with virtual-hosted-style
+                // requests half-configures the client, and against an
+                // S3-compatible store every operation then fails with a
+                // NoSuchBucket that names the key prefix, pointing well
+                // away from the cause. An explicit argument (--endpoint /
+                // S3_ENDPOINT, resolved by the caller) still wins.
+                let endpoint = endpoint.map(str::to_string).or_else(resolve_env_endpoint);
                 let mut builder = AmazonS3Builder::from_env()
                     .with_bucket_name(bucket)
                     .with_region(region)
                     .with_conditional_put(S3ConditionalPut::ETagMatch)
                     .with_retry(retry)
                     .with_client_options(options);
-                if let Some(endpoint) = endpoint {
+                if let Some(endpoint) = endpoint.as_deref() {
                     // Path-style against explicit S3-compatible endpoints, exactly
                     // as the aws client's force_path_style(endpoint.is_some()).
                     builder = builder
