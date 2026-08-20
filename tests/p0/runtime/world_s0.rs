@@ -795,7 +795,7 @@ fn message_kind(message: &Message) -> &'static str {
         Message::CancelRoute { .. } => "cancel_route",
         Message::WorkerRequest { .. } => "worker_request",
         Message::ActivityFinished { .. } => "activity_finished",
-        Message::GateWrite { .. } => "gate_write",
+        Message::Output { .. } => "gate_write",
         Message::WsOutput { .. } => "ws_output",
         Message::WebSocketOpened { .. } => "websocket_opened",
         Message::WebSocketClosed { .. } => "websocket_closed",

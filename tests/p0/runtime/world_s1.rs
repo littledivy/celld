@@ -2128,7 +2128,9 @@ async fn read_gate(
     request: u64,
 ) -> Result<(), RequestError> {
     let _ = observations.send(DriverObservation::ReadGateSubmitted { request });
-    let result = app.gate_output(request, None).await;
+    let result = app
+        .gate_output(request, celld_logic::Channel::Response, None)
+        .await;
     let _ = observations.send(DriverObservation::ReadGateReturned {
         request,
         ok: result.is_ok(),
@@ -3836,7 +3838,7 @@ fn message_kind(message: &Message) -> &'static str {
         Message::CancelRoute { .. } => "cancel_route",
         Message::WorkerRequest { .. } => "worker_request",
         Message::ActivityFinished { .. } => "activity_finished",
-        Message::GateWrite { .. } => "gate_write",
+        Message::Output { .. } => "gate_write",
         Message::WsOutput { .. } => "ws_output",
         Message::WebSocketOpened { .. } => "websocket_opened",
         Message::WebSocketClosed { .. } => "websocket_closed",
@@ -3945,7 +3947,7 @@ fn record_r1_with_sabotages(
         .drive_until(&mut tape, |world| {
             world.released_waiters.contains(&late_request)
         })
-        .map_err(|error| format!("R1 wait for ReleaseResponse: {error}"))?;
+        .map_err(|error| format!("R1 wait for Release: {error}"))?;
 
     let stopped_before = world.runtime_stops;
     match client_order {
@@ -4080,7 +4082,7 @@ fn record_r1_with_sabotages(
         .rposition(|record| record.contains("runtime_stopped"))
         .ok_or_else(|| "R1 did not record RuntimeStopped".to_string())?;
     if release_index >= client_index {
-        return Err("R1 observed the client before ReleaseResponse".to_string());
+        return Err("R1 observed the client before Release".to_string());
     }
     match client_order {
         R1ClientOrder::ClientFirst if client_index >= stop_index => {

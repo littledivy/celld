@@ -29,6 +29,17 @@ these are the exhaustive-small-config complement.
 - _Alarm-consume ordering_ (2026-08-06): the FireAlarm path proves the consuming commit durable
   (plus the ownership re-read) before the core settles the alarm. Alarms are outside the model's
   scope entirely.
+- _One output gate_ (2026-08-19): the implementation now mirrors the model's shape rather than only
+  its verdicts. `Channel` in `celld-logic` has one variant per element of `Channels`, every egress
+  enters `State::output` carrying it, and the core never branches on it — the Rust reading of
+  quantifying one guard over the set instead of writing one guard per channel. The refinement
+  argument lives in `celld/crates/logic/output_gate.rs` as a module doc, so a reviewer checks one
+  statement against `ExternalEffect` rather than three that drift (#146). `alarm` is still absent
+  from both the enum and `Channels`, and stays absent: its consuming commit now opens a barrier of
+  its own (`GateOwner::Alarm`, #159/#181) and concurrent outputs trail it like any other, but its
+  settlement is a replay into the core rather than an egress, so it is a second owner of the barrier
+  mechanism and not a seventh channel. A streamed response body still passes the gate once rather
+  than per chunk; both boundaries are recorded at that module doc.
 - _Hibernatable WebSocket gate_ (2026-08-19): the runtime held hibernatable frames behind a
   websocket-only queue that only a `webSocketMessage` handler's own write ever filled, so a write
   from HTTP, RPC, or a peer did not hold them (#145). The model always forbade this —

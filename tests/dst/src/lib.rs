@@ -74,8 +74,8 @@ use celld_logic::{
 };
 #[cfg(test)]
 use celld_logic::{
-    peer, LeaseCasOutcome, LocalCell, NodeLeaseRecord, NodeLeaseSpec, Phase, StopCause, Timer,
-    WebSocketKind,
+    peer, Channel, LeaseCasOutcome, LocalCell, NodeLeaseRecord, NodeLeaseSpec, Phase, StopCause,
+    Timer, WebSocketKind,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -262,7 +262,7 @@ fn op(effect: &Effect) -> OpId {
         Effect::ScheduleTimer { .. }
         | Effect::ReadLocalCells
         | Effect::Complete { .. }
-        | Effect::ReleaseResponse { .. }
+        | Effect::Release { .. }
         | Effect::CompleteWorker { .. }
         | Effect::Halt { .. } => {
             panic!("effect has no operation id")
@@ -2450,11 +2450,11 @@ impl Rng {
 }
 
 // ── Output gate (RPO=0) ──────────────────────────────────────────────────────
-// A local write's response is withheld until its cell is proven durable. The
-// gate is modeled per request (Wrote → AwaitDurable → DurableReached →
-// ReleaseResponse), not as a cell phase: the write commits inside the handler,
-// after the route completed, and the cell must keep serving co-resident
-// requests while one response is held.
+// An output is withheld until every write it can reveal is proven durable. The
+// gate is modeled per request (Output → AwaitDurable → DurableReached →
+// Release), not as a cell phase: the write commits inside the handler, after
+// the route completed, and the cell must keep serving co-resident requests
+// while one output is held.
 
 /// The single non-timer effect. Deadline configs also emit a `ScheduleTimer`
 /// alongside the operation effect; the tests care about the operation.
@@ -2603,9 +2603,17 @@ fn a_read_only_request_without_an_outstanding_write_is_released_immediately() {
     let mut state = State::new("n1", config(1));
     resident_local(&mut state, 7, "a");
     assert_eq!(
-        on_event(&mut state, Event::ReadOutput { request: 7 }),
-        vec![Effect::ReleaseResponse {
+        on_event(
+            &mut state,
+            Event::Output {
+                request: 7,
+                channel: Channel::Response,
+                position: None
+            }
+        ),
+        vec![Effect::Release {
             request: 7,
+            channel: Channel::Response,
             result: Ok(())
         }]
     );
@@ -2618,9 +2626,10 @@ fn a_reader_starting_inside_the_durability_window_trails_the_write() {
     resident_local(&mut state, 7, "a");
     let gate = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     let gate_op = op(&gate);
@@ -2640,7 +2649,15 @@ fn a_reader_starting_inside_the_durability_window_trails_the_write() {
             result: Ok(Route::Local)
         }]
     );
-    assert!(on_event(&mut state, Event::ReadOutput { request: 8 }).is_empty());
+    assert!(on_event(
+        &mut state,
+        Event::Output {
+            request: 8,
+            channel: Channel::Response,
+            position: None
+        }
+    )
+    .is_empty());
     // Cancellation drops the activity while the proof is pending. The gate
     // keeps its own pin until it settles, so the follower cannot dangle.
     assert!(on_event(&mut state, Event::ActivityFinished { request: 8 }).is_empty());
@@ -2657,12 +2674,14 @@ fn a_reader_starting_inside_the_durability_window_trails_the_write() {
             },
         ),
         vec![
-            Effect::ReleaseResponse {
+            Effect::Release {
                 request: 7,
+                channel: Channel::Response,
                 result: Ok(())
             },
-            Effect::ReleaseResponse {
+            Effect::Release {
                 request: 8,
+                channel: Channel::Response,
                 result: Ok(())
             }
         ]
@@ -2681,9 +2700,10 @@ fn a_reader_follows_the_newest_of_two_open_gates_on_one_cell() {
     resident_local(&mut state, 7, "a");
     let first = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     let first_op = op(&first);
@@ -2703,9 +2723,10 @@ fn a_reader_follows_the_newest_of_two_open_gates_on_one_cell() {
     );
     let second = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 8,
-            position: 9,
+            channel: Channel::Response,
+            position: Some(9),
         },
     ));
     let second_op = op(&second);
@@ -2723,7 +2744,15 @@ fn a_reader_follows_the_newest_of_two_open_gates_on_one_cell() {
             result: Ok(Route::Local)
         }]
     );
-    assert!(on_event(&mut state, Event::ReadOutput { request: 9 }).is_empty());
+    assert!(on_event(
+        &mut state,
+        Event::Output {
+            request: 9,
+            channel: Channel::Response,
+            position: None
+        }
+    )
+    .is_empty());
 
     // The older proof releases its own writer and nobody else. A reader bound
     // to the oldest gate rather than the newest would come out here instead,
@@ -2737,8 +2766,9 @@ fn a_reader_follows_the_newest_of_two_open_gates_on_one_cell() {
                 source: ProofSource::Fleet,
             },
         ),
-        vec![Effect::ReleaseResponse {
+        vec![Effect::Release {
             request: 7,
+            channel: Channel::Response,
             result: Ok(())
         }]
     );
@@ -2754,12 +2784,14 @@ fn a_reader_follows_the_newest_of_two_open_gates_on_one_cell() {
             },
         ),
         vec![
-            Effect::ReleaseResponse {
+            Effect::Release {
                 request: 8,
+                channel: Channel::Response,
                 result: Ok(())
             },
-            Effect::ReleaseResponse {
+            Effect::Release {
                 request: 9,
+                channel: Channel::Response,
                 result: Ok(())
             }
         ]
@@ -2778,9 +2810,10 @@ fn a_reset_from_one_gate_fails_the_follower_of_another() {
     resident_local(&mut state, 7, "a");
     let first = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
 
@@ -2799,9 +2832,10 @@ fn a_reset_from_one_gate_fails_the_follower_of_another() {
     );
     assert!(!on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 8,
-            position: 9,
+            channel: Channel::Response,
+            position: Some(9)
         },
     )
     .is_empty());
@@ -2819,7 +2853,15 @@ fn a_reset_from_one_gate_fails_the_follower_of_another() {
             result: Ok(Route::Local)
         }]
     );
-    assert!(on_event(&mut state, Event::ReadOutput { request: 9 }).is_empty());
+    assert!(on_event(
+        &mut state,
+        Event::Output {
+            request: 9,
+            channel: Channel::Response,
+            position: None
+        }
+    )
+    .is_empty());
     // The reader's activity ends while both proofs are pending. Its gate pin
     // outlives the activity, so the reset below still has it to fail.
     assert!(on_event(&mut state, Event::ActivityFinished { request: 9 }).is_empty());
@@ -2835,22 +2877,25 @@ fn a_reset_from_one_gate_fails_the_follower_of_another() {
     );
     assert_eq!(
         effects[0],
-        Effect::ReleaseResponse {
+        Effect::Release {
             request: 7,
+            channel: Channel::Response,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
     assert_eq!(
         effects[1],
-        Effect::ReleaseResponse {
+        Effect::Release {
             request: 8,
+            channel: Channel::Response,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
     assert_eq!(
         effects[2],
-        Effect::ReleaseResponse {
+        Effect::Release {
             request: 9,
+            channel: Channel::Response,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
@@ -2874,9 +2919,10 @@ fn a_write_response_is_withheld_until_durable() {
     resident_local(&mut state, 7, "a");
     let gate = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     let gate_op = op(&gate);
@@ -2901,8 +2947,9 @@ fn a_write_response_is_withheld_until_durable() {
     ));
     assert_eq!(
         release,
-        Effect::ReleaseResponse {
+        Effect::Release {
             request: 7,
+            channel: Channel::Response,
             result: Ok(())
         }
     );
@@ -2920,9 +2967,10 @@ fn a_failed_durability_proof_fails_the_write_and_resets_the_cell() {
     resident_local(&mut state, 7, "a");
     let gate = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     let effects = on_event(
@@ -2935,8 +2983,9 @@ fn a_failed_durability_proof_fails_the_write_and_resets_the_cell() {
     );
     assert_eq!(
         effects[0],
-        Effect::ReleaseResponse {
+        Effect::Release {
             request: 7,
+            channel: Channel::Response,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
@@ -2979,9 +3028,10 @@ fn a_short_durable_position_fails_the_write_rather_than_acking() {
     resident_local(&mut state, 7, "a");
     let gate = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     // The replica only reached position 4 — one short of the write at 5.
@@ -2995,8 +3045,9 @@ fn a_short_durable_position_fails_the_write_rather_than_acking() {
     );
     assert_eq!(
         effects[0],
-        Effect::ReleaseResponse {
+        Effect::Release {
             request: 7,
+            channel: Channel::Response,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
@@ -3019,15 +3070,17 @@ fn fencing_fails_an_inflight_output_gate() {
     resident_local(&mut state, 7, "a");
     let gate = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     let gate_op = op(&gate);
     let fence = on_event(&mut state, Event::NodeFenced);
-    assert!(fence.contains(&Effect::ReleaseResponse {
+    assert!(fence.contains(&Effect::Release {
         request: 7,
+        channel: Channel::Response,
         result: Err(RequestError::NodeFenced)
     }));
     assert_eq!(state.phase("a"), Some(&Phase::Fenced));
@@ -3049,9 +3102,10 @@ fn an_output_gate_does_not_stall_a_coresident_request() {
     resident_local(&mut state, 7, "a");
     let _gate = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     // A second request to the same resident cell completes immediately, even
@@ -3080,9 +3134,10 @@ fn a_gated_write_blocks_eviction_until_released() {
     resident_local(&mut state, 7, "a");
     let gate = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     // While the gate holds request 7 active, the cell is not an eviction
@@ -3114,9 +3169,10 @@ fn a_swallowed_durability_proof_releases_the_client_on_deadline() {
     // Opening the gate arms an operation deadline for its op.
     let gate = only_effect(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     let gate_op = op(&gate);
@@ -3134,8 +3190,9 @@ fn a_swallowed_durability_proof_releases_the_client_on_deadline() {
     );
     assert_eq!(
         effects[0],
-        Effect::ReleaseResponse {
+        Effect::Release {
             request: 7,
+            channel: Channel::Response,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
@@ -3155,9 +3212,10 @@ fn a_stale_durable_reached_is_ignored() {
     resident_local(&mut state, 7, "a");
     let gate = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     let _ = on_event(
@@ -3189,15 +3247,17 @@ fn a_write_for_an_unpinned_request_fails_rather_than_gating() {
     // A stray write signal cannot prove durability for it: fail, do not gate.
     let release = one(on_event(
         &mut state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     assert_eq!(
         release,
-        Effect::ReleaseResponse {
+        Effect::Release {
             request: 7,
+            channel: Channel::Response,
             result: Err(RequestError::DurabilityUnproven)
         }
     );
@@ -3425,9 +3485,10 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                 },
             },
             // The gate's terminal signal. This lease-disabled schedule never
-            // opens a gate (it emits no Wrote), so reaching it is a bug.
-            Effect::ReleaseResponse { .. } => {
-                return Err("unexpected ReleaseResponse without an opened output gate".into());
+            // opens a barrier (it emits no `Output` carrying a position), so
+            // reaching it is a bug.
+            Effect::Release { .. } => {
+                return Err("unexpected Release without an opened output gate".into());
             }
             Effect::StopRuntime { op, cell, .. } => {
                 published.insert(cell, false);

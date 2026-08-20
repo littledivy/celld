@@ -15,7 +15,7 @@ use crate::peer_auth::{self, PeerAuth};
 use crate::runtime::{CellHost, RuntimeManager};
 use anyhow::Context as _;
 use celld_logic::{
-    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, LeaseCasOutcome,
+    on_event, CasGuard, CasOutcome, Channel, Config, Effect, Event, Failure, LeaseCasOutcome,
     NodeLeaseRecord, NodeLeaseSpec, OpId, OwnerRecord, OwnershipOnEvict, Phase, RequestError,
     Route, State, StopCause, Timer, WebSocketKind, WorkerRoute,
 };
@@ -368,10 +368,13 @@ pub enum Message {
         alarm_at_ms: Option<i64>,
         alarm_covered: bool,
     },
-    /// A local response is ready. A write opens a durability barrier, and a
-    /// read trails the newest barrier already open on its cell.
-    GateWrite {
+    /// An outbound effect is ready to leave on `channel`. A write opens a
+    /// durability barrier, and a read trails the newest barrier already open on
+    /// its cell. The channel rides along so the release can be routed back to
+    /// whichever adapter is holding the effect.
+    Output {
         request: u64,
+        channel: Channel,
         position: Option<u64>,
         reply: oneshot::Sender<Result<(), RequestError>>,
     },
@@ -865,14 +868,16 @@ impl AppHandle {
     pub async fn gate_output(
         &self,
         request: u64,
+        channel: Channel,
         position: Option<u64>,
     ) -> Result<(), RequestError> {
         let started_mono_ms = crate::asyncrt::mono_ms();
         let (reply, receive) = oneshot::channel();
         if self
             .tx
-            .send(Message::GateWrite {
+            .send(Message::Output {
                 request,
+                channel,
                 position,
                 reply,
             })
@@ -892,7 +897,8 @@ impl AppHandle {
     }
 
     pub async fn gate_write(&self, request: u64, position: u64) -> Result<(), RequestError> {
-        self.gate_output(request, Some(position)).await
+        self.gate_output(request, Channel::Response, Some(position))
+            .await
     }
 
     /// Hand a finished `webSocketMessage`'s frames to the cell's output gate.
@@ -1053,16 +1059,16 @@ pub struct Actor {
     eviction_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
     durability_waiters: BTreeMap<u64, (String, Vec<oneshot::Sender<()>>)>,
     eviction_stops: BTreeMap<u64, Vec<oneshot::Sender<()>>>,
-    /// Local write responses held open by the output gate, keyed by request,
-    /// released when the core emits `ReleaseResponse`.
+    /// Outputs held open by the output gate, keyed by request, released when
+    /// the core emits `Release`. Every channel but `WsHibernatable` waits here.
     gated_responses: BTreeMap<u64, oneshot::Sender<Result<(), RequestError>>>,
     /// Per-cell WebSocket output gate: a FIFO of write barriers, each holding
     /// the outbound frames produced up to it. The front drains in write order as
     /// durability proves, so no client ever sees a frame that trails an
     /// unproven write (the Cloudflare per-object output gate).
     ws_gates: BTreeMap<String, WsGate>,
-    /// Gated `webSocketMessage` requests, mapping each to its cell so a
-    /// `ReleaseResponse` routes to the WebSocket gate rather than an HTTP reply.
+    /// Gated `webSocketMessage` batches, mapping each to its cell so a
+    /// `Release` routes to the WebSocket barrier queue rather than a oneshot.
     ws_gated: BTreeMap<u64, String>,
     published: BTreeSet<String>,
     fail_publish_once: bool,
@@ -1451,16 +1457,18 @@ impl Actor {
                         .store(self.state.activation_backlog() as u64, Ordering::Relaxed);
                 }
             }
-            Message::GateWrite {
+            Message::Output {
                 request,
+                channel,
                 position,
                 reply,
             } => {
                 self.gated_responses.insert(request, reply);
                 self.drive(
-                    match position {
-                        Some(position) => Event::Wrote { request, position },
-                        None => Event::ReadOutput { request },
+                    Event::Output {
+                        request,
+                        channel,
+                        position,
                     },
                     out,
                 );
@@ -1484,7 +1492,7 @@ impl Actor {
                 // Both registrations happen before the drive, and must: `drive`
                 // runs the effects it produces synchronously, so a read with no
                 // barrier open on its cell is released inside the call below.
-                // Moved after it, that `Effect::ReleaseResponse` would find no
+                // Moved after it, that `Effect::Release` would find no
                 // `ws_gated` entry, fall through to the `gated_responses` map,
                 // match nothing, and strand these frames behind a barrier that
                 // nothing will ever settle.
@@ -1498,14 +1506,14 @@ impl Actor {
                         frames,
                     });
                 self.ws_gated.insert(request, scope);
+                // The core answers for every writer on the cell, including an
+                // alarm: its consuming commit opens a barrier of its own, so a
+                // read-only batch trails that too.
                 self.drive(
-                    match write_position {
-                        Some(position) => Event::Wrote { request, position },
-                        // A known gap remains on the other side of this
-                        // question: an alarm handler proves its own write
-                        // durable inline and registers no barrier with the
-                        // core, so a frame revealing one is released early.
-                        None => Event::ReadOutput { request },
+                    Event::Output {
+                        request,
+                        channel: Channel::WsHibernatable,
+                        position: write_position,
                     },
                     out,
                 );
@@ -2314,13 +2322,39 @@ impl Actor {
                     CompletedEffect::plain(Event::OwnershipVerified { op, result })
                 }));
             }
-            Effect::ReleaseResponse { request, result } => {
-                if self.ws_gated.contains_key(&request) {
-                    self.ws_release(request, result.is_ok());
-                } else if let Some(reply) = self.gated_responses.remove(&request) {
-                    let _ = reply.send(result);
+            // The shell's only per-channel code: how the effect was held, and
+            // how it is released. Five of the six channels take a durability
+            // ticket and wait on a oneshot, so they collapse onto one adapter.
+            // Only `WsHibernatable` needs another, and only because a socket is
+            // an ordered stream whose frames must drain in barrier order.
+            //
+            // The channel says which way the effect leaves; `ws_gated` says how
+            // this one is being held. They agree except in one case, and there
+            // the holding mechanism decides: a frame for a hibernatable socket
+            // raised OUTSIDE a `webSocketMessage` handler -- from `fetch`, an
+            // alarm, or `webSocketClose` -- is never captured, so it waits on a
+            // ticket like every other channel rather than in the cell's barrier
+            // queue. Routing it to the barrier queue would find no entry and
+            // strand the task waiting on the ticket.
+            Effect::Release {
+                request,
+                channel,
+                result,
+            } => match channel {
+                Channel::WsHibernatable if self.ws_gated.contains_key(&request) => {
+                    self.ws_release(request, result.is_ok())
                 }
-            }
+                Channel::Response
+                | Channel::Fetch
+                | Channel::WsHibernatable
+                | Channel::WsSelf
+                | Channel::Service
+                | Channel::CellRpc => {
+                    if let Some(reply) = self.gated_responses.remove(&request) {
+                        let _ = reply.send(result);
+                    }
+                }
+            },
             Effect::StopRuntime {
                 op,
                 cell,

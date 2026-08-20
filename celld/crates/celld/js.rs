@@ -238,6 +238,10 @@ fn enter_call_order(caller: Arc<IoContext>, cell: &str) -> CallOrder {
 /// leave. `position` is present for a write and absent for a read.
 pub struct GateReq {
     pub scope: String,
+    /// Which way the effect this ticket holds would leave the process. The
+    /// core stores it and hands it back, so the shell can route the release
+    /// to the adapter holding the effect.
+    pub channel: celld_logic::Channel,
     pub position: Option<u64>,
     pub reply: tokio::sync::oneshot::Sender<Result<(), celld_logic::RequestError>>,
 }
@@ -847,11 +851,11 @@ enum EgressGate {
     /// its egress reveals nothing that can still be lost and leaves directly.
     NoCell,
     /// This event wrote through the position. The effect waits for that write.
-    Wrote(String, u64),
+    Wrote(String, celld_logic::Channel, u64),
     /// A read-only output. It reveals whatever the cell holds, so it trails
     /// the newest write barrier still open on the cell. Only the core knows
     /// which writes are outstanding, so this asks rather than guesses.
-    ReadOnly(String),
+    ReadOnly(String, celld_logic::Channel),
 }
 
 impl EgressGate {
@@ -866,14 +870,14 @@ impl EgressGate {
 /// Sample what the running handler's outbound effects must trail. Answers for
 /// every active cell event, including a read whose core lookup can settle
 /// immediately.
-fn egress_gate_request() -> EgressGate {
+fn egress_gate_request(channel: celld_logic::Channel) -> EgressGate {
     let context = current_context();
     let stack = context.egress.lock().unwrap();
     let Some((cell, before)) = stack.last() else {
         return EgressGate::NoCell;
     };
     match storage::write_position(cell).filter(|position| position > before) {
-        Some(position) => EgressGate::Wrote(cell.clone(), position),
+        Some(position) => EgressGate::Wrote(cell.clone(), channel, position),
         // A read-only output in a process that configured no output gate has
         // nothing to trail. Such a process cannot acknowledge a write either
         // -- `op_gate_write` refuses one for want of the same channel -- so no
@@ -883,7 +887,7 @@ fn egress_gate_request() -> EgressGate {
         // particular must not join a deferred queue whose flush needs a gate
         // to release it. A write still takes a ticket and still fails closed.
         None if GATE_TX.get().is_none() => EgressGate::NoCell,
-        None => EgressGate::ReadOnly(cell.clone()),
+        None => EgressGate::ReadOnly(cell.clone(), channel),
     }
 }
 
@@ -898,10 +902,10 @@ fn egress_gate_request() -> EgressGate {
 /// cell has no barrier open, so an ordinary read pays one actor hop and no
 /// replica write.
 async fn await_egress_gate(gate: EgressGate) -> std::result::Result<(), String> {
-    let (cell, position) = match gate {
+    let (cell, channel, position) = match gate {
         EgressGate::NoCell => return Ok(()),
-        EgressGate::Wrote(cell, position) => (cell, Some(position)),
-        EgressGate::ReadOnly(cell) => (cell, None),
+        EgressGate::Wrote(cell, channel, position) => (cell, channel, Some(position)),
+        EgressGate::ReadOnly(cell, channel) => (cell, channel, None),
     };
     let (tx, receive) = tokio::sync::oneshot::channel();
     let sent = GATE_TX
@@ -909,6 +913,7 @@ async fn await_egress_gate(gate: EgressGate) -> std::result::Result<(), String> 
         .map(|gate| {
             gate.send(GateReq {
                 scope: cell,
+                channel,
                 position,
                 reply: tx,
             })
@@ -3515,7 +3520,7 @@ fn op_svc_rpc(
     let method = args.get(2).to_rust_string_lossy(scope);
     let call_args = view_bytes(args.get(3)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let gate = egress_gate_request();
+    let gate = egress_gate_request(celld_logic::Channel::Service);
     let request = SvcRpcReq {
         script,
         entrypoint,
@@ -3583,7 +3588,7 @@ fn op_svc_call_impl(
     } else {
         (None, None, None)
     };
-    let gate = egress_gate_request();
+    let gate = egress_gate_request(celld_logic::Channel::Service);
     let request = SvcCallReq {
         cancel,
         script,
@@ -3980,6 +3985,7 @@ fn op_gate_write(
         .map(|gate| {
             gate.send(GateReq {
                 scope: cell,
+                channel: celld_logic::Channel::Response,
                 position,
                 reply: tx,
             })
@@ -4046,7 +4052,7 @@ fn op_do_call_impl(
         .unwrap()
         .insert(request_id, cancel_sender);
     let mut cancel_guard = DoCallCancelGuard::new(request_id);
-    let gate = egress_gate_request();
+    let gate = egress_gate_request(celld_logic::Channel::CellRpc);
     let request = DoCallReq {
         request_id: Some(request_id),
         cancel: Some(cancel),
@@ -4109,7 +4115,7 @@ fn op_rpc_call(
     let method = args.get(2).to_rust_string_lossy(scope);
     let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default());
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let gate = egress_gate_request();
+    let gate = egress_gate_request(celld_logic::Channel::CellRpc);
     let request = RpcCallReq {
         scope: cell,
         name,
@@ -4183,7 +4189,7 @@ fn op_fetch(
     // third party that has acted on a write celld then loses cannot be told to
     // un-act. That covers a write this handler made and a value it only read,
     // because the third party cannot tell the two apart.
-    let gate = egress_gate_request();
+    let gate = egress_gate_request(celld_logic::Channel::Fetch);
     let id = asyncrt::enqueue(async move {
         let span_started = trace.as_ref().map(|_| crate::telemetry::now_unix_us());
         let mut span = trace.as_ref().zip(child).map(|(parent, child)| {

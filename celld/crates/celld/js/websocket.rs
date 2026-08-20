@@ -359,21 +359,31 @@ pub(super) fn ws_capture_take() -> Vec<(u64, WsOut)> {
         .unwrap_or_default()
 }
 
-/// Whether a socket is one the output gate may hold frames for: a hibernatable
-/// transport, whose messages the host pushes into the cell.
+/// Which channel a frame on this socket leaves by.
 ///
-/// A socket the isolate opened and polls itself is not. Its handler runs inside
-/// the isolate's event loop, and that loop is what a held frame would be
-/// waiting on: the reply to a frame the gate is withholding never arrives, so
-/// the loop never finishes, so the frame is never released. Frames from those
-/// sockets go straight out, as they did before the gate existed.
-fn ws_gate_may_hold(id: u64) -> bool {
+/// A hibernatable transport is `WsHibernatable`: the host pushes its messages
+/// into the cell, captures what the handler emits, and releases the batch from
+/// the cell's barrier queue.
+///
+/// A socket the isolate opened and polls itself is `WsSelf`, and the two are
+/// separate channels in the model for a concrete reason. That handler runs
+/// inside the isolate's event loop, and that loop is what a captured frame
+/// would be waiting on: the reply to a frame the gate is withholding never
+/// arrives, so the loop never finishes, so the frame is never released. It
+/// takes a durability ticket on the host runtime instead, which is a different
+/// way of being held rather than not being held at all.
+fn ws_channel(id: u64) -> celld_logic::Channel {
     let registry = ws_registry();
     let registry = registry.lock().unwrap();
-    registry
+    if registry
         .metadata
         .get(&id)
         .is_some_and(|meta| meta.hibernatable)
+    {
+        celld_logic::Channel::WsHibernatable
+    } else {
+        celld_logic::Channel::WsSelf
+    }
 }
 
 static WS_DEFERRED: OnceLock<std::sync::Mutex<HashMap<u64, Vec<WsOut>>>> = OnceLock::new();
@@ -459,7 +469,7 @@ pub async fn ws_await_flushes(id: u64) {
 fn ws_emit(id: u64, out: WsOut) {
     let context = current_context();
     let mut capture = context.ws_capture.lock().unwrap();
-    if !capture.is_empty() && ws_gate_may_hold(id) {
+    if !capture.is_empty() && ws_channel(id) == celld_logic::Channel::WsHibernatable {
         capture.last_mut().unwrap().push((id, out));
         return;
     }
@@ -470,7 +480,7 @@ fn ws_emit(id: u64, out: WsOut) {
     // held. Waiting on the DURABILITY ticket instead has no such cycle -- it
     // is resolved by the replicator, which does not need this event loop -- so
     // the frame can be held without deadlocking the script that sent it.
-    let gate = egress_gate_request();
+    let gate = egress_gate_request(ws_channel(id));
     // Held until this frame is either queued or sent. A flush runs on another
     // thread, so releasing here would let it drain its queue between the test
     // below and the send, putting a later frame ahead of an earlier one.

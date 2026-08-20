@@ -207,6 +207,16 @@ Both tracks landed and are the default. Full progress is in [[log]]; the shape:
   per-cell FIFO barrier holds the frames a `webSocketMessage` produces until its
   write is durable). `CELLD_OUTPUT_GATE=0` trades that guarantee for a write
   response that does not wait for object-store replication.
+- **One choke point (2026-08-19).** The gate shipped as three mechanisms — the
+  core for final responses, a websocket-only FIFO in the shell, and an
+  in-handler positional predicate — and each was found wrong on its own
+  ([[log]]: #138, #144, #145). They are now one: `Channel` names the six ways a
+  cell's state leaves, every egress enters `State::output` carrying it, and the
+  core never reads it, which is the model's own shape (`CelldPersistence.tla`
+  quantifies one guard over `Channels`). The argument a reviewer checks lives in
+  `celld/crates/logic/output_gate.rs`. Two paths stay outside it and say so
+  there: an alarm proves its write inline and registers no barrier (#159), and a
+  streamed response body passes the gate once rather than per chunk.
 - **In-process `celld-ltx` (Track 2), the only replicator.** The external
   Litestream backend was removed from the engine the next day (`a408050`;
   `CELLD_REPLICATOR` and `LITESTREAM_BIN` are no longer read — see

@@ -17,6 +17,7 @@ pub mod gate;
 pub mod isolate;
 pub mod log_evict;
 pub mod log_tier;
+mod output_gate;
 pub mod peer;
 pub mod pressure;
 pub mod restore;
@@ -202,15 +203,22 @@ fn phase_name(phase: &Phase) -> &'static str {
     }
 }
 
-/// Who waits behind an output gate.
+/// What waits behind an output gate.
 ///
-/// A request holds a response open. A fired alarm holds its own settlement
-/// open, because the core orders the consume-side wake-entry delete from the
-/// far side of the gate: deleting the entry while the consuming commit is
+/// An output waits to leave on its channel. A fired alarm waits for its own
+/// settlement, because the core orders the consume-side wake-entry delete from
+/// the far side of the gate: deleting the entry while the consuming commit is
 /// still local would lose both the alarm and the record that could revive it.
+///
+/// The two settle differently and that is the whole reason this is an enum: an
+/// output is released to the shell, an alarm is replayed back into the core. A
+/// channel cannot express the difference -- an alarm has no request to route
+/// by and no adapter holding anything for it -- so it is a second kind of
+/// owner rather than a seventh [`Channel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GateOwner {
-    Request(RequestId),
+    /// An output withheld until every write it can reveal is proven.
+    Output(Held),
     /// The firing alarm's op, and the observation `fire_alarm` made. Both are
     /// replayed into `alarm_finished` when the gate settles.
     Alarm {
@@ -222,15 +230,25 @@ enum GateOwner {
 
 /// One local write held open by the output gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct GatedWrite {
+struct Barrier {
+    /// What opened it. An output's `channel` is returned verbatim in the
+    /// release effect; nothing in the core reads it.
     owner: GateOwner,
     cell: CellId,
     epoch: Epoch,
     position: u64,
-    /// Read-only responses that finished after this write committed but before
+    /// Read-only outputs that finished after this write committed but before
     /// its durability proof completed. They reveal the same state, so they
-    /// share the write's verdict.
-    followers: Vec<RequestId>,
+    /// share the write's verdict -- one proof, one verdict, however many
+    /// channels are waiting on it.
+    followers: Vec<Held>,
+}
+
+/// One withheld output: which request raised it, and which way it leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    request: RequestId,
+    channel: Channel,
 }
 
 #[derive(Clone, Debug)]
@@ -419,7 +437,7 @@ pub struct State {
     /// open gate makes its cell active, so the cell cannot be evicted
     /// underneath it; a fence drains these to a failed response so a write is
     /// never acknowledged after the node loses authority.
-    gated_writes: BTreeMap<OpId, GatedWrite>,
+    barriers: BTreeMap<OpId, Barrier>,
     /// Requests whose activity ended while a write of theirs was still on the
     /// output gate. The pin outlives the activity: it keeps the cell from being
     /// evicted under the gate, and keeps a later write of the same request able
@@ -538,7 +556,7 @@ impl State {
             request_cells: BTreeMap::new(),
             active_requests: BTreeMap::new(),
             active_cells: BTreeMap::new(),
-            gated_writes: BTreeMap::new(),
+            barriers: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
@@ -758,6 +776,33 @@ impl State {
     }
 
     /// Cheap internal consistency gate run by both executors after every event.
+    /// Check one withheld output: pinned on the barrier's cell, and the only
+    /// output this request holds on that channel.
+    fn validate_held(
+        held: &Held,
+        op: &OpId,
+        barrier: &Barrier,
+        active_requests: &BTreeMap<RequestId, CellId>,
+        seen: &mut BTreeSet<(RequestId, &'static str)>,
+    ) -> Result<(), String> {
+        if active_requests.get(&held.request) != Some(&barrier.cell) {
+            return Err(format!(
+                "held output {} on {} behind op {op} is not pinned on {:?}",
+                held.request,
+                held.channel.as_str(),
+                barrier.cell
+            ));
+        }
+        if !seen.insert((held.request, held.channel.as_str())) {
+            return Err(format!(
+                "request {} has two outputs held on {}",
+                held.request,
+                held.channel.as_str()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.occupied_below(self.config.max_resident.saturating_add(1)) {
             return Err(format!(
@@ -906,42 +951,44 @@ impl State {
                 ));
             }
         }
-        for (op, gate) in &self.gated_writes {
-            match &gate.owner {
-                // A held write keeps its request pinned, so the cell cannot be
-                // evicted underneath the gate and a later write of the same
+        // `(request, channel)` identifies a withheld output. The shell keys its
+        // adapters on that pair, so a second output for the same pair would be
+        // released once and stranded once.
+        let mut held_outputs: BTreeSet<(RequestId, &'static str)> = BTreeSet::new();
+        for (op, barrier) in &self.barriers {
+            match &barrier.owner {
+                // A held output keeps its request pinned, so the cell cannot be
+                // evicted underneath the barrier and a later write of the same
                 // request can still find it.
-                GateOwner::Request(request) => {
-                    if self.active_requests.get(request) != Some(&gate.cell) {
-                        return Err(format!(
-                            "gated write op {op} for request {request} is not pinned on {:?}",
-                            gate.cell
-                        ));
-                    }
+                GateOwner::Output(held) => {
+                    Self::validate_held(
+                        held,
+                        op,
+                        barrier,
+                        &self.active_requests,
+                        &mut held_outputs,
+                    )?;
                 }
                 // An alarm pins nothing: it is not a request, so it has no
-                // activity to hold. What keeps the cell resident is the
-                // firing state itself, which `shed_candidate` refuses to
-                // evict. The phase is deliberately not asserted here — an
-                // activity fold can retire the firing state while this proof
-                // is still in flight, and the gate that outlives it is then
-                // settled by whichever teardown takes the cell.
+                // activity to hold. What keeps the cell resident is the firing
+                // state itself, which `shed_candidate` refuses to evict. The
+                // phase is deliberately not asserted here — an activity fold
+                // can retire the firing state while this proof is still in
+                // flight, and the barrier that outlives it is then settled by
+                // whichever teardown takes the cell.
                 GateOwner::Alarm { .. } => {
-                    if !self.cells.contains_key(&gate.cell) {
+                    if !self.cells.contains_key(&barrier.cell) {
                         return Err(format!(
                             "gated alarm write op {op} names a cell that is gone: {:?}",
-                            gate.cell
+                            barrier.cell
                         ));
                     }
                 }
             }
-            for request in &gate.followers {
-                if self.active_requests.get(request) != Some(&gate.cell) {
-                    return Err(format!(
-                        "gated response {request} following op {op} is not pinned on {:?}",
-                        gate.cell
-                    ));
-                }
+            // A follower is always an output: an alarm opens a barrier and
+            // never trails one.
+            for held in &barrier.followers {
+                Self::validate_held(held, op, barrier, &self.active_requests, &mut held_outputs)?;
             }
         }
         for (id, cell) in &self.cells {
@@ -1845,10 +1892,10 @@ impl State {
     /// timed-out compare-and-swap definite would let a second attempt
     /// overwrite an epoch that had in fact been applied.
     fn expire_operation(&mut self, op: OpId, now_ms: u64, effects: &mut Vec<Effect>) {
-        // A gated write is tracked in `gated_writes`, not the op index.
+        // A gated write is tracked in `barriers`, not the op index.
         // Ambiguous is the only safe class: the write may or may not be
         // durable, so the client must not be told it succeeded.
-        if self.gated_writes.contains_key(&op) {
+        if self.barriers.contains_key(&op) {
             // Source is irrelevant on a failed proof; Bucket is the
             // conservative label.
             self.durable_reached(op, Err(Failure::Ambiguous), ProofSource::Bucket, effects);
@@ -2276,9 +2323,9 @@ impl State {
                 Some(Phase::Resident { epoch: current }) if *current == epoch
             ) {
                 let gate = self.op();
-                self.gated_writes.insert(
+                self.barriers.insert(
                     gate,
-                    GatedWrite {
+                    Barrier {
                         owner: GateOwner::Alarm {
                             alarm: op,
                             at_ms,
@@ -3965,8 +4012,9 @@ impl State {
         // A write still on the output gate keeps its request pinned, so the
         // cell cannot be evicted before the write is proven durable. The unpin
         // moves to whichever path drains the last gate for this request.
-        if self.gated_writes.values().any(|gate| {
-            gate.owner == GateOwner::Request(request) || gate.followers.contains(&request)
+        if self.barriers.values().any(|barrier| {
+            matches!(&barrier.owner, GateOwner::Output(held) if held.request == request)
+                || barrier.followers.iter().any(|held| held.request == request)
         }) {
             self.gate_pinned.insert(request);
             return;
@@ -3978,179 +4026,6 @@ impl State {
             }
         }
         self.shed_one(effects);
-    }
-
-    /// Open the output gate for a local write: hold its response until the
-    /// cell's committed `position` is proven replicated. The request must still
-    /// be a live local activity on its cell, resident at the epoch that
-    /// committed the write; otherwise durability cannot be proven for it and
-    /// the response fails rather than falsely acknowledging the write.
-    fn wrote(&mut self, request: RequestId, position: u64, effects: &mut Vec<Effect>) {
-        let held = self.active_requests.get(&request).and_then(|id| {
-            match self.cells.get(id).map(|cell| &cell.phase) {
-                Some(Phase::Resident { epoch }) => Some((id.clone(), *epoch)),
-                _ => None,
-            }
-        });
-        let Some((cell, epoch)) = held else {
-            effects.push(Effect::ReleaseResponse {
-                request,
-                result: Err(RequestError::DurabilityUnproven),
-            });
-            return;
-        };
-        let op = self.op();
-        self.gated_writes.insert(
-            op,
-            GatedWrite {
-                owner: GateOwner::Request(request),
-                cell: cell.clone(),
-                epoch,
-                position,
-                followers: Vec::new(),
-            },
-        );
-        effects.push(Effect::AwaitDurable {
-            op,
-            cell,
-            epoch,
-            position,
-        });
-    }
-
-    /// Hold a read-only response behind the newest outstanding write on its
-    /// cell. A reader can start after that write committed, so comparing only
-    /// its own start and end positions cannot decide whether its result is
-    /// durable.
-    fn read_output(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
-        let Some(cell) = self.active_requests.get(&request).cloned() else {
-            effects.push(Effect::ReleaseResponse {
-                request,
-                result: Err(RequestError::DurabilityUnproven),
-            });
-            return;
-        };
-        if let Some((_, gate)) = self
-            .gated_writes
-            .iter_mut()
-            .rev()
-            .find(|(_, gate)| gate.cell == cell)
-        {
-            gate.followers.push(request);
-        } else {
-            effects.push(Effect::ReleaseResponse {
-                request,
-                result: Ok(()),
-            });
-        }
-    }
-
-    /// A gated write's durability proof completed. Acknowledge the write only
-    /// when the replica proved a position that *covers* it — a shorter proof
-    /// (a lagging or lying replicator) fails it rather than acknowledging a
-    /// write the node cannot actually restore. Any error fails it. A completion
-    /// for a gate already drained (fence or deadline) is ignored — the
-    /// versioned-op discipline used throughout the core.
-    fn durable_reached(
-        &mut self,
-        op: OpId,
-        result: Result<u64, Failure>,
-        source: ProofSource,
-        effects: &mut Vec<Effect>,
-    ) {
-        let Some(gate) = self.gated_writes.get(&op) else {
-            return;
-        };
-        let proven = matches!(result, Ok(durable) if durable >= gate.position);
-        // A bucket proof reveals nothing until C1 confirms the record still
-        // names this node at this epoch: "durable in `e<epoch>/`" is not
-        // durable if the prefix was orphaned, and the bucket cannot refuse a
-        // stale writer. A fleet proof needs no read — the ensemble
-        // arbitrated it (a takeover seals a member before restoring, so a
-        // stale owner's ack-all fails closed; CelldAckFence.tla).
-        if proven && source == ProofSource::Bucket {
-            let (cell, epoch) = (gate.cell.clone(), gate.epoch);
-            effects.push(Effect::VerifyOwnership { op, cell, epoch });
-            return;
-        }
-        self.settle_gate(op, proven, effects);
-    }
-
-    /// C1's answer for a bucket-proof gate. A record that no longer names
-    /// this node at this epoch fails the write exactly like an unproven
-    /// durability result: refuse and reset, never acknowledge into an
-    /// orphaned lineage.
-    fn ownership_verified(
-        &mut self,
-        op: OpId,
-        result: Result<(), Failure>,
-        effects: &mut Vec<Effect>,
-    ) {
-        if !self.gated_writes.contains_key(&op) {
-            return;
-        }
-        self.settle_gate(op, result.is_ok(), effects);
-    }
-
-    fn settle_gate(&mut self, op: OpId, proven: bool, effects: &mut Vec<Effect>) {
-        let Some(gate) = self.gated_writes.remove(&op) else {
-            return;
-        };
-        let result = if proven {
-            Ok(())
-        } else {
-            Err(RequestError::DurabilityUnproven)
-        };
-        match gate.owner {
-            // Unpin before releasing: the cleanup this ends -- shedding,
-            // eviction -- is queued ahead of the response, so a caller that
-            // sees its write acknowledged sees the residency it released too.
-            // `activity_finished` re-checks the gate map, so a request holding
-            // a second gated write simply re-pins itself here.
-            GateOwner::Request(request) => {
-                if self.gate_pinned.remove(&request) {
-                    self.activity_finished(request, effects);
-                }
-                effects.push(Effect::ReleaseResponse { request, result });
-            }
-            // The alarm settles only now. A proven commit replays the
-            // observation the handler made, which routes through
-            // `alarm_observed` and orders the consume-side wake-entry delete
-            // -- after the proof, by construction. An unproven one takes the
-            // re-arm branch a failed handler takes, so the entry stays
-            // discoverable and at-least-once holds. The replay carries no
-            // position, so it settles rather than opening a second gate.
-            GateOwner::Alarm {
-                alarm,
-                at_ms,
-                covered,
-            } => {
-                let outcome = if proven {
-                    Ok((at_ms, covered, None))
-                } else {
-                    Err(Failure::Ambiguous)
-                };
-                let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
-                self.alarm_finished(
-                    alarm,
-                    (gate.cell.clone(), gate.epoch),
-                    now_ms,
-                    now_mono_ms,
-                    outcome,
-                    effects,
-                );
-            }
-        }
-        for request in gate.followers {
-            if self.gate_pinned.remove(&request) {
-                self.activity_finished(request, effects);
-            }
-            effects.push(Effect::ReleaseResponse { request, result });
-        }
-        if !proven {
-            let (id, epoch) = (gate.cell.clone(), gate.epoch);
-            self.reset_cell(&id, epoch, effects);
-        }
     }
 
     /// Discard a runtime whose durability could not be proved.
@@ -4175,20 +4050,21 @@ impl State {
         // Every other write still on the gate for this cell loses its runtime
         // here, so none of them may be acknowledged either.
         let doomed: Vec<OpId> = self
-            .gated_writes
+            .barriers
             .iter()
-            .filter(|(_, gate)| gate.cell == id && gate.epoch == epoch)
+            .filter(|(_, barrier)| barrier.cell == id && barrier.epoch == epoch)
             .map(|(op, _)| *op)
             .collect();
         for op in doomed {
-            let Some(gate) = self.gated_writes.remove(&op) else {
+            let Some(gate) = self.barriers.remove(&op) else {
                 continue;
             };
             match gate.owner {
-                GateOwner::Request(request) => {
-                    self.gate_pinned.remove(&request);
-                    effects.push(Effect::ReleaseResponse {
-                        request,
+                GateOwner::Output(held) => {
+                    self.gate_pinned.remove(&held.request);
+                    effects.push(Effect::Release {
+                        request: held.request,
+                        channel: held.channel,
                         result: Err(RequestError::DurabilityUnproven),
                     });
                 }
@@ -4208,9 +4084,10 @@ impl State {
                     );
                 }
             }
-            for request in gate.followers {
-                effects.push(Effect::ReleaseResponse {
-                    request,
+            for held in gate.followers {
+                effects.push(Effect::Release {
+                    request: held.request,
+                    channel: held.channel,
                     result: Err(RequestError::DurabilityUnproven),
                 });
             }
@@ -4366,20 +4243,23 @@ impl State {
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
-        for (_, gate) in std::mem::take(&mut self.gated_writes) {
-            // An alarm has no response to fail. The per-cell teardown below
-            // retires its firing op and clears the alarm, and the wake entry
-            // is left where it is, so the node that takes the cell next
-            // discovers it and fires again.
-            if let GateOwner::Request(request) = gate.owner {
-                effects.push(Effect::ReleaseResponse {
-                    request,
+        for (_, gate) in std::mem::take(&mut self.barriers) {
+            // An alarm has no output to fail, and unlike `reset_cell` it is not
+            // replayed either. The per-cell teardown below retires its firing
+            // op and clears the alarm, and the wake entry is left where it is,
+            // so the node that takes the cell next discovers it and fires
+            // again.
+            if let GateOwner::Output(held) = gate.owner {
+                effects.push(Effect::Release {
+                    request: held.request,
+                    channel: held.channel,
                     result: Err(RequestError::NodeFenced),
                 });
             }
-            for request in gate.followers {
-                effects.push(Effect::ReleaseResponse {
-                    request,
+            for held in gate.followers {
+                effects.push(Effect::Release {
+                    request: held.request,
+                    channel: held.channel,
                     result: Err(RequestError::NodeFenced),
                 });
             }
@@ -4545,8 +4425,11 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::BeginPreserve => state.begin_preserve(&mut effects),
         Event::Cancel { request } => state.cancel(request),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
-        Event::Wrote { request, position } => state.wrote(request, position, &mut effects),
-        Event::ReadOutput { request } => state.read_output(request, &mut effects),
+        Event::Output {
+            request,
+            channel,
+            position,
+        } => state.output(request, channel, position, &mut effects),
         Event::DurableReached { op, result, source } => {
             state.durable_reached(op, result, source, &mut effects)
         }

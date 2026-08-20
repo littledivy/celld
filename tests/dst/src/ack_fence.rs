@@ -15,15 +15,16 @@
 //     proof: refuse and reset, never acknowledge into an orphaned lineage.
 
 use crate::{config, one, op, resident_local, without_wake_entry_effects};
-use celld_logic::{on_event, Effect, Event, Failure, ProofSource, RequestError, State};
+use celld_logic::{on_event, Channel, Effect, Event, Failure, ProofSource, RequestError, State};
 
 fn gated(state: &mut State) -> celld_logic::OpId {
     resident_local(state, 7, "a");
     let gate = one(on_event(
         state,
-        Event::Wrote {
+        Event::Output {
             request: 7,
-            position: 5,
+            channel: Channel::Response,
+            position: Some(5),
         },
     ));
     op(&gate)
@@ -50,8 +51,9 @@ fn a_fleet_proof_releases_without_an_ownership_read() {
     assert!(
         effects.iter().any(|effect| matches!(
             effect,
-            Effect::ReleaseResponse {
+            Effect::Release {
                 request: 7,
+                channel: Channel::Response,
                 result: Ok(())
             }
         )),
@@ -91,8 +93,9 @@ fn a_bucket_proof_verifies_ownership_before_releasing() {
     assert!(
         effects.iter().any(|effect| matches!(
             effect,
-            Effect::ReleaseResponse {
+            Effect::Release {
                 request: 7,
+                channel: Channel::Response,
                 result: Ok(())
             }
         )),
@@ -123,8 +126,9 @@ fn a_moved_record_refuses_the_ack_and_resets_the_cell() {
     assert!(
         effects.iter().any(|effect| matches!(
             effect,
-            Effect::ReleaseResponse {
+            Effect::Release {
                 request: 7,
+                channel: Channel::Response,
                 result: Err(RequestError::DurabilityUnproven)
             }
         )),

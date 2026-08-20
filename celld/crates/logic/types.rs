@@ -289,6 +289,63 @@ pub enum Timer {
     },
 }
 
+/// Every way a cell's state can leave this process.
+///
+/// One variant per element of `Channels` in `CelldPersistence.tla`. The spec
+/// quantifies its external-effect guard over that set -- `\E channel \in
+/// Channels : channel \in GatedChannels => mem[n] \subseteq Revealable(n)` --
+/// precisely so that adding a channel later without gating it fails the check.
+/// This enum is the same tooth in Rust: it is deliberately not
+/// `#[non_exhaustive]`, so every exhaustive match in the shell stops compiling
+/// until somebody decides how a new channel is held and how it is released.
+///
+/// The core stores a channel and hands it back. It never reads it. A `match`
+/// on `Channel` inside `celld-logic` would be the refinement breaking, because
+/// the model applies one guard to every channel rather than one guard each.
+///
+/// An alarm is missing here on purpose, and stays missing. Its consuming
+/// commit does open a barrier -- as `GateOwner::Alarm`, keyed by the cell and
+/// epoch the firing was dispatched against -- but a barrier is not a channel.
+/// The alarm's settlement is not an egress: it is replayed back into the core
+/// rather than released to the shell, it has no request to route by, and the
+/// model does not enumerate it. A variant here would force the core to match
+/// on `Channel` to tell a release from a replay, which is the one thing this
+/// enum exists to prevent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Channel {
+    /// The answer to the cell event itself: an HTTP response, a cell RPC
+    /// reply, a peer-served reply, or a co-hosted inline dispatch.
+    Response,
+    /// `fetch()` from a handler to a third party.
+    Fetch,
+    /// A frame from a `webSocketMessage` handler, captured by the host and
+    /// released from the cell's barrier queue.
+    WsHibernatable,
+    /// A frame on a socket the isolate opened and polls itself. It cannot be
+    /// captured, because the handler may be awaiting the reply to the very
+    /// frame being held, so it waits on a durability ticket instead.
+    WsSelf,
+    /// A service-binding call, `env.NAME.fetch()` or its RPC form.
+    Service,
+    /// A call to another cell: its `fetch` or one of its RPC methods.
+    CellRpc,
+}
+
+impl Channel {
+    /// The spec's own name for this channel. A reviewer diffs this list
+    /// against `Channels` in `CelldPersistence.tla`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Channel::Response => "response",
+            Channel::Fetch => "fetch",
+            Channel::WsHibernatable => "ws_hibernatable",
+            Channel::WsSelf => "ws_self",
+            Channel::Service => "service",
+            Channel::CellRpc => "cellrpc",
+        }
+    }
+}
+
 /// Which mechanism proved a gated write durable. The fences differ: the
 /// fleet's follower ensemble arbitrates (a takeover seals a member first),
 /// the bucket only stores — so bucket proofs verify ownership before any
@@ -398,21 +455,26 @@ pub enum Event {
     ActivityFinished {
         request: RequestId,
     },
-    /// A request that ran locally advanced its cell's committed WAL to
-    /// `position`. Its response is withheld — the output gate — until that
-    /// position is replicated, so celld never acknowledges a write it could
-    /// still lose. Read-only requests emit [`Event::ActivityFinished`] instead
-    /// and pay no durability latency. The epoch is not carried: the core reads
-    /// it from the pinned cell's resident phase, which cannot change while the
-    /// request holds it.
-    Wrote {
+    /// An effect is ready to leave the process on `channel`, and it can reveal
+    /// this cell's state. The core withholds it until every write it can
+    /// reveal is proven durable. This is the output gate, and the whole of it:
+    /// every channel arrives here and the core does not branch on which.
+    ///
+    /// `position` is `Some` when the event that produced this output advanced
+    /// the cell's committed WAL to it — the output opens its own barrier and
+    /// waits for a proof that covers that position. `position` is `None` when
+    /// the event only read: the output trails the newest barrier already open
+    /// on the cell, because a reader can start after a write commits and
+    /// before its proof lands, so its own start and end positions decide
+    /// nothing (#138). A cell with nothing outstanding releases it at once, so
+    /// an ordinary read pays no durability latency.
+    ///
+    /// The epoch is not carried: the core reads it from the pinned cell's
+    /// resident phase, which cannot change while the request holds it.
+    Output {
         request: RequestId,
-        position: u64,
-    },
-    /// A read-only local response is ready. It can escape immediately only
-    /// when its cell has no outstanding write durability proof.
-    ReadOutput {
-        request: RequestId,
+        channel: Channel,
+        position: Option<u64>,
     },
     /// The shell finished proving a gated write durable. `Ok(position)` reports
     /// the committed-write position the replica has *actually* proved durable;
@@ -740,12 +802,18 @@ pub enum Effect {
         request: RequestId,
         result: Result<Route, RequestError>,
     },
-    /// Release a withheld local write response now that its durability is
-    /// decided: `Ok` acknowledges the write, `Err` fails it. Emitted only for a
-    /// request the shell held open via [`Event::Wrote`] or
-    /// [`Event::ReadOutput`].
-    ReleaseResponse {
+    /// Release a withheld output now that the writes it can reveal are
+    /// decided: `Ok` lets it leave, `Err` refuses it. Emitted only for an
+    /// output the shell held open via [`Event::Output`].
+    ///
+    /// `channel` is the one the shell supplied, returned unchanged. It selects
+    /// which adapter holds this effect and is the only thing the shell needs
+    /// in order to route the release. No operation id rides along: the shell
+    /// never learns the one the core assigned, and `(request, channel)` is
+    /// unique by construction — `State::validate` enforces it.
+    Release {
         request: RequestId,
+        channel: Channel,
         result: Result<(), RequestError>,
     },
     /// Complete the synchronous resident-selection decision. `None` means
