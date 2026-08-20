@@ -7404,6 +7404,12 @@ Deno.test("a retried cron repeats the expression that failed, for the occurrence
   // starts: both expressions only share an even minute, and a startup that
   // overran a fixed lead would hand the test an odd one and a schedule that
   // never fails.
+  //
+  // The node can be ready more than a minute before that occurrence, and
+  // `* * * * *` then fires on the odd minute in between. Those runs are
+  // correct, so the assertion reads the target occurrence and holds the rest
+  // to a shape instead of demanding the node start inside a phase it cannot
+  // control.
   let target = Math.ceil(Date.now() / 120_000) * 120_000;
   if (target - Date.now() < 5_000) target += 120_000;
   try {
@@ -7413,18 +7419,41 @@ Deno.test("a retried cron repeats the expression that failed, for the occurrence
   } finally {
     await stop(node.child, node.origin);
   }
-  const attempts = (await childStdout.get(node.child) ?? "").split("\n")
+  const logged = (await childStdout.get(node.child) ?? "").split("\n")
     .filter((line) => line.includes("CRON ATTEMPT"))
     .map((line) => line.slice(line.indexOf("CRON ATTEMPT")));
+  // The trailing space matters: without it a target of 1787128920000 also
+  // claims a line stamped 21787128920000.
+  const attempts = logged.filter((line) => line.endsWith(` ${target}`));
+  const earlier = logged.filter((line) => !line.endsWith(` ${target}`));
   try {
     // Both expressions run for the shared occurrence, and only the one that
     // threw runs again. Every line carries the occurrence, so a retry that
-    // reported its own deadline instead would fail on the timestamp.
+    // reported its own deadline instead would leave two lines here rather
+    // than three, and a retry that repeated the expression that already
+    // succeeded would leave four.
     assertEquals(attempts, [
       `CRON ATTEMPT * * * * * ${target}`,
       `CRON ATTEMPT */2 * * * * ${target}`,
       `CRON ATTEMPT */2 * * * * ${target}`,
     ]);
+    // An earlier occurrence is legitimate, a backoff instant is not. Each
+    // remaining line must still name a whole minute before the target, and
+    // `*/2` can only name an even one, so a deadline reported as a
+    // `scheduledTime` fails here too rather than passing unread.
+    for (const line of earlier) {
+      const found = /^CRON ATTEMPT (\* \* \* \* \*|\*\/2 \* \* \* \*) (\d+)$/.exec(line);
+      assert(found, `unreadable cron attempt: ${line}`);
+      const occurrence = Number(found[2]);
+      assert(
+        occurrence < target && occurrence % 60_000 === 0,
+        `an attempt before the target must name a whole earlier minute: ${line}`,
+      );
+      assert(
+        found[1] === "* * * * *" || occurrence % 120_000 === 0,
+        `*/2 * * * * can only run on an even minute: ${line}`,
+      );
+    }
   } finally {
     await Deno.remove(data, { recursive: true });
   }
