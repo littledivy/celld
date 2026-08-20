@@ -5,8 +5,9 @@
 # script is that re-running them after a protocol change is one command.
 #
 #   ./check.sh          the bounded fast set
-#   ./check.sh --full   adds the resource-intensive CelldLeaseFixed and
-#                       ThreeNodeFixed checks; both must pass exhaustively
+#   ./check.sh --full   adds CelldLeaseFixed (~77 min under the fold spec)
+#   CELLD_TLC_BIG_HOST=1 adds ThreeNodeFixed (needs a big host)
+#                       and both additions must pass exhaustively
 #
 # Expected FAIL configs are teeth: each models a bug the protocol had
 # (BUG-1..4, the pre-C1/C2/C3 gate) or a deliberately broken checker, and a
@@ -77,12 +78,22 @@ FAST_SET=(
 )
 FULL_SET=(
   "CelldLeaseFixed.cfg       CelldLease.tla          pass"
+)
+# ThreeNodeFixed diverges on 16GB-class hosts under the fold-era spec:
+# the three-node product of the folded log actions passes 450 million
+# distinct states with a growing queue even at MaxClock 4 with
+# ModelRestarts FALSE. Its coverage — two live peers racing to recover
+# one dead open log — needs a big host: CELLD_TLC_BIG_HOST=1 adds it.
+BIG_HOST_SET=(
   "ThreeNodeFixed.cfg        CelldLease.tla          pass"
 )
 
 set_name=("${FAST_SET[@]}")
 if [ "${1:-}" = "--full" ]; then
   set_name+=("${FULL_SET[@]}")
+fi
+if [ "${CELLD_TLC_BIG_HOST:-0}" = "1" ]; then
+  set_name+=("${BIG_HOST_SET[@]}")
 fi
 
 failures=0
