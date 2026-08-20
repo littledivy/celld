@@ -9,9 +9,45 @@
 //! `celld_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+#[macro_export]
+macro_rules! __celld_domain_select {
+    (
+        $first_pattern:pat = $first_future:expr => $first_output:expr,
+        $second_pattern:pat = $second_future:expr => $second_output:expr $(,)?
+    ) => {{
+        let mut first = std::pin::pin!($first_future);
+        let mut second = std::pin::pin!($second_future);
+        let selected = std::future::poll_fn(|context| {
+            if let std::task::Poll::Ready(value) =
+                std::future::Future::poll(first.as_mut(), context)
+            {
+                return std::task::Poll::Ready(futures_util::future::Either::Left(value));
+            }
+            if let std::task::Poll::Ready(value) =
+                std::future::Future::poll(second.as_mut(), context)
+            {
+                return std::task::Poll::Ready(futures_util::future::Either::Right(value));
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        match selected {
+            futures_util::future::Either::Left($first_pattern) => $first_output,
+            futures_util::future::Either::Right($second_pattern) => $second_output,
+        }
+    }};
+}
+
 pub mod actor;
 pub mod assets;
+#[cfg(not(all(test, celld_internal_tests)))]
 pub mod asyncrt;
+#[cfg(all(test, celld_internal_tests))]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#[warn(clippy::disallowed_macros)]
+pub mod asyncrt {
+    include!(env!("CELLD_INTERNAL_ASYNCRT"));
+}
 pub mod bucket;
 pub mod control_plane;
 pub mod d1_cli;

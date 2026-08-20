@@ -5,6 +5,7 @@ const celldRepo = Deno.env.get("CELLD_REPO") ??
 const privateTestEnv = {
   ...Deno.env.toObject(),
   CELLD_INTERNAL_SQLITE_FAULT: `${runtimeRoot}/p0/runtime/fault.rs`,
+  CELLD_INTERNAL_ASYNCRT: `${runtimeRoot}/p0/runtime/asyncrt_simulation.rs`,
   CELLD_CONFORMANCE_ACTOR_CACHE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_cache.rs`,
   CELLD_CONFORMANCE_ACTOR_SQLITE_TESTS: `${runtimeRoot}/workerd/cpp-ports/actor_sqlite.rs`,
   CELLD_CONFORMANCE_SQLITE_KV_TESTS: `${runtimeRoot}/workerd/cpp-ports/sqlite_kv.rs`,

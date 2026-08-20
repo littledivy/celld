@@ -82,7 +82,7 @@ const rawRoutes: RawRoute[] = [
   {
     matches: (path) => path === "celld/crates/celld/asyncrt.rs",
     status: "outside-with-reason",
-    reason: "the production arm of the execution-domain backend owns the ambient primitive",
+    reason: "the production execution facade owns the ambient primitive",
   },
   {
     matches: (path) => path === "celld/crates/celld/host_services.rs",
@@ -350,6 +350,7 @@ auditFleetTransportSeam();
 auditFilesystemBoundary();
 auditFilesystemClippyGate();
 auditPrivateObserverBoundary();
+await auditAsyncRuntimeFacade();
 
 const counts = new Map<string, number>();
 for (const site of sites) {
@@ -736,7 +737,7 @@ function classifyGlobal(
     return {
       status: "replaced",
       reason:
-        "the production set-once domain and scoped task context select per-incarnation state in the World",
+        "the facade owns one production domain, and the private build replaces it per incarnation",
     };
   }
   if (path === "celld/crates/celld/wake.rs") {
@@ -813,6 +814,175 @@ function auditPrioritySelects(): void {
   if (actorSelects !== 1) {
     failures.push(`actor production selector inventory changed: expected 1, found ${actorSelects}`);
   }
+}
+
+interface RuntimeSurfaceItem {
+  kind: string;
+  name: string;
+  signature: string;
+}
+
+async function auditAsyncRuntimeFacade(): Promise<void> {
+  const productionPath = "celld/crates/celld/asyncrt.rs";
+  const simulationPath = "tests/p0/runtime/asyncrt_simulation.rs";
+  const production = stripComments(await Deno.readTextFile(`${repository}/${productionPath}`));
+  const simulation = stripComments(await Deno.readTextFile(`${repository}/${simulationPath}`));
+  const productionSurface = runtimeTopLevelSurface(production);
+  const simulationSurface = runtimeTopLevelSurface(simulation);
+  const simulationOnly = new Set([
+    "fn:current_task_id",
+    "struct:Domain",
+    "struct:DomainQuarantine",
+    "struct:Inapplicable",
+    "struct:IncarnationId",
+    "struct:SpawnSite",
+    "struct:TaskCoordinate",
+    "struct:TaskId",
+    "struct:TaskTable",
+    "struct:TimerId",
+    "enum:TaskPoll",
+  ]);
+
+  for (const [key, productionItem] of productionSurface) {
+    const simulationItem = simulationSurface.get(key);
+    if (!simulationItem) {
+      failures.push(`${simulationPath}: the private backend lost facade item ${key}`);
+      continue;
+    }
+    if (productionItem.signature !== simulationItem.signature) {
+      failures.push(
+        `${simulationPath}: facade signature drifted for ${key}: expected ${productionItem.signature}; found ${simulationItem.signature}`,
+      );
+      continue;
+    }
+    sites.push({
+      category: "runtime facade",
+      path: productionPath,
+      line: lineOf(production, production.indexOf(productionItem.signature.split(" ")[0])),
+      status: "replaced",
+      reason: "the private backend preserves the production facade signature",
+      source: productionItem.signature,
+    });
+  }
+
+  const actualSimulationOnly = new Set<string>();
+  for (const key of simulationSurface.keys()) {
+    if (productionSurface.has(key)) continue;
+    actualSimulationOnly.add(key);
+    if (!simulationOnly.has(key)) {
+      failures.push(`${simulationPath}: unclassified private runtime surface ${key}`);
+    }
+  }
+  for (const key of simulationOnly) {
+    if (!actualSimulationOnly.has(key)) {
+      failures.push(`${simulationPath}: expected private runtime surface disappeared: ${key}`);
+    }
+  }
+
+  const productionMethods = runtimePublicMethods(production);
+  const simulationMethods = runtimePublicMethods(simulation);
+  for (const [name, signature] of productionMethods) {
+    const privateSignature = simulationMethods.get(name);
+    if (privateSignature !== signature) {
+      failures.push(
+        `${simulationPath}: facade method drifted for ${name}: expected ${signature}; found ${
+          privateSignature ?? "missing"
+        }`,
+      );
+    }
+  }
+
+  for (const name of ["TaskPanic", "MissedTickBehavior", "Interval", "OpOut"]) {
+    const productionBody = runtimeTypeBody(production, name);
+    const simulationBody = runtimeTypeBody(simulation, name);
+    if (productionBody !== simulationBody) {
+      failures.push(`${simulationPath}: facade data type drifted for ${name}`);
+    }
+  }
+
+  const sharedImpls = [
+    "impl<T> Unpin for TaskHandle<T>",
+    "impl<T> Future for TaskHandle<T>",
+    "impl std::error::Error for TaskPanic",
+    "impl std::error::Error for Elapsed",
+    "impl RngCore for Stream",
+    "impl CryptoRng for Stream",
+  ];
+  for (const marker of sharedImpls) {
+    if (!production.includes(marker) || !simulation.includes(marker)) {
+      failures.push(`${simulationPath}: facade trait contract drifted for ${marker}`);
+    }
+  }
+
+  const library = contents.get("celld/crates/celld/lib.rs") ?? "";
+  const runner = await Deno.readTextFile(`${repository}/tests/run.ts`);
+  if (!library.includes('include!(env!("CELLD_INTERNAL_ASYNCRT"))')) {
+    failures.push("celld/crates/celld/lib.rs: private asyncrt include is not wired");
+  }
+  if (!runner.includes("CELLD_INTERNAL_ASYNCRT:")) {
+    failures.push("tests/run.ts: private asyncrt source is not wired");
+  }
+}
+
+function runtimeTopLevelSurface(source: string): Map<string, RuntimeSurfaceItem> {
+  const surface = new Map<string, RuntimeSurfaceItem>();
+  const declarations = /^pub\s+(?:async\s+)?(fn|type|struct|enum|mod)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+  for (const match of source.matchAll(declarations)) {
+    const kind = match[1];
+    const name = match[2];
+    const signature = runtimeItemSignature(source, match.index ?? 0, kind);
+    surface.set(`${kind}:${name}`, { kind, name, signature });
+  }
+  for (const match of source.matchAll(/^pub use [^;]+ as ([A-Za-z_][A-Za-z0-9_]*);/gm)) {
+    const kind = "use";
+    const name = match[1];
+    const signature = normalizeRust(match[0]);
+    surface.set(`${kind}:${name}`, { kind, name, signature });
+  }
+  return surface;
+}
+
+function runtimePublicMethods(source: string): Map<string, string> {
+  const methods = new Map<string, string>();
+  const declarations = /^[ \t]+pub\s+(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+  for (const match of source.matchAll(declarations)) {
+    const name = match[1];
+    methods.set(name, runtimeItemSignature(source, match.index ?? 0, "fn"));
+  }
+  return methods;
+}
+
+function runtimeItemSignature(source: string, start: number, kind: string): string {
+  const semicolon = source.indexOf(";", start);
+  const brace = source.indexOf("{", start);
+  const end = kind === "type" || kind === "use"
+    ? semicolon
+    : semicolon >= 0 && (brace < 0 || semicolon < brace)
+    ? semicolon
+    : brace;
+  return normalizeRust(source.slice(start, end + 1));
+}
+
+function runtimeTypeBody(source: string, name: string): string {
+  const declaration = new RegExp(`^pub (?:struct|enum) ${name}\\b`, "m").exec(source);
+  if (!declaration || declaration.index === undefined) return "missing";
+  const start = declaration.index;
+  const brace = source.indexOf("{", start);
+  const semicolon = source.indexOf(";", start);
+  if (semicolon >= 0 && (brace < 0 || semicolon < brace)) {
+    return normalizeRust(source.slice(start, semicolon + 1));
+  }
+  let depth = 0;
+  for (let index = brace; index < source.length; index++) {
+    if (source[index] === "{") depth++;
+    if (source[index] === "}") depth--;
+    if (depth === 0) return normalizeRust(source.slice(start, index + 1));
+  }
+  return "unterminated";
+}
+
+function normalizeRust(source: string): string {
+  return source.replace(/\s+/g, " ").trim();
 }
 
 async function rustFiles(): Promise<string[]> {

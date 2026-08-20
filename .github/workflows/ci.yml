@@ -285,6 +285,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/celld-private-target
           RUSTFLAGS: --cfg celld_internal_tests
           CELLD_INTERNAL_SQLITE_FAULT: ${{ github.workspace }}/tests/p0/runtime/fault.rs
+          CELLD_INTERNAL_ASYNCRT: ${{ github.workspace }}/tests/p0/runtime/asyncrt_simulation.rs
           CELLD_CONFORMANCE_ACTOR_CACHE_TESTS: ${{ github.workspace }}/tests/workerd/cpp-ports/actor_cache.rs
           CELLD_CONFORMANCE_ACTOR_SQLITE_TESTS: ${{ github.workspace }}/tests/workerd/cpp-ports/actor_sqlite.rs
           CELLD_CONFORMANCE_SQLITE_KV_TESTS: ${{ github.workspace }}/tests/workerd/cpp-ports/sqlite_kv.rs
