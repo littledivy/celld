@@ -262,8 +262,34 @@ reproduces the violation with the BUG-1 and BUG-2 fixes otherwise in place.
 
 All three are reproduced against the real decision core in `crates/logic/tests/lease_safety.rs`.
 
-With all fixes on, TLC completes exhaustively with no error (2 nodes, ~959k distinct states,
-including the ambiguous-acquire reconcile path).
+**#89 — a throttled renewal buys no serving grace.** `denoland/celld.dev#89` asks whether a renewal
+refused by a store that _answered_ (S3's `503 Slow Down`) should be told apart from one refused by a
+store that is simply gone: the first says the write path is alive and busy, the second says nothing
+is known. `BreakFenceWhileStoreAnswers` (`BrokenLeaseFenceOnLiveStore.cfg`) models the proposal at
+its weakest — a refused renewal pushes the node's own fence deadline out by _one tick_, the smallest
+serving grace the model can express, and touches nothing else.
+
+TLC violates `ServingWithinPublishedLease` in ten states: `lease[n1].expires = 2`, `clock = 2`, so
+the record every peer reads is dead, while `fenceAt[n1] = 3` and `cst[n1] = "resident"`. The node
+serves a cell at an instant when any peer is entitled to seize it. The counterexample does not
+depend on how much grace is granted, because the grace is one tick; it depends only on the fact that
+the store's answer does not move `lease[n].expires`, which is the number the peers read. No
+distinction between a throttling response and an unavailable one can license serving past that
+number. The model does not claim that the process must terminate at that instant if the node has
+already stopped serving.
+
+The model gained `LeaseWriteRefused` for this — an abstraction of the transient-failure path in
+which an ambiguous write and an inconclusive readback lead `resume_node_lease_after_failure` to keep
+the prior authority and arm a retry without adopting a record. Its arrival needed one refinement to
+`NeverInstallExpiredLease`: the property fired on any `writing -> held` step, and a refusal takes
+that step while installing nothing. The property now identifies an install by a changed shared
+lease-record version and checks the expiry published in that record. `ReviewGap.cfg` still
+reproduces BUG-3, so the property kept its tooth. The extra transition roughly triples the state
+space (`SmallFixed`: 6.2M distinct states before, 16.9M after).
+
+`SmallFixed` still completes exhaustively with no error. The larger `CelldLeaseFixed` and
+`ThreeNodeFixed` configurations require separate resource-intensive runs, so this change assigns
+them no updated completion figures.
 
 ## CelldPersistence.tla
 

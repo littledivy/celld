@@ -4,9 +4,9 @@
 # (see README.md's provenance and delta ledger), and the point of this
 # script is that re-running them after a protocol change is one command.
 #
-#   ./check.sh          the fast set (~15s)
-#   ./check.sh --full   adds CelldLeaseFixed (~6 min) and ThreeNodeFixed
-#                       (much longer); both must pass exhaustively
+#   ./check.sh          the bounded fast set
+#   ./check.sh --full   adds the resource-intensive CelldLeaseFixed and
+#                       ThreeNodeFixed checks; both must pass exhaustively
 #
 # Expected FAIL configs are teeth: each models a bug the protocol had
 # (BUG-1..4, the pre-C1/C2/C3 gate) or a deliberately broken checker, and a
@@ -27,18 +27,19 @@ if [ ! -f tla2tools.jar ]; then
 fi
 echo "$JAR_SHA256  tla2tools.jar" | shasum -a 256 -c - >/dev/null
 
-# config  module  expectation
+# config  module  expectation  optional-exact-violation
 FAST_SET=(
   "SmallFixed.cfg            CelldLease.tla          pass"
   "CelldLease.cfg            CelldLease.tla          fail"  # shipped pre-fix: BUG-1/BUG-2 split brain
   "SmallShipped.cfg          CelldLease.tla          fail"  # same, small config
-  "ReviewGap.cfg             CelldLease.tla          fail"  # BUG-3: expired install
+  "ReviewGap.cfg             CelldLease.tla          fail NeverInstallExpiredLease"  # BUG-3: expired install
   "CelldNodeLifecycle.cfg    CelldNodeLifecycle.tla  pass"
   "ZombieNode.cfg            CelldNodeLifecycle.tla  fail"  # BUG-4: dead-forever node
-  "BrokenLeaseTakeoverSkipsGate.cfg CelldLease.tla      fail" # the folded takeover gate: a seize over an open log loses the tail
-  "BrokenLeaseRenewalDropsLog.cfg CelldLease.tla        fail" # renewals must carry the folded log fields through unchanged
-  "BrokenLeaseInstallOverOpen.cfg CelldLease.tla        fail" # recovery-before-install: an install may not erase an open predecessor log
-  "BrokenLeaseGcDeletesOpenLog.cfg CelldLease.tla       fail" # dead-lease GC must tombstone a folded record, never delete it
+  "BrokenLeaseTakeoverSkipsGate.cfg CelldLease.tla      fail NoTailLoss" # the folded takeover gate: a seize over an open log loses the tail
+  "BrokenLeaseRenewalDropsLog.cfg CelldLease.tla        fail NoTailLoss" # renewals must carry the folded log fields through unchanged
+  "BrokenLeaseInstallOverOpen.cfg CelldLease.tla        fail NoTailLoss" # recovery-before-install: an install may not erase an open predecessor log
+  "BrokenLeaseGcDeletesOpenLog.cfg CelldLease.tla       fail NoTailLoss" # dead-lease GC must tombstone a folded record, never delete it
+  "BrokenLeaseFenceOnLiveStore.cfg CelldLease.tla       fail ServingWithinPublishedLease" # #89: a throttled renewal buys no serving grace
   "Proposed.cfg              CelldPersistence.tla    pass"  # C1+C2+C3 (shipped 2026-08-06)
   "BrokenResponseEventDelta.cfg CelldPersistence.tla fail"  # #138: a reader starts inside the durability window
   "BrokenWsEventDelta.cfg    CelldPersistence.tla    fail"  # #145: a hibernatable frame trails only its own handler's write
@@ -86,7 +87,7 @@ fi
 
 failures=0
 for entry in "${set_name[@]}"; do
-  read -r config module expected <<<"$entry"
+  read -r config module expected expected_violation <<<"$entry"
   start=$(date +%s)
   rm -rf states 2>/dev/null || true
   if java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto \
@@ -96,10 +97,23 @@ for entry in "${set_name[@]}"; do
     got=fail
   fi
   elapsed=$(($(date +%s) - start))
-  if [ "$got" = "$expected" ]; then
+  valid_failure=true
+  if [ "$expected" = fail ] && [ "$got" = fail ]; then
+    if ! grep -Fq " is violated." /tmp/tlc-check.txt &&
+      ! grep -Fq " were violated." /tmp/tlc-check.txt; then
+      valid_failure=false
+    elif [ -n "$expected_violation" ] &&
+      ! grep -Fq "$expected_violation is violated." /tmp/tlc-check.txt; then
+      valid_failure=false
+    fi
+  fi
+  if [ "$got" = "$expected" ] && [ "$valid_failure" = true ]; then
     echo "ok   $config ($got, ${elapsed}s)"
   else
     echo "BAD  $config: expected $expected, got $got (${elapsed}s)"
+    if [ "$got" = fail ] && [ "$valid_failure" = false ]; then
+      echo "     TLC did not report the expected property violation"
+    fi
     tail -20 /tmp/tlc-check.txt
     failures=$((failures + 1))
   fi

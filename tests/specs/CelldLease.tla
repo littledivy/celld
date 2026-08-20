@@ -59,10 +59,16 @@ CONSTANTS
                               \* value is multi-peer recovery races, and
                               \* the restart dimension is checked
                               \* exhaustively at two nodes
-    BreakGcDeletesOpenLog     \* dead-lease GC deletes an expired record
+    BreakGcDeletesOpenLog,    \* dead-lease GC deletes an expired record
                               \* outright, folded log and all — the
                               \* pre-fold retirement the fold forbids
                               \* (second cold review, finding 1)
+    BreakFenceWhileStoreAnswers \* a renewal the store REFUSED (it answered,
+                              \* so the write path is alive) extends serving
+                              \* authority by deferring the local fence —
+                              \* denoland/celld.dev#89's proposal to tell a
+                              \* throttling response apart from an unavailable
+                              \* store
 
 ASSUME NoNode \notin Nodes
 
@@ -230,10 +236,33 @@ LeaseWriteRejected(n) ==
     /\ UNCHANGED << clock, lease, own, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer, fenceAt,
                     cobs, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
 
-\* The NodeLeaseFence timer (lib.rs:2186): fires once now_mono - last_ok > ttl.
-\* Modelled as firing PROMPTLY: past the deadline the node does nothing but
-\* fence.  This is the implementation at its best -- a late timer would only
-\* widen any window found below.
+\* Collapse the production ambiguous-write path: the lease CAS returned a
+\* transient error (such as the 503 Slow Down of denoland/celld.dev#89), and a
+\* readback did not establish that the new record applied. The decision core
+\* then resumes the prior lease and arms a retry. It leaves the fence deadline
+\* alone because that deadline mirrors the expiry every PEER reads.
+\*
+\* With BreakFenceWhileStoreAnswers the node instead treats the answer as
+\* evidence that its serving authority is good and pushes its own deadline out.
+\* The push is ONE TICK, the smallest grace representable here, so a
+\* counterexample shows that no local-only SERVING grace is safe: the record the
+\* peers read did not move. This says nothing about delaying process termination
+\* after the node has stopped serving.
+LeaseWriteRefused(n) ==
+    /\ auth[n] = "writing"
+    /\ pendPrior[n]                 \* a renewal; a refused acquisition is BUG-4
+    /\ auth' = [auth EXCEPT ![n] = "held"]
+    /\ fenceAt' = IF BreakFenceWhileStoreAnswers
+                  THEN [fenceAt EXCEPT ![n] = fenceAt[n] + 1]
+                  ELSE fenceAt
+    /\ UNCHANGED << clock, lease, own, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer,
+                    cst, cobs, claimEpoch, claimGuard, cepoch, logOpen, tailLost, epochOwner, epochConflict >>
+
+\* The NodeLeaseFence timer (lib.rs:2186) is enabled once
+\* now_mono - last_ok > ttl. The model checks safety and does not add fairness,
+\* so it does not prove eventual timer execution or process termination. Past
+\* the deadline a non-stuttering node can only fence; a late timer would only
+\* widen any serving window found below.
 Expired(n) ==
     IF FenceInclusive THEN clock >= fenceAt[n] ELSE clock > fenceAt[n]
 
@@ -408,7 +437,7 @@ ReadForeignLease(n) ==
             /\ claimEpoch' = [claimEpoch EXCEPT ![n] = cobs[n].epoch + 1]
             /\ claimGuard' = [claimGuard EXCEPT ![n] = cobs[n].ver]
             /\ cst' = [cst EXCEPT ![n] = "cas"]
-            /\ tailLost' = tailLost \/ logOpen[m]
+            /\ tailLost' = (tailLost \/ logOpen[m])
     /\ UNCHANGED << clock, lease, own, auth, pendExp, pendAnchor, pendPrior, nWrites, pendGuard, heldVer,
                     fenceAt, cobs, cepoch, logOpen, epochOwner, epochConflict >>
 
@@ -482,6 +511,7 @@ Next ==
     \/ Tick
     \/ \E n \in Nodes :
         \/ LeaseWriteStart(n) \/ LeaseWriteApplied(n) \/ LeaseWriteRejected(n)
+        \/ LeaseWriteRefused(n)
         \/ NodeFence(n) \/ Restart(n)
         \/ OpenLog(n) \/ RecoverLog(n) \/ GcDelete(n)
         \/ ReadOwner(n) \/ DecideOwner(n) \/ ReadForeignLease(n)
@@ -536,9 +566,17 @@ EpochUniqueOwner == ~epochConflict
 \* its deadline later, but it must never be adopted already past it.
 \* `hold_node_lease` drains waiting requests inline, so a lease installed
 \* expired admits work no peer still considers this node entitled to do.
+\*
+\* A changed shared-record version makes this an INSTALL rather than any return
+\* to authority. A refused write (LeaseWriteRefused) also goes writing -> held,
+\* but it changes neither the shared record nor its published expiry. The
+\* property reads the published expiry directly, so local ETag or timer
+\* bookkeeping cannot hide an expired install.
 NeverInstallExpiredLease ==
     [][ \A n \in Nodes :
-          (auth[n] = "writing" /\ auth'[n] = "held") => clock' < fenceAt'[n] ]_vars
+          (auth[n] = "writing" /\ auth'[n] = "held"
+             /\ lease'[n].ver # lease[n].ver)
+            => clock' < lease'[n].expires ]_vars
 
 TypeOK ==
     /\ clock \in 0..MaxClock
