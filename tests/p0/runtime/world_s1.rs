@@ -3467,14 +3467,19 @@ pub(crate) fn s2_local_eviction_reuse_scheduled(
         .host_events
         .iter()
         .skip(restores_before)
-        .any(|event| matches!(event, HostObservation::Restored { restored: true, .. }));
+        .any(|event| matches!(event, HostObservation::Restored {
+            epoch: 2,
+            restored: true,
+            ..
+        }));
     if !reused {
-        return Err("R6: reactivation did not reuse the local snapshot".to_string());
+        return Err("R6: reactivation did not reuse the local snapshot in epoch 2".to_string());
     }
     if snapshot.is_file() {
         return Err("R6: reactivation left the .evicted snapshot unconsumed".to_string());
     }
-    let remote_reads = world
+    let ltx_prefix = format!("cells/{CELL}/ltx");
+    let replica_reads = world
         .store
         .journal()
         .into_iter()
@@ -3483,12 +3488,30 @@ pub(crate) fn s2_local_eviction_reuse_scheduled(
             matches!(
                 entry.class,
                 OperationClass::Get | OperationClass::ListPage | OperationClass::ListDelimiter
-            )
+            ) && entry
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with(&ltx_prefix))
         })
         .count();
-    if remote_reads != 0 {
+    if replica_reads != 0 {
         return Err(format!(
-            "R6: local snapshot reactivation issued {remote_reads} object-store reads"
+            "R6: local snapshot reactivation issued {replica_reads} replica-store reads"
+        ));
+    }
+    let owner_key = format!("cells/{CELL}/own.json");
+    let owner_bytes = world
+        .store
+        .snapshot()
+        .object(&owner_key)
+        .ok_or_else(|| "R6: local snapshot reactivation lost ownership".to_string())?;
+    let owner: serde_json::Value =
+        serde_json::from_slice(&owner_bytes).map_err(|error| error.to_string())?;
+    if owner.get("node").and_then(serde_json::Value::as_str) != Some(NODE)
+        || owner.get("epoch").and_then(serde_json::Value::as_u64) != Some(2)
+    {
+        return Err(format!(
+            "R6: local snapshot reactivation did not claim {NODE} epoch 2: {owner}"
         ));
     }
     if !matches!(

@@ -696,6 +696,10 @@ impl LogicalCrashWorld {
     }
 
     fn restart(&mut self, incarnation: u64, retained_disk: bool, seed: u64) -> Result<(), String> {
+        // A clean same-disk successor keeps the database and complete LTX
+        // metadata, so it resumes epoch 1. A fresh-disk successor restores the
+        // remote image into a new writer generation at epoch 2 (#158).
+        let epoch = if retained_disk { 1 } else { 2 };
         let snapshot = retained_disk
             .then(|| self.snapshots.get(&0).map(PathBuf::as_path))
             .flatten();
@@ -713,7 +717,7 @@ impl LogicalCrashWorld {
                     .restore_cell(
                         CELL,
                         &celld_logic::RestoreSpec {
-                            epoch: 1,
+                            epoch,
                             fresh: false,
                             took_over: false,
                             resume_local: retained_disk,
@@ -721,9 +725,9 @@ impl LogicalCrashWorld {
                         },
                     )
                     .await?;
-                host.start_cell(CELL.to_string(), 1, false).await?;
-                host.publish_cell(CELL, 1)?;
-                let read = host.execute_op(CELL, 1, CellOp::Read).await?;
+                host.start_cell(CELL.to_string(), epoch, false).await?;
+                host.publish_cell(CELL, epoch)?;
+                let read = host.execute_op(CELL, epoch, CellOp::Read).await?;
                 anyhow::Ok((restored, read))
             })
         });
@@ -733,7 +737,7 @@ impl LogicalCrashWorld {
             return Err("restart did not execute a SQLite read".to_string());
         };
         self.observations.push(format!(
-            "restart:i{incarnation}:retained={retained_disk}:restored={}:rows={tags:?}",
+            "restart:i{incarnation}:retained={retained_disk}:epoch={epoch}:restored={}:rows={tags:?}",
             restored.restored
         ));
         self.steps.push(S2Step::Restart {
@@ -744,12 +748,12 @@ impl LogicalCrashWorld {
         Ok(())
     }
 
-    fn rows(&self) -> Result<Vec<String>, String> {
+    fn rows(&self, epoch: u64) -> Result<Vec<String>, String> {
         let node = self.live.as_ref().unwrap();
         let host = node.host.clone();
         let mut task = node.domain.enter(|| {
             node.domain.spawn_root("s2/crash/read", async move {
-                host.execute_op(CELL, 1, CellOp::Read).await
+                host.execute_op(CELL, epoch, CellOp::Read).await
             })
         });
         let effect = drive_handle(&node.domain, &mut task, 512)?
@@ -943,7 +947,7 @@ fn wal_recovery_schedule(sabotage: Option<CrashHarnessSabotage>) -> Result<Strin
     if identity0.0 == identity1.0 || identity0.1 != 1 || identity1.1 != 1 {
         return Err("successor did not receive fresh identity streams and counters".to_string());
     }
-    let retained_rows = world.rows()?;
+    let retained_rows = world.rows(1)?;
     if !retained_rows.contains(&durable_tag) || !retained_rows.contains(&local_only_tag) {
         return Err(format!(
             "same-name successor did not recover durable and local-only WAL rows: {retained_rows:?}"
@@ -976,7 +980,7 @@ fn wal_recovery_schedule(sabotage: Option<CrashHarnessSabotage>) -> Result<Strin
         node: ManuallyDrop::new(retained),
     });
     world.restart(2, false, seed)?;
-    let fresh_rows = world.rows()?;
+    let fresh_rows = world.rows(2)?;
     if !fresh_rows.contains(&durable_tag) {
         return Err("fresh-disk replacement did not restore the durable row".to_string());
     }

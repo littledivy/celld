@@ -11,18 +11,27 @@ pinned at tag v0.5.11. The sidecar operational lore (Go-daemon RSS
 tables, supervisor behaviour, version pins) is dropped; what remains
 below is what still binds the current engine.
 
-## Invariant: activation ⇒ new epoch, always
+## Invariant: new writer generation ⇒ new epoch
 
-Every activation — cross-node takeover *and* local wake — must claim a
-fresh epoch prefix (`ownership::bump_epoch`, e1→e2→…), so the replicator
-always registers a brand-new bucket prefix. The reason is a measured
-data loss, not hygiene: resuming replication into a bucket prefix that
-already holds data makes the replicator adopt the stale replica position
-and **silently drop subsequent writes**. Observed as cycle-2 data loss:
-the second evict/wake cycle restored the pre-wake value. The epoch
-prefix is the same fence mechanic that isolates a partitioned old owner
-(its writes land in a superseded prefix and cannot corrupt the surviving
-lineage); this invariant applies it to local wake too.
+Every new writer generation — cross-node takeover and eviction wake — must
+claim a fresh epoch prefix (`e1`→`e2`→…), so the replicator always registers
+a new transaction-ID namespace. Eviction preserves `db.sqlite`, but it
+removes the local LTX metadata. A same-epoch wake therefore starts again
+at transaction 1 and overwrites the start of the existing remote prefix.
+Old objects above the new high-water mark remain, so a later restore can
+roll back acknowledged data or build a malformed SQLite database. Issue
+[#158](https://github.com/denoland/celld/issues/158) reported this failure
+in production.
+
+The next epoch can reuse the preserved previous-epoch SQLite image as its
+local baseline. A clean process reload can continue the same epoch because
+it retains the live database and the complete LTX metadata. The replicator
+refuses any other remote restore whose source epoch is not older than the
+new writer epoch.
+
+The epoch prefix also isolates a partitioned old owner. Its writes land in
+a superseded prefix and cannot corrupt the surviving lineage, so the same
+fence rule applies to a local wake and a cross-node takeover.
 
 ## Never externally checkpoint a replicator-managed db
 

@@ -52,6 +52,8 @@ FAST_SET=(
   "BrokenRestorePicksLowest.cfg  CelldPersistence.tla fail" #   each isolates its own break
   "BrokenReuseAnySnapshot.cfg    CelldPersistence.tla fail"
   "BrokenPreviousEpochReuse.cfg  CelldPersistence.tla pass" # belt-and-braces: the took_over guard is redundant under epoch monotonicity (upstream README)
+  "CelldWriterGeneration.cfg     CelldWriterGeneration.tla pass" # every wake takes a fresh transaction-ID namespace (#158)
+  "BrokenEvictionReusesEpoch.cfg CelldWriterGeneration.tla fail" # same-epoch wake mixes two LTX lineages in one remote prefix
   "CelldAckFence.cfg             CelldAckFence.tla    pass" # PROPOSED ack fence: ensemble arbitrates fleet proofs, C1 keeps bucket proofs
   "AckFenceV0.cfg                CelldAckFence.tla    fail" # v0 as shipped (history): the resume-vs-release race lost an acked write DESPITE C1
   "BrokenResumeReusesEpoch.cfg   CelldAckFence.tla    fail" # the released fast path needs the resume fix

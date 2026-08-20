@@ -10,7 +10,7 @@
   },
   "seed": 5505026,
   "expected_predicate": "INV-S4-PLANTED-TARGET-COMPLETION",
-  "expected_trace_hash": "aa472c19ead12db96c973a4137e3d3b38a4e6cb13add526d4a1708acb743fe94",
+  "expected_trace_hash": "db4cce8e0b40ae5a386b588022170a349094804693bf381173feafc803148ac6",
   "steps": [
     {
       "kind": "actor_start",
@@ -111,7 +111,7 @@
           {
             "site": {
               "file": "crates/celld/ltx_repl.rs",
-              "line": 1314,
+              "line": 1321,
               "column": 5
             },
             "ordinal": 0
@@ -737,7 +737,7 @@
           {
             "site": {
               "file": "crates/celld/ltx_repl.rs",
-              "line": 769,
+              "line": 776,
               "column": 26
             },
             "ordinal": 0
@@ -1243,7 +1243,7 @@
           {
             "site": {
               "file": "crates/celld/ltx_repl.rs",
-              "line": 1544,
+              "line": 1551,
               "column": 13
             },
             "ordinal": 0
@@ -1271,7 +1271,7 @@
           {
             "site": {
               "file": "crates/celld/ltx_repl.rs",
-              "line": 1544,
+              "line": 1551,
               "column": 13
             },
             "ordinal": 0
@@ -1279,7 +1279,7 @@
           {
             "site": {
               "file": "crates/celld/ltx_repl.rs",
-              "line": 1205,
+              "line": 1212,
               "column": 46
             },
             "ordinal": 0
@@ -1307,7 +1307,7 @@
           {
             "site": {
               "file": "crates/celld/ltx_repl.rs",
-              "line": 1544,
+              "line": 1551,
               "column": 13
             },
             "ordinal": 0
@@ -1356,7 +1356,7 @@
             {
               "site": {
                 "file": "crates/celld/ltx_repl.rs",
-                "line": 1544,
+                "line": 1551,
                 "column": 13
               },
               "ordinal": 0
@@ -1395,7 +1395,7 @@
             {
               "site": {
                 "file": "crates/celld/ltx_repl.rs",
-                "line": 1544,
+                "line": 1551,
                 "column": 13
               },
               "ordinal": 0
@@ -1434,7 +1434,7 @@
             {
               "site": {
                 "file": "crates/celld/ltx_repl.rs",
-                "line": 1544,
+                "line": 1551,
                 "column": 13
               },
               "ordinal": 0
@@ -1472,7 +1472,7 @@
           {
             "site": {
               "file": "crates/celld/ltx_repl.rs",
-              "line": 1544,
+              "line": 1551,
               "column": 13
             },
             "ordinal": 0
@@ -1501,7 +1501,7 @@
             {
               "site": {
                 "file": "crates/celld/ltx_repl.rs",
-                "line": 1544,
+                "line": 1551,
                 "column": 13
               },
               "ordinal": 0
@@ -1540,7 +1540,7 @@
             {
               "site": {
                 "file": "crates/celld/ltx_repl.rs",
-                "line": 1544,
+                "line": 1551,
                 "column": 13
               },
               "ordinal": 0
@@ -1579,7 +1579,7 @@
             {
               "site": {
                 "file": "crates/celld/ltx_repl.rs",
-                "line": 1544,
+                "line": 1551,
                 "column": 13
               },
               "ordinal": 0
@@ -1617,7 +1617,7 @@
           {
             "site": {
               "file": "crates/celld/ltx_repl.rs",
-              "line": 1544,
+              "line": 1551,
               "column": 13
             },
             "ordinal": 0

@@ -2185,26 +2185,14 @@ impl State {
                 self.cells.insert(id.to_string(), cell);
                 return;
             }
-            Phase::Dormant { epoch } => {
+            Phase::Dormant { .. } => {
                 cell.alarm_wake = true;
-                // A dormant cell with its release CAS still in flight must
-                // not resume at the same epoch: the release can land after
-                // the resume and hand the record to a successor that skips
-                // recovery (the resume-vs-release race, AckFenceV0.cfg).
-                // Going through ReadOwner re-claims epoch+1 by CAS, which
-                // wins or loses against the release deterministically.
-                let cold = if cell.releasing.is_some() {
-                    ColdStart::ReadOwner
-                } else {
-                    ColdStart::Restore(RestoreSpec {
-                        epoch,
-                        fresh: false,
-                        took_over: false,
-                        resume_local: false,
-                        prior: None,
-                    })
-                };
-                self.admit_or_queue_activation(id, &mut cell, cold, effects);
+                // Every activation takes a fresh epoch. The LTX metadata does
+                // not survive an eviction, so a same-epoch wake would restart
+                // at TXID 1 inside a populated prefix and mix two writer
+                // lineages (CelldWriterGeneration.tla, #158). The CAS also
+                // settles the older resume-vs-release race deterministically.
+                self.admit_or_queue_activation(id, &mut cell, ColdStart::ReadOwner, effects);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
@@ -2451,22 +2439,16 @@ impl State {
                             effects,
                         );
                     }
-                    Phase::Dormant { epoch } => {
-                        let epoch = *epoch;
-                        // See the alarm-timer arm: a release in flight
-                        // forbids the same-epoch resume (AckFenceV0.cfg).
-                        let cold = if cell.releasing.is_some() {
-                            ColdStart::ReadOwner
-                        } else {
-                            ColdStart::Restore(RestoreSpec {
-                                epoch,
-                                fresh: false,
-                                took_over: false,
-                                resume_local: false,
-                                prior: None,
-                            })
-                        };
-                        self.admit_or_queue_activation(&id, &mut cell, cold, effects);
+                    Phase::Dormant { .. } => {
+                        // A wake always claims a fresh epoch. The preserved
+                        // snapshot remains reusable as the previous epoch's
+                        // baseline after the claim succeeds.
+                        self.admit_or_queue_activation(
+                            &id,
+                            &mut cell,
+                            ColdStart::ReadOwner,
+                            effects,
+                        );
                     }
                     _ => {}
                 }
@@ -2491,21 +2473,8 @@ impl State {
             Phase::Inactive | Phase::Remote { .. } => {
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
-            Phase::Dormant { epoch } => {
-                // See the alarm-timer arm: a release in flight forbids the
-                // same-epoch resume (AckFenceV0.cfg).
-                let cold = if cell.releasing.is_some() {
-                    ColdStart::ReadOwner
-                } else {
-                    ColdStart::Restore(RestoreSpec {
-                        epoch,
-                        fresh: false,
-                        took_over: false,
-                        resume_local: false,
-                        prior: None,
-                    })
-                };
-                self.admit_or_queue_activation(&id, &mut cell, cold, effects)
+            Phase::Dormant { .. } => {
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects)
             }
             _ => {}
         }
@@ -3436,18 +3405,9 @@ impl State {
                 // A request arrived mid-eviction, so the cell turns straight
                 // back around. The eviction is over either way.
                 self.eviction_permits.remove(&id);
-                self.admit_or_queue_activation(
-                    &id,
-                    &mut cell,
-                    ColdStart::Restore(RestoreSpec {
-                        epoch,
-                        fresh: false,
-                        took_over: false,
-                        resume_local: false,
-                        prior: None,
-                    }),
-                    effects,
-                );
+                // The stop discarded the LTX metadata. Re-read ownership and
+                // claim epoch+1 before reusing the preserved SQLite image.
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
             StopCause::Fence => unreachable!("fenced cells do not wait for runtime shutdown"),
         }

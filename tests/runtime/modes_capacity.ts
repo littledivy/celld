@@ -1515,6 +1515,14 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       replicaRequestsBefore,
       "same-node sticky cache wake must not touch the replica store",
     );
+    const cachedOwner = JSON.parse(
+      bucket.readText(`cells/${cachedRoom.scope}/own.json`) ?? "{}",
+    );
+    assert.deepEqual(
+      cachedOwner,
+      { node: "pressure-sticky", epoch: 2 },
+      "a sticky disk-cache wake must fence its new writer generation",
+    );
 
     // Twelve concurrent activations on an eight-cell cap: the overflow must
     // wait for demand shedding instead of leaking transient capacity as
@@ -1535,10 +1543,17 @@ export async function pressureSheddingCanRemainOwnerSticky(): Promise<void> {
       .map((key) => JSON.parse(bucket.readText(key) ?? "{}"));
     assert.equal(
       ownershipAfterRestore.every((record) =>
-        record.node === "pressure-sticky" && record.epoch === 1
+        record.node === "pressure-sticky" &&
+        Number.isSafeInteger(record.epoch) &&
+        record.epoch >= 1
       ),
       true,
-      "sticky restores must keep the same fenced owner epoch",
+      "sticky restores must keep ownership on this node",
+    );
+    assert.equal(
+      ownershipAfterRestore.some((record) => record.epoch > 1),
+      true,
+      "a restored writer generation must advance its fenced owner epoch",
     );
   } finally {
     await stop([child], [bucket.server], [runtime]);

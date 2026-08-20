@@ -5886,6 +5886,52 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
   }
 });
 
+Deno.test("a standalone eviction wake survives a same-data-dir restart", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-standalone-restart-" });
+  const environment = {
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DATA_DIR: dataDir,
+    CELLD_NODE: "standalone-restart",
+  };
+  try {
+    const first = await start(environment);
+    try {
+      assertEquals(await (await fetch(`${internal(first.origin)}/do/counter-a`)).text(), "1");
+      assert((await fetch(`${internal(first.origin)}/evict/Counter:counter-a`)).ok);
+      assertEquals((await internalJson(first.origin, "/state")).body.occupied, 0);
+      assertEquals(await (await fetch(`${internal(first.origin)}/do/counter-a`)).text(), "2");
+
+      // No epoch transition moves the SQLite family in standalone mode, so
+      // there is no WAL/SHM/DB rename boundary at which a crash can split it.
+      const stable = `${dataDir}/Counter:counter-a/ltx/e1/db.sqlite`;
+      assert((await Deno.stat(stable)).isFile);
+      await assertRejects(
+        () => Deno.stat(`${dataDir}/Counter:counter-a/ltx/e2/db.sqlite`),
+        Deno.errors.NotFound,
+      );
+    } finally {
+      await stop(first.child, first.origin);
+    }
+
+    const second = await start(environment);
+    try {
+      assertEquals(
+        await (await fetch(`${internal(second.origin)}/do/counter-a?peek`)).text(),
+        "2",
+      );
+      assertEquals(await (await fetch(`${internal(second.origin)}/do/counter-a`)).text(), "3");
+    } finally {
+      await stop(second.child, second.origin);
+    }
+  } finally {
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 /// An eviction must destroy what a cell holds in memory, and nothing else.
 ///
 /// The cell kept its JavaScript instance when it stopped, so the next event got

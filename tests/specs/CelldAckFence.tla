@@ -35,9 +35,8 @@ CONSTANTS
     (* Protocol switches. The shipped target is
        ResumeReclaimsEpoch /\ BucketAckChecksOwnership /\
        ~FleetAckChecksOwnership /\ ~ReleasedTakeoverRecovers. *)
-    ResumeReclaimsEpoch,      \* fix 1: resuming while a release is in
-                              \* flight re-claims epoch+1 by CAS instead of
-                              \* silently reusing the epoch
+    ResumeReclaimsEpoch,      \* fix 1: every eviction wake re-claims epoch+1
+                              \* by CAS instead of silently reusing the epoch
     ReleasedTakeoverRecovers, \* the alternative fix: a released-record
                               \* takeover also gathers the ensemble's frames
                               \* (requires the record to carry released_by)
@@ -194,25 +193,21 @@ ReleaseRejected ==
 
 \* THE RACE. As v0 shipped (ResumeReclaimsEpoch = FALSE) a request or waker
 \* hint resumed a dormant cell at the same epoch with no ownership I/O —
-\* even while this cell's own release CAS was still in flight (nothing on
-\* the resume path consulted `releasing`). The core has since adopted the
-\* fix: every resume entry point consults `releasing`, so the shipped tree
-\* is the ResumeReclaimsEpoch configuration and AckFenceV0.cfg documents
-\* the pre-fix history. The fix: while a
-\* release is outstanding, resuming re-claims epoch+1 by CAS, which then
-\* wins or loses against the release deterministically. A resume with no
-\* release in flight legitimately reuses the epoch in both modes — sticky
-\* eviction depends on it.
+\* even while this cell's own release CAS was still in flight. The core first
+\* fixed only that overlap. Issue #158 exposed the broader LTX invariant:
+\* eviction drops the local transaction position, so EVERY wake starts a new
+\* writer generation and must re-claim epoch+1. The preserved SQLite image is
+\* still the new epoch's local baseline. CelldWriterGeneration.tla owns the
+\* object-layout tooth; this action keeps the cell-layer model aligned.
 Resume ==
     /\ phase = "dormant"
-    /\ releasing = 0 \/ ~ResumeReclaimsEpoch
+    /\ ~ResumeReclaimsEpoch
     /\ phase' = "resident"
     /\ UNCHANGED << own, bucket, releasing, epoch, alive, committed, held,
                     sealed, acked, claimed, restored >>
 
 ResumeReclaim ==
     /\ phase = "dormant"
-    /\ releasing # 0
     /\ ResumeReclaimsEpoch
     /\ OwnIs("n1", epoch)
     /\ epoch + 1 <= MaxEpoch

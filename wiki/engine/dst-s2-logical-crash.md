@@ -104,16 +104,18 @@ a test-only branch. The positive schedule tests the shipping reconcile task,
 but this tooth does not independently disable that task.
 
 The takeover tooth applies only to a previous-epoch `.evicted` candidate.
-Same-epoch local reuse remains valid and is not the behavior that the tooth
-sabotages.
+A clean process reload can reuse the same epoch because it retains the live
+database and the complete LTX metadata. An eviction snapshot has no LTX
+metadata, so its wake must advance the epoch and treat the snapshot as the
+previous epoch's baseline.
 
 Each tooth runs twice and produces the same failure. The positive crash
 schedule also runs twice and produces the same trace hash. Additional probes
 require the accepted eviction upload to commit after its caller dies, the
 pre-acceptance upload to stay uncommitted, local reuse to consume the
-`.evicted` file without object-store reads, the due alarm to remove its SQLite
-row, the failed durability pass to leave the cell resident, and the legacy
-dead-node cleanup to perform exactly one delayed retry.
+`.evicted` file in a fresh epoch without replica-prefix reads, the due alarm to
+remove its SQLite row, the failed durability pass to leave the cell resident,
+and the legacy dead-node cleanup to perform exactly one delayed retry.
 
 ## Local verification
 

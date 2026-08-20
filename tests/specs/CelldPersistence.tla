@@ -161,7 +161,8 @@ RestoreSource(n, epoch, fresh, tookOver) ==
     THEN {}
     ELSE IF BreakReuseAnySnapshot /\ OwnSnapshots(n) # {}
     THEN snap[n][NewestOwnSnapshot(n)]
-    ELSE IF snapHas[n][epoch]                       \* same epoch, always safe
+    ELSE IF snapHas[n][epoch]                       \* whole-image abstraction only;
+                                                    \* eviction wakes advance the epoch
     THEN snap[n][epoch]
     ELSE IF PreviousReusable(epoch, tookOver) /\ snapHas[n][epoch - 1]
     THEN snap[n][epoch - 1]

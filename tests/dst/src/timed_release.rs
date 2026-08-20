@@ -711,17 +711,12 @@ mod tests {
     }
 }
 
-/// The resume-vs-release race (AckFenceV0.cfg, found 2026-08-13): a dormant
-/// cell whose release write is still in flight must not resume at its old
-/// epoch. The release can land after the resume and hand the record to a
-/// successor whose released-record path skips node-log recovery, so a
-/// fleet-proof ack taken by the resumed cell would be lost — C1's read does
-/// not save it, because its argument assumed uploads precede the read and
-/// write-behind broke that. The core re-reads ownership instead; the claim
-/// that follows re-keys the cell to epoch+1 by CAS, settling the race at
-/// the bucket. The waker is the sharp instance: it is not gated on drain.
+/// Every dormant wake re-reads ownership and claims epoch+1. This also closes
+/// the resume-vs-release race from AckFenceV0.cfg: the new CAS wins or loses
+/// against the old release at the bucket, so no resumed writer can remain in
+/// the epoch the release can blank.
 #[test]
-fn a_wake_during_an_inflight_release_reads_ownership_instead_of_resuming() {
+fn a_wake_during_an_inflight_release_claims_a_new_epoch() {
     let mut sim = Sim::new(Stall::ReleaseOwner);
     sim.make_resident(1, "a");
     sim.deliver(Event::ActivityFinished { request: 1 });
@@ -741,7 +736,7 @@ fn a_wake_during_an_inflight_release_reads_ownership_instead_of_resuming() {
         effects
             .iter()
             .any(|effect| matches!(effect, Effect::ReadOwner { .. })),
-        "an in-flight release forbids the same-epoch resume; got {effects:?}"
+        "every dormant wake must re-read ownership; got {effects:?}"
     );
     assert!(
         !effects

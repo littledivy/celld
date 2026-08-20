@@ -1581,10 +1581,10 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
             now_mono_ms: 500,
         },
     );
-    let restore = wake
+    let read = wake
         .iter()
-        .find(|effect| matches!(effect, Effect::Restore { .. }))
-        .expect("alarm wake restores the runtime");
+        .find(|effect| matches!(effect, Effect::ReadOwner { .. }))
+        .expect("alarm wake re-reads ownership");
     let retry_timer = wake
         .iter()
         .find_map(|effect| match effect {
@@ -1592,10 +1592,44 @@ fn a_covered_alarm_hibernates_and_reactivates_from_its_timer() {
             _ => None,
         })
         .expect("alarm wake keeps checking until publication");
+    let claim = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(read),
+            now_ms: 1_500,
+            result: Ok(Some(OwnerRecord {
+                node: Some("n1".into()),
+                epoch: 1,
+                etag: "owned-e1".into(),
+            })),
+        },
+    ));
+    assert!(matches!(
+        claim,
+        Effect::CasOwner {
+            epoch: 2,
+            takeover: false,
+            ..
+        }
+    ));
+    let restore = one(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&claim),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    assert!(matches!(
+        restore,
+        Effect::Restore {
+            ref spec,
+            ..
+        } if spec.epoch == 2 && !spec.fresh && !spec.took_over
+    ));
     let start = one(on_event(
         &mut state,
         Event::RestoreCompleted {
-            op: op(restore),
+            op: op(&restore),
             result: Ok(RestoreOutcome {
                 restored: false,
                 alarm: None,
@@ -1749,7 +1783,7 @@ fn a_request_retires_an_inflight_durability_proof() {
 }
 
 #[test]
-fn a_request_arriving_during_eviction_reactivates_after_shutdown() {
+fn a_request_arriving_during_eviction_reactivates_in_a_new_epoch() {
     let mut state = State::new("n1", config(1));
     let publish = drive_to_publish(&mut state, 1, "a");
     on_event(
@@ -1777,9 +1811,43 @@ fn a_request_arriving_during_eviction_reactivates_after_shutdown() {
     )
     .is_empty());
 
-    let restore = one(on_event(
+    let read = one(on_event(
         &mut state,
         Event::RuntimeStopped { op: op(&stop) },
+    ));
+    assert!(matches!(
+        read,
+        Effect::ReadOwner {
+            ref cell,
+            ..
+        } if cell == "a"
+    ));
+    let claim = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            now_ms: 0,
+            result: Ok(Some(OwnerRecord {
+                node: Some("n1".into()),
+                epoch: 1,
+                etag: "owned-e1".into(),
+            })),
+        },
+    ));
+    assert!(matches!(
+        claim,
+        Effect::CasOwner {
+            epoch: 2,
+            takeover: false,
+            ..
+        }
+    ));
+    let restore = one(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&claim),
+            result: Ok(CasOutcome::Applied),
+        },
     ));
     assert!(matches!(
         restore,
@@ -1787,7 +1855,7 @@ fn a_request_arriving_during_eviction_reactivates_after_shutdown() {
             ref cell,
             ref spec,
             ..
-        } if cell == "a" && spec.epoch == 1 && !spec.fresh && !spec.took_over
+        } if cell == "a" && spec.epoch == 2 && !spec.fresh && !spec.took_over
     ));
 }
 

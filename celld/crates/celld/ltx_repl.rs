@@ -666,15 +666,18 @@ impl LtxRepl {
         // so by the time any activation reaches here the bucket is
         // provably complete for both the takeover and the named-me path.
 
-        // Reuse a preserved local eviction snapshot when it is safe to: the
-        // same epoch always, the previous epoch only when we did not take the
-        // cell from another node.
+        // Reuse a preserved local eviction snapshot only as the previous
+        // epoch's baseline. Eviction removes the LTX metadata, so reopening
+        // that SQLite image starts a new writer generation at TXID 1. Pairing
+        // it with the same remote epoch would mix that new lineage with the
+        // old tail (#158). A clean process reload is the separate
+        // `resume_local` path: it retains both the live database and its LTX
+        // metadata, so it can safely continue the existing epoch.
         // `.evicted` is the current name; `.hibernated` is what releases
         // before 2026-08-05 wrote. Accept both, so an upgrade reuses the
         // snapshots already on disk instead of restoring every cell from the
         // bucket. Writes always use the new name, so the old one dies out.
         let legacy = |path: &PathBuf| path.with_extension("hibernated");
-        let same_epoch = dst.with_extension("evicted");
         #[cfg(all(test, celld_internal_tests))]
         let took_over_for_reuse = took_over
             && !asyncrt::sabotage_active(crate::host_services::EngineSabotage::IgnoreTookOver);
@@ -695,7 +698,7 @@ impl LtxRepl {
             }
         };
         let local_snapshot = (!fresh && !resume_local)
-            .then(|| first_present(same_epoch.clone()).or_else(|| previous.and_then(first_present)))
+            .then(|| previous.and_then(first_present))
             .flatten();
 
         let mut restored = resume_local;
@@ -724,6 +727,10 @@ impl LtxRepl {
             // turned ordering slips into permanent loss. Without it the
             // healed rows are simply picked up here.
             if let Some(from) = self.highest_nonempty_epoch(cell).await? {
+                anyhow::ensure!(
+                    from < epoch,
+                    "refusing to restore {cell} from used epoch {from} into writer epoch {epoch}"
+                );
                 let client = self.client_for(cell, from);
                 let _ = self.ltx_host.remove_file(&dst);
                 let stats = replica::restore_with_host_and_download_slots(

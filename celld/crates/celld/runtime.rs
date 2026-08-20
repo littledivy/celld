@@ -1370,6 +1370,12 @@ impl RuntimeManager {
     }
 
     fn db_path(&self, cell: &str, epoch: u64) -> PathBuf {
+        // A runtime without replication has no remote epoch namespace, so it
+        // keeps its only SQLite family at the existing e1 path across logical
+        // ownership epochs. The stable path survives a restart, needs no
+        // multi-file SQLite family move, and remains compatible with older
+        // releases.
+        let epoch = if self.replication.is_some() { epoch } else { 1 };
         self.data_dir
             .join(cell)
             .join("ltx")

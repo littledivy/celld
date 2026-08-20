@@ -44,8 +44,21 @@ these are the exhaustive-small-config complement.
   tooth that had already fallen out. `BrokenPreviousEpochReuse` now **passes**, demonstrating
   upstream's analysis that the `took_over` snapshot guard is belt and braces, not load-bearing.
 
-`check.sh` pins every config's expected verdict (42 fast configs in ~30 s; `--full` adds two
-exhaustive ones, minutes to much longer) and fails on any drift from the table.
+`check.sh` pins every config's expected verdict (44 fast configs; `--full` adds two exhaustive ones,
+minutes to much longer) and fails on any drift from the table.
+
+## CelldWriterGeneration.tla — eviction writer lineage (2026-08-19)
+
+This focused model covers issue #158, which `CelldPersistence.tla` cannot express because that model
+represents each epoch prefix as one replaceable database image. The LTX object layout is a
+transaction-ID-keyed chain instead: eviction preserves `db.sqlite`, deletes its local LTX metadata,
+and a same-epoch wake therefore starts a second transaction-zero lineage in the first lineage's
+remote prefix.
+
+`EpochHasOneWriterLineage` requires every non-empty remote epoch to contain objects from at most one
+activation. `CelldWriterGeneration.cfg` advances the epoch on every wake and passes.
+`BrokenEvictionReusesEpoch.cfg` keeps the epoch, overwrites transaction 1 from a new activation, and
+leaves the old transaction 2 tail; TLC must reject that configuration.
 
 ## CelldAckFence.tla — a design-stage spec (2026-08-13, ours)
 
@@ -62,10 +75,10 @@ _every_ proof (v0 as first committed), the resume-vs-release race still loses an
 dormant cell resumes at its old epoch while its `ReleaseOwner` CAS is in flight, fleet-acks a write,
 the release blanks the record, and the released-record takeover path (no liveness check, no
 interlock) restores without it. C1's argument assumed uploads precede the read; write-behind broke
-that. The fix under verification (`CelldAckFence.cfg`): a resume racing a release re-claims epoch+1
-by CAS. `AckFenceBeltAndBraces.cfg` records the alternative (released takeovers also recover,
-needing `released_by` on the record), which preserves durability while abandoning the
-released-means-complete contract.
+that. The fix under verification (`CelldAckFence.cfg`) now matches issue #158's stronger rule: every
+eviction wake re-claims epoch+1 by CAS. `AckFenceBeltAndBraces.cfg` records the alternative
+(released takeovers also recover, needing `released_by` on the record), which preserves durability
+while abandoning the released-means-complete contract.
 
 ## CelldLogTier.tla — a design-stage spec (2026-08-12, ours)
 
