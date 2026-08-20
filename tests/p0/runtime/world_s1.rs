@@ -229,6 +229,15 @@ enum DriverObservation {
         position: u64,
         ok: bool,
     },
+    /// The read side of the same gate: a request that wrote nothing asks the
+    /// core whether the cell has an unproven write it can reveal.
+    ReadGateSubmitted {
+        request: u64,
+    },
+    ReadGateReturned {
+        request: u64,
+        ok: bool,
+    },
     Escape {
         request: u64,
         channel: EscapeChannel,
@@ -1277,6 +1286,16 @@ impl World {
                         self.oracle.discard_unproven();
                     }
                 }
+                // A read gate proves no position of its own, so it never
+                // enters `successful_gates` — it only waits.
+                DriverObservation::ReadGateSubmitted { request } => {
+                    self.gate_waiters.insert(*request, sender.clone());
+                    self.released_waiters.remove(request);
+                }
+                DriverObservation::ReadGateReturned { request, .. } => {
+                    self.gate_waiters.remove(request);
+                    self.released_waiters.remove(request);
+                }
                 DriverObservation::Escape {
                     request,
                     channel,
@@ -1933,10 +1952,16 @@ async fn run_driver(
     let mut reads = Vec::new();
     let mut request_write_set = BTreeSet::new();
     let mut handler_output_emitted = false;
+    let mut settle_as_reader = false;
     let suppress_acknowledgement =
         model_sabotages.contains(&ModelSabotage::AcknowledgeWithoutPosition);
 
     for op in script {
+        // A settle marker, consumed here rather than run against the cell.
+        if matches!(op, CellOp::ReadGate) {
+            settle_as_reader = true;
+            continue;
+        }
         let effect = match host.execute_op(&cell, epoch, op).await {
             Ok(effect) => effect,
             Err(error) => {
@@ -2057,7 +2082,14 @@ async fn run_driver(
     let response_gate =
         (!handler_output_emitted && !suppress_acknowledgement && writes_after > writes_before)
             .then_some(writes_after);
-    if let Some(position) = response_gate {
+    if settle_as_reader {
+        if let Err(error) = read_gate(&app, &observations, routed.request).await {
+            return DriverOutcome::Error {
+                request: Some(routed.request),
+                error: format!("{error:?}"),
+            };
+        }
+    } else if let Some(position) = response_gate {
         if let Err(error) = gate(&app, &observations, routed.request, position).await {
             return DriverOutcome::Error {
                 request: Some(routed.request),
@@ -2082,6 +2114,23 @@ async fn gate(
     let _ = observations.send(DriverObservation::GateReturned {
         request,
         position,
+        ok: result.is_ok(),
+    });
+    result
+}
+
+/// Settle a response that wrote nothing. It reveals whatever the cell holds,
+/// so it trails the newest write still proving durable there — whoever made
+/// it, a request or an alarm.
+async fn read_gate(
+    app: &AppHandle,
+    observations: &mpsc::UnboundedSender<DriverObservation>,
+    request: u64,
+) -> Result<(), RequestError> {
+    let _ = observations.send(DriverObservation::ReadGateSubmitted { request });
+    let result = app.gate_output(request, None).await;
+    let _ = observations.send(DriverObservation::ReadGateReturned {
+        request,
         ok: result.is_ok(),
     });
     result
@@ -2410,6 +2459,8 @@ fn record_request_write_set_isolation(seed: u64) -> Result<RunArtifact, String> 
     if world.oracle.successful_gates.len() != gates_after_write {
         return Err("a read-only escape repeated an earlier request's gate".to_string());
     }
+    // Arming only: this alarm never fires. The firing-side gate is
+    // `record_alarm_write_gate` (issue #159).
     let returns_before_alarm = gate_return_count(&world);
     world.inject(
         "workload/write-set/alarm-escape",
@@ -2422,7 +2473,9 @@ fn record_request_write_set_isolation(seed: u64) -> Result<RunArtifact, String> 
     })?;
     world.drive_idle(&mut tape)?;
     if world.oracle.successful_gates.len() != gates_after_write + 1 {
-        return Err("an alarm mutation escaped without its durability gate".to_string());
+        return Err(
+            "an alarm-arming mutation escaped without its durability gate".to_string(),
+        );
     }
     if !world.oracle.o2_escapes[1].1.is_empty() {
         return Err(format!(
@@ -2583,6 +2636,273 @@ fn record_request_write_set_isolation(seed: u64) -> Result<RunArtifact, String> 
     })
 }
 
+fn read_gate_return_count(world: &World) -> usize {
+    world
+        .oracle
+        .records
+        .iter()
+        .filter(|record| record.contains("\"kind\":\"read_gate_returned\""))
+        .count()
+}
+
+/// Issue #159: an alarm whose handler calls nothing out still commits a write
+/// — the settle path deletes the consumed row — and while that commit's LTX
+/// frame is in flight, a read-only response that observed it must wait behind
+/// the same gate a request's write would open. An alarm that also calls out
+/// gets a gate from the egress path by accident, which is why the workload
+/// here writes and nothing else.
+/// Arm an alarm, park a read-only request across its firing, and trap the
+/// consuming commit's frame in flight — leaving the reader held on the gate the
+/// core opened for that commit. Both alarm-gate scenarios start here and differ
+/// only in what becomes of the frame.
+fn stage_alarm_write_gate(world: &mut World, tape: &mut DecisionTape) -> Result<(), String> {
+    world.inject(
+        "workload/alarm-gate/arm",
+        CELL,
+        vec![CellOp::SetAlarm { in_ms: 1_000 }],
+        tape,
+    )?;
+    world.drive_until(tape, |world| world.outcomes.len() == 1)?;
+    world.drive_idle(tape)?;
+
+    // Park a reader inside the cell across the firing. It writes nothing, so
+    // it settles through the read gate — the one channel that asks the core
+    // what the cell still owes rather than proving a position of its own.
+    world.inject(
+        "workload/alarm-gate/reader",
+        CELL,
+        vec![CellOp::Sleep { ms: 5_000 }, CellOp::Read, CellOp::ReadGate],
+        tape,
+    )?;
+    world.drive_idle(tape)?;
+    if !world.gate_waiters.is_empty() {
+        return Err("the reader reached its gate before the alarm fired".to_string());
+    }
+
+    // Trap the consuming commit in flight.
+    world.hold_next_ltx = true;
+    let arm = world
+        .actor_timers
+        .values()
+        .find(|arm| matches!(&arm.slot, TimerSlot::CellAlarm(cell) if cell == CELL))
+        .cloned()
+        .ok_or_else(|| "the armed cell alarm has no actor timer".to_string())?;
+    world.record_step(
+        tape,
+        Step::AdvanceTime {
+            wall_ms: WALL_START.saturating_add((arm.at_mono_ms - MONO_START) as i64),
+            mono_ms: arm.at_mono_ms,
+        },
+    )?;
+    world.record_step(
+        tape,
+        Step::Actor {
+            ready: ActorReady::Timer {
+                slot: TapeTimerSlot::from(&arm.slot),
+                ordinal: arm.ordinal,
+                payload: TimerPayload::from(&arm.timer),
+            },
+        },
+    )?;
+    world.drive_until(tape, |world| world.held_ltx.is_some())?;
+
+    // The window is genuinely open: the alarm consumed its row and reported a
+    // position, and the reader has not settled yet.
+    if !world.host_events.iter().any(|event| {
+        matches!(
+            event,
+            HostObservation::AlarmFired {
+                cell,
+                position: Some(_),
+                ..
+            } if cell == CELL
+        )
+    }) {
+        return Err("the due alarm consumed no row and reported no write".to_string());
+    }
+    if world.outcomes.len() != 1 {
+        return Err("the reader settled before the alarm's write committed".to_string());
+    }
+
+    // Wake the reader. Its response reveals the alarm's write, so the core
+    // must hold it behind the gate that write opened.
+    world.advance(tape, 5_000)?;
+    world.drive_until(tape, |world| {
+        world.outcomes.len() > 1
+            || world
+                .gate_waiters
+                .keys()
+                .any(|request| world.actor.response_held_for_test(*request))
+    })?;
+    if world.outcomes.len() > 1 {
+        return Err(
+            "O2/#159: a read-only response revealed an alarm's write while that \
+             write's frame was still in flight"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Issue #159: an alarm whose handler calls nothing out still commits a write
+/// — the settle path deletes the consumed row — and while that commit's LTX
+/// frame is in flight, a read-only response that observed it must wait behind
+/// the same gate a request's write would open. An alarm that also calls out
+/// gets a gate from the egress path by accident, which is why the workload
+/// here writes and nothing else.
+fn record_alarm_write_gate(seed: u64) -> Result<RunArtifact, String> {
+    record_alarm_write_gate_with_sabotages(seed, &[])
+}
+
+fn record_alarm_write_gate_with_sabotages(
+    seed: u64,
+    sabotages: &[EngineSabotage],
+) -> Result<RunArtifact, String> {
+    let mut world = World::new_with_sabotages(seed, sabotages)?;
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.drive_idle(&mut tape)?;
+    stage_alarm_write_gate(&mut world, &mut tape)?;
+
+    world.release_held_ltx(&mut tape, false)?;
+    world.drive_until(&mut tape, |world| world.outcomes.len() == 2)?;
+    world.drive_idle(&mut tape)?;
+    if !matches!(&world.outcomes[1], DriverOutcome::Success { .. }) {
+        return Err(format!(
+            "the held reader failed once its frame landed: {:?}",
+            world.outcomes[1]
+        ));
+    }
+    if read_gate_return_count(&world) != 1 {
+        return Err("the reader did not settle through the read gate".to_string());
+    }
+    let remaining_alarm = world
+        .host
+        .alarm_for_test(CELL)
+        .map_err(|error| format!("read the fired alarm row: {error:#}"))?;
+    if remaining_alarm.is_some() {
+        return Err(format!(
+            "the gated alarm left its row behind: {remaining_alarm:?}"
+        ));
+    }
+    if world
+        .actor_timers
+        .values()
+        .any(|arm| matches!(&arm.slot, TimerSlot::CellAlarm(cell) if cell == CELL))
+    {
+        return Err("the alarm re-armed rather than settling behind its gate".to_string());
+    }
+    Ok(RunArtifact {
+        tape,
+        trace_hash: world.oracle.hash(),
+        trace: world.oracle.records,
+        outcomes: world.outcomes,
+    })
+}
+
+/// The other half of the alarm gate: a consuming commit whose frame never
+/// lands. The gate must refuse the reader it is holding rather than release it
+/// against a write the bucket does not have, and reset the cell whose
+/// unreplicated state is now in doubt.
+fn record_alarm_write_gate_unproven(seed: u64) -> Result<RunArtifact, String> {
+    let mut world = World::new(seed)?;
+    let mut tape = DecisionTape {
+        header: tape_header(seed)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.drive_idle(&mut tape)?;
+    stage_alarm_write_gate(&mut world, &mut tape)?;
+
+    let (reader, driver_task) = world
+        .gate_waiters
+        .iter()
+        .next()
+        .map(|(request, task)| (*request, task.clone()))
+        .ok_or_else(|| "the held reader is not on a gate".to_string())?;
+    world.drop_held_ltx(&mut tape)?;
+    world.drive_idle(&mut tape)?;
+
+    // Two deadlines cover this window — the firing alarm's and its gate's —
+    // and either may expire first, so fire whichever the domain has due. The
+    // reader is released by the gate's verdict in both orders.
+    world.advance(&mut tape, 10_001)?;
+    let due: Vec<_> = world
+        .domain
+        .due_timers()
+        .into_iter()
+        .filter(|timer| timer.task.root == "actor/effect")
+        .collect();
+    if due.is_empty() {
+        return Err(format!(
+            "no durability deadline is due; due timers: {:?}",
+            world.domain.due_timers()
+        ));
+    }
+    for timer in due {
+        world.record_step(&mut tape, Step::FireDomainTimer { timer })?;
+    }
+    world
+        .drive_until(&mut tape, |world| world.released_waiters.contains(&reader))
+        .map_err(|error| format!("wait for the unproven gate to answer the reader: {error}"))?;
+    let stopped_before = world.runtime_stops;
+    world.record_step(
+        &mut tape,
+        Step::Poll {
+            task: driver_task.clone(),
+        },
+    )?;
+    world
+        .drive_until_avoiding(&mut tape, &driver_task, |world| {
+            world.runtime_stops > stopped_before
+        })
+        .map_err(|error| format!("wait for the unproven reset: {error}"))?;
+    world.drive_idle(&mut tape)?;
+
+    if !matches!(
+        world.outcomes.get(1),
+        Some(DriverOutcome::Error { request: Some(request), .. }) if *request == reader
+    ) {
+        return Err(format!(
+            "a reader was acknowledged against an unproven alarm write: {:?}",
+            world.outcomes.get(1)
+        ));
+    }
+    // The re-arm `alarm_finished` performs on a failed proof does not survive
+    // the reset that follows it: `StopCause::Reset` clears the cell's alarm
+    // along with the rest of the state this node could not replicate. That is
+    // the point — the local belief died with the writes it belonged to, and
+    // the alarm survives in the bucket wake entry, which this branch never
+    // deletes, plus the durable row a restore brings back. So what must hold
+    // here is that the cell dropped its runtime and kept no local claim.
+    if !matches!(
+        world.actor.phase_for_test(CELL),
+        Some(celld_logic::Phase::Inactive)
+    ) {
+        return Err(format!(
+            "an unproven alarm write left the cell serving: {:?}",
+            world.actor.phase_for_test(CELL)
+        ));
+    }
+    if world
+        .actor_timers
+        .values()
+        .any(|arm| matches!(&arm.slot, TimerSlot::CellAlarm(cell) if cell == CELL))
+    {
+        return Err(
+            "a cell alarm timer outlived the reset that discarded its epoch".to_string(),
+        );
+    }
+    Ok(RunArtifact {
+        tape,
+        trace_hash: world.oracle.hash(),
+        trace: world.oracle.records,
+        outcomes: world.outcomes,
+    })
+}
 fn record_six_channels_with_faults(
     seed: u64,
     model_sabotages: &[ModelSabotage],
@@ -4732,6 +5052,43 @@ fn scripted_host_write_sets_are_request_local() {
     assert_eq!(replayed.trace, first.trace);
     let second = record_request_write_set_isolation(0x51_600f)
         .expect("repeat the request-local write-set schedule");
+    assert_eq!(second.tape, first.tape);
+    assert_eq!(second.trace_hash, first.trace_hash);
+}
+
+#[test]
+fn an_alarm_only_write_holds_a_concurrent_reader_until_its_frame_lands() {
+    let first = record_alarm_write_gate(0x51_a159).expect("run the alarm write-gate schedule");
+    let replayed = replay(&first.tape).expect("replay the alarm write-gate schedule");
+    assert_eq!(replayed.trace_hash, first.trace_hash);
+    assert_eq!(replayed.trace, first.trace);
+    let second = record_alarm_write_gate(0x51_a159).expect("repeat the alarm write-gate schedule");
+    assert_eq!(second.tape, first.tape);
+    assert_eq!(second.trace_hash, first.trace_hash);
+}
+
+#[test]
+fn skipped_alarm_write_gate_tooth_reddens_the_shipping_actor() {
+    record_alarm_write_gate(0x51_a15a).expect("the clean alarm write-gate run is green");
+    let first =
+        record_alarm_write_gate_with_sabotages(0x51_a15a, &[EngineSabotage::SkipAlarmWriteGate])
+            .expect_err("an ungated alarm write must redden the run");
+    let second =
+        record_alarm_write_gate_with_sabotages(0x51_a15a, &[EngineSabotage::SkipAlarmWriteGate])
+            .expect_err("the tooth must fail the same way twice");
+    assert_eq!(first, second);
+    assert!(first.contains("#159"), "unexpected failure: {first}");
+}
+
+#[test]
+fn an_unproven_alarm_write_refuses_its_reader_and_resets_the_cell() {
+    let first = record_alarm_write_gate_unproven(0x51_a15b)
+        .expect("run the unproven alarm write-gate schedule");
+    let replayed = replay(&first.tape).expect("replay the unproven alarm write-gate schedule");
+    assert_eq!(replayed.trace_hash, first.trace_hash);
+    assert_eq!(replayed.trace, first.trace);
+    let second = record_alarm_write_gate_unproven(0x51_a15b)
+        .expect("repeat the unproven alarm write-gate schedule");
     assert_eq!(second.tape, first.tape);
     assert_eq!(second.trace_hash, first.trace_hash);
 }

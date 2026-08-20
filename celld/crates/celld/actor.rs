@@ -2071,15 +2071,19 @@ impl Actor {
                         // round trip there too.
                         crate::asyncrt::spawn(async move {
                             // A consume-delete only ever follows a firing, and
-                            // the FireAlarm path now proves the consuming
-                            // commit durable (and this node still the owner)
-                            // before the core settles the alarm — so by the
-                            // time the core orders this delete, the proof
-                            // already happened. The old sync_refused probe
-                            // asked the same question a second way and was
-                            // wrong more often: it refused for any database
-                            // the replicator never registered, leaving the
-                            // entry to outlive its alarm forever.
+                            // the core orders it from the far side of the
+                            // output gate: `alarm_finished` gates the
+                            // consuming commit, and only a proven
+                            // DurableReached — with C1's ownership read
+                            // behind a bucket proof — lets the alarm settle
+                            // into this reconcile. So by the time this delete
+                            // is ordered, the proof already happened, and
+                            // nothing here decides anything. The old
+                            // sync_refused probe asked the same question a
+                            // second way and was wrong more often: it refused
+                            // for any database the replicator never
+                            // registered, leaving the entry to outlive its
+                            // alarm forever.
                             crate::js::reconcile_wake_entry(&cell, next_alarm_ms, true).await;
                         })
                         .detach();
@@ -2372,64 +2376,58 @@ impl Actor {
                 scheduled_ms,
             } => {
                 if let Some(runtime) = self.host.clone() {
-                    let ownership = self.ownership.clone();
-                    let node = self.state.node().to_string();
                     out.effects.push(Box::pin(async move {
-                        let mut result = runtime
+                        // The shell reports the firing raw: the deadline that
+                        // stands after the handler, whether a wake entry
+                        // covers it, and the position of the consuming
+                        // commit. Proving that commit durable — and this node
+                        // still the owner — is the core's job: it opens the
+                        // same output gate a request's write gets, so one
+                        // question answers for every egress on the cell, and
+                        // the consume-side wake-entry delete leaves only from
+                        // the far side of the proof. On failure the core
+                        // re-arms or resets; either way the entry stays
+                        // discoverable and at-least-once holds.
+                        let result = runtime
                             .fire_alarm(cell.clone(), scheduled_ms)
                             .await
                             .map_err(|error| {
                                 eprintln!("celld alarm dispatch failed: {error:#}");
                                 Failure::Definite
                             });
-                        // An alarm handler's write is gated like a request's:
-                        // prove the consuming commit durable — and this node
-                        // still the owner — before the core learns the alarm
-                        // settled. The consume-side wake-entry delete the core
-                        // then orders always follows a proven commit, which is
-                        // what lets the shell drop the old sync_refused probe.
-                        // On failure the core re-arms the alarm: at-least-once
-                        // holds and the entry stays discoverable.
-                        if let Ok((_, _, Some(position))) = result {
-                            let proven = match runtime.await_durable(&cell, epoch, position).await {
-                                // A fleet proof needs no ownership read —
-                                // the ensemble arbitrated it, the same rule
-                                // the gate applies (CelldAckFence.tla).
-                                Ok((_, celld_logic::ProofSource::Fleet)) => true,
-                                Ok((_, celld_logic::ProofSource::Bucket)) => {
-                                    match ownership.read_owner(&cell).await {
-                                        Ok(Some(record)) => {
-                                            record.node.as_deref() == Some(node.as_str())
-                                                && record.epoch == epoch
-                                        }
-                                        _ => false,
-                                    }
-                                }
-                                Err(error) => {
-                                    eprintln!(
-                                        "celld alarm durability proof failed for \
-                                         {cell} epoch {epoch}: {error:#}"
-                                    );
-                                    false
-                                }
-                            };
-                            if !proven {
-                                result = Err(Failure::Ambiguous);
+                        // The tooth for the gate the core opens below. It
+                        // restores the shape this change replaced: prove the
+                        // commit here, privately, and tell the core nothing —
+                        // so the proof still runs, and every reader of the
+                        // cell is still released against it.
+                        #[cfg(all(test, celld_internal_tests))]
+                        let result = if crate::asyncrt::sabotage_active(
+                            crate::host_services::EngineSabotage::SkipAlarmWriteGate,
+                        ) {
+                            if let Ok((_, _, Some(position))) = result {
+                                let _ = runtime.await_durable(&cell, epoch, position).await;
                             }
-                        }
+                            result.map(|(at_ms, covered, _)| (at_ms, covered, None))
+                        } else {
+                            result
+                        };
                         CompletedEffect::plain(Event::AlarmFinished {
                             op,
+                            cell,
+                            epoch,
                             now_ms: now_ms(),
                             now_mono_ms: crate::asyncrt::mono_ms(),
-                            result: result.map(|(at_ms, covered, _)| (at_ms, covered)),
+                            result,
                         })
                     }));
                 } else {
                     immediate.push_back(Event::AlarmFinished {
                         op,
+                        cell,
+                        epoch,
                         now_ms: now_ms(),
                         now_mono_ms: crate::asyncrt::mono_ms(),
-                        result: Ok((None, true)),
+                        result: Ok((None, true, None)),
                     });
                 }
             }

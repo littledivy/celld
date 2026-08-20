@@ -227,6 +227,18 @@ fn establish_node_lease(state: &mut State, ttl_ms: u64) -> Vec<Effect> {
     )
 }
 
+/// The op, cell, and epoch a firing carries. `Event::AlarmFinished` reports
+/// all three, because the gate the core opens for the consuming commit is
+/// keyed by the cell and epoch the firing was dispatched against.
+fn fired(effect: &Effect) -> (OpId, String, u64) {
+    match effect {
+        Effect::FireAlarm {
+            op, cell, epoch, ..
+        } => (*op, cell.clone(), *epoch),
+        other => panic!("expected a firing alarm: {other:?}"),
+    }
+}
+
 fn op(effect: &Effect) -> OpId {
     match effect {
         Effect::CloseWebSocket { .. } => panic!("a refused socket carries no op"),
@@ -1304,10 +1316,12 @@ fn a_settled_alarm_always_says_what_the_bucket_entry_should_be() {
     let consumed = on_event(
         &mut state,
         Event::AlarmFinished {
-            op: op(&fire),
+            op: fired(&fire).0,
+            cell: fired(&fire).1,
+            epoch: fired(&fire).2,
             now_ms: 1_510,
             now_mono_ms: 561,
-            result: Ok((None, false)),
+            result: Ok((None, false, None)),
         },
     );
     assert_eq!(
@@ -1391,10 +1405,12 @@ fn resident_alarms_are_explicit_versioned_timers_and_never_fire_early() {
         one(without_wake_entry_effects(on_event(
             &mut state,
             Event::AlarmFinished {
-                op: op(&fire),
+                op: fired(&fire).0,
+                cell: fired(&fire).1,
+                epoch: fired(&fire).2,
                 now_ms: 1_510,
                 now_mono_ms: 561,
-                result: Ok((Some(2_000), false)),
+                result: Ok((Some(2_000), false, None)),
             },
         ))),
         Effect::ScheduleTimer {
@@ -1466,10 +1482,12 @@ fn an_unchanged_observation_cannot_redispatch_a_firing_alarm() {
     let consumed = on_event(
         &mut state,
         Event::AlarmFinished {
-            op: op(&fire),
+            op: fired(&fire).0,
+            cell: fired(&fire).1,
+            epoch: fired(&fire).2,
             now_ms: 1_510,
             now_mono_ms: 560,
-            result: Ok((None, true)),
+            result: Ok((None, true, None)),
         },
     );
     assert_eq!(
@@ -3347,11 +3365,18 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                 published.insert(cell, false);
                 Event::RuntimeStopped { op }
             }
-            Effect::FireAlarm { op, .. } => Event::AlarmFinished {
+            // A firing that wrote nothing. Reporting no position keeps this
+            // lease-disabled lane gate-free, which is what the
+            // ReleaseResponse arm above asserts.
+            Effect::FireAlarm {
+                op, cell, epoch, ..
+            } => Event::AlarmFinished {
                 op,
+                cell,
+                epoch,
                 now_ms: now,
                 now_mono_ms: now,
-                result: Ok((None, true)),
+                result: Ok((None, true, None)),
             },
             Effect::Complete { request, result } => {
                 if result == Ok(Route::Local) {

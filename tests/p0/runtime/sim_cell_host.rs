@@ -67,6 +67,16 @@ pub enum CellOp {
         ms: u64,
     },
     Trap,
+    /// A driver settle marker, not a cell operation: settle this request
+    /// through the read side of the output gate, `gate_output(request, None)`.
+    ///
+    /// The shell reports the request's OWN write position, so a handler that
+    /// wrote nothing settles with `None` and trails whatever gate the cell
+    /// already has open. The driver's default settle reports the CELL's
+    /// position instead, so a reader that ran across someone else's write
+    /// gates on that write as if it were its own — which cannot tell a
+    /// registered gate from a missing one (issue #159).
+    ReadGate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -572,6 +582,9 @@ impl SimCellHost {
                 Ok(ScriptEffect::Slept { ms })
             }
             CellOp::Trap => Err(anyhow!("scripted handler trapped")),
+            CellOp::ReadGate => Err(anyhow!(
+                "ReadGate is a driver settle marker, not a cell operation"
+            )),
             CellOp::OutboundFetch => self.escape(cell, epoch, EscapeChannel::Fetch, None, 0, false),
             CellOp::ServiceCall { kind, cancellable } => self.escape(
                 cell,

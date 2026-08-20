@@ -3,12 +3,24 @@
 Status: fixed 2026-08-06 — steps 1 and 2 below are built (the FireAlarm
 path proves the consuming commit durable, and the owner unchanged,
 before the core settles the alarm; the `sync_refused` probe is
-deleted), step 3's `take_delete` re-check is retained. One departure
-from the shape below: the proof is shell-side ordering in the
-`Effect::FireAlarm` handler, not a core-owned `DurableReached` — the
-core still cannot drive it in DST, the same limitation C1 carries,
-and both should migrate into the core together (item 8's write-fencing
-revision). The remaining orphan classes (entries from arms whose
+deleted), step 3's `take_delete` re-check is retained. The one
+departure — the proof was shell-side ordering in the
+`Effect::FireAlarm` handler rather than a core-owned `DurableReached` —
+closed on 2026-08-19. `Event::AlarmFinished` now carries the consuming
+commit's position, `alarm_finished` opens an ordinary `GatedWrite` for
+it, and the alarm settles from `settle_gate`. So the proof is the same
+`AwaitDurable` -> `DurableReached` -> `VerifyOwnership` sequence a
+request's write takes, the DST can drive it, and the hand-rolled C1
+read in the shell — the last of its kind — is gone.
+
+That departure was not only a modelling debt. Because the shell proved
+the commit privately, the core never learned the cell had an unproven
+write, so `read_output` released every concurrent response during the
+proof: an alarm's write was invisible to every output gate (#159). One
+registration answers for all of them, which is the choke point issue
+#146 argues for.
+
+The remaining orphan classes (entries from arms whose
 commit never replicated, and failed consume DELETEs, which are never
 retried) are tracked in
 [`coordination-hardening.md`](coordination-hardening.md) item 10.

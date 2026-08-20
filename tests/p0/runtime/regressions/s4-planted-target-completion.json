@@ -10,7 +10,7 @@
   },
   "seed": 5505026,
   "expected_predicate": "INV-S4-PLANTED-TARGET-COMPLETION",
-  "expected_trace_hash": "04ac3012d538f5cf62c6e92d4326c0c6638eaca26a2a172cea39897f3a9753c9",
+  "expected_trace_hash": "aa472c19ead12db96c973a4137e3d3b38a4e6cb13add526d4a1708acb743fe94",
   "steps": [
     {
       "kind": "actor_start",
@@ -31,7 +31,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 0
@@ -132,7 +132,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 0
@@ -162,7 +162,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 0
@@ -184,7 +184,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 0
@@ -205,7 +205,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 1
@@ -226,7 +226,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 1
@@ -257,7 +257,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 1
@@ -288,7 +288,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 1
@@ -318,7 +318,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 1
@@ -340,7 +340,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 1
@@ -375,7 +375,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -395,7 +395,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -417,7 +417,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 690,
+                "line": 699,
                 "column": 20
               },
               "ordinal": 0
@@ -439,7 +439,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 2
@@ -460,7 +460,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 2
@@ -490,7 +490,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 2
@@ -512,7 +512,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 2
@@ -533,7 +533,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 3
@@ -554,7 +554,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 3
@@ -585,7 +585,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 3
@@ -616,7 +616,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 3
@@ -646,7 +646,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 3
@@ -668,7 +668,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 3
@@ -689,7 +689,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 4
@@ -709,7 +709,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2104,
+              "line": 2108,
               "column": 32
             },
             "ordinal": 0
@@ -729,7 +729,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2104,
+              "line": 2108,
               "column": 32
             },
             "ordinal": 0
@@ -757,7 +757,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2104,
+              "line": 2108,
               "column": 32
             },
             "ordinal": 0
@@ -777,7 +777,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2104,
+              "line": 2108,
               "column": 32
             },
             "ordinal": 0
@@ -785,7 +785,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
-              "line": 836,
+              "line": 849,
               "column": 5
             },
             "ordinal": 0
@@ -805,7 +805,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2104,
+              "line": 2108,
               "column": 32
             },
             "ordinal": 0
@@ -825,7 +825,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 4
@@ -847,7 +847,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 4
@@ -868,7 +868,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 5
@@ -888,7 +888,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 5
@@ -896,7 +896,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
-              "line": 402,
+              "line": 412,
               "column": 26
             },
             "ordinal": 0
@@ -916,7 +916,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 5
@@ -938,7 +938,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 5
@@ -959,7 +959,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -979,7 +979,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -987,7 +987,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
-              "line": 817,
+              "line": 830,
               "column": 9
             },
             "ordinal": 0
@@ -1007,7 +1007,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -1027,7 +1027,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -1035,7 +1035,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
-              "line": 817,
+              "line": 830,
               "column": 9
             },
             "ordinal": 1
@@ -1055,7 +1055,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -1075,7 +1075,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -1083,7 +1083,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
-              "line": 817,
+              "line": 830,
               "column": 9
             },
             "ordinal": 2
@@ -1103,7 +1103,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -1123,7 +1123,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -1131,7 +1131,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/sim_cell_host.rs",
-              "line": 817,
+              "line": 830,
               "column": 9
             },
             "ordinal": 3
@@ -1151,7 +1151,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0
@@ -1173,7 +1173,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 690,
+                "line": 699,
                 "column": 20
               },
               "ordinal": 0
@@ -1195,7 +1195,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 6
@@ -1637,7 +1637,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 6
@@ -1659,7 +1659,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 6
@@ -1680,7 +1680,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 7
@@ -1701,7 +1701,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 7
@@ -1731,7 +1731,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 7
@@ -1752,7 +1752,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 7
@@ -1782,7 +1782,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 1419,
+              "line": 1438,
               "column": 39
             },
             "ordinal": 7
@@ -1804,7 +1804,7 @@
             {
               "site": {
                 "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-                "line": 1419,
+                "line": 1438,
                 "column": 39
               },
               "ordinal": 7
@@ -1825,7 +1825,7 @@
           {
             "site": {
               "file": "$CELLD_PRIVATE_TESTS/p0/runtime/world_s1.rs",
-              "line": 690,
+              "line": 699,
               "column": 20
             },
             "ordinal": 0

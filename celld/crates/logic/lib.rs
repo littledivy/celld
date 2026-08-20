@@ -202,10 +202,28 @@ fn phase_name(phase: &Phase) -> &'static str {
     }
 }
 
-/// One local write response held open by the output gate.
+/// Who waits behind an output gate.
+///
+/// A request holds a response open. A fired alarm holds its own settlement
+/// open, because the core orders the consume-side wake-entry delete from the
+/// far side of the gate: deleting the entry while the consuming commit is
+/// still local would lose both the alarm and the record that could revive it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GateOwner {
+    Request(RequestId),
+    /// The firing alarm's op, and the observation `fire_alarm` made. Both are
+    /// replayed into `alarm_finished` when the gate settles.
+    Alarm {
+        alarm: OpId,
+        at_ms: Option<i64>,
+        covered: bool,
+    },
+}
+
+/// One local write held open by the output gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GatedWrite {
-    request: RequestId,
+    owner: GateOwner,
     cell: CellId,
     epoch: Epoch,
     position: u64,
@@ -889,14 +907,33 @@ impl State {
             }
         }
         for (op, gate) in &self.gated_writes {
-            // A held write keeps its request pinned, so the cell cannot be
-            // evicted underneath the gate and a later write of the same
-            // request can still find it.
-            if self.active_requests.get(&gate.request) != Some(&gate.cell) {
-                return Err(format!(
-                    "gated write op {op} for request {} is not pinned on {:?}",
-                    gate.request, gate.cell
-                ));
+            match &gate.owner {
+                // A held write keeps its request pinned, so the cell cannot be
+                // evicted underneath the gate and a later write of the same
+                // request can still find it.
+                GateOwner::Request(request) => {
+                    if self.active_requests.get(request) != Some(&gate.cell) {
+                        return Err(format!(
+                            "gated write op {op} for request {request} is not pinned on {:?}",
+                            gate.cell
+                        ));
+                    }
+                }
+                // An alarm pins nothing: it is not a request, so it has no
+                // activity to hold. What keeps the cell resident is the
+                // firing state itself, which `shed_candidate` refuses to
+                // evict. The phase is deliberately not asserted here — an
+                // activity fold can retire the firing state while this proof
+                // is still in flight, and the gate that outlives it is then
+                // settled by whichever teardown takes the cell.
+                GateOwner::Alarm { .. } => {
+                    if !self.cells.contains_key(&gate.cell) {
+                        return Err(format!(
+                            "gated alarm write op {op} names a cell that is gone: {:?}",
+                            gate.cell
+                        ));
+                    }
+                }
             }
             for request in &gate.followers {
                 if self.active_requests.get(request) != Some(&gate.cell) {
@@ -1832,8 +1869,26 @@ impl State {
         // handler would, which keeps alarms at-least-once instead of turning
         // a stuck handler into a lost one.
         if matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op) {
-            let now_mono_ms = self.now_mono_ms;
-            self.alarm_finished(op, now_ms, now_mono_ms, Err(Failure::Ambiguous), effects);
+            // The cell comes from the index here, unlike the event, which
+            // carries its own: an expiry that cannot find the op has nothing
+            // to time out, so depending on the index is safe, while the event
+            // cannot depend on it because a fold may retire the firing state
+            // while the write it reports is still unproven. The epoch is read
+            // for completeness and never used — a failure opens no gate, and
+            // the gate is the only thing `alarm_finished` reads it for.
+            let epoch = match cell.phase {
+                Phase::Resident { epoch } => epoch,
+                _ => 0,
+            };
+            let (id, now_mono_ms) = (id.clone(), self.now_mono_ms);
+            self.alarm_finished(
+                op,
+                (id, epoch),
+                now_ms,
+                now_mono_ms,
+                Err(Failure::Ambiguous),
+                effects,
+            );
             return;
         }
         if phase_op(&cell.phase) != Some(op) {
@@ -2202,14 +2257,65 @@ impl State {
         });
     }
 
+    /// Settle a firing alarm, once the commit that consumed it is durable.
+    ///
+    /// The consuming commit is a write like any other, so it takes the same
+    /// output gate a request's write takes. Holding the alarm behind that gate
+    /// is what lets the core order the wake-entry delete safely: the delete
+    /// leaves only from the far side of a proven `DurableReached`, and every
+    /// response that can reveal the same commit trails the same gate through
+    /// `read_output`. The gate is keyed by the cell and epoch the firing was
+    /// dispatched against, because an activity fold can supersede the firing
+    /// state while the write is still unproven.
+    ///
+    /// The gate calls back here with `position: None` once it settles, so the
+    /// second pass runs the ordinary settlement below and cannot re-gate.
+    ///
+    /// `(fired, epoch)` is where the firing was dispatched, carried as a pair
+    /// because neither half means anything without the other.
     fn alarm_finished(
         &mut self,
         op: OpId,
+        (fired, epoch): (CellId, Epoch),
         now_ms: u64,
         now_mono_ms: u64,
-        result: Result<(Option<i64>, bool), Failure>,
+        result: Result<(Option<i64>, bool, Option<u64>), Failure>,
         effects: &mut Vec<Effect>,
     ) {
+        if let Ok((at_ms, covered, Some(position))) = result {
+            if matches!(
+                self.cells.get(&fired).map(|cell| &cell.phase),
+                Some(Phase::Resident { epoch: current }) if *current == epoch
+            ) {
+                let gate = self.op();
+                self.gated_writes.insert(
+                    gate,
+                    GatedWrite {
+                        owner: GateOwner::Alarm {
+                            alarm: op,
+                            at_ms,
+                            covered,
+                        },
+                        cell: fired.clone(),
+                        epoch,
+                        position,
+                        followers: Vec::new(),
+                    },
+                );
+                effects.push(Effect::AwaitDurable {
+                    op: gate,
+                    cell: fired,
+                    epoch,
+                    position,
+                });
+                return;
+            }
+            // The cell no longer runs the epoch this write belongs to, so the
+            // reset or fence that took it has already refused to acknowledge
+            // the write. Settle the alarm below; a superseded op falls out of
+            // `take_cell_op`.
+        }
+        let result = result.map(|(at_ms, covered, _)| (at_ms, covered));
         let Some(id) = self.take_cell_op(op, |cell| {
             matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op)
         }) else {
@@ -3899,11 +4005,9 @@ impl State {
         // A write still on the output gate keeps its request pinned, so the
         // cell cannot be evicted before the write is proven durable. The unpin
         // moves to whichever path drains the last gate for this request.
-        if self
-            .gated_writes
-            .values()
-            .any(|gate| gate.request == request || gate.followers.contains(&request))
-        {
+        if self.gated_writes.values().any(|gate| {
+            gate.owner == GateOwner::Request(request) || gate.followers.contains(&request)
+        }) {
             self.gate_pinned.insert(request);
             return;
         }
@@ -3939,7 +4043,7 @@ impl State {
         self.gated_writes.insert(
             op,
             GatedWrite {
-                request,
+                owner: GateOwner::Request(request),
                 cell: cell.clone(),
                 epoch,
                 position,
@@ -4037,18 +4141,46 @@ impl State {
         } else {
             Err(RequestError::DurabilityUnproven)
         };
-        // Unpin before releasing: the cleanup this ends -- shedding, eviction --
-        // is queued ahead of the response, so a caller that sees its write
-        // acknowledged sees the residency it released too. `activity_finished`
-        // re-checks the gate map, so a request holding a second gated write
-        // simply re-pins itself here.
-        if self.gate_pinned.remove(&gate.request) {
-            self.activity_finished(gate.request, effects);
+        match gate.owner {
+            // Unpin before releasing: the cleanup this ends -- shedding,
+            // eviction -- is queued ahead of the response, so a caller that
+            // sees its write acknowledged sees the residency it released too.
+            // `activity_finished` re-checks the gate map, so a request holding
+            // a second gated write simply re-pins itself here.
+            GateOwner::Request(request) => {
+                if self.gate_pinned.remove(&request) {
+                    self.activity_finished(request, effects);
+                }
+                effects.push(Effect::ReleaseResponse { request, result });
+            }
+            // The alarm settles only now. A proven commit replays the
+            // observation the handler made, which routes through
+            // `alarm_observed` and orders the consume-side wake-entry delete
+            // -- after the proof, by construction. An unproven one takes the
+            // re-arm branch a failed handler takes, so the entry stays
+            // discoverable and at-least-once holds. The replay carries no
+            // position, so it settles rather than opening a second gate.
+            GateOwner::Alarm {
+                alarm,
+                at_ms,
+                covered,
+            } => {
+                let outcome = if proven {
+                    Ok((at_ms, covered, None))
+                } else {
+                    Err(Failure::Ambiguous)
+                };
+                let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+                self.alarm_finished(
+                    alarm,
+                    (gate.cell.clone(), gate.epoch),
+                    now_ms,
+                    now_mono_ms,
+                    outcome,
+                    effects,
+                );
+            }
         }
-        effects.push(Effect::ReleaseResponse {
-            request: gate.request,
-            result,
-        });
         for request in gate.followers {
             if self.gate_pinned.remove(&request) {
                 self.activity_finished(request, effects);
@@ -4092,11 +4224,30 @@ impl State {
             let Some(gate) = self.gated_writes.remove(&op) else {
                 continue;
             };
-            self.gate_pinned.remove(&gate.request);
-            effects.push(Effect::ReleaseResponse {
-                request: gate.request,
-                result: Err(RequestError::DurabilityUnproven),
-            });
+            match gate.owner {
+                GateOwner::Request(request) => {
+                    self.gate_pinned.remove(&request);
+                    effects.push(Effect::ReleaseResponse {
+                        request,
+                        result: Err(RequestError::DurabilityUnproven),
+                    });
+                }
+                // This proof can no longer succeed against a runtime being
+                // discarded, so the alarm settles as a failed handler's does:
+                // re-armed, with the wake entry left in place for the next
+                // activation to find.
+                GateOwner::Alarm { alarm, .. } => {
+                    let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+                    self.alarm_finished(
+                        alarm,
+                        (gate.cell.clone(), gate.epoch),
+                        now_ms,
+                        now_mono_ms,
+                        Err(Failure::Ambiguous),
+                        effects,
+                    );
+                }
+            }
             for request in gate.followers {
                 effects.push(Effect::ReleaseResponse {
                     request,
@@ -4256,10 +4407,16 @@ impl State {
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
         for (_, gate) in std::mem::take(&mut self.gated_writes) {
-            effects.push(Effect::ReleaseResponse {
-                request: gate.request,
-                result: Err(RequestError::NodeFenced),
-            });
+            // An alarm has no response to fail. The per-cell teardown below
+            // retires its firing op and clears the alarm, and the wake entry
+            // is left where it is, so the node that takes the cell next
+            // discovers it and fires again.
+            if let GateOwner::Request(request) = gate.owner {
+                effects.push(Effect::ReleaseResponse {
+                    request,
+                    result: Err(RequestError::NodeFenced),
+                });
+            }
             for request in gate.followers {
                 effects.push(Effect::ReleaseResponse {
                     request,
@@ -4453,10 +4610,12 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         } => state.alarm_observed(&cell, at_ms, covered, now_ms, now_mono_ms, &mut effects),
         Event::AlarmFinished {
             op,
+            cell,
+            epoch,
             now_ms,
             now_mono_ms,
             result,
-        } => state.alarm_finished(op, now_ms, now_mono_ms, result, &mut effects),
+        } => state.alarm_finished(op, (cell, epoch), now_ms, now_mono_ms, result, &mut effects),
         Event::WakeHint { cell } => state.wake_hint(cell, &mut effects),
         Event::WakeHintAt { cell, .. } => state.wake_hint(cell, &mut effects),
         Event::OwnerRead { op, now_ms, result } => {

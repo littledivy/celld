@@ -454,9 +454,20 @@ pub enum Event {
     },
     AlarmFinished {
         op: OpId,
+        /// The cell and epoch the firing was dispatched against. The gate the
+        /// core opens for the consuming commit is keyed by these, and not by
+        /// the alarm's own op: an activity fold can supersede the firing state
+        /// while the handler's write is still unproven, and that write exists
+        /// — and must hold every reader of the cell — regardless.
+        cell: CellId,
+        epoch: Epoch,
         now_ms: u64,
         now_mono_ms: u64,
-        result: Result<(Option<i64>, bool), Failure>,
+        /// The deadline standing after the handler ran, whether a wake entry
+        /// covers it, and the position of the consuming commit if the firing
+        /// wrote. The position is sampled last, so it covers the consume
+        /// itself, and the core proves it durable before the alarm settles.
+        result: Result<(Option<i64>, bool, Option<u64>), Failure>,
     },
     WakeHint {
         cell: CellId,

@@ -179,7 +179,9 @@ impl Sim {
                         self.answer(Event::DurabilityChecked { op, result: Ok(()) });
                     }
                 }
-                Effect::FireAlarm { op, .. } => {
+                Effect::FireAlarm {
+                    op, cell, epoch, ..
+                } => {
                     self.alarm_calls += 1;
                     if self.stall != Stall::FireAlarm {
                         let now_ms = self.now_ms;
@@ -189,9 +191,11 @@ impl Sim {
                             (now_mono_ms, ticket),
                             Event::AlarmFinished {
                                 op,
+                                cell: cell.clone(),
+                                epoch,
                                 now_ms,
                                 now_mono_ms,
-                                result: Ok((None, true)),
+                                result: Ok((None, true, None)),
                             },
                         );
                     }

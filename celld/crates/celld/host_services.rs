@@ -43,6 +43,7 @@ pub enum EngineSabotage {
     FilterRecoveryBundlesByRecordEpoch,
     SealAmnesiacWithoutLossRecord,
     SkipActivationFenceCas,
+    SkipAlarmWriteGate,
 }
 
 /// One resource observation used by the pressure path.
