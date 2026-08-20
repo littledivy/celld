@@ -228,9 +228,9 @@ Fetcher, capability stubs in `env`, awaitable or pipelined properties.
 ## node: imports
 
 `node:` specifiers are always available; the `nodejs_compat` flag is not
-necessary, and celld does not read it. `celld deploy` externalizes
-`node:*` at bundle time. The runtime supplies its own subset (it does not
-use the Wrangler-style unenv polyfills):
+necessary, and celld does not read it. `celld deploy` externalizes `node:*`
+and bare Node built-ins at bundle time. The runtime supplies its own subset
+(it does not use the Wrangler-style unenv polyfills):
 
 - **Implemented**: `node:assert`, `node:async_hooks` (a real
   `AsyncLocalStorage`), `node:buffer`, `node:events`, `node:path`,

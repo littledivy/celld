@@ -247,6 +247,35 @@ assert.deepEqual(unbundledManifest.required_features, ["sqlite-vec-v1"]);
 for (const key of [...s3.objects.keys()]) s3.objects.delete(key);
 s3.preconditions.length = 0;
 
+// Node dependencies use both bare and `node:` builtin specifiers. The
+// bundler must leave bare builtins external, including their subpaths, so a
+// dependency's spelling does not decide whether the Worker can deploy.
+const bareBuiltins = `${workspace}/bare-builtins`;
+await Deno.mkdir(bareBuiltins, { recursive: true });
+await Deno.writeTextFile(
+  `${bareBuiltins}/index.js`,
+  `import os from "os";
+   import { readFile } from "fs/promises";
+   export default { fetch() { return new Response(os.platform() + readFile.name); } };\n`,
+);
+await Deno.writeTextFile(
+  `${bareBuiltins}/wrangler.jsonc`,
+  `{
+    "name": "bare-builtins",
+    "main": "index.js",
+    "compatibility_date": "2026-08-19"
+  }`,
+);
+const bare = await deploy(bareBuiltins, esbuild, s3.origin());
+assert.equal(bare.code, 0, `bare builtin deploy failed:\n${bare.output}`);
+const bareVersion = bare.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];
+assert.ok(bareVersion, `no version in output:\n${bare.output}`);
+const bareBundle = s3.text(`deploy/bare-builtins/${bareVersion}/index.js`);
+assert.match(bareBundle, /from "os"/);
+assert.match(bareBundle, /from "fs\/promises"/);
+for (const key of [...s3.objects.keys()]) s3.objects.delete(key);
+s3.preconditions.length = 0;
+
 const first = await deploy(project, esbuild, s3.origin());
 assert.equal(first.code, 0, `deploy failed:\n${first.output}`);
 const version = first.output.match(/Current Version ID: ([0-9a-f]{16})/)?.[1];

@@ -1377,6 +1377,11 @@ fn run_esbuild(root: &Path, entry: &str) -> anyhow::Result<BundleOutput> {
         .arg("--conditions=workerd,worker,browser")
         .arg("--external:node:*")
         .arg("--external:cloudflare:*")
+        .args(
+            crate::js::BARE_NODE_BUILTINS
+                .iter()
+                .map(|specifier| format!("--external:{specifier}")),
+        )
         // Wasm becomes a sibling module (Wrangler's CompiledWasm rule). The
         // `copy` loader makes esbuild resolve each wasm import like any other
         // import (importer-relative, node_modules, deduplicated) and rewrite
