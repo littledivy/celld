@@ -881,6 +881,16 @@ fn assert_connection_inventory(events: &[PersistenceEvent]) {
     );
 }
 
+/// Break the shipping World's simulated task and timer cycles on every exit.
+struct ShippingDomainTeardown<'a>(&'a Domain);
+
+impl Drop for ShippingDomainTeardown<'_> {
+    fn drop(&mut self) {
+        self.0.quarantine();
+        self.0.teardown_quarantined();
+    }
+}
+
 fn shipping_connection_inventory() -> Result<Vec<PersistenceEvent>, String> {
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let scope = PersistenceScope::new(directory.path()).map_err(|error| error.to_string())?;
@@ -890,6 +900,7 @@ fn shipping_connection_inventory() -> Result<Vec<PersistenceEvent>, String> {
         1_800_000_000_000,
         1_000,
     );
+    let teardown = ShippingDomainTeardown(&domain);
     let store = Arc::new(SimStore::new(2));
     let backing: Arc<dyn ObjectStore> = Arc::new(store.automatic_node("s5a-shipping", 0));
     let host = domain.enter(|| SimCellHost::new(directory.path(), backing, None, 0));
@@ -916,7 +927,16 @@ fn shipping_connection_inventory() -> Result<Vec<PersistenceEvent>, String> {
     });
     drive_domain(&domain, task)?
         .map_err(|error| format!("exercise the shipping VFS inventory: {error:#}"))?;
-    Ok(scope.events())
+    // Freeze the inventory before SQLite destructors can add cleanup I/O.
+    let events = scope.events();
+    drop(teardown);
+    let retained = scope.retained_owners();
+    if retained != 0 {
+        return Err(format!(
+            "the shipping World retained {retained} persistence owner(s) after teardown"
+        ));
+    }
+    Ok(events)
 }
 
 fn drive_domain<T>(domain: &Domain, task: asyncrt::TaskHandle<T>) -> Result<T, String>

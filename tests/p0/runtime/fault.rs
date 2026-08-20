@@ -247,6 +247,15 @@ impl PersistenceScope {
         Ok(Self { inner })
     }
 
+    /// Count owners that can delay this scope's process-global gate release.
+    pub(crate) fn retained_owners(&self) -> usize {
+        // Exclude transient upgrades for unrelated paths while counting.
+        let scopes = persistence_scopes().lock().unwrap();
+        let retained = Arc::strong_count(&self.inner).saturating_sub(1);
+        drop(scopes);
+        retained
+    }
+
     /// Reset SQLite's process PRNG to a tape-derived seed. SQLite caches a
     /// process-global PRNG above xRandomness, so the VFS callback alone cannot
     /// make rollback-journal nonces and WAL salts byte-identical on replay.
