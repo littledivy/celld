@@ -826,9 +826,10 @@ pub(super) fn op_ws_bind_target(
             })
             .is_ok()
     });
-    // Nothing awaits the outcome: the socket is already open, so there is no
-    // handshake for JS to wait on. The reply is still consumed, so a pipe
-    // that fails to start closes the socket rather than going quiet.
+    // Nothing observes the outcome: the socket is already open, so there is
+    // no handshake for JS to await. The task keeps the reply receiver alive
+    // until the connector answers. A bind failure drops the pull sender, so
+    // `op_ws_next` reports the caller socket as abnormally closed.
     asyncrt::enqueue(async move {
         if !sent {
             return Err::<String, String>("no outbound WebSocket channel".into());

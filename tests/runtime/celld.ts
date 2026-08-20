@@ -3277,12 +3277,16 @@ Deno.test("celld carries a WebSocket upgrade back to a Worker that keeps it", as
     `import { DurableObject } from "cloudflare:workers";
     export class SocketCell extends DurableObject {
       constructor(state, env) { super(state, env); this.state = state; }
-      fetch(request) {
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/close") {
+          return Response.json(await this.state.storage.get("close") ?? null);
+        }
         if (request.headers.get("Upgrade") !== "websocket") {
           return new Response("expected an upgrade", { status: 426 });
         }
         const hibernate =
-          new URL(request.url).searchParams.get("mode") === "hibernate";
+          url.searchParams.get("mode") === "hibernate";
         const pair = new WebSocketPair();
         const client = pair[0], server = pair[1];
         if (hibernate) {
@@ -3299,10 +3303,18 @@ Deno.test("celld carries a WebSocket upgrade back to a Worker that keeps it", as
         return new Response(null, { status: 101, webSocket: client });
       }
       webSocketMessage(socket, message) { socket.send("echo:" + message); }
+      async webSocketClose(socket, code, reason, wasClean) {
+        await this.state.storage.put("close", { code, reason, wasClean });
+        socket.close(code, reason);
+      }
     }
     export default {
       async fetch(request, env) {
-        const mode = new URL(request.url).searchParams.get("mode") ?? "regular";
+        const url = new URL(request.url);
+        if (url.pathname === "/close") {
+          return env.SOCKET_CELL.getByName("kept").fetch("https://cell/close");
+        }
+        const mode = url.searchParams.get("mode") ?? "regular";
         const response = await env.SOCKET_CELL.getByName("kept")
           .fetch(new Request("https://cell/ws?mode=" + mode, {
             headers: { Upgrade: "websocket" },
@@ -3325,6 +3337,7 @@ Deno.test("celld carries a WebSocket upgrade back to a Worker that keeps it", as
         });
         socket.send("ping");
         const outcome = await settled;
+        if (mode === "hibernate") socket.close(4201, "caller complete");
         return new Response(JSON.stringify({ outcome, frames }));
       },
     };`,
@@ -3384,6 +3397,17 @@ Deno.test("celld carries a WebSocket upgrade back to a Worker that keeps it", as
       // The greeting was queued first, so it must still arrive first.
       assertEquals(body.frames, ["greeting", "echo:ping"], mode);
     }
+    const closeDeadline = Date.now() + 5_000;
+    let close: { code: number; reason: string; wasClean: boolean } | null = null;
+    while (close === null && Date.now() < closeDeadline) {
+      close = await (await fetch(`${origin}/close`)).json();
+      if (close === null) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assertEquals(close, {
+      code: 4201,
+      reason: "caller complete",
+      wasClean: true,
+    });
   } finally {
     await stop(child, origin);
     await s3.server.shutdown();
