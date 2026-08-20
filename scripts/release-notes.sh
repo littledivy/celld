@@ -28,6 +28,10 @@ DEADLINE_S=${CELLD_NOTES_DEADLINE_S:-420}
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 release_author="ry@tinyclouds.org"
+excluded_coauthors=(
+  "Claude Fable 5 <noreply@anthropic.com>"
+  "Claude Opus 5 (1M context) <noreply@anthropic.com>"
+)
 
 work=${1:-$(mktemp -d)}
 rm -rf "$work"
@@ -164,7 +168,9 @@ if [ -n "$previous" ]; then
               git log --format='%b' "$previous"..HEAD |
                 sed -n 's/^[Cc]o-[Aa]uthored-[Bb]y: *//p'; } |
     sed 's/[[:space:]]*$//' | sort -u |
-    { grep -vF "$release_author" || true; })
+    { grep -vF -e "$release_author" \
+        -e "${excluded_coauthors[0]}" \
+        -e "${excluded_coauthors[1]}" || true; })
   if [ -n "$authors" ]; then
     printf '\n'
     printf '%s\n' "$authors" | sed 's/^/Co-authored-by: /'

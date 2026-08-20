@@ -304,6 +304,23 @@ not follow to a v0.2.0 node; and v0.2.0 compacts replicated data into
 block objects that a v0.1.0 reader can not restore. A fleet must not
 mix the two versions.
 
+The upgrade from v0.2.1 to v0.3.0 can use a rolling update. v0.3.0 changes
+the default durability from `bucket` to `fleet`. A single node keeps the
+v0.2.1 behavior, and a fleet of two or more nodes activates fleet replication
+automatically.
+
+Stage the v0.3.0 binary on every node, and restart one node at a time. Wait for
+the replacement to report healthy before you restart the next node. A mixed
+fleet stays safe, but a v0.3.0 node cannot replicate to a v0.2.x peer. The
+v0.3.0 node therefore acknowledges writes through the bucket and retries until
+the peer runs v0.3.0.
+
+Do not start a v0.2.x binary after that node runs v0.3.0 unless the shutdown log
+contains `node-log close: sealed epoch`. A graceful stop attempts this seal.
+A stop under load can leave the record open. A v0.2.x binary cannot read writes
+that wait in the replicated log or bundle objects, so this downgrade can lose
+acknowledged writes.
+
 The internal listener also provides an alpha operator API. `/state` reports the
 node state, and `POST /shutdown` starts the same graceful handoff. The
 `POST /shutdown?handoff=preserve` request prepares a clean same-node reload and

@@ -174,10 +174,11 @@ need_config() {
     echo "LAB_DIAGNOSE_TIMEOUT_S must be a positive integer" >&2
     exit 2
   fi
-  local flag
+  local flag flag_value_quoted
   for flag in LAB_OTEL LAB_LTX_COMPACTION LAB_SSH_VIA_OVERLAY LAB_VULTR_REAPER_ARMED; do
     if [[ "${!flag}" != 0 && "${!flag}" != 1 ]]; then
-      echo "$flag must be 0 or 1, not ${!flag@Q}" >&2
+      printf -v flag_value_quoted '%q' "${!flag}"
+      echo "$flag must be 0 or 1, not $flag_value_quoted" >&2
       exit 2
     fi
   done

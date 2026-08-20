@@ -315,7 +315,7 @@ TUNING:
 EXPERIMENTAL:
   CELLD_DURABILITY                `fleet` acks writes at follower-fsync
                                   quorum and tiers to the bucket behind
-                                  (default: `bucket`, every ack in storage)
+                                  (default: `fleet`; `bucket` waits for storage)
   CELLD_WORKER_LOADER             Worker Loader binding name for Code Mode
   CELLD_AI_BINDING, CELLD_AI_URL  AI binding name and endpoint
 
