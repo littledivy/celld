@@ -1009,6 +1009,20 @@ fn immediate_drop_crash_tooth_reddens_the_wal_recovery_probe() {
 }
 
 #[test]
+fn every_data_filesystem_must_fit_the_fleet_scope_limit() {
+    let required = celld_logic::cell::MAX_CELL_SCOPE;
+    crate::runtime::require_cell_scope_name_max(required).unwrap();
+    let error = crate::runtime::require_cell_scope_name_max(required - 1).unwrap_err();
+    assert!(
+        error.to_string().contains(&format!(
+            "supports {}-byte names, but celld requires {required}",
+            required - 1
+        )),
+        "unexpected refusal: {error:#}"
+    );
+}
+
+#[test]
 fn clean_reload_preparation_preserves_local_state_and_marker_is_one_shot() {
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(SimStore::new(2));

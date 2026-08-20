@@ -48,10 +48,20 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// Inverse of `entry_key`: (due minute floor in ms, cell scope).
+///
+/// The scope is the remainder of a bucket key, so it is the one place a scope
+/// enters celld without passing a route. `due_scan` sends it as a `WakeHint`,
+/// which reaches the ownership CAS and `Effect::Restore` exactly as a request
+/// does, so it carries the same charset fence. An entry that fails the fence is
+/// ignored rather than repaired: it cannot name a cell this node can serve, and
+/// a bad entry left by an older node would otherwise replay on every tick.
 pub fn parse_entry_key(key: &str) -> Option<(i64, String)> {
     let rest = key.strip_prefix("wake/")?;
     let (minute, cell) = rest.split_at(rest.char_indices().nth(16)?.0);
     let cell = cell.strip_prefix('/')?;
+    if !crate::cell::valid_cell_scope(cell) {
+        return None;
+    }
     let y: i64 = minute.get(0..4)?.parse().ok()?;
     let mo: u32 = minute.get(5..7)?.parse().ok()?;
     let d: u32 = minute.get(8..10)?.parse().ok()?;

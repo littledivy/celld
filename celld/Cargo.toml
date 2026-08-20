@@ -64,6 +64,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 lz4_flex = { version = "0.11", features = ["frame"] }
 md-5 = "0.10"
+nix = { version = "0.31", features = ["feature", "fs"] }
 object_store = { version = "0.11", default-features = false }
 # The native column-writer API only: no `arrow` feature, so the arrow
 # crate stack stays out of the binary. Revisit only if the telemetry

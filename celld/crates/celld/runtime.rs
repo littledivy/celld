@@ -75,6 +75,32 @@ pub fn write_clean_reload_marker(
     Ok(())
 }
 
+fn require_cell_scope_capacity(data_dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("create data directory {}", data_dir.display()))?;
+    let directory = std::fs::File::open(data_dir)
+        .with_context(|| format!("open data directory {}", data_dir.display()))?;
+    let reported = nix::unistd::fpathconf(&directory, nix::unistd::PathconfVar::NAME_MAX)
+        .with_context(|| format!("read NAME_MAX for {}", data_dir.display()))?
+        .with_context(|| {
+            format!(
+                "the filesystem does not report NAME_MAX for {}",
+                data_dir.display()
+            )
+        })?;
+    let name_max = usize::try_from(reported).context("NAME_MAX does not fit usize")?;
+    require_cell_scope_name_max(name_max)
+}
+
+pub(crate) fn require_cell_scope_name_max(name_max: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        name_max >= celld_logic::cell::MAX_CELL_SCOPE,
+        "the data filesystem supports {name_max}-byte names, but celld requires {}",
+        celld_logic::cell::MAX_CELL_SCOPE
+    );
+    Ok(())
+}
+
 fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
     aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
 }
@@ -534,6 +560,7 @@ impl RuntimeManager {
             region,
             crons,
         } = options;
+        require_cell_scope_capacity(&data_dir)?;
         init_v8();
 
         let node: Arc<str> = Arc::from(node);
@@ -658,6 +685,10 @@ impl RuntimeManager {
     /// path component and as an object-store key, so the charset gate runs
     /// first. Without it a scope carries its own path segments and `db_path`
     /// walks out of the data directory through them.
+    ///
+    /// The fleet-wide storage gate runs a second time on the composed scope. A
+    /// bare id takes a class prefix, so the scope that reaches storage is the
+    /// value that must fit.
     pub fn cell_scope(&self, id: &str) -> anyhow::Result<String> {
         if !celld_logic::cell::valid_cell_scope(id) {
             return Err(anyhow!("cell id is not a well-formed scope"));
@@ -668,7 +699,11 @@ impl RuntimeManager {
         let class = self.default_do_class.as_deref().ok_or_else(|| {
             anyhow!("a bare cell id requires exactly one configured Durable Object class")
         })?;
-        Ok(format!("{class}:{id}"))
+        let scope = format!("{class}:{id}");
+        if !celld_logic::cell::valid_cell_scope(&scope) {
+            return Err(anyhow!("cell id is not a well-formed scope"));
+        }
+        Ok(scope)
     }
 
     pub async fn fetch_worker(

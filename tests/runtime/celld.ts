@@ -6392,6 +6392,138 @@ Deno.test("celld refuses a cell scope that would escape the data directory", asy
   }
 });
 
+Deno.test("celld refuses a bare traversal scope on the unprefixed routes", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
+  );
+  // The data directory is nested, so its parent is a directory this test owns
+  // and can assert on. A bare `..` climbs exactly one level, so the parent is
+  // where the escape lands.
+  const base = await Deno.makeTempDir({ prefix: "celld-dotdot-" });
+  const dataDir = `${base}/data`;
+  await Deno.mkdir(dataDir);
+  const { child, origin, internalOrigin } = await start({
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_WORKERS: "2",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  try {
+    // `/do/` prefixes a bare id with the class, so `..` becomes the literal
+    // `Counter:..` and stays put. `/cell/` and `/evict/` do not prefix, so the
+    // scope reaches `db_path` as `..` and `data_dir.join("..")` is the parent.
+    // The charset admits `..` — it is one component — so only the name check
+    // stands between this request and a write outside the data directory.
+    assertEquals(await rawRequestStatus(internalOrigin, "/cell/.."), 400);
+    assertEquals(await rawRequestStatus(internalOrigin, "/evict/.."), 400);
+    assertEquals(await rawRequestStatus(internalOrigin, "/cell/."), 400);
+
+    assertEquals(
+      (await Array.fromAsync(Deno.readDir(base)))
+        .map((entry) => entry.name)
+        .sort(),
+      ["data"],
+      "nothing may be created beside the data directory",
+    );
+    assertEquals((await internalJson(origin, "/state")).body.residents, []);
+
+    // The fence must not cost a legitimate scope on the same routes.
+    assertEquals(
+      (await internalJson(origin, "/cell/Counter:ok")).body.route,
+      "local",
+    );
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(base, { recursive: true });
+  }
+});
+
+Deno.test("celld applies the fleet length bound to the scope the class prefix makes", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-scope-length-" });
+  const { child, origin, internalOrigin } = await start({
+    ...s3Environment(s3, "node-scope-length"),
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_WORKERS: "2",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  // `/do/` prefixes a bare id with the class, so the scope that reaches storage
+  // is longer than the id the gate sees first. The bound is fleet-wide, so the
+  // same cell scope is valid or invalid on every node that can join the fleet.
+  const maxScope = 255;
+  const prefix = "Counter:".length;
+  try {
+    // One byte over once the prefix is on. Gating the id alone admits this,
+    // the ownership CAS commits cells/<scope>/own.json durably, and only then
+    // does create_dir_all fail — an owned cell that can never start.
+    assertEquals(
+      await rawRequestStatus(
+        internalOrigin,
+        `/do/${"a".repeat(maxScope - prefix + 1)}`,
+      ),
+      400,
+    );
+    assertEquals((await internalJson(origin, "/state")).body.residents, []);
+    assertEquals(
+      [...s3.objects.keys()].filter((key) => key.endsWith("/own.json")),
+      [],
+      "a refused scope may not commit ownership",
+    );
+    assertEquals(
+      await Array.fromAsync(Deno.readDir(dataDir)),
+      [],
+      "a refused scope may not leave a directory behind",
+    );
+
+    // Exactly the bound with the prefix on must still serve, so the fence
+    // costs no id a client can legitimately use.
+    const longest = "a".repeat(maxScope - prefix);
+    assertEquals(await (await fetch(`${internalOrigin}/do/${longest}`)).text(), "1");
+    assertEquals(
+      (await Array.fromAsync(Deno.readDir(dataDir))).map((entry) => entry.name),
+      [`Counter:${longest}`],
+      "the longest admitted scope becomes a directory",
+    );
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+    await s3.server.shutdown();
+  }
+});
+
+Deno.test("celld ignores a wake scope above the fleet storage limit", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
+  );
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-wake-scope-length-" });
+  const oversized = "a".repeat(256);
+  s3.seed(`wake/2020-01-01T00:00/${oversized}`, new Uint8Array());
+  const { child, origin } = await start({
+    ...s3Environment(s3, "node-wake-scope-length"),
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DATA_DIR: dataDir,
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assertEquals(
+      [...s3.objects.keys()].filter((key) => key.endsWith("/own.json")),
+      [],
+      "an unusable wake scope may not commit ownership",
+    );
+    assertEquals((await internalJson(origin, "/state")).body.residents, []);
+  } finally {
+    await stop(child, origin);
+    await Deno.remove(dataDir, { recursive: true });
+    await s3.server.shutdown();
+  }
+});
+
 Deno.test("celld routes a production Durable Object namespace binding through the core", async () => {
   const scriptPath = decodeURIComponent(
     new URL("../fixtures/celld/counter.js", import.meta.url).pathname,

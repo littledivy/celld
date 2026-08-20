@@ -375,6 +375,10 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             attempts: 0,
         });
     let operation = async {
+        anyhow::ensure!(
+            celld_logic::cell::valid_cell_scope(&scope),
+            "cell scope is malformed or exceeds the fleet storage limit"
+        );
         let mut dispatcher = celld_logic::routing::Dispatcher::default();
         loop {
             if let Some(timing) = websocket_timing.as_mut() {
@@ -651,6 +655,10 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
         reply,
     } = call;
     let result = async {
+        anyhow::ensure!(
+            celld_logic::cell::valid_cell_scope(&scope),
+            "cell scope is malformed or exceeds the fleet storage limit"
+        );
         let mut dispatcher = celld_logic::routing::Dispatcher::default();
         loop {
             let Routed { request, route } = app

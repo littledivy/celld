@@ -92,17 +92,29 @@ fn valid_cell_scope_admits_the_shapes_that_actually_occur() {
     // `$` is a legal JavaScript identifier character, so a legal class name.
     assert!(cell::valid_cell_scope("My$Class:room_42.v1"));
     assert!(
-        cell::valid_cell_scope(&"a".repeat(512)),
-        "exactly 512 taken"
+        cell::valid_cell_scope(&"a".repeat(cell::MAX_CELL_SCOPE)),
+        "exactly the fleet storage limit taken"
     );
+}
+
+/// A scratch directory this test run alone owns. `std::env::temp_dir()` is
+/// shared, so a fixed name collides with a concurrent run on the same host —
+/// two checkouts, or a CI matrix on one runner — and a run that panics before
+/// its cleanup leaves the next one asserting against stale directories. The
+/// process id plus the tag is unique per run, and the tree is cleared on entry
+/// in case a recycled process id inherits one.
+fn scratch_dir(tag: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("celld-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    path
 }
 
 #[test]
 fn valid_cell_scope_rejects_anything_that_could_carry_a_path_segment() {
     assert!(!cell::valid_cell_scope(""), "empty rejected");
     assert!(
-        !cell::valid_cell_scope(&"a".repeat(513)),
-        "over 512 rejected"
+        !cell::valid_cell_scope(&"a".repeat(cell::MAX_CELL_SCOPE + 1)),
+        "one byte over the fleet storage limit rejected"
     );
     assert!(
         !cell::valid_cell_scope("Z:../../../../tmp/pwn"),
@@ -123,6 +135,64 @@ fn valid_cell_scope_rejects_anything_that_could_carry_a_path_segment() {
         "percent rejected"
     );
     assert!(!cell::valid_cell_scope("Counter:a\nb"), "newline rejected");
+    assert!(
+        !cell::valid_cell_scope(".."),
+        "a bare `..` clears the charset but is the one component the filesystem \
+         resolves upward, and /cell/, /evict/, the peer routes and the wake \
+         index all reach db_path without a class prefix"
+    );
+    assert!(!cell::valid_cell_scope("."), "a bare `.` rejected with it");
+}
+
+/// `Path::parent` is lexical, so it reports `<base>/..` as sitting under
+/// `<base>` and the one-component check below cannot see the escape. Resolve
+/// the join instead, against a base that exists. The scopes are the same shapes
+/// that check covers, so a scope admitted in future is fenced by both.
+#[test]
+fn no_admitted_scope_resolves_above_its_base() {
+    let base = scratch_dir("scope-fence");
+    let inner = base.join("data");
+    std::fs::create_dir_all(&inner).expect("create the base");
+    let canonical_inner = inner.canonicalize().expect("canonicalize the base");
+    for scope in [
+        "..",
+        ".",
+        "Counter:..",
+        "Counter:...",
+        "..$",
+        "Counter:counter-a",
+        "new-cell",
+    ] {
+        if !cell::valid_cell_scope(scope) {
+            continue;
+        }
+        let joined = canonical_inner.join(scope);
+        std::fs::create_dir_all(&joined).expect("create the scope directory");
+        let resolved = joined.canonicalize().expect("canonicalize the join");
+        assert!(
+            resolved.starts_with(&canonical_inner),
+            "{scope} resolves to {resolved:?}, outside {canonical_inner:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The wake index is the one place a scope enters without passing a route, so
+/// the fence must hold there too: a poisoned entry replays on every tick.
+#[test]
+fn a_wake_entry_cannot_smuggle_a_traversal_scope() {
+    use celld_logic::wake::parse_entry_key;
+    assert_eq!(
+        parse_entry_key("wake/2026-08-13T00:00/../../../tmp/pwn"),
+        None,
+        "a traversal in a bucket key must not become a scope"
+    );
+    assert_eq!(parse_entry_key("wake/2026-08-13T00:00/.."), None);
+    assert_eq!(
+        parse_entry_key("wake/2026-08-13T00:00/Counter:ok"),
+        Some((1_786_579_200_000, "Counter:ok".to_string())),
+        "a well-formed entry still parses"
+    );
 }
 
 /// The charset is a fence around a filesystem behaviour, so assert the

@@ -890,14 +890,23 @@ mod tests {
 
     #[test]
     fn entry_keys_round_trip() {
+        // The fixture is a scope the charset fence admits. It used to carry a
+        // `/`, which no scope can: every route rejects one, so such a key could
+        // only ever have come from a poisoned bucket, and `parse_entry_key` now
+        // refuses to turn it back into a scope.
         for due in [0i64, 1_784_896_496_789, 1_709_164_800_000] {
-            let key = entry_key(due, "Agent:abc/def");
+            let key = entry_key(due, "Agent:abc.def");
             let (minute_ms, cell) = parse_entry_key(&key).unwrap();
-            assert_eq!(cell, "Agent:abc/def");
+            assert_eq!(cell, "Agent:abc.def");
             assert_eq!(minute_ms, due.div_euclid(60_000) * 60_000);
         }
         assert_eq!(parse_entry_key("wake/garbage"), None);
         assert_eq!(parse_entry_key("deploy/x"), None);
+        assert_eq!(
+            parse_entry_key("wake/2026-07-24T12:34/Agent:abc/def"),
+            None,
+            "a key whose scope carries a path segment is not a scope"
+        );
     }
 
     #[test]

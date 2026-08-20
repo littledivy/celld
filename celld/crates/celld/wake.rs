@@ -39,10 +39,16 @@ pub fn resident_ms() -> i64 {
 /// Scan the due wake buckets: used by the boot-time orphan scan and the
 /// Phase 3 waker tick. The whole `wake/` prefix is listed and filtered
 /// locally; entries are deleted as their alarms are consumed, so the listing
-/// stays O(armed entries).
+/// stays O(armed entries) plus any entry that `parse_entry_key` rejects with
+/// the fleet-wide scope fence.
 /// Due entries as (cell, minute_ms). The minute is carried out so a reviving
 /// node can adopt the entry it acted on: without it, a cell whose restored
 /// truth has no alarm leaves the entry that woke it in the bucket forever.
+///
+/// A rejected entry is skipped and never adopted, so nothing deletes it and
+/// every listing carries it. That is the intended trade: such an entry can only
+/// come from a bucket writer that bypassed every route, and deleting on a parse
+/// failure would let one bad listing reap live entries.
 pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
     let mut due = Vec::new();
     let objects = match bucket.list("wake/").await {
