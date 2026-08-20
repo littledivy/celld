@@ -1728,6 +1728,56 @@ fn amnesiac_loss_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), S
     Ok((loss, world.trace_hash()))
 }
 
+/// Repeat the S3 fragment-retention and amnesia-policy scenarios. These
+/// scenarios run in separate policy Worlds, so they do not claim to share the
+/// physical crash image exercised by S5b.
+pub(crate) fn s5b_policy_scenarios_repeat_exactly() -> Result<String, String> {
+    let scenarios = [
+        (
+            "fragment-retained",
+            true,
+            fragment_gc_scenario(0x5b_5101, false)?,
+            fragment_gc_scenario(0x5b_5101, false)?,
+        ),
+        (
+            "fragment-collected-tooth",
+            false,
+            fragment_gc_scenario(0x5b_5102, true)?,
+            fragment_gc_scenario(0x5b_5102, true)?,
+        ),
+        (
+            "amnesia-loss-recorded",
+            true,
+            amnesiac_loss_scenario(0x5b_5103, false)?,
+            amnesiac_loss_scenario(0x5b_5103, false)?,
+        ),
+        (
+            "amnesia-loss-record-tooth",
+            false,
+            amnesiac_loss_scenario(0x5b_5104, true)?,
+            amnesiac_loss_scenario(0x5b_5104, true)?,
+        ),
+    ];
+    let mut hasher = Sha256::new();
+    for (label, expected, first, second) in scenarios {
+        if first != second {
+            return Err(format!(
+                "S5b {label} policy trace did not repeat exactly: {first:?} != {second:?}"
+            ));
+        }
+        if first.0 != expected {
+            return Err(format!(
+                "S5b {label} policy returned {}, expected {expected}",
+                first.0
+            ));
+        }
+        hasher.update(label.as_bytes());
+        hasher.update([u8::from(first.0)]);
+        hasher.update(first.1.as_bytes());
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 fn takeover_interlock_scenario(seed: u64, sabotage: bool) -> Result<(u64, String), String> {
     let fault = sabotage.then_some((0, EngineSabotage::SkipTakeoverInterlock));
     let mut world = FleetWorld::new_with_sabotage(seed, fault)?;

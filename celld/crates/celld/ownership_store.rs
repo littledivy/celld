@@ -459,6 +459,7 @@ async fn load_json<T: for<'de> Deserialize<'de>>(
     Ok(Some((value, etag)))
 }
 
+#[allow(clippy::disallowed_methods)] // `/proc` is host telemetry, not node storage.
 fn process_load(live: &LiveLoad) -> NodeLoadWire {
     // One sample for both numbers. Reading the resident set size here and the
     // in-use figure from a value the actor wrote on its own timer would publish

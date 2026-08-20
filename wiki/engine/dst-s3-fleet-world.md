@@ -1,6 +1,7 @@
 # Whole-system DST S3 fleet World
 
-Status: implemented on the current S2 checkpoint, 2026-08-19.
+Status: implemented and current through the S5b filesystem checkpoint,
+2026-08-20.
 
 S3 runs two or three complete node executors in one deterministic World. Each
 node has its own incarnation domain, Actor, clocks, RNG streams, host services,
@@ -145,7 +146,7 @@ The stage uses one libtest thread and defaults `CELLD_S3_SEEDS` to 64.
 
 The S3 module passes 35 ordinary tests, and the private gate also runs the
 serial 64-seed sweep. The TLA+ fast set returns every pinned pass and
-expected-fail verdict. The boundary audit reports 405 classified sites and
+expected-fail verdict. The boundary audit reports 661 classified sites and
 zero unclassified sites, including the six member-transport markers.
 
 The local acceptance also runs both Rust formatters and strict Clippy gates,

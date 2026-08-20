@@ -178,6 +178,7 @@ impl ProcessLoadSampler {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // `/proc` is host telemetry, not node storage.
 fn process_cpu_ticks() -> Option<u64> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     let fields = stat

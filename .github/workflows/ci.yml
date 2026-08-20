@@ -310,6 +310,7 @@ jobs:
           CELLD_CONFORMANCE_WORLD_S3_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s3.rs
           CELLD_CONFORMANCE_WORLD_S4_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s4.rs
           CELLD_CONFORMANCE_WORLD_S5A_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s5a.rs
+          CELLD_CONFORMANCE_WORLD_S5B_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s5b.rs
         run: cargo check --locked -p celld --all-targets
 
   dst-t0:

@@ -1,5 +1,6 @@
 //! Host facilities that can affect LTX scheduling or timestamps.
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,172 @@ type NowUnixMillis = dyn Fn() -> i64 + Send + Sync;
 type FileAge = dyn Fn(&Path) -> io::Result<Duration> + Send + Sync;
 type ReadFile = dyn Fn(PathBuf) -> HostFuture<io::Result<Vec<u8>>> + Send + Sync;
 type RunBlocking = dyn Fn(BlockingJob) -> HostFuture<Result<(), HostTaskError>> + Send + Sync;
+
+/// The filesystem metadata that the LTX engine uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostMetadata {
+    pub len: u64,
+    pub is_dir: bool,
+    pub is_file: bool,
+    /// The modification time as Unix milliseconds, or zero when it is not
+    /// available from the host filesystem.
+    pub modified_unix_millis: i64,
+}
+
+/// One directory entry returned by the injected filesystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostDirEntry {
+    pub path: PathBuf,
+    pub file_name: OsString,
+    pub is_dir: bool,
+}
+
+/// The operations on one open injected file.
+pub trait HostFileIo: Send {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
+    fn sync_all(&mut self) -> io::Result<()>;
+}
+
+/// One open file owned by an injected filesystem.
+pub struct HostFile {
+    inner: Box<dyn HostFileIo>,
+}
+
+impl HostFile {
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all(bytes)
+    }
+
+    pub fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.inner.read_exact_at(offset, len)
+    }
+
+    pub fn sync_all(&mut self) -> io::Result<()> {
+        self.inner.sync_all()
+    }
+
+    pub fn from_io(inner: impl HostFileIo + 'static) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
+    }
+}
+
+/// The complete local-file surface used by celld and the LTX engine.
+pub trait FileSystem: Send + Sync {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<HostDirEntry>>;
+    fn metadata(&self, path: &Path) -> io::Result<HostMetadata>;
+    fn create(&self, path: &Path) -> io::Result<HostFile>;
+    fn open(&self, path: &Path) -> io::Result<HostFile>;
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn sync_all(&self, path: &Path) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+}
+
+/// The ordinary direct-filesystem backend.
+#[derive(Default)]
+pub struct DirectFileSystem;
+
+struct DirectFile {
+    file: std::fs::File,
+}
+
+#[allow(clippy::disallowed_methods)]
+impl HostFileIo for DirectFile {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        std::io::Write::write_all(&mut self.file, bytes)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; len];
+        self.file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+impl FileSystem for DirectFileSystem {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<HostDirEntry>> {
+        std::fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                Ok(HostDirEntry {
+                    path: entry.path(),
+                    file_name: entry.file_name(),
+                    is_dir: file_type.is_dir(),
+                })
+            })
+            .collect()
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<HostMetadata> {
+        let metadata = std::fs::metadata(path)?;
+        let modified_unix_millis = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(0);
+        Ok(HostMetadata {
+            len: metadata.len(),
+            is_dir: metadata.is_dir(),
+            is_file: metadata.is_file(),
+            modified_unix_millis,
+        })
+    }
+
+    fn create(&self, path: &Path) -> io::Result<HostFile> {
+        Ok(HostFile::from_io(DirectFile {
+            file: std::fs::File::create(path)?,
+        }))
+    }
+
+    fn open(&self, path: &Path) -> io::Result<HostFile> {
+        Ok(HostFile::from_io(DirectFile {
+            file: std::fs::File::open(path)?,
+        }))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        std::fs::write(path, bytes)
+    }
+
+    fn sync_all(&self, path: &Path) -> io::Result<()> {
+        std::fs::File::open(path)?.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_dir_all(path)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+}
 
 /// A failure to dispatch or join one host blocking job.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +208,7 @@ struct Inner {
     file_age: Arc<FileAge>,
     read_file: Arc<ReadFile>,
     run_blocking: Arc<RunBlocking>,
+    filesystem: Arc<dyn FileSystem>,
     #[cfg(celld_internal_tests)]
     drop_compaction_input: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -71,10 +239,67 @@ impl LtxHost {
                 file_age: Arc::new(age),
                 read_file: Arc::new(move |path| Box::pin(read(path))),
                 run_blocking: Arc::new(move |job| Box::pin(blocking(job))),
+                filesystem: Arc::new(DirectFileSystem),
                 #[cfg(celld_internal_tests)]
                 drop_compaction_input: Arc::new(|| false),
             }),
         }
+    }
+
+    /// Selects the filesystem used by synchronous local LTX operations.
+    pub fn with_filesystem(mut self, filesystem: Arc<dyn FileSystem>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("a fresh LtxHost has one owner")
+            .filesystem = filesystem;
+        self
+    }
+
+    pub fn filesystem(&self) -> Arc<dyn FileSystem> {
+        self.inner.filesystem.clone()
+    }
+
+    pub fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.inner.filesystem.read(path)
+    }
+
+    pub fn read_dir(&self, path: &Path) -> io::Result<Vec<HostDirEntry>> {
+        self.inner.filesystem.read_dir(path)
+    }
+
+    pub fn metadata(&self, path: &Path) -> io::Result<HostMetadata> {
+        self.inner.filesystem.metadata(path)
+    }
+
+    pub fn create(&self, path: &Path) -> io::Result<HostFile> {
+        self.inner.filesystem.create(path)
+    }
+
+    pub fn open(&self, path: &Path) -> io::Result<HostFile> {
+        self.inner.filesystem.open(path)
+    }
+
+    pub fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.inner.filesystem.write(path, bytes)
+    }
+
+    pub fn sync_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.filesystem.sync_all(path)
+    }
+
+    pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.filesystem.rename(from, to)
+    }
+
+    pub fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.filesystem.remove_file(path)
+    }
+
+    pub fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.filesystem.remove_dir_all(path)
+    }
+
+    pub fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.filesystem.create_dir_all(path)
     }
 
     /// Install the S1 compaction tooth. The callback is absent from ordinary

@@ -1,5 +1,8 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+// The D1 CLI reads operator input and migration files outside node storage.
+#![allow(clippy::disallowed_methods)]
+
 //! `celld d1` — run SQL and migrations against a deployed D1 database.
 //!
 //! A D1 database is a cell, so it is only reachable through the node that owns

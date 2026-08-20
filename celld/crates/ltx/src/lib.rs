@@ -44,7 +44,10 @@ pub mod wal;
 
 // Re-export the error model at the crate root.
 pub use error::{new_ltx_error, Error, LTXError, Result};
-pub use host::{HostTaskError, LtxHost};
+pub use host::{
+    DirectFileSystem, FileSystem, HostDirEntry, HostFile, HostFileIo, HostMetadata, HostTaskError,
+    LtxHost,
+};
 
 /// A SQLite database managed for replication (WAL-mode checkpoint takeover plus
 /// the WAL→LTX capture loop). Re-exported from [`crate::db::Db`].

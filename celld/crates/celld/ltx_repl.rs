@@ -438,6 +438,9 @@ impl LtxRepl {
         let dirty_ship = Arc::new(Notify::new());
         let shipper: Arc<Mutex<Option<Arc<dyn Shipper>>>> = Arc::default();
         let bundle_sink: Arc<Mutex<Option<Arc<dyn BundleSink>>>> = Arc::default();
+        let preserved = Mutex::new(crate::replication::PreservedCache::new(
+            ltx_host.filesystem(),
+        ));
         // Bound how many cells upload at once so one slow cell cannot stall the
         // others and a thousand hot cells cannot open a thousand uploads.
         asyncrt::spawn(sync_loop(
@@ -472,7 +475,7 @@ impl LtxRepl {
             restore_slots: Arc::new(Semaphore::new(RESTORE_DOWNLOAD_CONCURRENCY)),
             compaction_queue: compaction.map(start_compaction_loop),
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
-            preserved: Mutex::default(),
+            preserved,
             dirty_ship,
             shipper,
             bundle_sink,
@@ -654,7 +657,7 @@ impl LtxRepl {
             prior: _,
         } = options;
         let dst = self.db_path(cell, epoch);
-        std::fs::create_dir_all(dst.parent().unwrap())?;
+        self.ltx_host.create_dir_all(dst.parent().unwrap())?;
 
         // The takeover interlock moved OUT of this path (lease-fold): the
         // decision core gates foreign takeovers on the folded lease state
@@ -679,9 +682,13 @@ impl LtxRepl {
         let took_over_for_reuse = took_over;
         let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over_for_reuse)
             .then(|| self.db_path(cell, epoch - 1).with_extension("evicted"));
-        let is_file = |path: &PathBuf| path.is_file();
+        let is_file = |path: &PathBuf| {
+            self.ltx_host
+                .metadata(path)
+                .is_ok_and(|metadata| metadata.is_file)
+        };
         let first_present = |path: PathBuf| {
-            if path.is_file() {
+            if is_file(&path) {
                 Some(path)
             } else {
                 Some(legacy(&path)).filter(is_file)
@@ -694,13 +701,13 @@ impl LtxRepl {
         let mut restored = resume_local;
         if resume_local {
             anyhow::ensure!(
-                dst.is_file(),
+                is_file(&dst),
                 "clean reload database is missing: {}",
                 dst.display()
             );
             info!(cell, epoch, "resumed clean local replica");
         } else if let Some(snapshot) = local_snapshot {
-            std::fs::rename(&snapshot, &dst)?;
+            self.ltx_host.rename(&snapshot, &dst)?;
             self.preserved
                 .lock()
                 .expect("preserved cache poisoned")
@@ -718,11 +725,12 @@ impl LtxRepl {
             // healed rows are simply picked up here.
             if let Some(from) = self.highest_nonempty_epoch(cell).await? {
                 let client = self.client_for(cell, from);
-                let _ = std::fs::remove_file(&dst);
-                let stats = replica::restore_with_download_slots(
+                let _ = self.ltx_host.remove_file(&dst);
+                let stats = replica::restore_with_host_and_download_slots(
                     &client,
                     &dst,
                     TXID(0),
+                    self.ltx_host.clone(),
                     self.restore_slots.clone(),
                 )
                 .await
@@ -982,13 +990,17 @@ impl LtxRepl {
         let db = self.db_path(cell, epoch);
         if preserve_local {
             let preserved = db.with_extension("evicted");
-            if let Err(error) = std::fs::rename(&db, &preserved) {
+            if let Err(error) = self.ltx_host.rename(&db, &preserved) {
                 warn!(cell, epoch, %error, "preserve local snapshot failed");
             } else {
-                self.preserved
+                if let Err(error) = self
+                    .preserved
                     .lock()
                     .expect("preserved cache poisoned")
-                    .insert(preserved);
+                    .insert(preserved)
+                {
+                    warn!(cell, epoch, %error, "index preserved local snapshot failed");
+                }
             }
         }
         // Clear the WAL/meta siblings and the live db regardless: a reactivation
@@ -996,11 +1008,11 @@ impl LtxRepl {
         for suffix in ["-wal", "-shm"] {
             let mut sibling = db.clone().into_os_string();
             sibling.push(suffix);
-            let _ = std::fs::remove_file(PathBuf::from(sibling));
+            let _ = self.ltx_host.remove_file(&PathBuf::from(sibling));
         }
-        let _ = std::fs::remove_dir_all(Db::meta_path_for_path(&db));
+        let _ = self.ltx_host.remove_dir_all(&Db::meta_path_for_path(&db));
         if !preserve_local {
-            let _ = std::fs::remove_file(&db);
+            let _ = self.ltx_host.remove_file(&db);
         }
     }
 
@@ -1011,15 +1023,24 @@ impl LtxRepl {
         epoch: u64,
     ) -> anyhow::Result<Option<RestoredSnapshot>> {
         let source = self.db_path(cell, epoch);
-        if !source.is_file() {
+        if !self
+            .ltx_host
+            .metadata(&source)
+            .is_ok_and(|metadata| metadata.is_file)
+        {
             return Ok(None);
         }
         let directory = self.watch.join(format!(".inspect-{cell}-e{epoch}"));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory)?;
+        let _ = self.ltx_host.remove_dir_all(&directory);
+        self.ltx_host.create_dir_all(&directory)?;
         let path = directory.join("db.sqlite");
         sqlite_snapshot(&source, &path, self.vfs_name.as_deref())?;
-        Ok(Some(RestoredSnapshot::new(epoch, path, directory)))
+        Ok(Some(RestoredSnapshot::new(
+            epoch,
+            path,
+            directory,
+            self.ltx_host.filesystem(),
+        )))
     }
 
     /// Restore the newest durable replica into a private snapshot without
@@ -1029,21 +1050,27 @@ impl LtxRepl {
             return Ok(None);
         };
         let directory = self.watch.join(format!(".restore-{cell}"));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory)?;
+        let _ = self.ltx_host.remove_dir_all(&directory);
+        self.ltx_host.create_dir_all(&directory)?;
         let path = directory.join("db.sqlite");
-        replica::restore_with_download_slots(
+        replica::restore_with_host_and_download_slots(
             &self.client_for(cell, epoch),
             &path,
             TXID(0),
+            self.ltx_host.clone(),
             self.restore_slots.clone(),
         )
         .await
         .map_err(|error| anyhow!("restore snapshot {cell} e{epoch}: {error}"))?;
-        Ok(Some(RestoredSnapshot::new(epoch, path, directory)))
+        Ok(Some(RestoredSnapshot::new(
+            epoch,
+            path,
+            directory,
+            self.ltx_host.filesystem(),
+        )))
     }
 
-    pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
+    pub fn prune_local_cache(&self, max_bytes: u64) -> std::io::Result<(usize, usize, u64)> {
         self.preserved
             .lock()
             .expect("preserved cache poisoned")
@@ -1063,7 +1090,9 @@ impl LtxRepl {
         }
         let path = self.db_path(cell, epoch);
         anyhow::ensure!(
-            path.is_file(),
+            self.ltx_host
+                .metadata(&path)
+                .is_ok_and(|metadata| metadata.is_file),
             "resident database is missing: {}",
             path.display()
         );
@@ -1074,32 +1103,33 @@ impl LtxRepl {
     /// and remain under the ordinary cache byte limit.
     pub fn local_cells(&self) -> Vec<celld_logic::LocalCell> {
         let mut cells = Vec::new();
-        let Ok(cell_dirs) = std::fs::read_dir(&self.watch) else {
+        let filesystem = self.ltx_host.filesystem();
+        let Ok(cell_dirs) = filesystem.read_dir(&self.watch) else {
             return cells;
         };
-        for cell_dir in cell_dirs.flatten() {
-            let Ok(kind) = cell_dir.file_type() else {
-                continue;
-            };
-            if !kind.is_dir() {
+        for cell_dir in cell_dirs {
+            if !cell_dir.is_dir {
                 continue;
             }
-            let Some(cell) = cell_dir.file_name().to_str().map(str::to_owned) else {
+            let Some(cell) = cell_dir.file_name.to_str().map(str::to_owned) else {
                 continue;
             };
-            let Ok(epochs) = std::fs::read_dir(cell_dir.path().join("ltx")) else {
+            let Ok(epochs) = filesystem.read_dir(&cell_dir.path.join("ltx")) else {
                 continue;
             };
-            for epoch_dir in epochs.flatten() {
+            for epoch_dir in epochs {
                 let Some(epoch) = epoch_dir
-                    .file_name()
+                    .file_name
                     .to_str()
                     .and_then(|name| name.strip_prefix('e'))
                     .and_then(|epoch| epoch.parse::<u64>().ok())
                 else {
                     continue;
                 };
-                if epoch_dir.path().join("db.sqlite").is_file() {
+                if filesystem
+                    .metadata(&epoch_dir.path.join("db.sqlite"))
+                    .is_ok_and(|metadata| metadata.is_file)
+                {
                     cells.push(celld_logic::LocalCell {
                         id: cell.clone(),
                         epoch,
@@ -1126,7 +1156,7 @@ impl LtxRepl {
         for cell in &stale {
             let db = self.db_path(&cell.id, cell.epoch);
             if let Some(parent) = db.parent() {
-                std::fs::remove_dir_all(parent)?;
+                self.ltx_host.remove_dir_all(parent)?;
                 let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
                 preserved.forget(&db.with_extension("evicted"));
                 preserved.forget(&db.with_extension("hibernated"));
@@ -1190,8 +1220,7 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         };
         let mut files = Vec::new();
         for txid in from..=dpos.txid.0 {
-            let path = db.ltx_path(0, TXID(txid), TXID(txid));
-            match std::fs::read(&path) {
+            match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
                 Ok(bytes) => files.push((txid, bytes)),
                 Err(error) => {
                     warn!(%error, txid, "read staged l0 failed");
@@ -1602,8 +1631,7 @@ async fn bundle_loop(
                     let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
                     let mut complete = true;
                     for txid in from..=pos.txid.0 {
-                        let path = db.ltx_path(0, TXID(txid), TXID(txid));
-                        match std::fs::read(&path) {
+                        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
                             Ok(bytes) => entries.push(celld_ltx::bundle::BundleEntry {
                                 cell: cell.clone(),
                                 cell_epoch: epoch,
@@ -1724,8 +1752,7 @@ async fn ship_loop(
                 let from = handle.shipped_txid.load(Ordering::SeqCst) + 1;
                 let mut complete = true;
                 for txid in from..=pos.txid.0 {
-                    let path = db.ltx_path(0, TXID(txid), TXID(txid));
-                    match std::fs::read(&path) {
+                    match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
                         Ok(bytes) => entries.push(ShipEntry {
                             cell: cell.clone(),
                             epoch,
@@ -1845,27 +1872,30 @@ fn node_config(
 }
 
 fn production_ltx_host() -> LtxHost {
-    LtxHost::new(
-        asyncrt::wall_ms,
-        file_age,
-        |path| async move { tokio::fs::read(path).await },
-        |job| async move {
-            asyncrt::blocking(job)
-                .await
-                .map_err(|error| HostTaskError::new(error.to_string()))
-        },
-    )
+    execution_domain_ltx_host()
 }
 
 #[cfg(all(test, celld_internal_tests))]
 fn deterministic_ltx_host() -> LtxHost {
+    execution_domain_ltx_host().with_compaction_input_drop(|| {
+        asyncrt::sabotage_active(crate::host_services::EngineSabotage::DropCompactionInput)
+    })
+}
+
+fn execution_domain_ltx_host() -> LtxHost {
+    let filesystem = asyncrt::fs();
+    let age_filesystem = filesystem.clone();
+    let read_filesystem = filesystem.clone();
     LtxHost::new(
         asyncrt::wall_ms,
-        file_age,
-        |path| async move {
-            asyncrt::blocking(move || std::fs::read(path))
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?
+        move |path| file_age(age_filesystem.as_ref(), path),
+        move |path| {
+            let filesystem = read_filesystem.clone();
+            async move {
+                asyncrt::blocking(move || filesystem.read(&path))
+                    .await
+                    .map_err(|error| std::io::Error::other(error.to_string()))?
+            }
         },
         |job| async move {
             asyncrt::blocking(job)
@@ -1873,17 +1903,11 @@ fn deterministic_ltx_host() -> LtxHost {
                 .map_err(|error| HostTaskError::new(error.to_string()))
         },
     )
-    .with_compaction_input_drop(|| {
-        asyncrt::sabotage_active(crate::host_services::EngineSabotage::DropCompactionInput)
-    })
+    .with_filesystem(filesystem)
 }
 
-fn file_age(path: &Path) -> std::io::Result<Duration> {
-    let modified = std::fs::metadata(path)?
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_millis() as i64;
+fn file_age(filesystem: &dyn celld_ltx::FileSystem, path: &Path) -> std::io::Result<Duration> {
+    let modified = filesystem.metadata(path)?.modified_unix_millis;
     Ok(Duration::from_millis(
         asyncrt::wall_ms().saturating_sub(modified).max(0) as u64,
     ))

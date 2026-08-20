@@ -1,3 +1,6 @@
+// This file-backend integration test deletes and inspects crash fixtures.
+#![allow(clippy::disallowed_methods)]
+
 //! integration_resilience — T11: the resilience half of the round-trip gate.
 //!
 //! Where `integration_file.rs` proves the happy-path G2 round-trip, this file

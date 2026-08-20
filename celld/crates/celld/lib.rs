@@ -24,6 +24,8 @@ pub mod env_vars;
 /// each test control. An ordinary build compiles none of this module and
 /// offers no control seam.
 #[cfg(all(test, celld_internal_tests))]
+// The fault harness materializes private crash fixtures outside production.
+#[allow(clippy::disallowed_methods)]
 mod fault {
     include!(env!("CELLD_INTERNAL_SQLITE_FAULT"));
 }
@@ -64,33 +66,52 @@ pub(crate) mod conformance_sim_store {
 }
 
 #[cfg(all(test, celld_internal_tests))]
+// The private CellHost test inspects its materialized SQLite files.
+#[allow(clippy::disallowed_methods)]
 pub(crate) mod conformance_sim_cell_host {
     include!(env!("CELLD_CONFORMANCE_SIM_CELL_HOST_TESTS"));
 }
 
 #[cfg(all(test, celld_internal_tests))]
+// The private oracle reads and writes independent file-format fixtures.
+#[allow(clippy::disallowed_methods)]
 pub(crate) mod conformance_o3_oracle {
     include!(env!("CELLD_CONFORMANCE_O3_ORACLE_TESTS"));
 }
 
 #[cfg(all(test, celld_internal_tests))]
+// The World test persists explicit replay and SQLite oracle artifacts.
+#[allow(clippy::disallowed_methods)]
 pub(crate) mod conformance_world_s1_tests {
     include!(env!("CELLD_CONFORMANCE_WORLD_S1_TESTS"));
 }
 
 #[cfg(all(test, celld_internal_tests))]
+// The World test copies and inspects deliberate crash images.
+#[allow(clippy::disallowed_methods)]
 mod conformance_world_s2_tests {
     include!(env!("CELLD_CONFORMANCE_WORLD_S2_TESTS"));
 }
 
 #[cfg(all(test, celld_internal_tests))]
+// The World test copies and inspects deliberate fleet-disk images.
+#[allow(clippy::disallowed_methods)]
 mod conformance_world_s3_tests {
     include!(env!("CELLD_CONFORMANCE_WORLD_S3_TESTS"));
 }
 
 #[cfg(all(test, celld_internal_tests))]
+// The World test owns the materialized SQLite persistence oracle.
+#[allow(clippy::disallowed_methods)]
 mod conformance_world_s5a_tests {
     include!(env!("CELLD_CONFORMANCE_WORLD_S5A_TESTS"));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+// The World model owns and inspects its materialized filesystem images.
+#[allow(clippy::disallowed_methods)]
+mod conformance_world_s5b_tests {
+    include!(env!("CELLD_CONFORMANCE_WORLD_S5B_TESTS"));
 }
 
 /// Completion token for a resident-isolate reservation made by the decision

@@ -260,16 +260,11 @@ impl<C: ReplicaClient> Replica<C> {
             .ok_or_else(|| Error::Other("no database attached to replica".into()))?;
         let filename = db.ltx_path(level as u32, min_txid, max_txid);
 
-        let data = match std::fs::read(&filename) {
+        let data = match db.read_ltx_file(level as u32, min_txid, max_txid) {
             Ok(b) => b,
             Err(e) => {
                 return Err(Error::Ltx(Box::new(new_ltx_error(
-                    "open",
-                    &filename,
-                    level,
-                    min_txid.0,
-                    max_txid.0,
-                    e.into(),
+                    "open", &filename, level, min_txid.0, max_txid.0, e,
                 ))));
             }
         };
@@ -396,7 +391,14 @@ pub async fn restore<C: ReplicaClient>(
     output_path: impl AsRef<Path>,
     txid: TXID,
 ) -> Result<RestorePlanStats> {
-    restore_with_download_slots(client, output_path, txid, Arc::new(Semaphore::new(1))).await
+    restore_with_host_and_download_slots(
+        client,
+        output_path,
+        txid,
+        crate::LtxHost::default(),
+        Arc::new(Semaphore::new(1)),
+    )
+    .await
 }
 
 /// What a restore read: the plan's shape, for the caller's telemetry.
@@ -417,10 +419,28 @@ pub async fn restore_with_download_slots<C: ReplicaClient>(
     txid: TXID,
     download_slots: Arc<Semaphore>,
 ) -> Result<RestorePlanStats> {
+    restore_with_host_and_download_slots(
+        client,
+        output_path,
+        txid,
+        crate::LtxHost::default(),
+        download_slots,
+    )
+    .await
+}
+
+/// Restores a database through an injected local filesystem.
+pub async fn restore_with_host_and_download_slots<C: ReplicaClient>(
+    client: &C,
+    output_path: impl AsRef<Path>,
+    txid: TXID,
+    host: crate::LtxHost,
+    download_slots: Arc<Semaphore>,
+) -> Result<RestorePlanStats> {
     let output_path = output_path.as_ref();
 
     // Ensure output path does not already exist (replica.go:591-595).
-    match std::fs::metadata(output_path) {
+    match host.metadata(output_path) {
         Ok(_) => {
             return Err(Error::Other(
                 format!(
@@ -495,13 +515,13 @@ pub async fn restore_with_download_slots<C: ReplicaClient>(
     // Create the parent directory if needed (replica.go:649-655).
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            host.create_dir_all(parent)?;
         }
     }
 
     // Output to a temp file & atomically rename (replica.go:657-694).
     let tmp_output_path = append_ext(output_path, "tmp");
-    write_file_atomic(&tmp_output_path, output_path, &image)?;
+    write_file_atomic(&host, &tmp_output_path, output_path, &image)?;
 
     Ok(stats)
 }
@@ -836,23 +856,29 @@ fn append_ext(path: &Path, ext: &str) -> PathBuf {
 /// Writes `data` to `tmp_path`, fsyncs, then renames onto `final_path` — the
 /// crash-consistent atomic-write idiom (replica.go:661-694). On any failure the
 /// temp file is removed.
-fn write_file_atomic(tmp_path: &Path, final_path: &Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
+fn write_file_atomic(
+    host: &crate::LtxHost,
+    tmp_path: &Path,
+    final_path: &Path,
+    data: &[u8],
+) -> Result<()> {
     let result = (|| -> Result<()> {
-        let mut f = std::fs::File::create(tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(tmp_path, final_path)?;
+        let mut file = host.create(tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        host.rename(tmp_path, final_path)?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(tmp_path);
+        let _ = host.remove_file(tmp_path);
     }
     result
 }
 
 #[cfg(test)]
+// Unit tests inspect materialized file-format fixtures outside production.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::client::file::FileReplicaClient;

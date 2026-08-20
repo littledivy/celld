@@ -693,7 +693,14 @@ pub type DoCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub type AssetCallFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub type WebSocketFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub type CachePruneFuture = Pin<
-    Box<dyn Future<Output = (u64, Result<(usize, usize, u64), crate::asyncrt::TaskPanic>)> + Send>,
+    Box<
+        dyn Future<
+                Output = (
+                    u64,
+                    Result<std::io::Result<(usize, usize, u64)>, crate::asyncrt::TaskPanic>,
+                ),
+            > + Send,
+    >,
 >;
 
 /// One ready item selected for the serial Actor.

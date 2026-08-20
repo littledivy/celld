@@ -1,3 +1,6 @@
+// This file-backend integration test inspects its external filesystem result.
+#![allow(clippy::disallowed_methods)]
+
 //! integration_file — the **G2 round-trip gate** (PLAN.md §6.4) against the
 //! file `ReplicaClient`.
 //!

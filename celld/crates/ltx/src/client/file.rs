@@ -1,3 +1,7 @@
+// The stand-alone file replica is an external ReplicaClient backend. Celld
+// production uses the injected local node filesystem and an object client.
+#![allow(clippy::disallowed_methods)]
+
 //! client::file — file-backed `ReplicaClient`.
 //!
 //! Ported from litestream@v0.5.11 `file/replica_client.go` (the v0.5 methods

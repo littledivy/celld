@@ -246,6 +246,7 @@ struct DomainInner {
     incarnation: IncarnationId,
     backend: Backend,
     services: Arc<HostServices>,
+    filesystem: Arc<dyn celld_ltx::FileSystem>,
     spawn_ordinals: Mutex<BTreeMap<(Option<TaskId>, SpawnSite), u64>>,
     #[cfg(all(test, celld_internal_tests))]
     timer_ordinals: Mutex<BTreeMap<(TaskId, SpawnSite), u64>>,
@@ -288,6 +289,7 @@ impl Domain {
                     started_at: Instant::now(),
                 }),
                 services: Arc::new(HostServices::production()),
+                filesystem: Arc::new(celld_ltx::DirectFileSystem),
                 spawn_ordinals: Mutex::new(BTreeMap::new()),
                 #[cfg(all(test, celld_internal_tests))]
                 timer_ordinals: Mutex::new(BTreeMap::new()),
@@ -321,6 +323,43 @@ impl Domain {
         mono_ms: u64,
         services: Arc<HostServices>,
     ) -> Self {
+        Self::simulation_with_services_and_filesystem(
+            incarnation,
+            seed,
+            wall_ms,
+            mono_ms,
+            services,
+            Arc::new(celld_ltx::DirectFileSystem),
+        )
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn simulation_with_filesystem(
+        incarnation: IncarnationId,
+        seed: u64,
+        wall_ms: i64,
+        mono_ms: u64,
+        filesystem: Arc<dyn celld_ltx::FileSystem>,
+    ) -> Self {
+        Self::simulation_with_services_and_filesystem(
+            incarnation,
+            seed,
+            wall_ms,
+            mono_ms,
+            Arc::new(HostServices::scripted()),
+            filesystem,
+        )
+    }
+
+    #[cfg(all(test, celld_internal_tests))]
+    pub fn simulation_with_services_and_filesystem(
+        incarnation: IncarnationId,
+        seed: u64,
+        wall_ms: i64,
+        mono_ms: u64,
+        services: Arc<HostServices>,
+        filesystem: Arc<dyn celld_ltx::FileSystem>,
+    ) -> Self {
         let process_tag = rng::Tree::new(seed)
             .derive(&format!(
                 "node/{}/i{}/process",
@@ -340,6 +379,7 @@ impl Domain {
                     mono_ms: AtomicU64::new(mono_ms),
                 }),
                 services,
+                filesystem,
                 spawn_ordinals: Mutex::new(BTreeMap::new()),
                 timer_ordinals: Mutex::new(BTreeMap::new()),
                 rng_streams: Mutex::new(BTreeMap::new()),
@@ -357,6 +397,10 @@ impl Domain {
 
     pub fn services(&self) -> Arc<HostServices> {
         self.inner.services.clone()
+    }
+
+    pub fn filesystem(&self) -> Arc<dyn celld_ltx::FileSystem> {
+        self.inner.filesystem.clone()
     }
 
     #[cfg(all(test, celld_internal_tests))]
@@ -721,6 +765,48 @@ pub fn current_task_id() -> Option<TaskId> {
     CURRENT_TASKS.with(|tasks| tasks.borrow().last().cloned())
 }
 
+/// A wake handle for one parked deterministic blocking lane.
+#[cfg(all(test, celld_internal_tests))]
+#[derive(Clone)]
+pub(crate) struct BlockingLaneWake(Arc<TaskWake>);
+
+#[cfg(all(test, celld_internal_tests))]
+impl BlockingLaneWake {
+    pub(crate) fn wake(&self) {
+        self.0.wake_by_ref();
+    }
+}
+
+/// Returns a wake handle when the caller runs on a deterministic blocking lane.
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn current_blocking_lane_wake() -> Option<BlockingLaneWake> {
+    CURRENT_LANE.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .map(|lane| BlockingLaneWake(lane.wake.clone()))
+    })
+}
+
+/// Parks the current deterministic blocking lane at a storage-operation edge.
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn park_current_blocking_lane() {
+    CURRENT_LANE.with(|current| {
+        let mut current = current.borrow_mut();
+        let lane = current
+            .as_mut()
+            .expect("a filesystem rendezvous requires a deterministic blocking lane");
+        lane.event_tx
+            .send(LaneEvent::Parked)
+            .expect("World dropped a filesystem blocking lane rendezvous");
+        if lane.resume_rx.recv().is_err() {
+            std::panic::resume_unwind(Box::new(
+                "deterministic blocking lane shut down at a filesystem rendezvous",
+            ));
+        }
+    });
+}
+
 /// Whether the calling thread currently belongs to a deterministic World.
 /// SQLite's private host-callback VFS uses this without constructing the
 /// process domain when a callback arrives on a blocking lane.
@@ -799,6 +885,23 @@ where
         #[cfg(all(test, celld_internal_tests))]
         Backend::Simulation(_) => block_on_lane(future),
     }
+}
+
+/// Returns the local filesystem for the current process incarnation.
+pub fn fs() -> Arc<dyn celld_ltx::FileSystem> {
+    if let Some(domain) = CURRENT_DOMAINS.with(|domains| domains.borrow().last().cloned()) {
+        return domain.filesystem();
+    }
+    if let Some(domain) = PROCESS_DOMAIN.get() {
+        return domain.filesystem();
+    }
+    #[cfg(all(test, celld_internal_tests))]
+    {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Arc::new(celld_ltx::DirectFileSystem);
+        }
+    }
+    current_domain().filesystem()
 }
 
 pub fn wall_ms() -> i64 {

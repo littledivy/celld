@@ -28,7 +28,15 @@
     "conformance_world_s5a_tests::s5a_callback_ownership_tooth_detects_ambient_entropy",
     "conformance_world_s5a_tests::s5a_busy_timeout_sleep_and_truncate_ioerr_are_scheduled",
     "conformance_world_s5a_tests::s5a_trace_hash_covers_every_sqlite_and_ltx_object",
-    "conformance_world_s5a_tests::s5a_visible_bytes_wait_for_a_persistence_choice"
+    "conformance_world_s5a_tests::s5a_visible_bytes_wait_for_a_persistence_choice",
+    "conformance_world_s5b_tests::s5b_every_operation_class_is_required_by_the_persistence_log",
+    "conformance_world_s5b_tests::s5b_checker_quantifies_over_outstanding_lane_order",
+    "conformance_world_s5b_tests::s5b_clean_reload_marker_is_kill_visible_and_power_loss_legal",
+    "conformance_world_s5b_tests::s5b_file_and_directory_barrier_teeth_redden",
+    "conformance_world_s5b_tests::s5b_single_outstanding_assumption_tooth_is_detected_by_the_log",
+    "conformance_world_s5b_tests::s5b_handle_operations_require_a_matching_open_handle",
+    "conformance_world_s5b_tests::s5b_large_lane_shortcut_rejects_extra_paths_and_unsafe_power_baselines",
+    "conformance_world_s5b_tests::s5b_failed_call_noop_boundary_rejects_side_effects"
   ],
   "logic": [
     "admission::tests::a_waiter_asserting_node_pressure_is_caught",

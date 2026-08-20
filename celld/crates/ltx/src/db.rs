@@ -58,7 +58,6 @@ use crate::{
 };
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -297,10 +296,10 @@ impl Db {
         db.page_size = page_size as u32;
 
         // Ensure the meta directory exists (db.go:880-883).
-        std::fs::create_dir_all(&db.meta_path)?;
+        db.host.create_dir_all(&db.meta_path)?;
 
         // Clear crash-leftover temp files (db.go:576).
-        remove_tmp_files(&db.meta_path)?;
+        remove_tmp_files(&db.host, &db.meta_path)?;
 
         // Ensure the WAL has at least one frame (db.go:886-888).
         db.ensure_wal_exists()?;
@@ -370,6 +369,12 @@ impl Db {
         ltx_file_path(&self.meta_path.to_string_lossy(), level, min_txid, max_txid)
     }
 
+    /// Reads one local LTX file through the host filesystem.
+    pub fn read_ltx_file(&self, level: u32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {
+        let path = self.ltx_path(level, min_txid, max_txid);
+        Ok(self.host.read(Path::new(&path))?)
+    }
+
     /// The SQLite page size, in bytes. Ported from `DB.PageSize` (db.go:445).
     pub fn page_size(&self) -> u32 {
         self.page_size
@@ -423,8 +428,8 @@ impl Db {
     /// Ported from `ensureWALExists` (db.go:1199-1209): exit early if the WAL
     /// header is present; otherwise force a write to `_litestream_seq`.
     fn ensure_wal_exists(&self) -> Result<()> {
-        if let Ok(md) = std::fs::metadata(self.wal_path()) {
-            if md.len() >= WAL_HEADER_SIZE as u64 {
+        if let Ok(md) = self.host.metadata(&self.wal_path()) {
+            if md.len >= WAL_HEADER_SIZE as u64 {
                 return Ok(());
             }
         }
@@ -440,8 +445,8 @@ impl Db {
     /// Size of the WAL file in bytes, 0 if absent. Ported from `walFileSize`
     /// (db.go:1183-1191).
     fn wal_file_size(&self) -> Result<i64> {
-        match std::fs::metadata(self.wal_path()) {
-            Ok(md) => Ok(md.len() as i64),
+        match self.host.metadata(&self.wal_path()) {
+            Ok(md) => Ok(md.len as i64),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
             Err(e) => Err(e.into()),
         }
@@ -449,8 +454,8 @@ impl Db {
 
     /// The size of the main database file in bytes, 0 if absent.
     fn db_file_size(&self) -> Result<i64> {
-        match std::fs::metadata(&self.path) {
-            Ok(md) => Ok(md.len() as i64),
+        match self.host.metadata(&self.path) {
+            Ok(md) => Ok(md.len as i64),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
             Err(e) => Err(e.into()),
         }
@@ -462,7 +467,7 @@ impl Db {
     /// Ported from `DB.MaxLTX` (db.go:363-380).
     fn max_ltx(&self) -> Result<(TXID, TXID)> {
         let dir = self.ltx_level_dir(0);
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match self.host.read_dir(Path::new(&dir)) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((TXID(0), TXID(0))),
             Err(e) => return Err(e.into()),
@@ -470,8 +475,7 @@ impl Db {
         let mut min_txid = TXID(0);
         let mut max_txid = TXID(0);
         for ent in entries {
-            let ent = ent?;
-            let name = ent.file_name();
+            let name = ent.file_name;
             let name = name.to_string_lossy();
             if let Ok((mn, mx)) = ltx::parse_filename(&name) {
                 if mx > max_txid {
@@ -498,7 +502,7 @@ impl Db {
         }
 
         let ltx_path = self.ltx_path(0, min_txid, max_txid);
-        let bytes = match std::fs::read(&ltx_path) {
+        let bytes = match self.host.read(Path::new(&ltx_path)) {
             Ok(b) => b,
             Err(e) => {
                 return Err(Error::Ltx(Box::new(new_ltx_error(
@@ -541,7 +545,7 @@ impl Db {
     /// Removes local LTX files, forcing a fresh snapshot on the next sync.
     /// Ported from `DB.ResetLocalState` (db.go:309-328).
     pub fn reset_local_state(&mut self) -> Result<()> {
-        match std::fs::remove_dir_all(self.ltx_dir()) {
+        match self.host.remove_dir_all(Path::new(&self.ltx_dir())) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -567,19 +571,19 @@ impl Db {
     pub fn seed_l0_baseline(&mut self, min_txid: TXID, max_txid: TXID, data: &[u8]) -> Result<()> {
         // Clear local L0 files (db.go:1241-1249).
         let l0_dir = self.ltx_level_dir(0);
-        match std::fs::remove_dir_all(&l0_dir) {
+        match self.host.remove_dir_all(Path::new(&l0_dir)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
         self.max_l0_file_info = None;
         self.invalidate_pos_cache();
-        std::fs::create_dir_all(&l0_dir)?;
+        self.host.create_dir_all(Path::new(&l0_dir))?;
 
         // Write the baseline file atomically (db.go:1260-1286).
         let local_path = self.ltx_path(0, min_txid, max_txid);
         let tmp_path = format!("{local_path}.tmp");
-        write_file_atomic(&tmp_path, &local_path, data)?;
+        write_file_atomic(&self.host, &tmp_path, &local_path, data)?;
         self.invalidate_pos_cache();
         Ok(())
     }
@@ -651,7 +655,7 @@ impl Db {
         // Determine the last WAL offset we saved from, by decoding the last LTX
         // file's header (db.go:1311-1326).
         let ltx_path = self.ltx_path(0, pos.txid, pos.txid);
-        let ltx_bytes = match std::fs::read(&ltx_path) {
+        let ltx_bytes = match self.host.read(Path::new(&ltx_path)) {
             Ok(b) => b,
             Err(e) => {
                 return Err(Error::Ltx(Box::new(new_ltx_error(
@@ -691,7 +695,7 @@ impl Db {
             if self.synced_to_wal_end {
                 self.synced_to_wal_end = false;
 
-                let wal_hdr = read_wal_header(&self.wal_path())?;
+                let wal_hdr = read_wal_header(&self.host, &self.wal_path())?;
                 info.offset = WAL_HEADER_SIZE as i64;
                 info.salt1 = be_u32(&wal_hdr[16..]);
                 info.salt2 = be_u32(&wal_hdr[20..]);
@@ -705,7 +709,7 @@ impl Db {
         }
 
         // Compare WAL headers; restart from the beginning of the WAL if different.
-        let wal_hdr = read_wal_header(&self.wal_path())?;
+        let wal_hdr = read_wal_header(&self.host, &self.wal_path())?;
         let salt1 = be_u32(&wal_hdr[16..]);
         let salt2 = be_u32(&wal_hdr[20..]);
         let salt_match = salt1 == hdr.wal_salt1 && salt2 == hdr.wal_salt2;
@@ -785,7 +789,7 @@ impl Db {
             return Ok(false);
         }
 
-        let frame = read_wal_file_at(&self.wal_path(), prev_wal_offset, frame_size)?;
+        let frame = read_wal_file_at(&self.host, &self.wal_path(), prev_wal_offset, frame_size)?;
         let pgno = be_u32(&frame[0..]);
         let fsalt1 = be_u32(&frame[8..]);
         let fsalt2 = be_u32(&frame[12..]);
@@ -809,7 +813,7 @@ impl Db {
     /// Detects whether a FULL or RESTART checkpoint occurred (we may have missed
     /// frames). Ported from `DB.detectFullCheckpoint` (db.go:1477-1507).
     fn detect_full_checkpoint(&self, known_salts: &[(u32, u32)]) -> Result<bool> {
-        let wal_bytes = std::fs::read(self.wal_path())?;
+        let wal_bytes = self.host.read(&self.wal_path())?;
         let rd = WalReader::new(&wal_bytes).map_err(Error::from)?;
         let last_known = known_salts.last().copied().unwrap_or((0, 0));
         let mut m = rd.frame_salts_until(last_known);
@@ -832,7 +836,7 @@ impl Db {
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
 
-        let wal_bytes = std::fs::read(self.wal_path())?;
+        let wal_bytes = self.host.read(&self.wal_path())?;
 
         // Choose the WAL reader start: from the header, or seek to info.offset.
         // A previous-frame mismatch falls back to a full read (snapshot),
@@ -908,9 +912,9 @@ impl Db {
         // Atomic tmp → fsync → rename (db.go:1609-1685, footgun F-8).
         let tmp_filename = format!("{filename}.tmp");
         if let Some(parent) = Path::new(&tmp_filename).parent() {
-            std::fs::create_dir_all(parent)?;
+            self.host.create_dir_all(parent)?;
         }
-        write_file_atomic(&tmp_filename, &filename, &encoded).inspect_err(|_| {
+        write_file_atomic(&self.host, &tmp_filename, &filename, &encoded).inspect_err(|_| {
             // On rename failure, clear the L0 cache + invalidate pos
             // (db.go:1680-1684). We do this in the error path below too.
         })?;
@@ -963,7 +967,7 @@ impl Db {
         pgnos.sort_unstable();
 
         let mut out = Vec::with_capacity(pgnos.len());
-        let mut db_file: Option<std::fs::File> = None;
+        let mut db_file: Option<crate::HostFile> = None;
         for pgno in pgnos {
             let data = if let Some(&offset) = page_map.get(&pgno) {
                 read_wal_page(wal_bytes, offset, self.page_size)?
@@ -971,12 +975,12 @@ impl Db {
                 let f = match &mut db_file {
                     Some(f) => f,
                     None => {
-                        db_file = Some(std::fs::File::open(&self.path)?);
+                        db_file = Some(self.host.open(&self.path)?);
                         db_file.as_mut().unwrap()
                     }
                 };
                 let offset = (pgno as i64 - 1) * self.page_size as i64;
-                read_file_at(f, offset, self.page_size as usize)?
+                f.read_exact_at(offset as u64, self.page_size as usize)?
             };
             out.push((pgno, data));
         }
@@ -993,7 +997,7 @@ impl Db {
         commit: u32,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
         let lock = lock_pgno(self.page_size);
-        let mut db_file: Option<std::fs::File> = None;
+        let mut db_file: Option<crate::HostFile> = None;
         let mut out = Vec::with_capacity(commit as usize);
 
         for pgno in 1..=commit {
@@ -1009,12 +1013,12 @@ impl Db {
             let f = match &mut db_file {
                 Some(f) => f,
                 None => {
-                    db_file = Some(std::fs::File::open(&self.path)?);
+                    db_file = Some(self.host.open(&self.path)?);
                     db_file.as_mut().unwrap()
                 }
             };
             let offset = (pgno as i64 - 1) * self.page_size as i64;
-            let data = read_file_at(f, offset, self.page_size as usize)?;
+            let data = f.read_exact_at(offset as u64, self.page_size as usize)?;
             out.push((pgno, data));
         }
         Ok(out)
@@ -1081,7 +1085,7 @@ impl Db {
     /// the `Db` (single owner / one blocking thread).
     pub fn checkpoint(&mut self, mode: CheckpointMode) -> Result<()> {
         // Read the WAL header before the checkpoint to detect a restart.
-        let hdr = read_wal_header(&self.wal_path())?;
+        let hdr = read_wal_header(&self.host, &self.wal_path())?;
 
         // Copy the end of the WAL before the checkpoint to capture as much as
         // possible (db.go:1823-1826).
@@ -1114,7 +1118,7 @@ impl Db {
             .map_err(sql_err)?;
 
         // If the WAL header is unchanged, the WAL did not restart — done.
-        let other = read_wal_header(&self.wal_path())?;
+        let other = read_wal_header(&self.host, &self.wal_path())?;
         if hdr == other {
             self.synced_since_checkpoint = false;
             return Ok(());
@@ -1246,7 +1250,7 @@ impl Db {
         let pos = self.pos()?;
 
         // Checksum the whole database file (CRC64-ISO).
-        let bytes = std::fs::read(&self.path)?;
+        let bytes = self.host.read(&self.path)?;
         let mut h = Crc64::new();
         h.update(&bytes);
         Ok((h.sum64(), pos))
@@ -1273,7 +1277,7 @@ impl Db {
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
 
-        let wal_bytes = std::fs::read(self.wal_path())?;
+        let wal_bytes = self.host.read(&self.wal_path())?;
         let mut rd = WalReader::new(&wal_bytes).map_err(Error::from)?;
         let (page_map, max_offset, wal_commit) = rd.page_map().map_err(Error::from)?;
         if wal_commit > 0 {
@@ -1401,28 +1405,19 @@ fn rollback(conn: &Connection) -> Result<()> {
 /// Reads the 32-byte WAL header. Ported from `readWALHeader`
 /// (litestream.go:138-148): returns the header bytes; errors if the file is
 /// missing or shorter than 32 bytes.
-fn read_wal_header(path: &Path) -> Result<[u8; WAL_HEADER_SIZE]> {
-    let mut f = std::fs::File::open(path)?;
-    let mut buf = [0u8; WAL_HEADER_SIZE];
-    f.read_exact(&mut buf)?;
-    Ok(buf)
+fn read_wal_header(host: &crate::LtxHost, path: &Path) -> Result<[u8; WAL_HEADER_SIZE]> {
+    let mut file = host.open(path)?;
+    let bytes = file.read_exact_at(0, WAL_HEADER_SIZE)?;
+    Ok(bytes
+        .try_into()
+        .expect("the exact read has the header size"))
 }
 
 /// Reads `n` bytes at `offset` from a WAL file. Ported from `readWALFileAt`
 /// (litestream.go:152-166): a short read is an "unexpected EOF" error.
-fn read_wal_file_at(path: &Path, offset: i64, n: i64) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(path)?;
-    let start = offset as usize;
-    let end = start
-        .checked_add(n as usize)
-        .ok_or_else(|| Error::Other("wal read overflow".into()))?;
-    if end > bytes.len() {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "short wal read",
-        )));
-    }
-    Ok(bytes[start..end].to_vec())
+fn read_wal_file_at(host: &crate::LtxHost, path: &Path, offset: i64, n: i64) -> Result<Vec<u8>> {
+    let mut file = host.open(path)?;
+    Ok(file.read_exact_at(offset as u64, n as usize)?)
 }
 
 /// Reads one page's worth of bytes from an in-memory WAL buffer at the frame
@@ -1443,52 +1438,47 @@ fn read_wal_page(wal_bytes: &[u8], offset: i64, page_size: u32) -> Result<Vec<u8
     Ok(wal_bytes[start..end].to_vec())
 }
 
-/// Reads `n` bytes at `offset` from an open file (the DB-file `ReadAt`).
-fn read_file_at(f: &mut std::fs::File, offset: i64, n: usize) -> Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    f.seek(SeekFrom::Start(offset as u64))?;
-    let mut buf = vec![0u8; n];
-    f.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
 /// Writes `data` to `tmp_path`, fsyncs, then renames to `final_path` — the
 /// crash-consistent atomic-write idiom (footgun F-8). On any failure the temp
 /// file is removed.
-fn write_file_atomic(tmp_path: &str, final_path: &str, data: &[u8]) -> Result<()> {
-    use std::io::Write;
+fn write_file_atomic(
+    host: &crate::LtxHost,
+    tmp_path: &str,
+    final_path: &str,
+    data: &[u8],
+) -> Result<()> {
     let result = (|| -> Result<()> {
-        let mut f = std::fs::File::create(tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(tmp_path, final_path)?;
+        let mut file = host.create(Path::new(tmp_path))?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        host.rename(Path::new(tmp_path), Path::new(final_path))?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(tmp_path);
+        let _ = host.remove_file(Path::new(tmp_path));
     }
     result
 }
 
 /// Recursively removes `.tmp` files under `root`. Ported from `removeTmpFiles`
 /// (litestream.go:169-182): missing root / errored entries are skipped.
-fn remove_tmp_files(root: &Path) -> Result<()> {
-    fn walk(dir: &Path) {
-        let entries = match std::fs::read_dir(dir) {
+fn remove_tmp_files(host: &crate::LtxHost, root: &Path) -> Result<()> {
+    fn walk(host: &crate::LtxHost, dir: &Path) {
+        let entries = match host.read_dir(dir) {
             Ok(e) => e,
             Err(_) => return,
         };
-        for ent in entries.flatten() {
-            let path = ent.path();
-            if path.is_dir() {
-                walk(&path);
+        for ent in entries {
+            let path = ent.path;
+            if ent.is_dir {
+                walk(host, &path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-                let _ = std::fs::remove_file(&path);
+                let _ = host.remove_file(&path);
             }
         }
     }
-    walk(root);
+    walk(host, root);
     Ok(())
 }
 
@@ -1507,6 +1497,8 @@ fn be_u32(b: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
+// Unit tests inspect materialized file-format fixtures outside production.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
@@ -1865,7 +1857,7 @@ mod tests {
         w.execute_batch("CREATE TABLE t (id INT)").unwrap();
         db.sync().unwrap();
 
-        let wal_hdr = read_wal_header(&db.wal_path()).unwrap();
+        let wal_hdr = read_wal_header(&db.host, &db.wal_path()).unwrap();
         let salt1 = be_u32(&wal_hdr[16..]);
         let salt2 = be_u32(&wal_hdr[20..]);
 
@@ -1909,7 +1901,7 @@ mod tests {
         w.execute_batch("CREATE TABLE t (id INT)").unwrap();
         db.sync().unwrap();
 
-        let wal_hdr = read_wal_header(&db.wal_path()).unwrap();
+        let wal_hdr = read_wal_header(&db.host, &db.wal_path()).unwrap();
         let salt1 = be_u32(&wal_hdr[16..]);
         let salt2 = be_u32(&wal_hdr[20..]);
 

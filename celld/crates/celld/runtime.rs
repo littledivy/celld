@@ -53,8 +53,9 @@ struct OwnedCleanReloadMarker {
 /// can be replaced; this local value grants no authority by itself.
 pub fn take_clean_reload_generation(data_dir: &Path, node: &str) -> Option<String> {
     let path = data_dir.join(CLEAN_RELOAD_MARKER);
-    let bytes = std::fs::read(&path).ok()?;
-    let _ = std::fs::remove_file(path);
+    let filesystem = asyncrt::fs();
+    let bytes = filesystem.read(&path).ok()?;
+    let _ = filesystem.remove_file(&path);
     let marker: OwnedCleanReloadMarker = serde_json::from_slice(&bytes).ok()?;
     (marker.node == node).then_some(marker.generation)
 }
@@ -64,12 +65,13 @@ pub fn write_clean_reload_marker(
     node: &str,
     generation: &str,
 ) -> anyhow::Result<()> {
-    std::fs::create_dir_all(data_dir)?;
+    let filesystem = asyncrt::fs();
+    filesystem.create_dir_all(data_dir)?;
     let marker = data_dir.join(CLEAN_RELOAD_MARKER);
     let temporary = data_dir.join(".clean-reload.tmp");
     let body = serde_json::to_vec(&CleanReloadMarker { node, generation })?;
-    std::fs::write(&temporary, body)?;
-    std::fs::rename(temporary, marker)?;
+    filesystem.write(&temporary, &body)?;
+    filesystem.rename(&temporary, &marker)?;
     Ok(())
 }
 
@@ -410,7 +412,7 @@ impl Replication {
     ///
     /// The directory walk is synchronous, so callers must run this on a
     /// blocking executor rather than the runtime's serving thread.
-    pub fn prune_local_cache(&self, max_bytes: u64) -> (usize, usize, u64) {
+    pub fn prune_local_cache(&self, max_bytes: u64) -> std::io::Result<(usize, usize, u64)> {
         self.ltx.prune_local_cache(max_bytes)
     }
 
@@ -820,9 +822,12 @@ impl RuntimeManager {
             });
         }
         let parent = path.parent().context("cell database has no parent")?;
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("create cell data directory {}", parent.display()))?;
+        let parent = parent.to_path_buf();
+        let parent_display = parent.display().to_string();
+        let filesystem = asyncrt::fs();
+        asyncrt::blocking(move || filesystem.create_dir_all(&parent))
+            .await?
+            .with_context(|| format!("create cell data directory {parent_display}"))?;
         Ok(celld_logic::RestoreOutcome {
             restored: false,
             alarm: self.restored_alarm(cell, &path),

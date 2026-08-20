@@ -85,6 +85,9 @@ fleet World, frozen log transport, proof fallback, and recovery limits.
 [`dst-s5a-sqlite.md`](engine/dst-s5a-sqlite.md) records the SQLite-only
 persistence-order model, its independent legal-image checker, and the remaining
 whole-filesystem boundary.
+[`dst-s5b-filesystem.md`](engine/dst-s5b-filesystem.md) records the whole-node
+filesystem model, its kill and power legal-image rules, and the real-kill
+validation that remains for S5c.
 [`dispatch.md`](engine/dispatch.md),
 [`async-ops.md`](engine/async-ops.md) and
 [`workers-compat.md`](engine/workers-compat.md) are the request path and the

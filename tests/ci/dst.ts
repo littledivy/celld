@@ -277,6 +277,21 @@ async function t0(dryRun: boolean): Promise<void> {
       "conformance_world_s5a_tests::s5a_busy_timeout_sleep_and_truncate_ioerr_are_scheduled",
       "conformance_world_s5a_tests::s5a_trace_hash_covers_every_sqlite_and_ltx_object",
       "conformance_world_s5a_tests::s5a_visible_bytes_wait_for_a_persistence_choice",
+      "conformance_world_s5b_tests::s5b_file_surface_tracks_visible_and_durable_namespaces",
+      "conformance_world_s5b_tests::s5b_every_operation_class_is_required_by_the_persistence_log",
+      "conformance_world_s5b_tests::s5b_checker_quantifies_over_outstanding_lane_order",
+      "conformance_world_s5b_tests::s5b_clean_reload_marker_is_kill_visible_and_power_loss_legal",
+      "conformance_world_s5b_tests::s5b_file_and_directory_barrier_teeth_redden",
+      "conformance_world_s5b_tests::s5b_torn_atomic_write_and_rename_loss_repeat_exactly",
+      "conformance_world_s5b_tests::s5b_kill_quantifies_over_sixty_four_outstanding_lanes",
+      "conformance_world_s5b_tests::s5b_single_outstanding_assumption_tooth_is_detected_by_the_log",
+      "conformance_world_s5b_tests::s5b_checker_quantifies_over_synthetic_mixed_operation_lanes",
+      "conformance_world_s5b_tests::s5b_ltx_capture_images_pass_sqlite_and_ltx_subjects",
+      "conformance_world_s5b_tests::s5b_shipping_world_exercises_staging_compaction_eviction_and_restore",
+      "conformance_world_s5b_tests::s5b_follower_append_seal_truncate_and_disk_amnesia",
+      "conformance_world_s5b_tests::s5b_handle_operations_require_a_matching_open_handle",
+      "conformance_world_s5b_tests::s5b_large_lane_shortcut_rejects_extra_paths_and_unsafe_power_baselines",
+      "conformance_world_s5b_tests::s5b_failed_call_noop_boundary_rejects_side_effects",
     ]
   ) {
     await rustFilter(name, ["--exact", "--nocapture"], {}, dryRun);

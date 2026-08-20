@@ -489,8 +489,40 @@ impl World {
         model_sabotages: &[ModelSabotage],
         harness_sabotages: &[HarnessSabotage],
     ) -> Result<Self, String> {
-        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let domain = Domain::simulation(IncarnationId::new(NODE, 0), seed, WALL_START, MONO_START);
+        Self::new_with_storage(
+            seed,
+            sabotages,
+            model_sabotages,
+            harness_sabotages,
+            None,
+            None,
+            256,
+        )
+    }
+
+    fn new_with_storage(
+        seed: u64,
+        sabotages: &[EngineSabotage],
+        model_sabotages: &[ModelSabotage],
+        harness_sabotages: &[HarnessSabotage],
+        directory: Option<tempfile::TempDir>,
+        filesystem: Option<Arc<dyn celld_ltx::FileSystem>>,
+        compaction_min_txids: u64,
+    ) -> Result<Self, String> {
+        let directory = match directory {
+            Some(directory) => directory,
+            None => tempfile::tempdir().map_err(|error| error.to_string())?,
+        };
+        let domain = match filesystem {
+            Some(filesystem) => Domain::simulation_with_filesystem(
+                IncarnationId::new(NODE, 0),
+                seed,
+                WALL_START,
+                MONO_START,
+                filesystem,
+            ),
+            None => Domain::simulation(IncarnationId::new(NODE, 0), seed, WALL_START, MONO_START),
+        };
         for sabotage in sabotages {
             domain.arm_sabotage(*sabotage);
         }
@@ -502,7 +534,7 @@ impl World {
                 directory.path(),
                 store_for_replication,
                 Some(CompactionConfig {
-                    min_txids: 256,
+                    min_txids: compaction_min_txids,
                     concurrency: 2,
                 }),
                 2_000,
@@ -2920,6 +2952,140 @@ pub(crate) fn s2_pressure_eviction_scheduled(
         ));
     }
     Ok(scheduler.finish(world.oracle.hash()))
+}
+
+pub(crate) struct S5bShippingStorageEvidence {
+    pub expected: Vec<String>,
+    pub restored: Vec<String>,
+    pub pruned: (usize, usize, u64),
+    pub remote_reads: usize,
+}
+
+pub(crate) fn s5b_shipping_storage_exercise(
+    directory: tempfile::TempDir,
+    filesystem: Arc<dyn celld_ltx::FileSystem>,
+) -> Result<S5bShippingStorageEvidence, String> {
+    let mut world = World::new_with_storage(
+        0x5b30,
+        &[],
+        &[],
+        &[],
+        Some(directory),
+        Some(filesystem.clone()),
+        3,
+    )?;
+    let mut tape = DecisionTape {
+        header: tape_header(0x5b30)?,
+        steps: Vec::new(),
+    };
+    world.start(&mut tape)?;
+    world.drive_idle(&mut tape)?;
+    for index in 0..3 {
+        world.inject(
+            format!("s5b/storage/write-{index}"),
+            CELL,
+            vec![CellOp::Write { rows: 1 }],
+            &mut tape,
+        )?;
+        world.drive_until(&mut tape, |world| world.outcomes.len() == index + 1)?;
+        world.drive_idle(&mut tape)?;
+    }
+    world.drive_until(&mut tape, |world| {
+        world
+            .store
+            .snapshot()
+            .objects()
+            .keys()
+            .any(|key| key.contains("/ltx/e1/0001/") && key.ends_with(".ltx"))
+    })?;
+    world.drive_idle(&mut tape)?;
+    world.inject(
+        "s5b/storage/read-before-eviction",
+        CELL,
+        vec![CellOp::Read],
+        &mut tape,
+    )?;
+    world.drive_until(&mut tape, |world| world.outcomes.len() == 4)?;
+    world.drive_idle(&mut tape)?;
+    let expected = match &world.outcomes[3] {
+        DriverOutcome::Success { reads, .. } => reads.last().cloned().unwrap_or_default(),
+        outcome => return Err(format!("S5b pre-eviction read failed: {outcome:?}")),
+    };
+    let exact = (1..=3)
+        .map(|tag| format!("{CELL}@e1#{tag}"))
+        .collect::<Vec<_>>();
+    if expected != exact {
+        return Err(format!(
+            "S5b pre-eviction image is {expected:?}; expected {exact:?}"
+        ));
+    }
+
+    world.inject_evict(CELL, &mut tape)?;
+    world.drive_until(&mut tape, |world| world.runtime_stops == 1)?;
+    world.drive_idle(&mut tape)?;
+    let snapshot = world.host.db_path(CELL, 1).with_extension("evicted");
+    filesystem
+        .metadata(&snapshot)
+        .map_err(|error| format!("S5b eviction snapshot is absent: {error}"))?;
+    let pruned = world
+        .host
+        .replication_for_world()
+        .prune_local_cache(0)
+        .map_err(|error| format!("S5b production cache inventory failed: {error}"))?;
+    if pruned != (0, 1, 0) {
+        return Err(format!(
+            "S5b production cache prune returned {pruned:?}, expected (0, 1, 0)"
+        ));
+    }
+    match filesystem.metadata(&snapshot) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "S5b cache-pruned snapshot returned an unexpected error: {error}"
+            ));
+        }
+        Ok(_) => return Err("S5b production cache prune retained the snapshot".to_string()),
+    }
+
+    let journal_before = world.store.journal().len();
+    world.inject(
+        "s5b/storage/remote-restore",
+        CELL,
+        vec![CellOp::Read],
+        &mut tape,
+    )?;
+    world.drive_until(&mut tape, |world| world.outcomes.len() == 5)?;
+    world.drive_idle(&mut tape)?;
+    let restored = match &world.outcomes[4] {
+        DriverOutcome::Success { reads, .. } => reads.last().cloned().unwrap_or_default(),
+        outcome => return Err(format!("S5b remote restore failed: {outcome:?}")),
+    };
+    if restored != expected {
+        return Err(format!(
+            "S5b remote restore returned {restored:?}; expected {expected:?}"
+        ));
+    }
+    let remote_reads = world
+        .store
+        .journal()
+        .into_iter()
+        .skip(journal_before)
+        .filter(|entry| {
+            matches!(
+                entry.class,
+                OperationClass::Get | OperationClass::ListPage | OperationClass::ListDelimiter
+            )
+        })
+        .count();
+    if remote_reads == 0 {
+        return Err("S5b restore did not read from the object store".to_string());
+    }
+    Ok(S5bShippingStorageEvidence {
+        expected,
+        restored,
+        pruned,
+        remote_reads,
+    })
 }
 
 pub(crate) fn s2_local_eviction_reuse(seed: u64) -> Result<S2ScheduledRun, String> {

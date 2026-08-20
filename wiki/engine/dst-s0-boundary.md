@@ -1,6 +1,6 @@
 # Whole-system DST S0 boundary
 
-Status: current through the S3 rolling checkpoint, 2026-08-19.
+Status: current through the S5b filesystem checkpoint, 2026-08-20.
 
 S0 adds the execution domain, the steppable Actor, and the decision-tape
 substrate. It does not add a fault schedule or a distributed-systems coverage
@@ -10,7 +10,7 @@ real Actor.
 The executable inventory is
 [`tests/dst/boundary_audit.ts`](../../tests/dst/boundary_audit.ts). `deno task
 check` runs it. The inventory scans both Rust crates and fails when a site has
-no classification. Its current verdict is 405 classified sites and zero
+no classification. Its current verdict is 661 classified sites and zero
 unclassified sites.
 
 ## Boundary
@@ -28,7 +28,8 @@ The World replaces the Actor selector and the process connection shell. V8,
 the web-platform implementation, the real peer transport, the management
 plane, telemetry, and the asset executor stay outside the boundary. The
 node-log member-transport boundary joins the World in S3, but its authenticated
-HTTP implementation stays outside. The filesystem remains a later slice.
+HTTP implementation stays outside. S5b adds the in-scope node filesystem. The
+SQLite VFS and dependency-owned file operations stay outside this inventory.
 
 ## Member-transport inventory
 
@@ -185,16 +186,19 @@ The current classification totals are:
 | category | migrated | replaced | outside-with-reason |
 | --- | ---: | ---: | ---: |
 | spawn and blocking | 28 | 0 | 50 |
-| time | 71 | 0 | 86 |
+| time | 71 | 0 | 87 |
 | RNG | 4 | 0 | 19 |
 | process identity | 4 | 0 | 5 |
 | select | 7 | 1 | 15 |
 | iterated containers | 0 | 0 | 31 |
 | process globals | 23 | 4 | 51 |
 | member transport | 5 | 1 | 0 |
-| **total** | **142** | **6** | **257** |
+| filesystem | 82 | 0 | 100 |
+| filesystem compiler gate | 59 | 0 | 0 |
+| filesystem surface | 14 | 0 | 0 |
+| **total** | **297** | **6** | **358** |
 
-The sum is 405, and the unclassified count is zero. These counts describe a
+The sum is 661, and the unclassified count is zero. These counts describe a
 boundary inventory, not test coverage. An intentional boundary expansion or
 contraction must update the executable classifier and this page in the same
 change. The SQLite callback sites left this inventory when the fault VFS moved

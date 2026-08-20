@@ -72,6 +72,7 @@ pub fn ownership_on_evict_from_environment() -> anyhow::Result<OwnershipOnEvict>
 /// Total memory this process may use: the cgroup limit when one applies
 /// (containers), the machine otherwise.
 #[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // cgroup and `/proc` files describe the host.
 fn total_memory_bytes() -> Option<u64> {
     for path in [
         "/sys/fs/cgroup/memory.max",

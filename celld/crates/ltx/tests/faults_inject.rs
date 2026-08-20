@@ -1,3 +1,6 @@
+// This integration test damages and inspects fixture files by design.
+#![allow(clippy::disallowed_methods)]
+
 //! faults_inject — T14: fault injection on the replica, then restore.
 //!
 //! The contract under test (PLAN.md §6.4 resilience / G4): when the replica is

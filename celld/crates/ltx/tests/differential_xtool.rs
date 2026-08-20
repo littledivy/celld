@@ -1,3 +1,6 @@
+// This external-oracle test inspects files produced by two independent tools.
+#![allow(clippy::disallowed_methods)]
+
 //! differential_xtool — **GATE G3 ("M1 correct"), PLAN.md §6.3**: cross-tool
 //! differential tests against the REAL `litestream` binary, pinned by
 //! [`PINNED_LITESTREAM_VERSION`].

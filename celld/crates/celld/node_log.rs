@@ -451,18 +451,24 @@ struct FollowerState {
     sealed_to: u64,
 }
 
+#[cfg(all(test, celld_internal_tests))]
 fn sync_directory(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()
+    let filesystem = celld_ltx::DirectFileSystem;
+    celld_ltx::FileSystem::sync_all(&filesystem, path)
 }
 
 #[cfg(all(test, celld_internal_tests))]
 type DirectorySyncForTest = dyn Fn(&Path) -> std::io::Result<()> + Send + Sync;
 
-/// One node's store of the log fragments it follows, one directory per
-/// leader under `<root>/peerlog/`. The seal mark is persisted before the
-/// seal response leaves, so it survives a follower restart.
+/// One node's store of the log fragments that it follows.
+///
+/// Each follower session uses `<root>/peerlog/<node>/<generation>/`. The store
+/// persists the seal mark before it sends the response, so the mark survives a
+/// follower restart. The store also reads the former flat layout during an
+/// upgrade.
 pub struct FollowerStore {
     root: PathBuf,
+    filesystem: Arc<dyn celld_ltx::FileSystem>,
     bucket: Option<Arc<Bucket>>,
     node: String,
     logs: Mutex<HashMap<String, FollowerState>>,
@@ -477,14 +483,18 @@ pub struct FollowerStore {
 
 impl FollowerStore {
     pub fn new(root: &Path, bucket: Option<Arc<Bucket>>, node: &str) -> Self {
+        let filesystem = crate::asyncrt::fs();
+        #[cfg(all(test, celld_internal_tests))]
+        let directory_filesystem = filesystem.clone();
         Self {
             root: root.join("peerlog"),
+            filesystem,
             bucket,
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
             guards: Mutex::new(HashMap::new()),
             #[cfg(all(test, celld_internal_tests))]
-            directory_sync_for_test: Arc::new(sync_directory),
+            directory_sync_for_test: Arc::new(move |path| directory_filesystem.sync_all(path)),
         }
     }
 
@@ -507,7 +517,7 @@ impl FollowerStore {
 
     #[cfg(not(all(test, celld_internal_tests)))]
     fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
-        sync_directory(path)
+        self.filesystem.sync_all(path)
     }
 
     /// Barrier every directory entry from the session leaf through the data
@@ -556,27 +566,35 @@ impl FollowerStore {
 
     fn followed_sessions(&self) -> Vec<String> {
         let mut sessions = Vec::new();
-        let Ok(nodes) = std::fs::read_dir(&self.root) else {
+        let Ok(nodes) = self.filesystem.read_dir(&self.root) else {
             return sessions;
         };
-        for node in nodes.flatten().filter(|item| item.path().is_dir()) {
-            let Some(node_name) = node.file_name().to_str().map(str::to_string) else {
+        for node in nodes.into_iter().filter(|item| item.is_dir) {
+            let Some(node_name) = node.file_name.to_str().map(str::to_string) else {
                 continue;
             };
-            if node.path().join("state.json").is_file() {
+            if self
+                .filesystem
+                .metadata(&node.path.join("state.json"))
+                .is_ok_and(|metadata| metadata.is_file)
+            {
                 // Keep fragments written by the former flat leader identity
                 // reachable during an upgrade.
                 sessions.push(node_name.clone());
             }
-            let Ok(generations) = std::fs::read_dir(node.path()) else {
+            let Ok(generations) = self.filesystem.read_dir(&node.path) else {
                 continue;
             };
-            for generation in generations.flatten().filter(|item| item.path().is_dir()) {
-                let Some(generation_name) = generation.file_name().to_str().map(str::to_string)
+            for generation in generations.into_iter().filter(|item| item.is_dir) {
+                let Some(generation_name) = generation.file_name.to_str().map(str::to_string)
                 else {
                     continue;
                 };
-                if generation.path().join("state.json").is_file() {
+                if self
+                    .filesystem
+                    .metadata(&generation.path.join("state.json"))
+                    .is_ok_and(|metadata| metadata.is_file)
+                {
                     sessions.push(format!("{node_name}/{generation_name}"));
                 }
             }
@@ -590,7 +608,9 @@ impl FollowerStore {
         if let Some(state) = self.logs.lock().unwrap().get(leader) {
             return *state;
         }
-        let state = std::fs::read(self.dir(leader).join("state.json"))
+        let state = self
+            .filesystem
+            .read(&self.dir(leader).join("state.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -600,12 +620,12 @@ impl FollowerStore {
 
     fn persist(&self, leader: &str, state: FollowerState) -> anyhow::Result<()> {
         let dir = self.dir(leader);
-        std::fs::create_dir_all(&dir)?;
+        self.filesystem.create_dir_all(&dir)?;
         let path = dir.join("state.json");
         let tmp = dir.join("state.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&state)?)?;
-        std::fs::File::open(&tmp)?.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
+        self.filesystem.write(&tmp, &serde_json::to_vec(&state)?)?;
+        self.filesystem.sync_all(&tmp)?;
+        self.filesystem.rename(&tmp, &path)?;
         self.sync_namespace_to_data_root(&dir)?;
         self.logs.lock().unwrap().insert(leader.to_string(), state);
         Ok(())
@@ -649,16 +669,16 @@ impl FollowerStore {
 
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
         let dir = self.dir(leader);
-        let Ok(read) = std::fs::read_dir(&dir) else {
+        let Ok(read) = self.filesystem.read_dir(&dir) else {
             return Ok(());
         };
-        for item in read.flatten() {
-            let name = item.file_name();
+        for item in read {
+            let name = item.file_name;
             let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".entry")) else {
                 continue;
             };
             if stem.parse::<u64>().is_ok_and(|s| s <= seq) {
-                let _ = std::fs::remove_file(item.path());
+                let _ = self.filesystem.remove_file(&item.path);
             }
         }
         Ok(())
@@ -707,7 +727,7 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let dir = self.dir(&req.leader);
-        if std::fs::create_dir_all(&dir).is_err() {
+        if self.filesystem.create_dir_all(&dir).is_err() {
             return AppendResp {
                 ok: false,
                 end: state.end,
@@ -742,8 +762,10 @@ impl FollowerStore {
             let path = dir.join(format!("{}.entry", entry.seq));
             let mut encoded = Vec::new();
             encode_entry(entry, &mut encoded);
-            let write = std::fs::write(&path, encoded)
-                .and_then(|()| std::fs::File::open(&path)?.sync_all());
+            let write = self
+                .filesystem
+                .write(&path, &encoded)
+                .and_then(|()| self.filesystem.sync_all(&path));
             if write.is_err() {
                 log.end = entry.seq - 1;
                 break;
@@ -861,7 +883,12 @@ impl FollowerStore {
             if !closed {
                 continue;
             }
-            if state.base == state.end && self.dir(&leader).join("state.json").exists() {
+            if state.base == state.end
+                && self
+                    .filesystem
+                    .metadata(&self.dir(&leader).join("state.json"))
+                    .is_ok_and(|metadata| metadata.is_file)
+            {
                 // Already empty; nothing to remove, and the state file
                 // stays as the seal-mark carrier.
                 let _ = self.persist(
@@ -905,17 +932,17 @@ impl FollowerStore {
         let end = self.load(&req.leader).end;
         let mut entries = Vec::new();
         let dir = self.dir(&req.leader);
-        if let Ok(read) = std::fs::read_dir(&dir) {
-            for item in read.flatten() {
-                if item.path().extension().is_none_or(|ext| ext != "entry") {
+        if let Ok(read) = self.filesystem.read_dir(&dir) {
+            for item in read {
+                if item.path.extension().is_none_or(|ext| ext != "entry") {
                     continue;
                 }
-                if let Ok(bytes) = std::fs::read(item.path()) {
+                if let Ok(bytes) = self.filesystem.read(&item.path) {
                     match decode_entry(&mut bytes.as_slice()) {
                         Ok(entry) => entries.push(entry),
                         Err(error) => {
                             let torn_acked = item
-                                .file_name()
+                                .file_name
                                 .to_str()
                                 .and_then(|name| name.strip_suffix(".entry"))
                                 .and_then(|stem| stem.parse::<u64>().ok())
@@ -923,7 +950,7 @@ impl FollowerStore {
                             if torn_acked {
                                 warn!(
                                     leader = req.leader,
-                                    path = %item.path().display(),
+                                    path = %item.path.display(),
                                     %error,
                                     "torn entry at or below the fragment end skipped in tail"
                                 );
@@ -2911,6 +2938,8 @@ impl crate::ltx_repl::BundleSink for NodeLogManager {
     }
 }
 #[cfg(all(test, celld_internal_tests))]
+// The private durability test creates and inspects real directory fixtures.
+#[allow(clippy::disallowed_methods)]
 mod conformance_node_log_tests {
     include!(env!("CELLD_CONFORMANCE_NODE_LOG_TESTS"));
 }

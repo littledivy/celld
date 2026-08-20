@@ -148,6 +148,117 @@ const rawRoutes: RawRoute[] = [
   },
 ];
 
+const filesystemRoutes: RawRoute[] = [
+  {
+    matches: (path) => path === "celld/crates/ltx/src/host.rs",
+    status: "outside-with-reason",
+    reason: "DirectFileSystem is the shipping backend behind the injected filesystem",
+  },
+  {
+    matches: (path) => path === "celld/crates/ltx/src/client/file.rs",
+    status: "outside-with-reason",
+    reason:
+      "the stand-alone file ReplicaClient is an external replica backend, not celld node storage",
+  },
+  {
+    matches: (path) => path === "celld/crates/celld/d1_cli.rs",
+    status: "outside-with-reason",
+    reason: "the operator CLI reads input and migration files outside node storage",
+  },
+  {
+    matches: (path) => path === "celld/crates/celld/assets.rs",
+    status: "outside-with-reason",
+    reason: "the V8 asset cache stays outside the local cell and LTX storage surface",
+  },
+  {
+    matches: (path) =>
+      ["control_plane.rs", "deploy.rs", "fleet.rs", "main.rs"].some((name) =>
+        path.endsWith(`/celld/${name}`)
+      ),
+    status: "outside-with-reason",
+    reason: "the management, deployment, and process shell files stay outside node storage",
+  },
+  {
+    matches: (path) =>
+      ["host_services.rs", "machine.rs", "memory.rs", "ownership_store.rs"].some((name) =>
+        path.endsWith(`/celld/${name}`)
+      ),
+    status: "outside-with-reason",
+    reason: "the call reads host process or machine state and does not read node storage",
+  },
+];
+
+const filesystemConsumers = [
+  "celld/crates/ltx/src/db.rs",
+  "celld/crates/ltx/src/replica.rs",
+  "celld/crates/celld/ltx_repl.rs",
+  "celld/crates/celld/runtime.rs",
+  "celld/crates/celld/node_log.rs",
+  "celld/crates/celld/replication.rs",
+];
+
+const requiredFilesystemClippyMethods = [
+  "std::fs::read",
+  "std::fs::read_to_string",
+  "std::fs::read_dir",
+  "std::fs::metadata",
+  "std::fs::symlink_metadata",
+  "std::fs::canonicalize",
+  "std::fs::copy",
+  "std::fs::exists",
+  "std::fs::hard_link",
+  "std::fs::read_link",
+  "std::fs::File::create",
+  "std::fs::File::open",
+  "std::fs::File::options",
+  "std::fs::File::sync_all",
+  "std::fs::File::sync_data",
+  "std::fs::OpenOptions::new",
+  "std::fs::OpenOptions::open",
+  "std::fs::write",
+  "std::fs::rename",
+  "std::fs::remove_file",
+  "std::fs::remove_dir",
+  "std::fs::remove_dir_all",
+  "std::fs::create_dir",
+  "std::fs::create_dir_all",
+  "std::fs::set_permissions",
+  "std::path::Path::exists",
+  "std::path::Path::try_exists",
+  "std::path::Path::is_file",
+  "std::path::Path::is_dir",
+  "std::path::Path::is_symlink",
+  "std::path::Path::metadata",
+  "std::path::Path::symlink_metadata",
+  "std::path::Path::canonicalize",
+  "std::path::Path::read_link",
+  "std::path::Path::read_dir",
+  "tokio::fs::read",
+  "tokio::fs::read_dir",
+  "tokio::fs::read_to_string",
+  "tokio::fs::metadata",
+  "tokio::fs::symlink_metadata",
+  "tokio::fs::canonicalize",
+  "tokio::fs::copy",
+  "tokio::fs::try_exists",
+  "tokio::fs::hard_link",
+  "tokio::fs::read_link",
+  "tokio::fs::File::create",
+  "tokio::fs::File::open",
+  "tokio::fs::File::sync_all",
+  "tokio::fs::File::sync_data",
+  "tokio::fs::OpenOptions::new",
+  "tokio::fs::OpenOptions::open",
+  "tokio::fs::write",
+  "tokio::fs::rename",
+  "tokio::fs::remove_file",
+  "tokio::fs::remove_dir",
+  "tokio::fs::remove_dir_all",
+  "tokio::fs::create_dir",
+  "tokio::fs::create_dir_all",
+  "tokio::fs::set_permissions",
+];
+
 const boundaryUnorderedExpected = new Map<string, number>([
   ["celld/crates/celld/actor.rs", 2],
   ["celld/crates/celld/ltx_repl.rs", 0],
@@ -187,6 +298,7 @@ const sites: Site[] = [];
 const failures: string[] = [];
 const files = await rustFiles();
 const contents = new Map<string, string>();
+const clippyConfiguration = await Deno.readTextFile(`${repository}/celld/clippy.toml`);
 
 for (const path of files) {
   const source = await Deno.readTextFile(`${repository}/${path}`);
@@ -235,6 +347,8 @@ auditSqliteCallbacks();
 auditExtractedGlobals();
 auditPrioritySelects();
 auditFleetTransportSeam();
+auditFilesystemBoundary();
+auditFilesystemClippyGate();
 
 const counts = new Map<string, number>();
 for (const site of sites) {
@@ -310,6 +424,209 @@ function auditFleetTransportSeam(): void {
         : "the shipping node-log executor uses the frozen signed member-POST boundary",
       source: marker.split("\n").at(-1) ?? marker,
     });
+  }
+}
+
+function auditFilesystemBoundary(): void {
+  const bypasses = [
+    /\b(?:std|tokio)::fs\b/g,
+    /\.(?:is_file|is_dir|exists)\s*\(/g,
+  ];
+  for (const [path, contentsForPath] of contents) {
+    if (
+      !path.startsWith("celld/crates/celld/") &&
+      !path.startsWith("celld/crates/ltx/src/")
+    ) {
+      continue;
+    }
+    // Production precedes each unit-test module in these crates. Clippy also
+    // checks the compiled non-test target, so this syntax audit and the
+    // semantic compiler lint fail closed through different mechanisms.
+    const source = contentsForPath.split("\n#[cfg(test)]", 1)[0];
+    const cleaned = stripComments(source);
+    for (const pattern of bypasses) {
+      for (const match of cleaned.matchAll(pattern)) {
+        if (
+          path === "celld/crates/celld/runtime.rs" &&
+          cleaned.slice(Math.max(0, (match.index ?? 0) - 180), match.index).includes(
+            "CELLD_TEST_CELL_STARTUP_BARRIER",
+          )
+        ) {
+          sites.push({
+            category: "filesystem",
+            path,
+            line: lineOf(cleaned, match.index ?? 0),
+            status: "outside-with-reason",
+            reason: "the debug-only V8 startup barrier is a process harness, not node storage",
+            source: match[0],
+          });
+          continue;
+        }
+        const route = filesystemRoutes.find((candidate) => candidate.matches(path));
+        if (route) {
+          sites.push({
+            category: "filesystem",
+            path,
+            line: lineOf(cleaned, match.index ?? 0),
+            status: route.status,
+            reason: route.reason,
+            source: match[0],
+          });
+          continue;
+        }
+        failures.push(
+          `${path}:${lineOf(cleaned, match.index ?? 0)} direct filesystem bypass: ${match[0]}`,
+        );
+      }
+    }
+  }
+
+  // Keep a positive inventory for the reviewed node-storage consumers. The
+  // raw-call rejection above scans every production source file, including a
+  // newly added module that is not present in this reporting list.
+  for (const path of filesystemConsumers) {
+    const source = (contents.get(path) ?? "").split("\n#[cfg(test)]", 1)[0];
+    const cleaned = stripComments(source);
+    for (
+      const match of cleaned.matchAll(
+        /\b(?:asyncrt::fs\s*\(\)|(?:self|db|host|filesystem|ltx_host)\.(?:read|read_dir|metadata|create|open|write|sync_all|rename|remove_file|remove_dir_all|create_dir_all)\s*\(|file\.(?:write_all|read_exact_at|sync_all)\s*\()/g,
+      )
+    ) {
+      sites.push({
+        category: "filesystem",
+        path,
+        line: lineOf(cleaned, match.index ?? 0),
+        status: "migrated",
+        reason: "the node-storage operation uses the injected whole-node filesystem",
+        source: match[0].trim(),
+      });
+    }
+  }
+
+  const hostPath = "celld/crates/ltx/src/host.rs";
+  const host = contents.get(hostPath) ?? "";
+  const interfaces = [
+    {
+      traitMarker: "pub trait FileSystem",
+      implementationMarker: "impl FileSystem for DirectFileSystem",
+      methods: [
+        "read",
+        "read_dir",
+        "metadata",
+        "create",
+        "open",
+        "write",
+        "sync_all",
+        "rename",
+        "remove_file",
+        "remove_dir_all",
+        "create_dir_all",
+      ],
+    },
+    {
+      traitMarker: "pub trait HostFileIo",
+      implementationMarker: "impl HostFileIo for DirectFile",
+      methods: ["write_all", "read_exact_at", "sync_all"],
+    },
+  ];
+  for (const inventory of interfaces) {
+    const traitMethods = methodsInBlock(host, inventory.traitMarker, hostPath);
+    const implementationMethods = methodsInBlock(
+      host,
+      inventory.implementationMarker,
+      hostPath,
+    );
+    assertExactMethods(hostPath, inventory.traitMarker, traitMethods, inventory.methods);
+    assertExactMethods(
+      hostPath,
+      inventory.implementationMarker,
+      implementationMethods,
+      inventory.methods,
+    );
+    for (const method of traitMethods) {
+      sites.push({
+        category: "filesystem surface",
+        path: hostPath,
+        line: lineOf(host, method.index),
+        status: "migrated",
+        reason: "LtxHost and the celld domain share the exact frozen S5b operation surface",
+        source: `fn ${method.name}(`,
+      });
+    }
+  }
+}
+
+function auditFilesystemClippyGate(): void {
+  for (const method of requiredFilesystemClippyMethods) {
+    const marker = `{ path = "${method}",`;
+    const index = clippyConfiguration.indexOf(marker);
+    if (index < 0) {
+      failures.push(`celld/clippy.toml: filesystem method is not denied: ${method}`);
+      continue;
+    }
+    sites.push({
+      category: "filesystem compiler gate",
+      path: "celld/clippy.toml",
+      line: lineOf(clippyConfiguration, index),
+      status: "migrated",
+      reason: "Clippy rejects an imported or aliased direct filesystem method",
+      source: method,
+    });
+  }
+}
+
+function methodsInBlock(
+  source: string,
+  marker: string,
+  path: string,
+): Array<{ name: string; index: number }> {
+  const markerIndex = source.indexOf(marker);
+  if (markerIndex < 0) {
+    failures.push(`${path}: filesystem inventory lost ${marker}`);
+    return [];
+  }
+  const open = source.indexOf("{", markerIndex + marker.length);
+  if (open < 0) {
+    failures.push(`${path}: filesystem inventory has no body for ${marker}`);
+    return [];
+  }
+  let depth = 0;
+  let close = -1;
+  for (let index = open; index < source.length; index++) {
+    if (source[index] === "{") depth++;
+    else if (source[index] === "}") {
+      depth--;
+      if (depth === 0) {
+        close = index;
+        break;
+      }
+    }
+  }
+  if (close < 0) {
+    failures.push(`${path}: filesystem inventory has an unclosed body for ${marker}`);
+    return [];
+  }
+  const body = source.slice(open + 1, close);
+  return [...body.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((match) => ({
+    name: match[1],
+    index: open + 1 + (match.index ?? 0),
+  }));
+}
+
+function assertExactMethods(
+  path: string,
+  marker: string,
+  actual: Array<{ name: string; index: number }>,
+  expected: string[],
+): void {
+  const actualNames = actual.map((method) => method.name).sort();
+  const expectedNames = [...expected].sort();
+  if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
+    failures.push(
+      `${path}: ${marker} methods changed: expected ${expectedNames.join(", ")}; found ${
+        actualNames.join(", ")
+      }`,
+    );
   }
 }
 

@@ -7,6 +7,7 @@
 //! data-path fence: a stale owner writes a dead prefix.
 use rusqlite::Connection;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Outcome of a blocking replication wait on one cell db.
@@ -24,6 +25,7 @@ pub struct RestoredSnapshot {
     pub epoch: u64,
     path: PathBuf,
     directory: PathBuf,
+    filesystem: Arc<dyn celld_ltx::FileSystem>,
 }
 
 impl RestoredSnapshot {
@@ -33,18 +35,24 @@ impl RestoredSnapshot {
 
     /// Construct a snapshot whose `directory` is removed on drop, handing the
     /// caller an inspection copy with RAII cleanup.
-    pub(crate) fn new(epoch: u64, path: PathBuf, directory: PathBuf) -> Self {
+    pub(crate) fn new(
+        epoch: u64,
+        path: PathBuf,
+        directory: PathBuf,
+        filesystem: Arc<dyn celld_ltx::FileSystem>,
+    ) -> Self {
         Self {
             epoch,
             path,
             directory,
+            filesystem,
         }
     }
 }
 
 impl Drop for RestoredSnapshot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
+        let _ = self.filesystem.remove_dir_all(&self.directory);
     }
 }
 
@@ -103,12 +111,13 @@ fn is_snapshot(path: &std::path::Path) -> bool {
 /// Keyed by path rather than by cell and epoch: a reactivation may consume the
 /// *previous* epoch's snapshot, and either the current or the legacy name, so
 /// the path is the only key that covers every case uniformly.
-#[derive(Default)]
 pub(crate) struct PreservedCache {
+    filesystem: Arc<dyn celld_ltx::FileSystem>,
     entries: std::collections::BTreeMap<PathBuf, celld_logic::cache::CacheEntry>,
     bytes: u64,
     /// Prunes served since the index was last rebuilt from the filesystem.
-    /// `None` until the first adoption.
+    /// `None` until the first adoption or while a failed mutation requires a
+    /// rescan.
     since_resync: Option<u32>,
 }
 
@@ -121,23 +130,48 @@ pub(crate) struct PreservedCache {
 const RESYNC_EVERY: u32 = 60;
 
 impl PreservedCache {
+    pub(crate) fn new(filesystem: Arc<dyn celld_ltx::FileSystem>) -> Self {
+        Self {
+            filesystem,
+            entries: std::collections::BTreeMap::new(),
+            bytes: 0,
+            since_resync: None,
+        }
+    }
+
     /// Record a snapshot this process just created.
     ///
     /// The size and mtime are read from the file rather than assumed: `rename`
     /// carries the original modification time, so stamping "now" here would
     /// quietly reorder the LRU against what the filesystem actually holds.
-    pub(crate) fn insert(&mut self, path: PathBuf) {
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return;
+    pub(crate) fn insert(&mut self, path: PathBuf) -> std::io::Result<()> {
+        let meta = match self.filesystem.metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Reactivation can consume the renamed snapshot before this
+                // bookkeeping call gets the cache lock. The absent path has no
+                // bytes to account, and an older entry for the same path is now
+                // stale.
+                self.forget(&path);
+                return Ok(());
+            }
+            Err(error) => {
+                // The renamed snapshot exists, but this process cannot account
+                // for its size. Force the next prune to rebuild the complete
+                // index instead of treating the current byte total as truth.
+                self.since_resync = None;
+                return Err(error);
+            }
         };
         let entry = celld_logic::cache::CacheEntry {
-            last_used_ms: modified_ms(&meta),
-            bytes: meta.len(),
+            last_used_ms: meta.modified_unix_millis,
+            bytes: meta.len,
         };
         if let Some(previous) = self.entries.insert(path, entry) {
             self.bytes = self.bytes.saturating_sub(previous.bytes);
         }
         self.bytes = self.bytes.saturating_add(entry.bytes);
+        Ok(())
     }
 
     /// Drop a snapshot that has been consumed or deleted.
@@ -151,26 +185,121 @@ impl PreservedCache {
     ///
     /// Answers without touching the filesystem whenever the cache already
     /// fits, which is the steady state.
-    pub(crate) fn prune(&mut self, watch: &std::path::Path, max_bytes: u64) -> (usize, usize, u64) {
+    pub(crate) fn prune(
+        &mut self,
+        watch: &std::path::Path,
+        max_bytes: u64,
+    ) -> std::io::Result<(usize, usize, u64)> {
+        let mut first_error = None;
         match self.since_resync {
             // First prune of the process: adopt whatever a previous process
             // left behind. The walk rebuilds from ground truth, so anything
             // inserted before now is corrected rather than double-counted.
-            None => self.adopt(watch),
-            Some(count) if count >= RESYNC_EVERY => self.adopt(watch),
+            None | Some(RESYNC_EVERY..) => {
+                if let Err(error) = self.adopt(watch) {
+                    // Adoption is transactional, so its failure leaves only
+                    // entries that this process inserted or a prior complete
+                    // scan installed. Deleting any such cache entry is safe.
+                    // Continue from that known lower bound, then report that
+                    // the complete on-disk accounting remains unavailable.
+                    first_error = Some(error);
+                }
+            }
             Some(count) => self.since_resync = Some(count + 1),
         }
         if self.bytes <= max_bytes {
-            return (self.entries.len(), 0, self.bytes);
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok((self.entries.len(), 0, self.bytes)),
+            };
         }
-        let paths: Vec<PathBuf> = self.entries.keys().cloned().collect();
-        let entries: Vec<celld_logic::cache::CacheEntry> = self.entries.values().copied().collect();
-        let evict = celld_logic::cache::plan_eviction(&entries, max_bytes);
-        for &index in &evict {
-            let _ = std::fs::remove_file(&paths[index]);
-            self.forget(&paths[index]);
+        let mut evicted = 0;
+        let mut failed_paths = std::collections::BTreeSet::new();
+        loop {
+            // A failed deletion remains part of the byte total and is pinned
+            // for this invocation. Replan the unfailed entries against the
+            // remaining budget, so a failed planned victim makes another LRU
+            // entry eligible instead of stopping progress above the ceiling.
+            let mut pinned_bytes = 0_u64;
+            let mut paths = Vec::new();
+            let mut entries = Vec::new();
+            for (path, entry) in &self.entries {
+                if failed_paths.contains(path) {
+                    pinned_bytes = pinned_bytes.saturating_add(entry.bytes);
+                } else {
+                    paths.push(path.clone());
+                    entries.push(*entry);
+                }
+            }
+            let remaining_budget = max_bytes.saturating_sub(pinned_bytes);
+            let plan = celld_logic::cache::plan_eviction(&entries, remaining_budget);
+            if plan.is_empty() {
+                break;
+            }
+            for index in plan {
+                match self.filesystem.remove_file(&paths[index]) {
+                    Ok(()) => {
+                        self.forget(&paths[index]);
+                        evicted += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        self.forget(&paths[index]);
+                        evicted += 1;
+                    }
+                    Err(error) => {
+                        // Keep the failed entry and its bytes in the inventory.
+                        // Excluding it from later plans guarantees termination,
+                        // while replanning gives every remaining entry a chance
+                        // to restore the known index to its byte ceiling.
+                        failed_paths.insert(paths[index].clone());
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
         }
-        (self.entries.len(), evict.len(), self.bytes)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok((self.entries.len(), evicted, self.bytes)),
+        }
+    }
+
+    /// Read one directory for an adoption without treating an aggregated
+    /// `NotFound` as an empty directory.
+    ///
+    /// A queued descendant can disappear after its parent was read, which is a
+    /// complete observation of that now-absent subtree. The direct backend can
+    /// also aggregate one vanished entry into the directory-level result. If
+    /// the directory still exists, retry once and then propagate the error so
+    /// the caller retains its known index instead of under-counting the
+    /// directory. A missing watch root is always an error because a first-start
+    /// scan cannot infer a complete inventory from it.
+    fn read_adoption_directory(
+        &self,
+        watch: &std::path::Path,
+        directory: &std::path::Path,
+    ) -> std::io::Result<Option<Vec<celld_ltx::HostDirEntry>>> {
+        for attempt in 0..=1 {
+            match self.filesystem.read_dir(directory) {
+                Ok(entries) => return Ok(Some(entries)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match self.filesystem.metadata(directory) {
+                        Err(confirm) if confirm.kind() == std::io::ErrorKind::NotFound => {
+                            if directory == watch {
+                                return Err(error);
+                            }
+                            return Ok(None);
+                        }
+                        Ok(metadata) if metadata.is_dir && attempt == 0 => continue,
+                        Ok(_) => return Err(error),
+                        Err(confirm) => return Err(confirm),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the bounded directory retry returned from every branch")
     }
 
     /// Read the preserved snapshots off disk and replace the index with them.
@@ -180,43 +309,47 @@ impl PreservedCache {
     /// entry itself, so a `stat` is spent only on the files that are actually
     /// candidates -- the live databases, their WALs, their shared-memory
     /// indexes and the meta directories are skipped on their names.
-    fn adopt(&mut self, watch: &std::path::Path) {
-        self.entries.clear();
-        self.bytes = 0;
-        self.since_resync = Some(0);
+    fn adopt(&mut self, watch: &std::path::Path) -> std::io::Result<()> {
+        let mut entries = std::collections::BTreeMap::new();
+        let mut bytes = 0_u64;
         let mut stack = vec![watch.to_path_buf()];
         while let Some(directory) = stack.pop() {
-            let Ok(read) = std::fs::read_dir(&directory) else {
+            let Some(read) = self.read_adoption_directory(watch, &directory)? else {
                 continue;
             };
-            for item in read.flatten() {
-                let Ok(kind) = item.file_type() else { continue };
-                let path = item.path();
-                if kind.is_dir() {
+            for item in read {
+                let path = item.path;
+                if item.is_dir {
                     stack.push(path);
                     continue;
                 }
                 if !is_snapshot(&path) {
                     continue;
                 }
-                let Ok(meta) = item.metadata() else { continue };
-                let entry = celld_logic::cache::CacheEntry {
-                    last_used_ms: modified_ms(&meta),
-                    bytes: meta.len(),
+                let meta = match self.filesystem.metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // Reactivation or stale-live pruning removed this path
+                        // after the directory read. It is absent from the final
+                        // cache image, so skipping it preserves complete
+                        // accounting.
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 };
-                self.bytes = self.bytes.saturating_add(entry.bytes);
-                self.entries.insert(path, entry);
+                let entry = celld_logic::cache::CacheEntry {
+                    last_used_ms: meta.modified_unix_millis,
+                    bytes: meta.len,
+                };
+                bytes = bytes.saturating_add(entry.bytes);
+                entries.insert(path, entry);
             }
         }
+        self.entries = entries;
+        self.bytes = bytes;
+        self.since_resync = Some(0);
+        Ok(())
     }
-}
-
-fn modified_ms(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|since| since.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Copy a live database into a standalone snapshot. SQLite's backup API

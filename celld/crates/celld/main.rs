@@ -2962,7 +2962,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
             Some((max_bytes, result)) = cache_prunes.next(), if !cache_prunes.is_empty() => {
                 match result {
-                    Ok((kept, evicted, bytes)) if evicted > 0 => {
+                    Ok(Ok((kept, evicted, bytes))) if evicted > 0 => {
                         tracing::info!(
                             event = "local_cache_pruned",
                             kept,
@@ -2972,7 +2972,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                             "pruned least-recently-used eviction snapshots"
                         );
                     }
-                    Ok(_) => {}
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "local cache inventory failed");
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "local cache pruning task failed");
                     }
