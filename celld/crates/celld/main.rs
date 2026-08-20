@@ -2382,7 +2382,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             .collect();
         let options = WorkerConfigOptions {
             src: source,
-            script_name: "celld-local".to_string(),
+            script_name: std::env::var("CELLD_TEST_SCRIPT_NAME")
+                .unwrap_or_else(|_| "celld-local".to_string()),
             do_classes,
             bindings,
             r2_bindings: Vec::new(),

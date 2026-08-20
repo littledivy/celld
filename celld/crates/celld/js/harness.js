@@ -3821,6 +3821,15 @@ class __D1DatabaseCell {
       })
     );
   }
+  __d1Batch(statements) {
+    return __d1Run(this.ctx.storage.sql._scope, {
+      mode: "batch",
+      statements: statements.map((statement) => ({
+        sql: String(statement.sql),
+        params: statement.params || [],
+      })),
+    });
+  }
   // The CLI's way in. `celld d1` signs each request with the fleet secret
   // and sends it to a live node's `/__d1/<scope>` route, which verifies the
   // signature and then forwards to the owner over the same dispatch `/do/`
@@ -3994,6 +4003,52 @@ class D1PreparedStatement {
 const __d1Shape = (columns, row) =>
   Object.fromEntries(row.map((value, index) => [columns[index], value]));
 
+const __d1PublicResult = (result) => ({
+  success: true,
+  meta: result.meta,
+  results: result.rows.map((row) => __d1Shape(result.columns, row)),
+});
+
+// celld has one primary and no replicas, so every completed query satisfies
+// every earlier session constraint. One stable opaque token states that fact
+// without pretending an isolate-local counter is a durable database position.
+const __d1PrimaryBookmark = "celld:primary";
+
+class D1DatabaseSession {
+  constructor(database, constraintOrBookmark) {
+    Object.defineProperty(this, "_database", { value: database });
+    const value = constraintOrBookmark == null
+      ? "first-unconstrained"
+      : String(constraintOrBookmark).trim();
+    if (!value) {
+      throw new Error("D1_SESSION_ERROR: invalid bookmark or constraint");
+    }
+    Object.defineProperty(this, "_bookmark", {
+      value: value === "first-primary" || value === "first-unconstrained" ? null : value,
+      writable: true,
+    });
+  }
+  _advanceBookmark() {
+    this._bookmark = __d1PrimaryBookmark;
+  }
+  async _query(statements) {
+    const results = await this._database._query(statements);
+    this._advanceBookmark();
+    return results;
+  }
+  prepare(sql) {
+    return new D1PreparedStatement(this, String(sql), []);
+  }
+  async batch(statements) {
+    const results = await this._database._batch(statements);
+    this._advanceBookmark();
+    return results;
+  }
+  getBookmark() {
+    return this._bookmark;
+  }
+}
+
 // Named so SDKs that sniff a binding by `constructor.name` recognise it.
 class D1Database {
   constructor(databaseName) {
@@ -4012,6 +4067,19 @@ class D1Database {
       throw __d1Error(String(error && error.message || error), error);
     }
   }
+  async _batch(statements) {
+    try {
+      const encoded = statements.map((statement) => ({
+        sql: statement._sql,
+        params: statement._params,
+      }));
+      const results = await this._stub.__d1Batch(encoded);
+      return results.map(__d1PublicResult);
+    } catch (error) {
+      if (__d1IsFamilyError(error && error.message)) throw error;
+      throw __d1Error(String(error && error.message || error), error);
+    }
+  }
   prepare(sql) {
     return new D1PreparedStatement(this, String(sql), []);
   }
@@ -4023,21 +4091,11 @@ class D1Database {
       throw __d1Error(String(error && error.message || error), error);
     }
   }
-  // batch() and dump() are async on Cloudflare, so they reject rather than
-  // throw: `db.batch(...).catch(handler)` must reach its handler. withSession()
-  // returns a session synchronously upstream, so it throws synchronously —
-  // rejecting would surface as `session.prepare is not a function` instead.
-  async batch() {
-    throw __d1Error(
-      "batch() is not implemented in celld yet; it must run as one " +
-        "transaction with one durable acknowledgement, and that is not built",
-    );
+  async batch(statements) {
+    return await this._batch(statements);
   }
-  withSession() {
-    throw __d1Error(
-      "withSession() is not implemented in celld yet; a celld D1 database " +
-        "is one cell with one writer and no read replicas",
-    );
+  withSession(constraintOrBookmark) {
+    return new D1DatabaseSession(this, constraintOrBookmark);
   }
   async dump() {
     throw __d1Error(

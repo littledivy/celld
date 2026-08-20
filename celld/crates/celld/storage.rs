@@ -1506,6 +1506,8 @@ pub enum D1Request {
         #[serde(default)]
         first: bool,
     },
+    /// `batch(statements)`: prepared statements in one transaction.
+    Batch { statements: Vec<D1PreparedRequest> },
     /// `exec(sql)`: multi-statement, SQLite decides where statements end.
     Exec {
         sql: String,
@@ -1525,6 +1527,14 @@ pub enum D1Request {
     },
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct D1PreparedRequest {
+    sql: String,
+    #[serde(default)]
+    params: Vec<serde_json::Value>,
+}
+
 /// D1 `meta`, snapshotted inside the same execution that produced the rows.
 /// `last_row_id` and `changes` are connection-level in SQLite, so reading
 /// them in a second call was only correct while nothing else ran on the
@@ -1539,7 +1549,7 @@ pub struct D1Meta {
     changed_db: bool,
     size_after: u64,
     served_by: &'static str,
-    served_by_region: Option<String>,
+    served_by_region: &'static str,
     /// One writer, no replicas: every read is served by the primary, and
     /// saying so honestly beats omitting the field.
     served_by_primary: bool,
@@ -1554,13 +1564,17 @@ pub struct D1Rows {
 }
 
 #[derive(serde::Serialize)]
+pub struct D1PreparedResult {
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+    meta: D1Meta,
+}
+
+#[derive(serde::Serialize)]
 #[serde(untagged)]
 pub enum D1Response {
-    Prepared {
-        columns: Vec<String>,
-        rows: Vec<Vec<serde_json::Value>>,
-        meta: D1Meta,
-    },
+    Prepared(D1PreparedResult),
+    Batch(Vec<D1PreparedResult>),
     Exec {
         count: u64,
         duration: f64,
@@ -1645,6 +1659,17 @@ fn d1_bind_value(value: &serde_json::Value) -> Result<rusqlite::types::Value, D1
     }
 }
 
+fn d1_json_string_len(value: &str) -> usize {
+    value.chars().fold(2usize, |length, character| {
+        let escaped = match character {
+            '"' | '\\' | '\u{0008}' | '\t' | '\n' | '\u{000c}' | '\r' => 2,
+            '\u{0000}'..='\u{001f}' => 6,
+            other => other.len_utf8(),
+        };
+        length.saturating_add(escaped)
+    })
+}
+
 /// One result cell as JSON, plus the approximate bytes it will occupy in the
 /// caller's heap, for the result-bytes cap. BLOBs cross as arrays of bytes --
 /// the shape upstream D1 returns them in -- which is what retired the
@@ -1652,42 +1677,82 @@ fn d1_bind_value(value: &serde_json::Value) -> Result<rusqlite::types::Value, D1
 unsafe fn d1_row_value(
     statement: *mut rusqlite::ffi::sqlite3_stmt,
     index: i32,
-) -> (serde_json::Value, usize) {
+    available: usize,
+) -> Result<(serde_json::Value, usize), usize> {
+    let scalar_bytes = std::mem::size_of::<serde_json::Value>();
     match rusqlite::ffi::sqlite3_column_type(statement, index) {
-        rusqlite::ffi::SQLITE_INTEGER => (
-            serde_json::json!(rusqlite::ffi::sqlite3_column_int64(statement, index)),
-            8,
-        ),
-        rusqlite::ffi::SQLITE_FLOAT => (
-            serde_json::json!(rusqlite::ffi::sqlite3_column_double(statement, index)),
-            8,
-        ),
+        rusqlite::ffi::SQLITE_INTEGER => {
+            if scalar_bytes > available {
+                return Err(scalar_bytes);
+            }
+            Ok((
+                serde_json::json!(rusqlite::ffi::sqlite3_column_int64(statement, index)),
+                scalar_bytes,
+            ))
+        }
+        rusqlite::ffi::SQLITE_FLOAT => {
+            if scalar_bytes > available {
+                return Err(scalar_bytes);
+            }
+            Ok((
+                serde_json::json!(rusqlite::ffi::sqlite3_column_double(statement, index)),
+                scalar_bytes,
+            ))
+        }
         rusqlite::ffi::SQLITE_TEXT => {
             let length = rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
             let pointer = rusqlite::ffi::sqlite3_column_text(statement, index);
-            let value = if length == 0 {
+            let bytes = if length == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(pointer, length)
+            };
+            let value = if bytes.is_empty() {
                 String::new()
             } else {
-                String::from_utf8_lossy(std::slice::from_raw_parts(pointer, length)).into_owned()
+                String::from_utf8_lossy(bytes).into_owned()
             };
-            (serde_json::Value::String(value), length + 2)
+            // serde_json escapes quotes, backslashes, and controls when the
+            // response crosses into V8. Charge that wire shape now: decoded
+            // bytes let NUL-heavy TEXT expand sixfold after the cap passed.
+            let expanded = scalar_bytes.saturating_add(d1_json_string_len(&value));
+            if expanded > available {
+                return Err(expanded);
+            }
+            Ok((serde_json::Value::String(value), expanded))
         }
         rusqlite::ffi::SQLITE_BLOB => {
             let length = rusqlite::ffi::sqlite3_column_bytes(statement, index) as usize;
+            // A BLOB becomes one serde_json::Value per byte before it reaches
+            // JSON or V8. Charge that expansion before allocating it. Raw
+            // byte length let a sub-limit BLOB allocate hundreds of MiB and
+            // defeat the result cap itself.
+            let expanded = length
+                .saturating_mul(std::mem::size_of::<serde_json::Value>())
+                .saturating_add(scalar_bytes)
+                .saturating_add(2);
+            if expanded > available {
+                return Err(expanded);
+            }
             let pointer: *const u8 = rusqlite::ffi::sqlite3_column_blob(statement, index).cast();
             let bytes = if length == 0 {
                 &[][..]
             } else {
                 std::slice::from_raw_parts(pointer, length)
             };
-            (
+            Ok((
                 serde_json::Value::Array(
                     bytes.iter().map(|byte| serde_json::json!(byte)).collect(),
                 ),
-                length + 2,
-            )
+                expanded,
+            ))
         }
-        _ => (serde_json::Value::Null, 4),
+        _ => {
+            if scalar_bytes > available {
+                return Err(scalar_bytes);
+            }
+            Ok((serde_json::Value::Null, scalar_bytes))
+        }
     }
 }
 
@@ -1740,12 +1805,20 @@ unsafe fn d1_step_to_done(
                 }
                 let mut row = Vec::with_capacity(column_count as usize);
                 let mut row_bytes = 0usize;
+                let mut row_over = false;
                 for index in 0..column_count {
-                    let (value, size) = d1_row_value(statement, index);
+                    let available = budget.saturating_sub(row_bytes);
+                    let (value, size) = match d1_row_value(statement, index, available) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            row_over = true;
+                            break;
+                        }
+                    };
                     row_bytes += size;
                     row.push(value);
                 }
-                if row_bytes > *budget {
+                let Some(remaining) = budget.checked_sub(row_bytes).filter(|_| !row_over) else {
                     stepped.over = Some(format!(
                         "query result exceeds {} bytes, which is more than one D1 result \
                          set can carry across a binding; narrow the query, or iterate \
@@ -1753,8 +1826,8 @@ unsafe fn d1_step_to_done(
                         D1_MAX_RESULT_BYTES
                     ));
                     continue;
-                }
-                *budget -= row_bytes;
+                };
+                *budget = remaining;
                 stepped.rows.push(row);
             }
             rusqlite::ffi::SQLITE_DONE => return Ok(stepped),
@@ -1768,6 +1841,16 @@ unsafe fn d1_step_to_done(
             }
         }
     }
+}
+
+unsafe fn d1_rows_read(statement: *mut rusqlite::ffi::sqlite3_stmt, emitted: u64) -> u64 {
+    let full_scan_steps = rusqlite::ffi::sqlite3_stmt_status(
+        statement,
+        rusqlite::ffi::SQLITE_STMTSTATUS_FULLSCAN_STEP,
+        0,
+    ) as u64;
+    let scanned = full_scan_steps.saturating_add(u64::from(full_scan_steps > 0));
+    emitted.max(scanned)
 }
 
 /// The schema cookie, which moves on every DDL statement. `total_changes`
@@ -1909,6 +1992,257 @@ unsafe fn d1_run_statements(
     }
 }
 
+unsafe fn d1_run_prepared(
+    scope: &str,
+    connection: &Connection,
+    sql: &str,
+    params: &[serde_json::Value],
+    keep: usize,
+    budget: &mut usize,
+    started: std::time::Instant,
+) -> Result<D1PreparedResult, D1Failure> {
+    let mut binds = Vec::with_capacity(params.len());
+    for value in params {
+        binds.push(d1_bind_value(value)?);
+    }
+    let source =
+        CString::new(sql).map_err(|error| d1_error(format!("invalid SQL text: {error}")))?;
+    let database = connection.handle();
+    let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
+    let changes_before = total_changes_for_handle(database);
+    let schema_before = d1_schema_version(connection);
+    let mut statement = std::ptr::null_mut();
+    let mut tail = std::ptr::null();
+    let prepare =
+        rusqlite::ffi::sqlite3_prepare_v2(database, source.as_ptr(), -1, &mut statement, &mut tail);
+    if prepare != rusqlite::ffi::SQLITE_OK {
+        if !statement.is_null() {
+            rusqlite::ffi::sqlite3_finalize(statement);
+        }
+        return Err(d1_error(d1_sqlite_failure(
+            scope,
+            database,
+            started_in_transaction,
+            prepare,
+        )));
+    }
+    if statement.is_null() {
+        return Err(d1_error("No SQL statements detected."));
+    }
+    if d1_tail_has_statement(database, tail) {
+        rusqlite::ffi::sqlite3_finalize(statement);
+        return Err(d1_error(
+            "A prepared SQL statement must contain only one statement.",
+        ));
+    }
+    let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
+    if expected != binds.len() {
+        rusqlite::ffi::sqlite3_finalize(statement);
+        return Err(d1_error(
+            "Wrong number of parameter bindings for SQL query.",
+        ));
+    }
+    for (offset, value) in binds.iter().enumerate() {
+        if let Err(code) = bind_cursor_value(statement, offset as i32 + 1, value) {
+            let failure = d1_sqlite_failure(scope, database, started_in_transaction, code);
+            rusqlite::ffi::sqlite3_finalize(statement);
+            return Err(d1_error(failure));
+        }
+    }
+    let readonly = rusqlite::ffi::sqlite3_stmt_readonly(statement) != 0;
+    let columns = sql_cursor_columns(statement);
+    let stepped = d1_step_to_done(
+        scope,
+        database,
+        statement,
+        started_in_transaction,
+        keep,
+        budget,
+    );
+    let rows_read = stepped
+        .as_ref()
+        .ok()
+        .map(|stepped| d1_rows_read(statement, stepped.rows_read));
+    rusqlite::ffi::sqlite3_finalize(statement);
+    let stepped = stepped.map_err(d1_error)?;
+    if let Some(over) = stepped.over {
+        return Err(d1_error(over));
+    }
+    let rows_written = total_changes_for_handle(database).saturating_sub(changes_before);
+    let (last_row_id, changes) = if readonly {
+        (0, 0)
+    } else {
+        (connection.last_insert_rowid(), connection.changes())
+    };
+    let changed_db =
+        !readonly && (rows_written > 0 || d1_schema_version(connection) != schema_before);
+    Ok(D1PreparedResult {
+        columns,
+        rows: stepped.rows,
+        meta: D1Meta {
+            duration: started.elapsed().as_secs_f64() * 1000.0,
+            rows_read: rows_read.unwrap_or(stepped.rows_read),
+            rows_written,
+            last_row_id,
+            changes,
+            changed_db,
+            size_after: d1_database_size(connection),
+            served_by: "celld",
+            served_by_region: "local",
+            served_by_primary: true,
+        },
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum D1TransactionOperation {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+impl D1TransactionOperation {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Begin => "BEGIN IMMEDIATE",
+            Self::Commit => "COMMIT",
+            Self::Rollback => "ROLLBACK",
+        }
+    }
+}
+
+fn d1_poison_transaction(scope: &str, error: String) {
+    sql_critical_errors(|errors| {
+        errors
+            .borrow_mut()
+            .entry(scope.to_string())
+            .or_insert(error);
+    });
+}
+
+fn d1_rollback_after_commit_failure(scope: &str, connection: &Connection) -> Result<(), String> {
+    #[cfg(all(test, celld_internal_tests))]
+    if let Some(result_code) = D1_ROLLBACK_FAULT.with(std::cell::Cell::take) {
+        // SAFETY: the handle belongs to this live connection.
+        let database = unsafe { connection.handle() };
+        return Err(d1_critical_transaction_failure(
+            scope,
+            database,
+            result_code,
+        ));
+    }
+    without_sql_authorizer(connection, || connection.execute_batch("ROLLBACK")).map_err(|error| {
+        if let rusqlite::Error::SqliteFailure(sqlite, _) = &error {
+            // SAFETY: the handle belongs to this live connection.
+            let database = unsafe { connection.handle() };
+            d1_critical_transaction_failure(scope, database, sqlite.extended_code)
+        } else {
+            error.to_string()
+        }
+    })
+}
+
+fn d1_transaction_control(
+    scope: &str,
+    connection: &Connection,
+    operation: D1TransactionOperation,
+    failure: fn(String) -> D1Failure,
+) -> Result<(), D1Failure> {
+    #[cfg(all(test, celld_internal_tests))]
+    let injected = if operation == D1TransactionOperation::Commit {
+        D1_COMMIT_FAULT.with(std::cell::Cell::take)
+    } else {
+        None
+    };
+    #[cfg(not(all(test, celld_internal_tests)))]
+    let injected: Option<i32> = None;
+
+    let result = if let Some(result_code) = injected {
+        Err((result_code, None))
+    } else {
+        without_sql_authorizer(connection, || connection.execute_batch(operation.sql())).map_err(
+            |error| {
+                let code = match &error {
+                    rusqlite::Error::SqliteFailure(sqlite, _) => Some(sqlite.extended_code),
+                    _ => None,
+                };
+                (code.unwrap_or(rusqlite::ffi::SQLITE_ERROR), Some(error))
+            },
+        )
+    };
+
+    result.map_err(|(result_code, error)| {
+        let message = match error {
+            Some(error) if operation == D1TransactionOperation::Begin => error.to_string(),
+            Some(error) if !matches!(error, rusqlite::Error::SqliteFailure(_, _)) => {
+                error.to_string()
+            }
+            _ => {
+                // SAFETY: the handle belongs to this live connection. A failed
+                // COMMIT or ROLLBACK can leave transaction state uncertain.
+                let database = unsafe { connection.handle() };
+                d1_critical_transaction_failure(scope, database, result_code)
+            }
+        };
+
+        if operation == D1TransactionOperation::Commit && !connection.is_autocommit() {
+            if let Err(rollback) = d1_rollback_after_commit_failure(scope, connection) {
+                d1_poison_transaction(
+                    scope,
+                    format!("failed to roll back after COMMIT failure: {rollback}"),
+                );
+            }
+        }
+
+        failure(message)
+    })
+}
+
+fn d1_critical_transaction_failure(
+    scope: &str,
+    database: *mut rusqlite::ffi::sqlite3,
+    result_code: i32,
+) -> String {
+    let error =
+        sqlite_operation_failure(scope, database, true, result_code, "control D1 transaction")
+            .to_string();
+    let primary = result_code & 0xff;
+    if matches!(
+        primary,
+        rusqlite::ffi::SQLITE_FULL
+            | rusqlite::ffi::SQLITE_IOERR
+            | rusqlite::ffi::SQLITE_NOMEM
+            | rusqlite::ffi::SQLITE_INTERRUPT
+    ) {
+        // A D1 call owns its transaction bracket and cannot hand an open or
+        // ambiguous one back to application code. Fail closed even when
+        // SQLite did not re-enable autocommit after the control failure.
+        sql_critical_errors(|errors| {
+            errors
+                .borrow_mut()
+                .entry(scope.to_string())
+                .or_insert_with(|| error.clone());
+        });
+    }
+    error
+}
+
+#[cfg(all(test, celld_internal_tests))]
+thread_local! {
+    static D1_COMMIT_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static D1_ROLLBACK_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, celld_internal_tests))]
+pub fn set_d1_commit_fault_for_test(result_code: i32) {
+    D1_COMMIT_FAULT.with(|fault| fault.set(Some(result_code)));
+}
+
+#[cfg(all(test, celld_internal_tests))]
+pub fn set_d1_rollback_fault_for_test(result_code: i32) {
+    D1_ROLLBACK_FAULT.with(|fault| fault.set(Some(result_code)));
+}
+
 /// Run one D1 request against a cell's SQLite: the binding's single seam
 /// into the engine. Everything a statement's `meta` needs is read here,
 /// inside the same execution, on the same connection.
@@ -1917,139 +2251,70 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
     let started = std::time::Instant::now();
     match request {
         D1Request::Prepared { sql, params, first } => {
-            let mut binds = Vec::with_capacity(params.len());
-            for value in params {
-                binds.push(d1_bind_value(value)?);
-            }
-            let source = CString::new(sql.as_str())
-                .map_err(|error| d1_error(format!("invalid SQL text: {error}")))?;
             let keep = if *first { 1 } else { D1_MAX_ROWS };
             with(scope, |connection| {
                 as_user_sql(|| {
-                    // SAFETY: the connection lives in DBS until close(). The
-                    // statement is finalized on every path below, and SQLite
-                    // receives transient copies of every bind.
+                    let mut budget = D1_MAX_RESULT_BYTES;
+                    // SAFETY: the connection lives in DBS until close(), and
+                    // the helper finalizes its statement on every path.
                     unsafe {
-                        let database = connection.handle();
-                        let started_in_transaction =
-                            rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
-                        let changes_before = total_changes_for_handle(database);
-                        let schema_before = d1_schema_version(connection);
-                        let mut statement = std::ptr::null_mut();
-                        let mut tail = std::ptr::null();
-                        let prepare = rusqlite::ffi::sqlite3_prepare_v2(
-                            database,
-                            source.as_ptr(),
-                            -1,
-                            &mut statement,
-                            &mut tail,
-                        );
-                        if prepare != rusqlite::ffi::SQLITE_OK {
-                            if !statement.is_null() {
-                                rusqlite::ffi::sqlite3_finalize(statement);
-                            }
-                            return Err(d1_error(d1_sqlite_failure(
-                                scope,
-                                database,
-                                started_in_transaction,
-                                prepare,
-                            )));
-                        }
-                        if statement.is_null() {
-                            return Err(d1_error("No SQL statements detected."));
-                        }
-                        // The predecessor executed parameter-free prefix
-                        // statements and only then validated the final
-                        // statement's binds -- a mutation before the error
-                        // that reports it. One statement per prepare closes
-                        // that: nothing runs until everything validated.
-                        if d1_tail_has_statement(database, tail) {
-                            rusqlite::ffi::sqlite3_finalize(statement);
-                            return Err(d1_error(
-                                "A prepared SQL statement must contain only one statement.",
-                            ));
-                        }
-                        let expected =
-                            rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
-                        if expected != binds.len() {
-                            rusqlite::ffi::sqlite3_finalize(statement);
-                            return Err(d1_error(
-                                "Wrong number of parameter bindings for SQL query.",
-                            ));
-                        }
-                        for (offset, value) in binds.iter().enumerate() {
-                            if let Err(code) =
-                                bind_cursor_value(statement, offset as i32 + 1, value)
-                            {
-                                let failure = d1_sqlite_failure(
-                                    scope,
-                                    database,
-                                    started_in_transaction,
-                                    code,
-                                );
-                                rusqlite::ffi::sqlite3_finalize(statement);
-                                return Err(d1_error(failure));
-                            }
-                        }
-                        // SQLite's authority on whether the statement can
-                        // write, asked before it runs. It gates the
-                        // connection-global meta below; `changed_db` needs
-                        // more, because a write-shaped statement can change
-                        // nothing (`UPDATE ... WHERE 0`, which upstream
-                        // reports as `changed_db: false`) and a DDL
-                        // statement changes the schema without writing a
-                        // counted row.
-                        let readonly = rusqlite::ffi::sqlite3_stmt_readonly(statement) != 0;
-                        let columns = sql_cursor_columns(statement);
-                        let mut budget = D1_MAX_RESULT_BYTES;
-                        let stepped = d1_step_to_done(
-                            scope,
-                            database,
-                            statement,
-                            started_in_transaction,
-                            keep,
-                            &mut budget,
-                        );
-                        rusqlite::ffi::sqlite3_finalize(statement);
-                        let stepped = stepped.map_err(d1_error)?;
-                        if let Some(over) = stepped.over {
-                            return Err(d1_error(over));
-                        }
-                        let rows_written =
-                            total_changes_for_handle(database).saturating_sub(changes_before);
-                        // Connection-level values, reported only for a
-                        // statement that could write: after a read they
-                        // would carry leftovers from whatever statement last
-                        // wrote on this cell's connection. This diverges
-                        // from upstream, which reports the leftovers.
-                        let (last_row_id, changes) = if readonly {
-                            (0, 0)
-                        } else {
-                            (connection.last_insert_rowid(), connection.changes())
-                        };
-                        let changed_db = !readonly
-                            && (rows_written > 0 || d1_schema_version(connection) != schema_before);
-                        Ok(D1Response::Prepared {
-                            columns,
-                            rows: stepped.rows,
-                            meta: D1Meta {
-                                duration: started.elapsed().as_secs_f64() * 1000.0,
-                                rows_read: stepped.rows_read,
-                                rows_written,
-                                last_row_id,
-                                changes,
-                                changed_db,
-                                size_after: d1_database_size(connection),
-                                served_by: "celld",
-                                served_by_region: None,
-                                served_by_primary: true,
-                            },
-                        })
+                        d1_run_prepared(scope, connection, sql, params, keep, &mut budget, started)
                     }
+                    .map(D1Response::Prepared)
                 })
             })
             .unwrap_or_else(|| Err(d1_error(format!("no db for {scope}"))))
         }
+        D1Request::Batch { statements } => with(scope, |connection| {
+            if !connection.is_autocommit() {
+                return Err(d1_error("batch cannot start inside an open transaction"));
+            }
+            d1_transaction_control(scope, connection, D1TransactionOperation::Begin, d1_error)?;
+            let ran = as_user_sql(|| {
+                let mut results = Vec::with_capacity(statements.len());
+                let mut budget = D1_MAX_RESULT_BYTES;
+                for statement in statements {
+                    let statement_started = std::time::Instant::now();
+                    // SAFETY: as for the prepared mode above. Every statement
+                    // uses this connection inside the same transaction.
+                    results.push(unsafe {
+                        d1_run_prepared(
+                            scope,
+                            connection,
+                            &statement.sql,
+                            &statement.params,
+                            D1_MAX_ROWS,
+                            &mut budget,
+                            statement_started,
+                        )
+                    }?);
+                }
+                Ok(results)
+            });
+            match ran {
+                Ok(results) => {
+                    d1_transaction_control(
+                        scope,
+                        connection,
+                        D1TransactionOperation::Commit,
+                        d1_error,
+                    )?;
+                    Ok(D1Response::Batch(results))
+                }
+                Err(failure) => {
+                    if !connection.is_autocommit() {
+                        let _ = d1_transaction_control(
+                            scope,
+                            connection,
+                            D1TransactionOperation::Rollback,
+                            d1_error,
+                        );
+                    }
+                    Err(failure)
+                }
+            }
+        })
+        .unwrap_or_else(|| Err(d1_error(format!("no db for {scope}")))),
         D1Request::Exec { sql, rows } => {
             let source = CString::new(sql.as_str())
                 .map_err(|error| d1_exec_error(format!("invalid SQL text: {error}")))?;
@@ -2065,8 +2330,12 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                         "exec cannot start inside an open transaction",
                     ));
                 }
-                without_sql_authorizer(connection, || connection.execute_batch("BEGIN IMMEDIATE"))
-                    .map_err(|error| d1_exec_error(error.to_string()))?;
+                d1_transaction_control(
+                    scope,
+                    connection,
+                    D1TransactionOperation::Begin,
+                    d1_exec_error,
+                )?;
                 let ran = as_user_sql(|| {
                     // SAFETY: the connection lives in DBS until close();
                     // every prepared statement is finalized on all paths.
@@ -2076,8 +2345,12 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                 });
                 match ran {
                     Ok((count, results)) => {
-                        without_sql_authorizer(connection, || connection.execute_batch("COMMIT"))
-                            .map_err(|error| d1_exec_error(error.to_string()))?;
+                        d1_transaction_control(
+                            scope,
+                            connection,
+                            D1TransactionOperation::Commit,
+                            d1_exec_error,
+                        )?;
                         Ok(D1Response::Exec {
                             count,
                             duration: started.elapsed().as_secs_f64() * 1000.0,
@@ -2085,9 +2358,14 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                         })
                     }
                     Err(failure) => {
-                        let _ = without_sql_authorizer(connection, || {
-                            connection.execute_batch("ROLLBACK")
-                        });
+                        if !connection.is_autocommit() {
+                            let _ = d1_transaction_control(
+                                scope,
+                                connection,
+                                D1TransactionOperation::Rollback,
+                                d1_exec_error,
+                            );
+                        }
                         Err(failure)
                     }
                 }
@@ -2118,8 +2396,7 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                 // is what keeps BEGIN out of application SQL -- so the
                 // engine's own bracket must step around it, exactly as
                 // `transaction_control` does.
-                without_sql_authorizer(connection, || connection.execute_batch("BEGIN IMMEDIATE"))
-                    .map_err(|error| d1_error(error.to_string()))?;
+                d1_transaction_control(scope, connection, D1TransactionOperation::Begin, d1_error)?;
                 let applied = as_user_sql(|| {
                     // SAFETY: as for the exec mode above.
                     let (count, _) = unsafe {
@@ -2149,19 +2426,29 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                 });
                 match applied {
                     Ok(count) => {
-                        without_sql_authorizer(connection, || connection.execute_batch("COMMIT"))
-                            .map_err(|error| d1_error(error.to_string()))?;
+                        d1_transaction_control(
+                            scope,
+                            connection,
+                            D1TransactionOperation::Commit,
+                            d1_error,
+                        )?;
                         Ok(D1Response::Migrate {
                             count,
                             duration: started.elapsed().as_secs_f64() * 1000.0,
                         })
                     }
                     Err(failure) => {
-                        // Best effort: a rollback that itself fails cannot
-                        // improve on the error already in hand.
-                        let _ = without_sql_authorizer(connection, || {
-                            connection.execute_batch("ROLLBACK")
-                        });
+                        // Keep the statement error. SQLite can already have
+                        // rolled the transaction back, and a real rollback
+                        // failure goes through the critical-error classifier.
+                        if !connection.is_autocommit() {
+                            let _ = d1_transaction_control(
+                                scope,
+                                connection,
+                                D1TransactionOperation::Rollback,
+                                d1_error,
+                            );
+                        }
                         Err(failure)
                     }
                 }

@@ -1265,8 +1265,8 @@ pub struct WorkerConfig {
     do_classes: Vec<String>,
     bindings: Vec<(String, String)>,
     r2_bindings: Vec<String>,
-    /// `d1_databases`: (env name, database name). The database name addresses
-    /// the cell that holds it; see [[d1]].
+    /// `d1_databases`: (environment name, stable database identity). The
+    /// identity addresses the cell that holds the database; see [[d1]].
     d1_bindings: Vec<(String, String)>,
     ai_binding: Option<String>,
     vars: Vec<(String, String)>,
@@ -4821,22 +4821,25 @@ fn durable_object_id_for_name(namespace_key: &str, name: &str) -> [u8; 32] {
     id
 }
 
-/// The key a Durable Object namespace derives its IDs from. `bootstrap.rs`
-/// registers it into each isolate and [`d1_cell_scope`] rebuilds it outside
-/// one, so it lives here rather than in either caller: the two must agree
-/// exactly, and a second spelling of this format would address a second,
-/// empty cell rather than fail.
+/// The key a Durable Object namespace derives its IDs from. D1 uses one
+/// fleet-wide namespace because the database is a resource that several
+/// Workers can bind, and a Worker rename must not rename that database.
+const D1_NAMESPACE_KEY: &str = "cells:v1:d1:__D1Database";
+
 pub(crate) fn namespace_key(script_name: &str, class_name: &str) -> String {
-    format!("cells:v1:{}:{script_name}:{class_name}", script_name.len())
+    if class_name == crate::deploy::D1_CLASS {
+        D1_NAMESPACE_KEY.to_string()
+    } else {
+        format!("cells:v1:{}:{script_name}:{class_name}", script_name.len())
+    }
 }
 
 /// The cell scope a D1 database lives at, for a caller outside any isolate.
 /// `celld d1` addresses a database over the operator route, which takes a
 /// scope, so this derives what `getByName` derives in the harness, from the
 /// same key and the same HMAC.
-pub fn d1_cell_scope(script_name: &str, database_name: &str) -> String {
-    let key = namespace_key(script_name, crate::deploy::D1_CLASS);
-    let id = durable_object_id_for_name(&key, database_name);
+pub fn d1_cell_scope(database_identity: &str) -> String {
+    let id = durable_object_id_for_name(D1_NAMESPACE_KEY, database_identity);
     format!("{}:{}", crate::deploy::D1_CLASS, durable_object_id_hex(&id))
 }
 

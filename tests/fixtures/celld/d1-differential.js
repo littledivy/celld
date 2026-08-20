@@ -1,8 +1,8 @@
 // The D1 compatibility matrix, as one Worker. tests/runtime/d1_differential.ts
-// runs this same module under celld and under workerd's real D1 client
-// (miniflare), then deep-compares the reports — so every case here is a claim
-// checked against the implementation Cloudflare ships, not against what we
-// remember of it. Each case returns only the fields it is about, which is what
+// runs this same module under celld and under workerd's D1 client with
+// Miniflare's local simulator. It then deep-compares the reports. Every case
+// here is a claim about the official local stack, not the production service.
+// Each case returns only the fields it is about, which is what
 // makes the two reports comparable by construction.
 //
 // Error cases report `{ family, message }`. The harness compares `family` for
@@ -229,6 +229,49 @@ export default {
       return {
         family,
         survivors: await DB.prepare("SELECT count(*) AS n FROM lines").first("n"),
+      };
+    });
+
+    await run("batch", async () => {
+      await DB.exec("CREATE TABLE batched (n INTEGER UNIQUE)");
+      const insert = DB.prepare("INSERT INTO batched VALUES (?)");
+      const results = await DB.batch([
+        insert.bind(1),
+        insert.bind(2),
+        DB.prepare("SELECT count(*) AS n FROM batched"),
+      ]);
+      let family = "no error";
+      try {
+        await DB.batch([insert.bind(3), insert.bind(2)]);
+      } catch (error) {
+        family = String(error.message).split(":")[0];
+      }
+      return {
+        count: results.length,
+        inside: results[2].results[0].n,
+        family,
+        after: await DB.prepare("SELECT count(*) AS n FROM batched").first("n"),
+      };
+    });
+
+    await run("session", async () => {
+      const session = DB.withSession("first-primary");
+      const before = session.getBookmark();
+      const value = await session.prepare("SELECT 42 AS n").first("n");
+      const bookmark = session.getBookmark();
+      const resumed = DB.withSession(bookmark);
+      const resumedBeforeSame = resumed.getBookmark() === bookmark;
+      const results = await resumed.batch([
+        resumed.prepare("SELECT 1 AS n"),
+        resumed.prepare("SELECT 2 AS n"),
+      ]);
+      return {
+        before,
+        value,
+        hasBookmark: typeof bookmark === "string" && bookmark.length > 0,
+        resumedBeforeSame,
+        hasResumedBookmark: typeof resumed.getBookmark() === "string",
+        batch: results.map((result) => result.results[0].n),
       };
     });
 

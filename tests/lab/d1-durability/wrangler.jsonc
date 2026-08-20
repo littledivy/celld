@@ -4,8 +4,8 @@
   "compatibility_date": "2026-08-12",
   // No `durable_objects` and no `migrations`: the D1 database is a cell of a
   // runtime-supplied class, so declaring the binding is the whole
-  // configuration. `database_id` is accepted and ignored, exactly as a config
-  // copied from a Cloudflare account would carry it.
+  // configuration. `database_id` is the stable resource identity, exactly as
+  // a config copied from a Cloudflare account would carry it.
   "d1_databases": [
     {
       "binding": "DB",

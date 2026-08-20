@@ -13,8 +13,8 @@
 //! the database over the dispatch a Worker's `env.DB` reaches it over.
 //!
 //! The route is authenticated. A D1 database holds application data and
-//! answers arbitrary SQL, and its scope is an HMAC over the script and
-//! database names rather than a secret, so the unauthenticated `/do/` route
+//! answers arbitrary SQL, and its scope is an HMAC over the database identity
+//! rather than a secret, so the unauthenticated `/do/` route
 //! refuses a D1 scope and sends the caller here.
 
 use std::path::PathBuf;
@@ -54,7 +54,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
                 }
             )
         })?;
-    let scope = crate::js::d1_cell_scope(&project.script_name, &command.database);
+    let scope = crate::js::d1_cell_scope(&declaration.database_identity);
     let database = Reachable::open(&command, scope).await?;
 
     match command.action {
@@ -627,8 +627,8 @@ USAGE:
 
 DATABASE is a `database_name` the project declares in `d1_databases`. PROJECT
 is the directory holding wrangler.jsonc, and defaults to the working directory.
-celld reads the project for the script name, because the script name addresses
-the cell the database lives in.
+The `database_id` is the stable database identity when the declaration has one.
+Otherwise, celld uses the `database_name` as the identity.
 
 celld d1 needs a running fleet. It finds a node through the bucket's node
 leases and sends the SQL to that node, which forwards it to the node that owns

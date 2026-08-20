@@ -16,12 +16,12 @@ import { assert, assertEquals } from "jsr:@std/assert@1";
 
 const binary = Deno.args[0];
 
-/// Pinned: the oracle must not move under the suite. 4.20250803.0 carries
-/// workerd 1.20250803, current at the time of the adapter rework, and the
+/// Pinned: the oracle must not move under the suite. 4.20260721.0 is the
+/// first-party local stack used elsewhere in this repository, and the
 /// repo's deno.lock (copied into the oracle leg's workdir, enforced with
 /// `--frozen`) pins the transitive graph below it. Bumping either is a
 /// deliberate act that re-runs the matrix against the new upstream.
-const MINIFLARE = "npm:miniflare@4.20250803.0";
+const MINIFLARE = "npm:miniflare@4.20260721.0";
 
 const fixture = decodeURIComponent(
   new URL("../fixtures/celld/d1-differential.js", import.meta.url).pathname,
@@ -87,7 +87,8 @@ async function celldReport(): Promise<Report> {
   }
 }
 
-/// The matrix under the oracle: the same Worker module, workerd's real D1.
+/// The matrix under the oracle: the same Worker module through workerd's D1
+/// client and Miniflare's local simulator.
 /// Runs as a subprocess whose cwd sits outside the repo, because the repo's
 /// deno-managed node_modules refuses workerd's install script and miniflare
 /// then hangs waiting for a binary that never arrived; from a bare directory,
@@ -169,6 +170,8 @@ const IDENTICAL = [
   "exec_multiline",
   "exec_partial_failure",
   "exec_open_quote",
+  "batch",
+  "session",
 ];
 
 /// Cases where only the error family is guaranteed: SQLite's message text

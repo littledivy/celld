@@ -531,13 +531,18 @@ async fn load_worker_from_pointer(
     let r2_bindings = bindings(&manifest, "r2_bucket")
         .filter_map(|binding| binding.get("name")?.as_str().map(str::to_string))
         .collect();
-    // (env name, database name). The database name is the cell name, so two
-    // bindings naming one database address one cell.
+    // (env name, stable database identity). A Cloudflare database_id survives
+    // Worker renames and lets several Workers share the resource. A celld-only
+    // config without one falls back to the database name.
     let d1_bindings = bindings(&manifest, "d1")
         .filter_map(|binding| {
             Some((
                 binding.get("name")?.as_str()?.to_string(),
-                binding.get("database_name")?.as_str()?.to_string(),
+                binding
+                    .get("database_id")
+                    .or_else(|| binding.get("database_name"))?
+                    .as_str()?
+                    .to_string(),
             ))
         })
         .collect();

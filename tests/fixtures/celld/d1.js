@@ -338,6 +338,149 @@ export default {
           const after = await env.DB.prepare("SELECT 1 AS ok").first("ok");
           return Response.json({ message, after });
         }
+        case "/blob-byte-cap": {
+          // The cap must charge the array-of-JSON-values representation
+          // before expanding a BLOB. Raw byte length alone lets this value
+          // allocate far beyond the isolate heap before the cap can fire.
+          let message = "no error";
+          try {
+            await env.DB.prepare("SELECT zeroblob(2000000) AS b").all();
+          } catch (error) {
+            message = String(error.message);
+          }
+          let splitMessage = "no error";
+          try {
+            await env.DB.prepare(
+              "SELECT zeroblob(500000) AS a, zeroblob(600000) AS b",
+            ).all();
+          } catch (error) {
+            splitMessage = String(error.message);
+          }
+          const after = await env.DB.prepare("SELECT 1 AS ok").first("ok");
+          return Response.json({ message, splitMessage, after });
+        }
+        case "/escaped-text-byte-cap": {
+          // Six million NULs occupy six million decoded bytes, but JSON must
+          // encode each one as `\u0000`, so the caller receives 36 million
+          // bytes unless the result budget charges the serialized shape. Use
+          // small rows so SQLite's per-value limit is not the refusal tested.
+          let message = "no error";
+          try {
+            await env.DB.prepare(
+              "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL " +
+                "SELECT n + 1 FROM c WHERE n < 30) " +
+                "SELECT CAST(zeroblob(200000) AS TEXT) AS value FROM c",
+            ).all();
+          } catch (error) {
+            message = String(error.message);
+          }
+          const after = await env.DB.prepare("SELECT 1 AS ok").first("ok");
+          return Response.json({ message, after });
+        }
+        case "/meta-scan": {
+          await env.DB.exec(
+            "CREATE TABLE IF NOT EXISTS scan_rows (n INTEGER);\n" +
+              "DELETE FROM scan_rows;\n" +
+              "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100) " +
+              "INSERT INTO scan_rows SELECT n FROM c;",
+          );
+          const result = await env.DB.prepare("SELECT sum(n) AS total FROM scan_rows").all();
+          return Response.json({
+            total: result.results[0].total,
+            rows_read: result.meta.rows_read,
+            served_by_region: result.meta.served_by_region,
+          });
+        }
+        case "/batch": {
+          await env.DB.exec(
+            "CREATE TABLE IF NOT EXISTS batched (n INTEGER UNIQUE);\nDELETE FROM batched;",
+          );
+          const insert = env.DB.prepare("INSERT INTO batched (n) VALUES (?)");
+          const results = await env.DB.batch([
+            insert.bind(1),
+            insert.bind(2),
+            env.DB.prepare("SELECT count(*) AS n FROM batched"),
+          ]);
+          let failure = "no error";
+          try {
+            await env.DB.batch([insert.bind(3), insert.bind(2)]);
+          } catch (error) {
+            failure = String(error.message);
+          }
+          const after = await env.DB.prepare("SELECT count(*) AS n FROM batched").first("n");
+          return Response.json({
+            resultCount: results.length,
+            seenInsideTransaction: results[2].results[0].n,
+            failure,
+            after,
+          });
+        }
+        case "/batch-durations": {
+          const results = await env.DB.batch([
+            env.DB.prepare(
+              "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL " +
+                "SELECT n + 1 FROM c WHERE n < 200000) " +
+                "SELECT sum(n) AS total FROM c",
+            ),
+            env.DB.prepare("SELECT 1 AS value"),
+          ]);
+          return Response.json({
+            first: results[0].meta.duration,
+            second: results[1].meta.duration,
+          });
+        }
+        case "/batch-rollback-conflict": {
+          await env.DB.exec(
+            "CREATE TABLE IF NOT EXISTS rollback_batched (n INTEGER UNIQUE);\n" +
+              "DELETE FROM rollback_batched;",
+          );
+          let failure = "no error";
+          try {
+            await env.DB.batch([
+              env.DB.prepare("INSERT INTO rollback_batched VALUES (1)"),
+              env.DB.prepare("INSERT OR ROLLBACK INTO rollback_batched VALUES (1)"),
+            ]);
+          } catch (error) {
+            failure = String(error.message);
+          }
+          const after = await env.DB.prepare(
+            "SELECT count(*) AS n FROM rollback_batched",
+          ).first("n");
+          return Response.json({ failure, after });
+        }
+        case "/session": {
+          const session = env.DB.withSession("first-primary");
+          const before = session.getBookmark();
+          const value = await session.prepare("SELECT 42 AS n").first("n");
+          const bookmark = session.getBookmark();
+          const resumed = env.DB.withSession(bookmark);
+          const resumedBefore = resumed.getBookmark();
+          const batch = await resumed.batch([
+            resumed.prepare("SELECT 1 AS n"),
+            resumed.prepare("SELECT 2 AS n"),
+          ]);
+          return Response.json({
+            before,
+            value,
+            bookmark,
+            resumedBefore,
+            resumedAfter: resumed.getBookmark(),
+            batch: batch.map((result) => result.results[0].n),
+          });
+        }
+        case "/identity-write": {
+          await env.DB.exec(
+            "CREATE TABLE IF NOT EXISTS identity_probe (value TEXT);\nDELETE FROM identity_probe;",
+          );
+          await env.DB.prepare("INSERT INTO identity_probe VALUES (?)")
+            .bind("stable")
+            .run();
+          return Response.json({ ok: true });
+        }
+        case "/identity-read": {
+          const value = await env.DB.prepare("SELECT value FROM identity_probe").first("value");
+          return Response.json({ value });
+        }
         case "/exec-no-semicolon": {
           // Upstream runs `DB.exec("select 1")`; the JS remainder parser
           // used to refuse it as incomplete (celld#29 review, N5).
@@ -348,11 +491,8 @@ export default {
           return await env.PROBE.getByName("probe").fetch(request);
         }
         case "/unimplemented": {
-          // batch() and dump() reject (they are async upstream) and
-          // withSession() throws synchronously (it returns a session
-          // synchronously upstream); `await` catches both shapes.
           const messages = {};
-          for (const method of ["batch", "withSession", "dump"]) {
+          for (const method of ["dump"]) {
             try {
               await env.DB[method]();
               messages[method] = "no error";

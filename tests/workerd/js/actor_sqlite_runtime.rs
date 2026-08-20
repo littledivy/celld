@@ -2180,6 +2180,208 @@ fn workerd_sqlite_ioerr_poisons_and_resets_on_reopen() {
 }
 
 #[test]
+fn d1_commit_ioerr_poisons_before_the_connection_can_be_reused() {
+    let database = TestDatabase::new();
+    let create = storage::D1Request::Exec {
+        sql: "CREATE TABLE d1_commit_probe (n INTEGER);".to_string(),
+        rows: false,
+    };
+    assert!(storage::d1_run(&database.scope, &create).is_ok());
+
+    storage::set_d1_commit_fault_for_test(rusqlite::ffi::SQLITE_IOERR);
+    let insert = storage::D1Request::Exec {
+        sql: "INSERT INTO d1_commit_probe VALUES (1);".to_string(),
+        rows: false,
+    };
+    let error = match storage::d1_run(&database.scope, &insert) {
+        Err(error) => error,
+        Ok(_) => panic!("the injected D1 COMMIT failure must fail the request"),
+    };
+    assert_eq!(error.family, "D1_EXEC_ERROR");
+    assert!(error.message.contains("control D1 transaction"));
+
+    let followup = storage::D1Request::Prepared {
+        sql: "SELECT count(*) FROM d1_commit_probe".to_string(),
+        params: Vec::new(),
+        first: true,
+    };
+    let error = match storage::d1_run(&database.scope, &followup) {
+        Err(error) => error,
+        Ok(_) => panic!("a D1 query must not reuse a connection after COMMIT IOERR"),
+    };
+    assert!(error.message.contains("control D1 transaction"));
+}
+
+#[test]
+fn d1_migration_commit_full_rolls_back_and_poisons_until_reopen() {
+    let database = TestDatabase::new();
+    let migration = storage::D1Request::Migrate {
+        name: "0001_probe.sql".to_string(),
+        sql: "CREATE TABLE migration_probe (n INTEGER); \
+              INSERT INTO migration_probe VALUES (1);"
+            .to_string(),
+        table: "migration_history".to_string(),
+    };
+
+    storage::set_d1_commit_fault_for_test(rusqlite::ffi::SQLITE_FULL);
+    let error = match storage::d1_run(&database.scope, &migration) {
+        Err(error) => error,
+        Ok(_) => panic!("the injected migration COMMIT failure must fail the request"),
+    };
+    assert_eq!(error.family, "D1_ERROR");
+    assert!(error.message.contains("control D1 transaction"));
+
+    let probe = storage::D1Request::Prepared {
+        sql: "SELECT n FROM migration_probe".to_string(),
+        params: Vec::new(),
+        first: true,
+    };
+    assert!(storage::d1_run(&database.scope, &probe).is_err());
+
+    storage::close(&database.scope);
+    storage::open(
+        &database.scope,
+        database.path.to_str().expect("temporary path is UTF-8"),
+    )
+    .expect("reopen the database after the poisoned connection is evicted");
+    let error = match storage::d1_run(&database.scope, &probe) {
+        Err(error) => error,
+        Ok(_) => panic!("the failed migration must not leave its table behind"),
+    };
+    assert!(error.message.contains("no such table: migration_probe"));
+    assert!(storage::d1_run(&database.scope, &migration).is_ok());
+    assert!(storage::d1_run(&database.scope, &probe).is_ok());
+}
+
+#[test]
+fn d1_scalar_result_charge_cannot_underflow_the_batch_budget() {
+    let database = TestDatabase::new();
+    let value_bytes = std::mem::size_of::<serde_json::Value>();
+    let fill_bytes = (storage::D1_MAX_RESULT_BYTES - 128 - 4) / value_bytes;
+    let first_fill = fill_bytes / 2;
+    let second_fill = fill_bytes - first_fill;
+    let columns = (0..100)
+        .map(|index| format!("NULL AS c{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let request: storage::D1Request = serde_json::from_value(json!({
+        "mode": "batch",
+        "statements": [
+            {
+                "sql": format!(
+                    "SELECT zeroblob({first_fill}) AS fill \
+                     UNION ALL SELECT zeroblob({second_fill})"
+                ),
+                "params": []
+            },
+            { "sql": format!("SELECT {columns}"), "params": [] }
+        ]
+    }))
+    .expect("build a batch request");
+
+    let error = match storage::d1_run(&database.scope, &request) {
+        Err(error) => error,
+        Ok(_) => panic!("scalar columns must not underflow the shared result budget"),
+    };
+    assert_eq!(error.family, "D1_ERROR");
+    assert!(
+        error.message.contains("query result exceeds"),
+        "unexpected result-cap error: {}",
+        error.message
+    );
+}
+
+#[test]
+fn d1_invalid_utf8_text_expansion_is_charged_before_allocation() {
+    let database = TestDatabase::new();
+    let value_bytes = std::mem::size_of::<serde_json::Value>();
+    let remaining = value_bytes + 150;
+    let fill_bytes =
+        (storage::D1_MAX_RESULT_BYTES - remaining - (2 * value_bytes) - 4) / value_bytes;
+    let first_fill = fill_bytes / 2;
+    let second_fill = fill_bytes - first_fill;
+    let invalid_hex = "ff".repeat(100);
+    let request: storage::D1Request = serde_json::from_value(json!({
+        "mode": "batch",
+        "statements": [
+            {
+                "sql": format!(
+                    "SELECT zeroblob({first_fill}) AS fill \
+                     UNION ALL SELECT zeroblob({second_fill})"
+                ),
+                "params": []
+            },
+            {
+                "sql": format!("SELECT CAST(X'{invalid_hex}' AS TEXT) AS invalid"),
+                "params": []
+            }
+        ]
+    }))
+    .expect("build a batch request");
+
+    let error = match storage::d1_run(&database.scope, &request) {
+        Err(error) => error,
+        Ok(_) => panic!("lossy UTF-8 expansion must consume the shared result budget"),
+    };
+    assert!(error.message.contains("query result exceeds"));
+}
+
+#[test]
+fn d1_commit_busy_rolls_back_before_the_connection_is_reused() {
+    let database = TestDatabase::new();
+    let create = storage::D1Request::Exec {
+        sql: "CREATE TABLE d1_busy_probe (n INTEGER PRIMARY KEY);".to_string(),
+        rows: false,
+    };
+    assert!(storage::d1_run(&database.scope, &create).is_ok());
+
+    storage::set_d1_commit_fault_for_test(rusqlite::ffi::SQLITE_BUSY);
+    let insert = storage::D1Request::Exec {
+        sql: "INSERT INTO d1_busy_probe VALUES (1);".to_string(),
+        rows: false,
+    };
+    let error = match storage::d1_run(&database.scope, &insert) {
+        Err(error) => error,
+        Ok(_) => panic!("the injected D1 COMMIT failure must fail the request"),
+    };
+    assert_eq!(error.family, "D1_EXEC_ERROR");
+
+    assert!(
+        storage::d1_run(&database.scope, &insert).is_ok(),
+        "a clean rollback must let the next transaction use the connection"
+    );
+}
+
+#[test]
+fn d1_commit_failure_poisons_when_its_cleanup_rollback_fails() {
+    let database = TestDatabase::new();
+    let create = storage::D1Request::Exec {
+        sql: "CREATE TABLE d1_rollback_probe (n INTEGER);".to_string(),
+        rows: false,
+    };
+    assert!(storage::d1_run(&database.scope, &create).is_ok());
+
+    storage::set_d1_commit_fault_for_test(rusqlite::ffi::SQLITE_BUSY);
+    storage::set_d1_rollback_fault_for_test(rusqlite::ffi::SQLITE_BUSY);
+    let insert = storage::D1Request::Exec {
+        sql: "INSERT INTO d1_rollback_probe VALUES (1);".to_string(),
+        rows: false,
+    };
+    assert!(storage::d1_run(&database.scope, &insert).is_err());
+
+    let probe = storage::D1Request::Prepared {
+        sql: "SELECT count(*) FROM d1_rollback_probe".to_string(),
+        params: Vec::new(),
+        first: true,
+    };
+    let error = match storage::d1_run(&database.scope, &probe) {
+        Err(error) => error,
+        Ok(_) => panic!("a failed cleanup rollback must poison the connection"),
+    };
+    assert!(error.message.contains("failed to roll back after COMMIT failure"));
+}
+
+#[test]
 fn workerd_sqlite_commit_time_ioerr_poisons_and_resets_on_reopen() {
     assert_injected_critical_error(
         TestDatabase::with_fault_vfs(),

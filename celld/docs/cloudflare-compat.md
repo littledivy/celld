@@ -120,28 +120,37 @@ Declare a database with the `d1_databases` key:
 }
 ```
 
-The `database_name` value is the address of the cell. celld accepts a
-`database_id` value and ignores it, because celld has no account to hold
-an identifier. Two bindings with one `database_name` value therefore
-reach one database.
+The `database_id` value is the stable database identity. The identity does
+not change when a Worker name changes. Several Workers can use the same
+identity, so they can reach the same database. celld uses `database_name`
+when a declaration has no `database_id`.
 
 These methods are available: `prepare()`, `bind()`, `all()`, `first()`,
-`run()`, `raw()`, and `exec()`. A statement result carries `meta` with
-`duration`, `rows_read`, `rows_written`, `last_row_id`, `changes`,
-`changed_db`, and `size_after`. A failure throws an error with a `cause`
-property, and the message prefix names the family as on Cloudflare: a SQL
-failure gives `D1_ERROR:`, a bind value of an unsupported type gives
-`D1_TYPE_ERROR:`, an `exec()` failure gives `D1_EXEC_ERROR:`, and
-`first(column)` with a column that the result does not contain gives
-`D1_COLUMN_NOTFOUND:`. `bind()` accepts a number, a string, a boolean, a
-null, an `ArrayBuffer`, a typed array, or an array of bytes, and it
-converts a boolean to `1` or `0` as Cloudflare does. An `ArrayBuffer`
-stores its bytes as a BLOB. A typed array stores its element values, and
-each element truncates to one byte, so `Uint16Array([65, 66])` stores the
-two bytes `0x41 0x42` and `Int8Array([-1])` stores `0xff`. Cloudflare
-converts a typed array in the same way. A number that is `NaN` or
-`Infinity` has no JSON form, so `bind()` stores SQL `NULL`, as Cloudflare
-does.
+`run()`, `raw()`, `exec()`, `batch()`, and `withSession()`. A batch runs
+all of its statements in one transaction. A failed statement rolls back
+the complete batch.
+
+A session always uses the primary database because celld has no read
+replica. The session accepts a Cloudflare constraint or an opaque bookmark.
+It provides `prepare()`, `batch()`, and `getBookmark()`.
+
+A statement result carries the standard `meta` fields. celld reports
+`served_by_region` as `local`, and it reports `served_by_primary` as `true`.
+The `rows_read` value uses the returned-row count and the SQLite full-scan
+counter. It can differ when a query plan reads rows through an operation
+that SQLite does not expose through that counter.
+
+A failure has a `cause` property, and the message prefix identifies the
+error family. A SQL failure gives `D1_ERROR:`. An unsupported bind value
+gives `D1_TYPE_ERROR:`. An `exec()` failure gives `D1_EXEC_ERROR:`. A missing
+column in `first(column)` gives `D1_COLUMN_NOTFOUND:`.
+
+`bind()` accepts a number, a string, a boolean, a null, an `ArrayBuffer`, a
+typed array, or an array of bytes. It converts a boolean to `1` or `0`, as
+Cloudflare does. An `ArrayBuffer` stores its bytes as a BLOB. A typed array
+stores its element values, and each element truncates to one byte. Cloudflare
+uses the same conversion. A `NaN` or an `Infinity` value has no JSON form,
+so `bind()` stores SQL `NULL`.
 
 **One database has one writer.** A celld fleet gets more capacity from
 more databases, and not from a larger database. Cloudflare gives the same
@@ -155,11 +164,9 @@ statement completes before the refusal, so the writes of an
 Durable Object can read a larger result, because the cursor in a cell
 streams the rows.
 
-These parts are not available, and each one throws: `batch()` (it must
-run as one transaction with one durable acknowledgement),
-`withSession()` (celld has one writer and no read replica), `dump()`,
-and Time Travel. The `wrangler d1` commands and the D1 REST API do not
-operate against celld. Use `celld d1` instead.
+The `dump()` method and Time Travel are not available. The `wrangler d1`
+commands and the D1 REST API do not operate against celld. Use `celld d1`
+instead.
 
 ### The celld d1 command
 
@@ -177,9 +184,9 @@ celld d1 execute ledger --command "SELECT count(*) FROM accounts;" \
   --bucket s3://my-cells-bucket
 ```
 
-The command reads the project for the script name, because the script
-name addresses the cell. Give the project directory as an argument, or
-run the command in that directory.
+The command reads the project to resolve the selected `database_name` to its
+stable identity. Give the project directory as an argument, or run the
+command in that directory.
 
 A migration is a `NNNN_description.sql` file in `migrations/`, and celld
 applies the files in the order of their numeric prefixes, as wrangler
@@ -190,13 +197,12 @@ value to rename the bookkeeping table. celld records an applied migration
 in that table, `d1_migrations` by default, and the table and the columns
 match the table `wrangler d1 migrations` writes.
 
-A project that moves from Cloudflare therefore does not apply a migration
-twice, on one condition: the migration history must arrive with the data.
-Export the database with `wrangler d1 export`, and import the file with
-`celld d1 execute DATABASE --file export.sql`. The import runs as one
-`exec()` call in one transaction with a 120-second budget, so a failed
-import rolls back whole, and a very large export can need a split into
-several files.
+A project that moves from Cloudflare does not apply a migration twice when
+the migration history arrives with the data. Export the database with
+`wrangler d1 export`. Import the file with `celld d1 execute DATABASE --file
+export.sql`. The import runs as one transaction with a 120-second budget. A
+failed import rolls back the complete transaction. A large export can require
+several smaller files.
 
 The cell applies a migration and records it in one transaction, so a
 migration that fails part-way rolls back whole. The database therefore

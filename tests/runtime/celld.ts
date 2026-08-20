@@ -7598,9 +7598,36 @@ Deno.test("celld serves the D1 binding over a cell's SQLite", async () => {
     );
     assert(failure.hasCause, "a D1 error must carry its cause");
 
+    assertEquals(await json("/batch"), {
+      resultCount: 3,
+      seenInsideTransaction: 2,
+      failure: "D1_ERROR: UNIQUE constraint failed: batched.n",
+      after: 2,
+    });
+
+    assertEquals(await json("/batch-rollback-conflict"), {
+      failure: "D1_ERROR: UNIQUE constraint failed: rollback_batched.n",
+      after: 0,
+    });
+
+    const session = await json("/session") as {
+      before: null;
+      value: number;
+      bookmark: string;
+      resumedBefore: string;
+      resumedAfter: string;
+      batch: number[];
+    };
+    assertEquals(session.before, null);
+    assertEquals(session.value, 42);
+    assert(session.bookmark.startsWith("celld:"));
+    assertEquals(session.resumedBefore, session.bookmark);
+    assertEquals(session.resumedAfter, session.resumedBefore);
+    assertEquals(session.batch, [1, 2]);
+
     // What is not built must say so, rather than fail quietly or half-work.
     const unimplemented = await json("/unimplemented") as Record<string, string>;
-    for (const method of ["batch", "withSession", "dump"]) {
+    for (const method of ["dump"]) {
       assert(
         unimplemented[method].startsWith("D1_ERROR: ") &&
           unimplemented[method].includes(method),
@@ -7685,6 +7712,46 @@ Deno.test("celld serves the D1 binding over a cell's SQLite", async () => {
       `the byte cap must fire as itself: ${byteCap.message}`,
     );
     assertEquals(byteCap.after, 1);
+
+    const blobByteCap = await json("/blob-byte-cap") as {
+      message: string;
+      splitMessage: string;
+      after: number;
+    };
+    assert(
+      blobByteCap.message.startsWith("D1_ERROR: query result exceeds"),
+      `the BLOB byte cap must fire before expansion: ${blobByteCap.message}`,
+    );
+    assert(
+      blobByteCap.splitMessage.startsWith("D1_ERROR: query result exceeds"),
+      `the BLOB cap must include earlier columns: ${blobByteCap.splitMessage}`,
+    );
+    assertEquals(blobByteCap.after, 1);
+
+    const escapedTextByteCap = await json("/escaped-text-byte-cap") as {
+      message: string;
+      after: number;
+    };
+    assert(
+      escapedTextByteCap.message.startsWith("D1_ERROR: query result exceeds"),
+      `the TEXT cap must include JSON escaping: ${escapedTextByteCap.message}`,
+    );
+    assertEquals(escapedTextByteCap.after, 1);
+
+    const batchDurations = await json("/batch-durations") as {
+      first: number;
+      second: number;
+    };
+    assert(
+      batchDurations.first > batchDurations.second,
+      `batch durations must be per statement: ${JSON.stringify(batchDurations)}`,
+    );
+
+    assertEquals(await json("/meta-scan"), {
+      total: 5050,
+      rows_read: 100,
+      served_by_region: "local",
+    });
 
     // exec() without a trailing semicolon is valid, as upstream tests it
     // (celld#29 review, N5). The JS remainder parser used to refuse it.
@@ -7858,6 +7925,36 @@ Deno.test("celld addresses D1 databases by name and isolates them", async () => 
   }
 });
 
+Deno.test("celld keeps a D1 database stable across a Worker rename", async () => {
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/d1.js", import.meta.url).pathname,
+  );
+  const data = await Deno.makeTempDir({ prefix: "celld-d1-identity-" });
+  const common = {
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_D1_BINDINGS: "DB=stable-database",
+    CELLD_TEST_DATA_DIR: data,
+  };
+  const first = await start({ ...common, CELLD_TEST_SCRIPT_NAME: "before-rename" });
+  try {
+    const response = await fetch(`${first.origin}/identity-write`);
+    assertEquals(response.status, 200, await response.text());
+  } finally {
+    await stop(first.child, first.origin);
+  }
+
+  const second = await start({ ...common, CELLD_TEST_SCRIPT_NAME: "after-rename" });
+  try {
+    const response = await fetch(`${second.origin}/identity-read`);
+    const body = await response.text();
+    assertEquals(response.status, 200, body);
+    assertEquals(JSON.parse(body), { value: "stable" });
+  } finally {
+    await stop(second.child, second.origin);
+    await Deno.remove(data, { recursive: true });
+  }
+});
+
 // ---- celld d1: the migration CLI -----------------------------------------
 // A D1 database is a cell, so the CLI cannot open the SQLite file: it walks
 // the bucket's node leases, sends SQL to a live node, and that node forwards
@@ -7947,7 +8044,12 @@ async function d1Fixture(options: {
   /// Files per directory, keyed the same way as `perDatabaseMigrationsDir`.
   migrationsByDir?: Record<string, Record<string, string>>;
   databases?: Array<
-    { binding: string; database_name: string; migrations_table?: string }
+    {
+      binding: string;
+      database_name: string;
+      database_id?: string;
+      migrations_table?: string;
+    }
   >;
   node?: string;
 } = {}): Promise<MigrationFixture> {
@@ -8506,8 +8608,8 @@ Deno.test("celld d1 refuses malformed invocations before it reaches a fleet", as
       `the refusal must name the option: ${unknownFlag.err}`,
     );
 
-    // No project at all: the script name addresses the cell, so celld cannot
-    // guess it.
+    // No project at all: celld cannot resolve the operator-facing database
+    // name to its stable identity or migration settings.
     const noProject = await d1(
       "migrations",
       "list",
@@ -9070,8 +9172,80 @@ Deno.test("celld d1 refuses migration config it cannot honor", async () => {
       pattern.err.includes("migrations_pattern"),
       `the refusal must name the knob: ${pattern.err}`,
     );
+
+    await write([
+      {
+        binding: "DB",
+        database_name: "widgets",
+        database_id: "first-id",
+        migrations_table: "first_history",
+      },
+      {
+        binding: "ALIAS",
+        database_name: "widgets",
+        database_id: "second-id",
+        migrations_table: "second_history",
+      },
+    ]);
+    const aliases = await d1("migrations", "list", "widgets");
+    assert(aliases.code !== 0, "ambiguous database aliases must be refused");
+    assert(
+      aliases.err.includes("ambiguous aliases") && aliases.err.includes("widgets"),
+      `the refusal must name the database and the ambiguity: ${aliases.err}`,
+    );
+
+    await write([
+      {
+        binding: "DB",
+        database_name: "widgets",
+        database_id: "shared-id",
+        migrations_table: "first_history",
+      },
+      {
+        binding: "ALIAS",
+        database_name: "ledger",
+        database_id: "shared-id",
+        migrations_table: "second_history",
+      },
+    ]);
+    const sharedIdentity = await d1("migrations", "list", "widgets");
+    assert(sharedIdentity.code !== 0, "conflicting identity aliases must fail");
+    assert(
+      sharedIdentity.err.includes("ambiguous aliases") &&
+        sharedIdentity.err.includes("shared-id"),
+      `the refusal must name the stable identity: ${sharedIdentity.err}`,
+    );
   } finally {
     await Deno.remove(project, { recursive: true });
+  }
+});
+
+Deno.test("celld d1 accepts identical database aliases in either order", async () => {
+  const aliases = [
+    { binding: "DB", database_name: "widgets", database_id: "shared-id" },
+    { binding: "ALIAS", database_name: "ledger", database_id: "shared-id" },
+  ];
+  const fixture = await d1Fixture({ databases: aliases });
+  try {
+    for (const name of ["widgets", "ledger"]) {
+      const listed = await fixture.d1("migrations", "list", name);
+      assertEquals(listed.code, 0, listed.err);
+    }
+    await Deno.writeTextFile(
+      `${fixture.project}/wrangler.jsonc`,
+      JSON.stringify({
+        name: "d1-migrate",
+        main: "index.js",
+        compatibility_date: "2026-08-12",
+        d1_databases: aliases.toReversed(),
+      }),
+    );
+    for (const name of ["widgets", "ledger"]) {
+      const listed = await fixture.d1("migrations", "list", name);
+      assertEquals(listed.code, 0, listed.err);
+    }
+  } finally {
+    await fixture.done();
   }
 });
 

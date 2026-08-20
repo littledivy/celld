@@ -490,18 +490,18 @@ async fn put_pointer(bucket: &Bucket, key: &str, body: Vec<u8>) -> anyhow::Resul
     }
 }
 
-/// What `celld d1` needs out of a project: the script name, because it seeds
-/// the namespace key the database cell is addressed through, and the declared
-/// databases, so a name the project never declared fails here instead of
-/// creating an empty database.
+/// What `celld d1` needs out of a project: the declared databases, so a name
+/// the project never declared fails here instead of creating an empty one.
 pub struct D1Project {
-    pub script_name: String,
     /// One entry per declaration, in config order.
     pub databases: Vec<D1Declaration>,
 }
 
 pub struct D1Declaration {
     pub database_name: String,
+    /// Cloudflare's stable resource ID when present, otherwise the database
+    /// name for a celld-only project.
+    pub database_identity: String,
     /// Wrangler scopes `migrations_dir` to the binding, so this is per
     /// database and never shared. A single shared directory would apply one
     /// database's migrations to another.
@@ -526,11 +526,10 @@ pub fn read_d1_project(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
     let object = config
         .as_object()
         .ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
-    let script_name = object
+    object
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("{} has no `name`", path.display()))?
-        .to_string();
+        .ok_or_else(|| anyhow!("{} has no `name`", path.display()))?;
     let mut databases = Vec::new();
     if let Some(Value::Array(entries)) = object.get("d1_databases") {
         for entry in entries {
@@ -566,8 +565,14 @@ pub fn read_d1_project(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
                      plain identifier: {migrations_table:?}"
                 );
             }
+            let database_identity = match entry.get("database_id") {
+                None => name.to_string(),
+                Some(Value::String(identity)) if !identity.is_empty() => identity.clone(),
+                Some(_) => bail!("d1 database {name:?} has an invalid `database_id`"),
+            };
             databases.push(D1Declaration {
                 database_name: name.to_string(),
+                database_identity,
                 migrations_dir: entry
                     .get("migrations_dir")
                     .and_then(Value::as_str)
@@ -576,10 +581,43 @@ pub fn read_d1_project(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
             });
         }
     }
-    Ok(D1Project {
-        script_name,
-        databases,
-    })
+    let mut unique = Vec::<D1Declaration>::new();
+    for declaration in databases {
+        if let Some(previous) = unique
+            .iter()
+            .find(|candidate| candidate.database_name == declaration.database_name)
+        {
+            if previous.database_identity != declaration.database_identity
+                || previous.migrations_dir != declaration.migrations_dir
+                || previous.migrations_table != declaration.migrations_table
+            {
+                bail!(
+                    "d1 database {:?} has ambiguous aliases with different database_id, \
+                     migrations_dir, or migrations_table values",
+                    declaration.database_name
+                );
+            }
+            continue;
+        }
+        if let Some(previous) = unique
+            .iter()
+            .find(|candidate| candidate.database_identity == declaration.database_identity)
+        {
+            if previous.migrations_dir != declaration.migrations_dir
+                || previous.migrations_table != declaration.migrations_table
+            {
+                bail!(
+                    "d1 database identity {:?} has ambiguous aliases {:?} and {:?} with \
+                     different migrations_dir or migrations_table values",
+                    declaration.database_identity,
+                    previous.database_name,
+                    declaration.database_name
+                );
+            }
+        }
+        unique.push(declaration);
+    }
+    Ok(D1Project { databases: unique })
 }
 
 /// A path may name the config itself or the directory holding it; with no
@@ -775,24 +813,28 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
         if !d1_binding_names.insert(binding.to_string()) {
             bail!("duplicate d1 binding name: {binding:?}");
         }
-        // Cloudflare scopes `database_id` to an account; celld has no account,
-        // so the name is the address. Accepting the id and ignoring it keeps a
-        // copied wrangler config working, and refusing to fall back to it
-        // prevents a database silently addressed by a UUID.
         let database_name = database
             .get("database_name")
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                anyhow!("d1 binding {binding} has no `database_name`; celld addresses a D1 database by name, not by `database_id`")
+                anyhow!("d1 binding {binding} has no `database_name`; celld uses the name to select the database from the CLI")
             })?;
         if database_name.is_empty() {
             bail!("d1 binding {binding} has an empty `database_name`");
         }
-        bindings.push(json!({
+        let mut encoded = json!({
             "type": "d1",
             "name": binding,
             "database_name": database_name,
-        }));
+        });
+        if let Some(database_id) = database.get("database_id") {
+            let database_id = database_id
+                .as_str()
+                .filter(|database_id| !database_id.is_empty())
+                .ok_or_else(|| anyhow!("d1 binding {binding} has an invalid `database_id`"))?;
+            encoded["database_id"] = json!(database_id);
+        }
+        bindings.push(encoded);
     }
     if !d1_databases.is_empty() {
         // A D1 database is a cell of a runtime-supplied class. Declaring it

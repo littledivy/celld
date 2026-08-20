@@ -136,7 +136,8 @@ const stages: Record<string, () => Promise<void>> = {
       env: privateTestEnv,
     }),
   // The D1 differential oracle: the same matrix Worker under celld and under
-  // workerd's real D1 (miniflare, pinned), reports deep-compared. First run
+  // workerd's D1 client over Miniflare's local simulator, reports
+  // deep-compared. First run
   // downloads miniflare and workerd into Deno's global cache.
   d1: () =>
     run("deno", ["test", "-A", `${runtimeRoot}/runtime/d1_differential.ts`, "--", celld], {

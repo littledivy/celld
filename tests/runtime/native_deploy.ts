@@ -833,11 +833,14 @@ await writeD1Config({
     {
       binding: "DB",
       database_name: "ledger",
-      // Accepted and ignored: celld has no account to scope an id to.
       database_id: "00000000-0000-0000-0000-000000000000",
     },
     // A second binding onto the same database must not duplicate the class.
-    { binding: "ALIAS", database_name: "ledger" },
+    {
+      binding: "ALIAS",
+      database_name: "ledger",
+      database_id: "00000000-0000-0000-0000-000000000000",
+    },
     { binding: "OTHER", database_name: "audit" },
   ],
 });
@@ -863,14 +866,24 @@ assert.deepEqual(d1Manifest.raw_metadata.migrations, {
   new_sqlite_classes: ["__D1Database"],
 });
 
-// The binding metadata carries the name that addresses the cell, and drops
-// database_id rather than passing it through as if it meant something.
+// The binding metadata keeps the stable Cloudflare resource identity. The
+// database name remains the operator-facing selector for `celld d1`.
 const d1Bindings = (d1Manifest.raw_metadata.bindings as Array<
   Record<string, string>
 >).filter((binding) => binding.type === "d1");
 assert.deepEqual(d1Bindings, [
-  { type: "d1", name: "DB", database_name: "ledger" },
-  { type: "d1", name: "ALIAS", database_name: "ledger" },
+  {
+    type: "d1",
+    name: "DB",
+    database_name: "ledger",
+    database_id: "00000000-0000-0000-0000-000000000000",
+  },
+  {
+    type: "d1",
+    name: "ALIAS",
+    database_name: "ledger",
+    database_id: "00000000-0000-0000-0000-000000000000",
+  },
   { type: "d1", name: "OTHER", database_name: "audit" },
 ]);
 
@@ -893,14 +906,12 @@ const invalidD1: Array<{ label: string; config: unknown; error: RegExp }> = [
     error: /invalid d1 binding name: "9bad"/,
   },
   {
-    // The whole point of decision 2: a config copied from a Cloudflare
-    // account carries only database_id, and celld must say so rather than
-    // silently address a cell named by a UUID.
+    // The CLI still needs the human-facing name to select a declaration.
     label: "database_id without database_name",
     config: {
       d1_databases: [{ binding: "DB", database_id: "abc-123" }],
     },
-    error: /has no `database_name`.*not by `database_id`/s,
+    error: /has no `database_name`.*select the database from the CLI/s,
   },
   {
     label: "empty database_name",
