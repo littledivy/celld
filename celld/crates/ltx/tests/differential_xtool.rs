@@ -1,14 +1,12 @@
 // This external-oracle test inspects files produced by two independent tools.
 #![allow(clippy::disallowed_methods)]
 
-//! differential_xtool — **GATE G3 ("M1 correct"), PLAN.md §6.3**: cross-tool
-//! differential tests against the REAL `litestream` binary, pinned by
+//! differential_xtool — cross-tool differential tests against the real
+//! `litestream` binary, pinned by
 //! [`PINNED_LITESTREAM_VERSION`].
 //!
-//! This is the strongest correctness oracle in the project. It does not compare
-//! against rustyriver's own output (forbidden by AGENTS.md rule 3): the expected
-//! value is whatever the real Litestream binary produces. Three directions, each
-//! exactly as specified in §6.3:
+//! This is the strongest correctness oracle in the project. The expected value
+//! comes from the real Litestream binary, not from the implementation under test.
 //!
 //! * **D1 (write path):** rustyriver replicates a DB into a file replica, then the
 //!   **real `litestream restore`** reproduces it → **Oracle A** vs the source.
@@ -31,8 +29,8 @@
 //! ## Skip policy
 //! Every test self-skips (logs + `return`, never a silent pass and never a
 //! failure) when the `litestream` binary or `sqlite3` is absent from PATH. The
-//! skip is a runtime guard, not a compile-time ignore attribute, and no
-//! assertion is weakened (AGENTS.md rules 1-2).
+//! skip is a runtime guard, not a compile-time ignore attribute, and it does not
+//! weaken an assertion.
 //!
 //! A skip is also how this gate goes vacuous, so `CELLD_LTX_LITESTREAM_REQUIRED=1`
 //! turns every skip into a failure. CI installs the pinned binary and sets that
@@ -56,7 +54,7 @@ use rusqlite::Connection;
 use std::path::Path;
 use std::process::Command;
 
-/// Absolute path to the `db_equal.sh` oracle (PLAN.md §6.1).
+/// Absolute path to the `db_equal.sh` oracle.
 fn db_equal_script() -> String {
     format!("{}/scripts/db_equal.sh", env!("CARGO_MANIFEST_DIR"))
 }
@@ -307,7 +305,7 @@ fn litestream_restore(replica_root: &Path, out: &Path) {
 /// restores that tree; the restored DB must be logically identical to the source.
 /// This is the load-bearing proof that rustyriver's LTX serializer is byte-format
 /// compatible with upstream Litestream — if the real tool can read what we wrote,
-/// our format is correct (AGENTS.md rule 3: the binary, not us, is the oracle).
+/// our format is correct because the independent binary is the oracle.
 #[tokio::test(flavor = "multi_thread")]
 async fn d1_our_write_real_restore_oracle_a() {
     if skip_if_tools_missing("d1_our_write_real_restore_oracle_a") {

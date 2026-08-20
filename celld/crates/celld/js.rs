@@ -5849,8 +5849,8 @@ fn op_btoa(
 // resolves the label and owns the decoder's lifetime, and encoding_rs
 // does the decoding — for utf-8 and utf-16 as much as for every other
 // WHATWG label (windows-1252, Big5, GBK/GB18030, ISO-2022-JP,
-// x-user-defined, …). utf-8 and utf-16 had JS decoders until
-// celld.dev#155; they were slower than these ops at every size measured.
+// x-user-defined, …). Previous utf-8 and utf-16 JS decoders were slower
+// than these ops at every measured size.
 // Streaming decoders live in a per-isolate table keyed by id; JS frees
 // one on the final decode (last=true), on a fatal error (encoding_rs
 // poisons an errored decoder), or via FinalizationRegistry when a

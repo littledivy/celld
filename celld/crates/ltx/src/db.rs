@@ -16,8 +16,7 @@
 //! T10's `Replica` drives `sync()`/`checkpoint()` from a blocking context
 //! (`spawn_blocking` or a dedicated DB thread). This sidesteps the !Sync/borrow
 //! problem entirely and makes the idempotent-release behavior (issue #934) a
-//! trivial flag check. The task brief sanctions this ("keep the capture API
-//! synchronous and let T10 drive it"). Logged in OPEN_QUESTIONS.md.
+//! trivial flag check.
 //!
 //! ## What this implements (the functional capture path)
 //! - `open`/`init`: WAL-mode DSN, `wal_autocheckpoint(0)`, control tables, read
@@ -40,14 +39,14 @@
 //! - `crc64`, `pos` (cached + `LTXError` mapping), `reset_local_state`,
 //!   `snapshot_to_writer`.
 //!
-//! ## Deferred (logged in OPEN_QUESTIONS.md — not on the functional path)
+//! ## Deferred work outside the functional path
 //! - `setPersistWAL` (the `unsafe` `sqlite3_file_control(SQLITE_FCNTL_PERSIST_WAL)`
 //!   FFI, footgun F-10): only matters when *all* connections close and SQLite
 //!   would delete the WAL; the capture path keeps its own connection open.
 //! - The background monitor loop + backoff (footgun F-13), `Replica` integration
 //!   (`ensure_exists`/`sync_status`/`sync_and_wait`/retention/`syncReplicaWithRetry`):
 //!   these need T10's `Replica` handle and land with it.
-//! - `loom` model of the lock protocol (PLAN.md §6.4).
+//! - A `loom` model of the lock protocol.
 
 use crate::error::{new_ltx_error, Error, Result};
 use crate::ltx::{self, lock_pgno, Crc64};

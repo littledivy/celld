@@ -15,7 +15,7 @@
 //!   `1..=commit`, lock page zero-filled, written verbatim — to a temp file that
 //!   is fsync'd and atomically renamed into place.
 //!
-//! ## Scope (KEEP set, PLAN.md §2 / D-7): L0-only, single replica
+//! ## Scope: L0-only, single replica
 //! The real `litestream v0.5.11` L0-only architecture stores **everything at
 //! level 0** — the snapshot (MinTXID==1) and every incremental — under
 //! `ltx/0/` (verified against `tests/fixtures/golden/replica`, captured from
@@ -25,15 +25,14 @@
 //! adding compaction later "just works"), but in this scope the plan is the
 //! contiguous L0 chain `1..=N`.
 //!
-//! ## Deferred (logged in OPEN_QUESTIONS.md — need the background runtime / extra
-//! scope, NOT on the G2 round-trip path):
+//! ## Deferred work that needs a background runtime or additional scope
 //! * **Follow mode** (`replica.go:730-987`, `applyLTXFile`/`fillFollowGap`): the
 //!   continuous tail-restore loop. The one-shot G2 gate is a single restore.
 //! * **The background monitor goroutine + backoff** (`replica.go:326-441`,
 //!   footgun F-13) and `Start`/`Stop`: need a Tokio task owning the `Db`; the
 //!   synchronous `sync()` primitive it would call is implemented and tested here.
-//! * **V3 (v0.3.x generation) restore** (`RestoreV3`, replica.go:990-1096):
-//!   DROPPED (PLAN.md §2 — greenfield, nothing to be backward-compatible with).
+//! * **V3 (v0.3.x generation) restore** (`RestoreV3`, replica.go:990-1096) is not
+//!   included because celld has no earlier replica generation to support.
 //! * **Timestamp / `-txid` targeted restore plumbing through the public API**:
 //!   [`calc_restore_plan`] honors a target TXID (used by tests), but the
 //!   timestamp path and `RestoreOptions` surface stay minimal for the one-shot.

@@ -1,15 +1,14 @@
 // This file-backend integration test inspects its external filesystem result.
 #![allow(clippy::disallowed_methods)]
 
-//! integration_file — the **G2 round-trip gate** (PLAN.md §6.4) against the
-//! file `ReplicaClient`.
+//! integration_file — the round-trip gate against the file `ReplicaClient`.
 //!
 //! Proves T10: open a fresh SQLite DB, apply several transactions, capture them
 //! into L0 LTX files (the `Db` capture loop), replicate them to a file replica
 //! (`Replica::sync` → `FileReplicaClient`), restore to a NEW path
 //! (`celld_ltx::replica::restore`), and assert the restored DB equals the
-//! source via **Oracle A** (`scripts/db_equal.sh A` — identical
-//! `PRAGMA integrity_check` + schema + per-table content hash, PLAN.md §6.1).
+//! source via the logical equality oracle (`scripts/db_equal.sh A` — identical
+//! `PRAGMA integrity_check`, schema, and per-table content hash).
 //!
 //! The source DB is written through an ordinary `rusqlite` connection (the
 //! "application"); the managed `Db` holds the read lock and captures the WAL,

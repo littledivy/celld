@@ -8,10 +8,10 @@
 // streaming state per decoder. This file resolves the
 // label and owns the decoder's lifetime.
 //
-// utf-8 and utf-16 had hand-written JS decoders until
-// celld.dev#155. They were kept to keep a host call off a
-// small `request.text()`, and measurement did not support
-// it: the host was faster at every size down to 16 bytes,
+// Previous utf-8 and utf-16 hand-written JS decoders kept a
+// host call off a small `request.text()`, but measurement did
+// not support that design: the host was faster at every size
+// down to 16 bytes,
 // and what a JS decode cost depended on the decodes that
 // ran before it. A cell that decoded a few hundred small
 // or malformed bodies first spent 48ms per MiB on a bulk

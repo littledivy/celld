@@ -4,16 +4,11 @@
     clippy::disallowed_types
 )]
 
-//! `rustyriver` — embeddable streaming replication of a SQLite database to
+//! `celld-ltx` — embeddable streaming replication of a SQLite database to
 //! object storage, with point-in-time restore and object-storage lease fencing.
 //!
 //! A from-scratch Rust reimplementation of **Litestream v0.5** (pinned
-//! `v0.5.11`). See `PLAN.md` for the full specification and `AGENTS.md` for the
-//! non-negotiable operating rules.
-//!
-//! The public surface (`Db`, `Replica`, `Config`, `restore`) is
-//! defined incrementally by the task DAG in `PLAN.md` §5; module bodies are
-//! filled by their owning tasks and are scaffold placeholders until then.
+//! `v0.5.11`). The public surface includes `Db`, `Replica`, and `restore`.
 //!
 //! # Core position/identity helpers  (T4)
 //!
@@ -35,12 +30,11 @@ pub mod replica_compactor;
 pub mod replica_url;
 pub mod wal;
 
-// ── Crate-root re-exports — the ergonomic public surface (PLAN.md §4) ─────────
+// ── Crate-root re-exports — the ergonomic public surface ────────────────
 //
-// These `pub use` aliases let a host write `rustyriver::Db`, `rustyriver::Replica`,
-// `rustyriver::restore`, `rustyriver::Db`, etc. without naming the owning
-// module. The original module paths (`rustyriver::db::Db`, …) remain valid; these
-// are additive aliases, not a relocation.
+// These `pub use` aliases let a host use `celld_ltx::Db`, `celld_ltx::Replica`,
+// and `celld_ltx::restore` without naming the owning module. The original module
+// paths, such as `celld_ltx::db::Db`, remain valid.
 
 // Re-export the error model at the crate root.
 pub use error::{new_ltx_error, Error, LTXError, Result};
@@ -296,8 +290,8 @@ pub fn parse_pos(s: &str) -> Result<Pos> {
     // "0000000000000001X8000000000000001".  We keep the stricter check because:
     // (a) the '/' is mandated by the format doc and Pos.String() always emits it,
     // (b) silently accepting a malformed separator would hide caller bugs, and
-    // (c) no production caller or test exercises that path.
-    // This is the conservative/least-data-loss interpretation per AGENTS.md §9.
+    // (c) no production caller requires compatibility with the malformed form.
+    // This is the conservative interpretation because it rejects bad input.
     if s.as_bytes()[16] != b'/' {
         return Err(Error::Other(
             format!("invalid formatted position (missing /): {:?}", s).into(),

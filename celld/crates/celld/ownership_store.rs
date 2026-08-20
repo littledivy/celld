@@ -208,8 +208,8 @@ impl BucketOwnership {
     /// The store's own transport, shared with the log tier. A fresh client
     /// costs tens of milliseconds of rustls setup at boot, and boot speed is
     /// load-bearing: the clean-reload resume window is the predecessor's
-    /// remaining lease TTL, and two extra client constructions were enough
-    /// to miss it under the private suite's one-second leases.
+    /// remaining lease TTL, and two extra client constructions can consume
+    /// enough of a short lease to prevent a clean reload.
     pub fn bucket_client(&self) -> Bucket {
         self.bucket.clone()
     }
