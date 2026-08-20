@@ -293,24 +293,6 @@ pub fn wake_entry_tracked(cell: &str) -> bool {
         .is_some_and(|gate| gate.flusher.tracks(cell))
 }
 
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn tracked_wake_due_ms(cell: &str) -> Option<i64> {
-    asyncrt::services()
-        .wake_entry()
-        .gate
-        .get()
-        .and_then(|gate| gate.flusher.tracked_due_ms(cell))
-}
-
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn wake_covered_for_test(cell: &str, due_ms: i64) -> bool {
-    asyncrt::services()
-        .wake_entry()
-        .gate
-        .get()
-        .is_some_and(|gate| gate.flusher.covered(cell, due_ms))
-}
-
 /// Drop this node's belief about `cell`'s wake entry — the cell fenced or
 /// resolved to a remote owner, so the entry is no longer ours to manage.
 /// Defined since the wake audit and now actually called (it was dead code,
@@ -3912,17 +3894,6 @@ fn op_loader_drop(
     }
 }
 
-/// `__loader_count()` -> live loaded-worker count, for eviction tests.
-#[cfg(all(test, celld_internal_tests))]
-fn op_loader_count(
-    scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let n = loader_registry().lock().unwrap().len();
-    rv.set(v8::Number::new(scope, n as f64).into());
-}
-
 /// `__writePosition(scope)` -> the cell's committed-write position (a number),
 /// or `null` when the scope has no open connection. The co-hosted DO fast path
 /// samples this around an inline `fetch` to tell a write from a read.
@@ -5136,20 +5107,6 @@ fn op_test_force_heap_admission_refusal(
             .store(args.get(0).boolean_value(scope), Ordering::Relaxed);
     }
 }
-/// Lets a test fill the heap to a share instead of to a byte count.
-#[cfg(all(test, celld_internal_tests))]
-fn op_test_heap_share(
-    scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let limit = scope
-        .get_slot::<Arc<HeapLimitState>>()
-        .map(|state| state.limit)
-        .unwrap_or(0);
-    let share = heap_share(scope, limit);
-    rv.set(v8::Number::new(scope, share).into());
-}
 #[cfg(all(test, celld_internal_tests))]
 fn op_test_gc(
     scope: &mut v8::PinScope,
@@ -6230,6 +6187,9 @@ fn init_engine_for_tests() {
         Engine::init();
     });
 }
+
+#[cfg(all(test, celld_internal_tests))]
+include!(env!("CELLD_INTERNAL_JS_OBSERVERS"));
 
 /// Externally injected Web-platform tests.
 #[cfg(all(test, celld_internal_tests))]

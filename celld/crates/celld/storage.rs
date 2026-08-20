@@ -2399,33 +2399,6 @@ pub fn register_nomem_function_for_test(scope: &str) -> anyhow::Result<()> {
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
-#[cfg(all(test, celld_internal_tests))]
-pub fn sql_limit_for_test(scope: &str, category: i32) -> anyhow::Result<i32> {
-    with(scope, |connection| {
-        // SAFETY: a negative new value queries the live connection's current
-        // limit without changing it.
-        Ok(unsafe { rusqlite::ffi::sqlite3_limit(connection.handle(), category, -1) })
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-#[cfg(all(test, celld_internal_tests))]
-pub fn sql_statement_cache_stats(scope: &str) -> (usize, usize, usize) {
-    sql_statement_caches(|caches| {
-        caches.borrow().get(scope).map_or((0, 0, 0), |cache| {
-            (
-                cache.entries.len(),
-                cache.total_size,
-                cache
-                    .entries
-                    .values()
-                    .filter(|entry| !entry.statement.is_null())
-                    .count(),
-            )
-        })
-    })
-}
-
 // Test-only single-key helpers; the runtime goes through the batched forms.
 #[cfg(test)]
 pub fn get(scope: &str, key: &str) -> Option<String> {
@@ -3300,13 +3273,6 @@ fn publish_alarm_if_transaction_dirty(scope: &str) -> Option<i64> {
     }
 }
 
-/// Retry count of `scope`'s alarm if it is due at/before `now_ms` (each cell
-/// thread self-polls its own db between requests — no central scheduler).
-#[cfg(all(test, celld_internal_tests))]
-pub fn due_alarm(scope: &str, now_ms: i64) -> Option<i64> {
-    due_alarm_entry(scope, now_ms).map(|(_, retry)| retry)
-}
-
 /// Scheduled time and retry count for an alarm due at/before `now_ms`.
 pub fn due_alarm_entry(scope: &str, now_ms: i64) -> Option<(i64, i64)> {
     with(scope, |c| {
@@ -3448,6 +3414,9 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
     });
     publish_alarm(scope);
 }
+
+#[cfg(all(test, celld_internal_tests))]
+include!(env!("CELLD_INTERNAL_STORAGE_OBSERVERS"));
 
 /// Externally injected storage tests.
 ///

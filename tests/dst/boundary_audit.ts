@@ -349,6 +349,7 @@ auditPrioritySelects();
 auditFleetTransportSeam();
 auditFilesystemBoundary();
 auditFilesystemClippyGate();
+auditPrivateObserverBoundary();
 
 const counts = new Map<string, number>();
 for (const site of sites) {
@@ -423,6 +424,77 @@ function auditFleetTransportSeam(): void {
         ? "the private World injects its scheduler only through the cfg-gated constructor"
         : "the shipping node-log executor uses the frozen signed member-POST boundary",
       source: marker.split("\n").at(-1) ?? marker,
+    });
+  }
+}
+
+function auditPrivateObserverBoundary(): void {
+  const observers = [
+    {
+      path: "celld/crates/celld/actor.rs",
+      env: "CELLD_INTERNAL_ACTOR_OBSERVERS",
+      source: "tests/p0/runtime/engine_observers/actor.rs",
+      symbols: [
+        "presence_snapshot_for_test",
+        "phase_for_test",
+        "response_held_for_test",
+      ],
+    },
+    {
+      path: "celld/crates/celld/js.rs",
+      env: "CELLD_INTERNAL_JS_OBSERVERS",
+      source: "tests/p0/runtime/engine_observers/js.rs",
+      symbols: [
+        "tracked_wake_due_ms",
+        "wake_covered_for_test",
+        "op_loader_count",
+        "op_test_heap_share",
+      ],
+    },
+    {
+      path: "celld/crates/celld/wake.rs",
+      env: "CELLD_INTERNAL_WAKE_OBSERVERS",
+      source: "tests/p0/runtime/engine_observers/wake.rs",
+      symbols: ["tracked_due_ms"],
+    },
+    {
+      path: "celld/crates/celld/node_log.rs",
+      env: "CELLD_INTERNAL_NODE_LOG_OBSERVERS",
+      source: "tests/p0/runtime/engine_observers/node_log.rs",
+      symbols: ["batch_in_flight_for_world"],
+    },
+    {
+      path: "celld/crates/celld/storage.rs",
+      env: "CELLD_INTERNAL_STORAGE_OBSERVERS",
+      source: "tests/p0/runtime/engine_observers/storage.rs",
+      symbols: ["sql_limit_for_test", "sql_statement_cache_stats", "due_alarm"],
+    },
+  ];
+
+  for (const observer of observers) {
+    const publicSource = contents.get(observer.path) ?? "";
+    const privateSource = Deno.readTextFileSync(`${repository}/${observer.source}`);
+    const marker = `include!(env!("${observer.env}"));`;
+    if (!publicSource.includes(marker)) {
+      failures.push(`${observer.path}: private observer include lost ${observer.env}`);
+    }
+    for (const symbol of observer.symbols) {
+      const definition = new RegExp(`\\bfn\\s+${symbol}\\b`);
+      if (definition.test(publicSource)) {
+        failures.push(`${observer.path}: private observer leaked into the public tree: ${symbol}`);
+      }
+      if (!definition.test(privateSource)) {
+        failures.push(`${observer.source}: private observer definition lost: ${symbol}`);
+      }
+    }
+    sites.push({
+      category: "private observers",
+      path: observer.path,
+      line: lineOf(publicSource, publicSource.indexOf(marker)),
+      status: "replaced",
+      reason:
+        "the private corpus supplies assertion-only engine probes through a cfg-gated include",
+      source: marker,
     });
   }
 }

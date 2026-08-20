@@ -2141,15 +2141,6 @@ impl NodeLogManager {
         shipper.in_flight.load(Ordering::SeqCst)
     }
 
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn batch_in_flight_for_world(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|shipper| Self::shipper_batch_in_flight(shipper))
-    }
-
     /// The graceful-shutdown drain point: stop fleet acks, wait for the
     /// ticking bundle loop to tier what was shipped, then seal our own
     /// record. The next incarnation finds Sealed and opens a fresh epoch
@@ -2937,6 +2928,10 @@ impl crate::ltx_repl::BundleSink for NodeLogManager {
         })
     }
 }
+
+#[cfg(all(test, celld_internal_tests))]
+include!(env!("CELLD_INTERNAL_NODE_LOG_OBSERVERS"));
+
 #[cfg(all(test, celld_internal_tests))]
 // The private durability test creates and inspects real directory fixtures.
 #[allow(clippy::disallowed_methods)]

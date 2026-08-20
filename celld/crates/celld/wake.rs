@@ -155,11 +155,6 @@ impl WakeFlusher {
         self.core.lock().unwrap().tracks(cell)
     }
 
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn tracked_due_ms(&self, cell: &str) -> Option<i64> {
-        self.tracked_due.lock().unwrap().get(cell).copied()
-    }
-
     /// Reconcile one cell against the bucket — the async executor for `WakeCore::decide`.
     /// Failed PUTs keep local state unchanged so the next tick retries (an entry
     /// may be late, never silently absent); failed deletes drop matching state
@@ -335,6 +330,9 @@ impl WakeFlusher {
         self.tracked_due.lock().unwrap().remove(cell);
     }
 }
+
+#[cfg(all(test, celld_internal_tests))]
+include!(env!("CELLD_INTERNAL_WAKE_OBSERVERS"));
 
 // The arm gate's executor half: which wait a caller gets, and what releases
 // it. The core's predicates are pinned separately; these cover the wiring

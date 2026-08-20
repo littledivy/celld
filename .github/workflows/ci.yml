@@ -311,6 +311,11 @@ jobs:
           CELLD_CONFORMANCE_WORLD_S4_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s4.rs
           CELLD_CONFORMANCE_WORLD_S5A_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s5a.rs
           CELLD_CONFORMANCE_WORLD_S5B_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s5b.rs
+          CELLD_INTERNAL_ACTOR_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/actor.rs
+          CELLD_INTERNAL_JS_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/js.rs
+          CELLD_INTERNAL_WAKE_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/wake.rs
+          CELLD_INTERNAL_NODE_LOG_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/node_log.rs
+          CELLD_INTERNAL_STORAGE_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/storage.rs
         run: cargo check --locked -p celld --all-targets
 
   dst-t0:

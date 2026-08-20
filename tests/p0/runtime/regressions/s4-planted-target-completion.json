@@ -10,7 +10,7 @@
   },
   "seed": 5505026,
   "expected_predicate": "INV-S4-PLANTED-TARGET-COMPLETION",
-  "expected_trace_hash": "bf70251da059aabff44ab586ec9f9728b98ba28a750713ce4fdb9606116ab38a",
+  "expected_trace_hash": "04ac3012d538f5cf62c6e92d4326c0c6638eaca26a2a172cea39897f3a9753c9",
   "steps": [
     {
       "kind": "actor_start",
@@ -709,7 +709,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2124,
+              "line": 2104,
               "column": 32
             },
             "ordinal": 0
@@ -729,7 +729,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2124,
+              "line": 2104,
               "column": 32
             },
             "ordinal": 0
@@ -757,7 +757,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2124,
+              "line": 2104,
               "column": 32
             },
             "ordinal": 0
@@ -777,7 +777,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2124,
+              "line": 2104,
               "column": 32
             },
             "ordinal": 0
@@ -805,7 +805,7 @@
           {
             "site": {
               "file": "crates/celld/actor.rs",
-              "line": 2124,
+              "line": 2104,
               "column": 32
             },
             "ordinal": 0
