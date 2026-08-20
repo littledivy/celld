@@ -26,7 +26,7 @@ async fn dispatch_ws_message(
         }
     }
     let Routed { request, route } = app
-        .request(scope.to_string())
+        .websocket_request(scope.to_string(), ws_id)
         .await
         .map_err(|error| anyhow::anyhow!("route WebSocket {scope}: {error:?}"))?;
     anyhow::ensure!(route == Route::Local, "WebSocket owner moved off node");
@@ -64,7 +64,7 @@ async fn dispatch_ws_closed(
     was_clean: bool,
 ) -> anyhow::Result<()> {
     let Routed { request, route } = app
-        .request(scope.to_string())
+        .websocket_request(scope.to_string(), ws_id)
         .await
         .map_err(|error| anyhow::anyhow!("route WebSocket close {scope}: {error:?}"))?;
     anyhow::ensure!(route == Route::Local, "WebSocket owner moved off node");

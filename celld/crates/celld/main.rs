@@ -33,7 +33,7 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -57,6 +57,60 @@ const CONNECTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_se
 /// an exit are the fence forensics, exactly the lines that must survive.
 static LOG_GUARD: std::sync::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
     std::sync::Mutex::new(None);
+
+static CONNECTION_ERRORS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static CONNECTION_ERRORS_REPORTED: AtomicU64 = AtomicU64::new(0);
+static CONNECTION_ERROR_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static CONNECTION_ERRORS_INCOMPLETE: AtomicU64 = AtomicU64::new(0);
+static CONNECTION_ERRORS_TIMEOUT: AtomicU64 = AtomicU64::new(0);
+static CONNECTION_ERRORS_OTHER: AtomicU64 = AtomicU64::new(0);
+
+fn record_connection_error(
+    error: &hyper::Error,
+    surface: HttpSurface,
+    peer: Option<std::net::SocketAddr>,
+) {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let total = CONNECTION_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let (cause, cause_total) = if error.is_incomplete_message() {
+        (
+            "incomplete_message",
+            CONNECTION_ERRORS_INCOMPLETE.fetch_add(1, Ordering::Relaxed) + 1,
+        )
+    } else if error.is_timeout() {
+        (
+            "timeout",
+            CONNECTION_ERRORS_TIMEOUT.fetch_add(1, Ordering::Relaxed) + 1,
+        )
+    } else {
+        (
+            "other",
+            CONNECTION_ERRORS_OTHER.fetch_add(1, Ordering::Relaxed) + 1,
+        )
+    };
+    let elapsed_ms = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let last = CONNECTION_ERROR_LAST_LOG_MS.load(Ordering::Relaxed);
+    let observed = elapsed_ms.max(1);
+    if (last != 0 && elapsed_ms.saturating_sub(last) < 1_000)
+        || CONNECTION_ERROR_LAST_LOG_MS
+            .compare_exchange(last, observed, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let reported = CONNECTION_ERRORS_REPORTED.swap(total, Ordering::Relaxed);
+    tracing::warn!(
+        event = "http_connection_failures",
+        total,
+        since_last = total.saturating_sub(reported),
+        cause,
+        cause_total,
+        surface = surface.name(),
+        ?peer,
+        %error,
+        "HTTP connections failed"
+    );
+}
 
 fn exit_flushed(code: i32) -> ! {
     drop(LOG_GUARD.lock().unwrap().take());
@@ -317,6 +371,118 @@ async fn dispatch_gate(app: AppHandle, req: celld::js::GateReq) {
     let _ = req.reply.send(result);
 }
 
+/// Propagates a forwarding-side cancellation over the authenticated peer
+/// protocol. Dropping a Reqwest future does not guarantee that its pooled
+/// HTTP/1 transport closes, so the owner cannot use transport EOF alone.
+struct RemoteFetchAbortGuard {
+    http: reqwest::Client,
+    auth: Arc<PeerAuth>,
+    node: String,
+    addr: String,
+    scope: String,
+    request: Option<celld::js::RequestId>,
+    phase: &'static str,
+}
+
+impl RemoteFetchAbortGuard {
+    fn new(
+        app: &AppHandle,
+        node: String,
+        addr: String,
+        scope: String,
+        request: Option<celld::js::RequestId>,
+    ) -> Self {
+        Self {
+            http: app.peer_http.clone(),
+            auth: app.peer_auth.clone(),
+            node,
+            addr,
+            scope,
+            request,
+            phase: "response_head",
+        }
+    }
+
+    fn body_active(&mut self) {
+        self.phase = "response_body";
+    }
+
+    fn disarm(&mut self) {
+        self.request = None;
+    }
+}
+
+impl Drop for RemoteFetchAbortGuard {
+    fn drop(&mut self) {
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        let http = self.http.clone();
+        let auth = self.auth.clone();
+        let node = self.node.clone();
+        let addr = self.addr.clone();
+        let scope = self.scope.clone();
+        let phase = self.phase;
+        celld::asyncrt::op_handle().spawn(async move {
+            let abort = send_peer_abort(http, auth, node.clone(), addr, scope.clone(), request);
+            match tokio::time::timeout(std::time::Duration::from_secs(2), abort).await {
+                Ok(Ok(())) => tracing::debug!(
+                    event = "peer_fetch_abort_sent",
+                    %node,
+                    %scope,
+                    request_id = %celld::js::request_id_string(request),
+                    phase,
+                    "propagated a disconnected caller to the cell owner"
+                ),
+                Ok(Err(error)) => tracing::debug!(
+                    event = "peer_fetch_abort_failed",
+                    %node,
+                    %scope,
+                    %error,
+                    "could not propagate a disconnected caller to the cell owner"
+                ),
+                Err(_) => tracing::debug!(
+                    event = "peer_fetch_abort_timed_out",
+                    %node,
+                    %scope,
+                    "timed out propagating a disconnected caller to the cell owner"
+                ),
+            }
+        });
+    }
+}
+
+async fn send_peer_abort(
+    http: reqwest::Client,
+    auth: Arc<PeerAuth>,
+    node: String,
+    addr: String,
+    scope: String,
+    request: celld::js::RequestId,
+) -> anyhow::Result<()> {
+    let encoded_scope =
+        percent_encoding::utf8_percent_encode(&scope, percent_encoding::NON_ALPHANUMERIC);
+    let path = format!(
+        "/__abort/{encoded_scope}/{}",
+        celld::js::request_id_string(request)
+    );
+    let request = auth.sign(
+        http.post(format!("http://{addr}{path}")),
+        "POST",
+        &path,
+        &[],
+        &node,
+    )?;
+    let response = request.body(Vec::new()).send().await?;
+    peer_auth::validate_response(response.headers())?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "peer abort failed with {}",
+        response.status()
+    );
+    Ok(())
+}
+
 /// Call the reserved cron cell's arm endpoint, through the ordinary Durable
 /// Object routing path so ownership resolution and remote forwarding are the
 /// ones every other call gets.
@@ -427,7 +593,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             let (node, addr, epoch, peer_protocol) = match route {
                 Route::Local => {
                     let dispatch_started = Instant::now();
-                    let _activity = app.activity(request, scope.clone());
+                    let activity = app.activity_for(request, scope.clone(), request_id, "local");
                     let result = async {
                         let runtime = app.runtime.as_ref().context("no cell runtime")?;
                         let response = runtime
@@ -469,19 +635,37 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // acknowledges a write the node cannot prove durable.
                     let result = match result {
                         Ok(response) if app.output_gate => {
-                            match app
+                            activity.set_phase("output_gate", false, false);
+                            if let Some(position) = response.write_position {
+                                activity.gate_started(position);
+                            }
+                            let gated = app
                                 .gate_output(
                                     request,
                                     celld_logic::Channel::Response,
                                     response.write_position,
                                 )
-                                .await
-                            {
+                                .await;
+                            activity.gate_finished(gated.is_ok());
+                            match gated {
                                 Ok(()) => Ok(response),
                                 Err(error) => Err(anyhow::Error::new(RoutedRequestError(error))),
                             }
                         }
                         Ok(response) => Ok(response),
+                        Err(error) => Err(error),
+                    };
+                    let result = match result {
+                        Ok(mut response) => {
+                            let body_active = response.stream.is_some();
+                            activity.set_phase("response_body", true, body_active);
+                            if let Some(stream) = response.stream.take() {
+                                response.stream = Some(local_response_stream(stream, activity));
+                            } else {
+                                drop(activity);
+                            }
+                            Ok(response)
+                        }
                         Err(error) => Err(error),
                     };
                     if let Some(timing) = websocket_timing.as_mut() {
@@ -530,6 +714,13 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     &encoded,
                     &node,
                 )?;
+                let mut abort = RemoteFetchAbortGuard::new(
+                    &app,
+                    node.clone(),
+                    addr.clone(),
+                    scope.clone(),
+                    request_id,
+                );
                 let response =
                     request.body(encoded).send().await.map_err(|error| {
                         owner_unreachable(&scope, &addr, anyhow::Error::new(error))
@@ -540,6 +731,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     .get(STALE_ROUTE_HEADER)
                     .is_some_and(|value| value == STALE_ROUTE_VALUE)
                 {
+                    // The authenticated refusal proves that this attempt did
+                    // not start a handler. It has nothing to cancel.
+                    abort.disarm();
                     return Err(owner_unreachable(
                         &scope,
                         &addr,
@@ -578,6 +772,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     })
                     .collect();
                 let (body, stream) = if websocket.is_some() {
+                    abort.disarm();
                     (Vec::new(), None)
                 } else {
                     // Every proxied body streams through, marked or not. The
@@ -591,7 +786,10 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // a whole-response failure after the owner had committed.
                     (
                         Vec::new(),
-                        Some(celld::js::reqwest_response_stream(response)),
+                        Some(forwarder_response_stream(
+                            celld::js::reqwest_response_stream(response),
+                            abort,
+                        )),
                     )
                 };
                 Ok(HttpResponse {
@@ -1078,7 +1276,7 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
             request,
             route: Route::Local,
         }) => {
-            let _activity = app.activity(request, scope.clone());
+            let activity = app.activity_for(request, scope.clone(), request_id, "forwarded");
             let Some(runtime) = &app.runtime else {
                 return response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime");
             };
@@ -1093,6 +1291,8 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                 runtime: runtime.clone(),
                 scope: abort_scope,
                 request_id,
+                drain_pins: app.drain_pins.clone(),
+                handler_active: true,
             };
             match runtime
                 .fetch_cell(
@@ -1113,8 +1313,8 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                 )
                 .await
             {
-                Ok(worker_response) => {
-                    abort.request_id = None;
+                Ok(mut worker_response) => {
+                    abort.handler_answered();
                     // Output gate (RPO=0): a peer-served handler that advanced
                     // the cell's committed position holds its reply until the
                     // cell is proven durable, exactly as the local dispatch
@@ -1123,14 +1323,19 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                     // is still alive, so the request stays pinned across the
                     // wait.
                     if app.output_gate {
-                        if let Err(error) = app
+                        activity.set_phase("output_gate", false, false);
+                        if let Some(position) = worker_response.write_position {
+                            activity.gate_started(position);
+                        }
+                        let gated = app
                             .gate_output(
                                 request,
                                 celld_logic::Channel::Response,
                                 worker_response.write_position,
                             )
-                            .await
-                        {
+                            .await;
+                        activity.gate_finished(gated.is_ok());
+                        if let Err(error) = gated {
                             return peer_response(response(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 format!("durability unproven: {error:?}"),
@@ -1152,6 +1357,15 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                                 format!("WebSocket core registration failed: {error:#}"),
                             ));
                         }
+                    }
+                    let body_active = worker_response.stream.is_some();
+                    activity.set_phase("response_body", true, body_active);
+                    if let Some(stream) = worker_response.stream.take() {
+                        worker_response.stream =
+                            Some(owner_response_stream(stream, activity, abort));
+                    } else {
+                        abort.disarm();
+                        drop(activity);
                     }
                     peer_runtime_response(worker_response)
                 }
@@ -1241,35 +1455,21 @@ async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String
     let Some(request_id) = celld::js::parse_request_id(encoded_request) else {
         return peer_response(response(StatusCode::BAD_REQUEST, "invalid request id"));
     };
-    let result = match app.request(scope.clone()).await {
-        Ok(Routed {
-            request,
-            route: Route::Local,
-        }) => {
-            let _activity = app.activity(request, scope.clone());
-            match &app.runtime {
-                Some(runtime) => {
-                    runtime.abort_fetch(&scope, request_id);
-                    response(StatusCode::NO_CONTENT, Bytes::new())
-                }
-                None => response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"),
+    let result = match &app.runtime {
+        Some(runtime) => {
+            // The signed target is the exact node session that received the
+            // forwarded fetch. A cancellation must not route the cell again:
+            // routing can activate work solely to cancel a request that never
+            // arrived, and the request id is already process-wide.
+            let phase = app
+                .drain_pins
+                .cancel_request(request_id, "peer_abort_received");
+            if phase.is_none() || phase == Some("handler") {
+                runtime.abort_fetch(&scope, request_id);
             }
+            response(StatusCode::NO_CONTENT, Bytes::new())
         }
-        Ok(Routed {
-            route: Route::Remote { .. },
-            ..
-        }) => {
-            let mut stale = response(StatusCode::CONFLICT, "stale route");
-            stale.headers_mut().insert(
-                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
-            );
-            stale
-        }
-        Err(error) => response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("abort route failed: {error:?}"),
-        ),
+        None => response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"),
     };
     peer_response(result)
 }
@@ -1588,6 +1788,114 @@ async fn internal_probe(request: Request<Incoming>, app: AppHandle) -> HttpReply
     }
 }
 
+/// Adopt one released cell for a terminating peer. A successful response
+/// proves that this node acquired the next ownership epoch. The restored
+/// runtime remains dormant until real traffic needs it. If another peer won
+/// the race, the response identifies that current owner.
+async fn internal_handoff(request: Request<Incoming>, app: AppHandle) -> HttpReply {
+    if app.is_draining() {
+        return peer_response(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"ok\":false,\"draining\":true}",
+        ));
+    }
+    let (parts, body) = request.into_parts();
+    let body = match body.collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid handoff body: {error}"),
+            ));
+        }
+    };
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path().to_string(), ToString::to_string);
+    if let Err(error) = app.peer_auth.verify(
+        &parts.method,
+        &path_and_query,
+        &parts.headers,
+        &body,
+        app.peer_auth.source(),
+    ) {
+        return peer_response(response(error.status(), error.message()));
+    }
+    if parts.method != hyper::Method::POST {
+        return peer_response(response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+        ));
+    }
+    let request: HandoffRequest = match serde_json::from_slice::<HandoffRequest>(&body) {
+        Ok(request) if !request.cell.is_empty() && request.released_epoch > 0 => request,
+        Ok(_) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                "invalid handoff cell or epoch",
+            ));
+        }
+        Err(error) => {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid handoff JSON: {error}"),
+            ));
+        }
+    };
+    let mut attempt = app
+        .accept_handoff(request.cell.clone(), request.released_epoch)
+        .await;
+    // Concurrent traffic commonly leaves this successor with a cached route
+    // to the donor. The signed release says that exact generation is stale.
+    // Retire it and resolve the owner record again; otherwise the successor
+    // redirects the donor back to itself forever and no cell is adopted.
+    if let Ok(HandoffAttempt::CurrentOwner(owner)) = &attempt {
+        if owner.epoch <= request.released_epoch {
+            app.invalidate_remote(request.cell.clone(), owner.node.clone(), owner.epoch)
+                .await;
+            attempt = app
+                .accept_handoff(request.cell.clone(), request.released_epoch)
+                .await;
+        }
+    }
+    let (status, result) = match attempt {
+        Ok(HandoffAttempt::Accepted(owner)) if owner.epoch > request.released_epoch => (
+            StatusCode::OK,
+            HandoffResponse {
+                node: owner.node,
+                addr: owner.addr,
+                epoch: owner.epoch,
+                peer_protocol: owner.peer_protocol,
+                published: true,
+            },
+        ),
+        Ok(HandoffAttempt::CurrentOwner(owner)) => (
+            StatusCode::CONFLICT,
+            HandoffResponse {
+                node: owner.node,
+                addr: owner.addr,
+                epoch: owner.epoch,
+                peer_protocol: owner.peer_protocol,
+                published: false,
+            },
+        ),
+        Ok(HandoffAttempt::Accepted(_)) | Ok(HandoffAttempt::Refused) | Err(_) => {
+            return peer_response(response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "handoff capacity unavailable",
+            ));
+        }
+    };
+    match serde_json::to_vec(&result) {
+        Ok(body) => peer_response(response(status, body)),
+        Err(_) => peer_response(response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "encode handoff response",
+        )),
+    }
+}
+
 /// The log tier's follower endpoints (crate::node_log): append fsyncs
 /// entries and answers the ack-all vote, seal persists the fence mark
 /// before replying, tail hands recovery the held fragment. Fleet-HMAC
@@ -1657,21 +1965,26 @@ async fn handle_public(
 ) -> Result<HttpReply, Infallible> {
     let path = request.uri().path().to_string();
     let draining = app.is_draining();
-    if draining && path != "/__celld/health" {
-        let mut refused = response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{\"ok\":false,\"draining\":true}",
-        );
-        refused.headers_mut().insert(
-            hyper::header::RETRY_AFTER,
-            hyper::header::HeaderValue::from_static("1"),
-        );
-        refused.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
-        return Ok(refused);
-    }
+    let _public_admission = if path == "/__celld/health" {
+        None
+    } else {
+        let Some(admission) = app.admit_public() else {
+            let mut refused = response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{\"ok\":false,\"draining\":true}",
+            );
+            refused.headers_mut().insert(
+                hyper::header::RETRY_AFTER,
+                hyper::header::HeaderValue::from_static("1"),
+            );
+            refused.headers_mut().insert(
+                hyper::header::CONNECTION,
+                hyper::header::HeaderValue::from_static("close"),
+            );
+            return Ok(refused);
+        };
+        Some(admission)
+    };
     if path != "/__celld/health"
         && app.runtime.is_some()
         && fastwebsockets::upgrade::is_upgrade_request(&request)
@@ -1679,7 +1992,7 @@ async fn handle_public(
         return Ok(handle_websocket(request, app).await);
     }
     let mut result = match path.as_str() {
-        "/__celld/health" if !app.is_draining() && app.healthy().await => {
+        "/__celld/health" if !app.is_draining() && app.fleet_ready() && app.healthy().await => {
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/__celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
@@ -1702,31 +2015,12 @@ async fn handle_internal(
 ) -> Result<HttpReply, Infallible> {
     let path = request.uri().path().to_string();
     let draining = app.is_draining();
-    // A draining node accepts no new work: a request for a cell it just
-    // released would re-claim the cell and undo the handoff, so everything
-    // but diagnostics is refused, and `Connection: close` tears the
-    // keep-alive down so the drain loop can finish instead of holding every
-    // idle connection open until the deadline.
-    if draining && !matches!(path.as_str(), "/__celld/probe" | "/state") {
-        let mut refused = response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{\"ok\":false,\"draining\":true}",
-        );
-        refused.headers_mut().insert(
-            hyper::header::RETRY_AFTER,
-            hyper::header::HeaderValue::from_static("1"),
-        );
-        refused.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
-        return Ok(refused);
-    }
     if path.starts_with("/__ws/") && fastwebsockets::upgrade::is_upgrade_request(&request) {
         return Ok(handle_peer_websocket(request, app, &path).await);
     }
     let result = match path.as_str() {
         "/__celld/probe" => internal_probe(request, app).await,
+        "/__celld/handoff" => internal_handoff(request, app).await,
         _ if path.starts_with("/__log/") => internal_log(request, app, path.clone()).await,
         "/state" => response(StatusCode::OK, app.snapshot().await),
         "/shutdown" if request.method() != hyper::Method::POST => {
@@ -1906,6 +2200,15 @@ enum HttpSurface {
     Internal,
 }
 
+impl HttpSurface {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 fn serve_http_connection(
     stream: tokio::net::TcpStream,
     surface: HttpSurface,
@@ -1920,6 +2223,7 @@ fn serve_http_connection(
     // when written, on every surface.
     let _ = stream.set_nodelay(true);
     Box::pin(async move {
+        let peer = stream.peer_addr().ok();
         // Serve on the runtime, not on this task. `main` drives its loop with
         // `block_on`, so serving there put every connection on one core.
         // Awaiting the spawned task keeps shutdown tracking unchanged.
@@ -1957,7 +2261,7 @@ fn serve_http_connection(
             };
             connection_requests.abort_all();
             match result {
-                Some(Err(error)) => eprintln!("celld connection failed: {error}"),
+                Some(Err(error)) => record_connection_error(&error, surface, peer),
                 None => tracing::warn!(
                     event = "connection_drain_forced",
                     grace_ms = connection_grace.as_millis(),
@@ -1969,7 +2273,6 @@ fn serve_http_connection(
         let _ = served.await;
     })
 }
-
 #[path = "main/cli.rs"]
 mod cli;
 use cli::{action_from_process, print_help, worker_loader_binding, Action};
@@ -1982,11 +2285,10 @@ const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: usize = 128;
 /// working set prove durability at once turns a walk down into a thundering
 /// herd against the bucket.
 const DEFAULT_MAX_CONCURRENT_EVICTIONS: usize = 4;
-/// The shutdown handoff bound. Wider than the eviction bound because a
-/// draining node has no live traffic left to protect and a stop grace to
-/// beat, but still bounded so a node-wide handoff cannot thundering-herd
-/// the bucket.
-const DEFAULT_MAX_CONCURRENT_RELEASES: usize = 128;
+/// The shutdown handoff bound covers the successor's complete restore and
+/// publication. A small batch keeps the surviving nodes responsive while it
+/// still overlaps object-store latency.
+const DEFAULT_MAX_CONCURRENT_RELEASES: usize = 8;
 /// Preserved SQLite snapshots make a same-node wake a rename instead of a
 /// remote restore, but must not grow with the lifetime population of a node.
 /// The walk is O(cached cells), so keep it off the hot maintenance cadence.
@@ -2542,9 +2844,20 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         celld::telemetry::init(config, sink_bucket, node.clone(), settings.region.clone())?;
     }
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
+    // Connect-only timeout: a peer request may legitimately run through a
+    // restore, but a handshake that never completes provably ran nothing.
+    let peer_http = reqwest::Client::builder()
+        .connect_timeout(PEER_CONNECT_TIMEOUT)
+        .build()
+        .unwrap();
+    let paced_handoff = !matches!(
+        std::env::var("CELLD_PACED_HANDOFF").as_deref(),
+        Ok("0" | "off" | "false")
+    );
     let resume_generation = celld::runtime::take_clean_reload_generation(&data_dir, &node);
     let clean_reload_candidate = resume_generation.is_some();
-    let actor = Actor::from_environment(
+    let drain_pins = DrainPinRegistry::default();
+    let actor = Actor::from_environment_with_services(
         AdmissionLimits {
             resident: max_resident,
             activations: max_activations,
@@ -2553,8 +2866,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         },
         fail_publish_once,
         fence_tx,
-        runtime.clone(),
-        ownership,
+        ActorServices {
+            runtime: runtime.clone(),
+            drain_pins: drain_pins.clone(),
+            ownership,
+            peer_http: peer_http.clone(),
+            peer_auth: peer_auth.clone(),
+            paced_handoff,
+        },
         ActorIdentity {
             node: node.clone(),
             advertise: advertise.clone(),
@@ -2589,17 +2908,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         runtime,
         assets,
         asset_script,
-        // Connect-only timeout: a peer request may legitimately run long, but
-        // a handshake that never completes provably ran nothing, so failing it
-        // fast lets the caller re-resolve the owner and redispatch.
-        peer_http: reqwest::Client::builder()
-            .connect_timeout(PEER_CONNECT_TIMEOUT)
-            .build()
-            .unwrap(),
+        peer_http,
         peer_auth,
         advertise: advertise.clone(),
         websockets: websocket_tx,
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        public_in_flight: Arc::new(AtomicUsize::new(0)),
+        drain_pins,
         trust_forwarded_headers: settings.trust_forwarded_headers,
         // RPO=0 is the default. An operator can disable the output gate to
         // remove object-store replication latency from the write response,
@@ -2763,6 +3079,71 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .detach();
     }
 
+    // The fleet-aware first-readiness gate: withhold the first health 200
+    // until no other donor is mid-handoff, bounded by
+    // CELLD_READY_FLEET_GATE_MS. Orchestrators key rollout advance on
+    // readiness, so this alone paces a stock rolling update against fleet
+    // recovery. One-shot: once open, fleet state never demotes readiness,
+    // and a gated node still serves its owned cells through peers.
+    let fleet_bucket = wake_scan.as_ref().map(|(client, _)| client.clone());
+    let ready_gate_ms: u64 = celld::env_vars::with_default("CELLD_READY_FLEET_GATE_MS", 120_000)?;
+    match (&fleet_bucket, ready_gate_ms) {
+        (Some(bucket), gate_ms) if gate_ms > 0 => {
+            let bucket = bucket.clone();
+            let gate_node = node.clone();
+            let gate_flag = app.fleet_ready.clone();
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let now_ms = celld::ownership_store::now_ms();
+                    let current = celld::drain_token::read(&bucket).await;
+                    let settled = match &current {
+                        Ok(current) => celld_logic::drain::fleet_settled(
+                            current.as_ref().and_then(|current| current.token.as_ref()),
+                            &gate_node,
+                            now_ms,
+                        ),
+                        // An unreadable store is not settled; the deadline
+                        // bounds the wait.
+                        Err(_) => false,
+                    };
+                    let waited_ms = started.elapsed().as_millis() as u64;
+                    if settled {
+                        gate_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tracing::info!(
+                            event = "ready_gate_open",
+                            waited_ms,
+                            "the fleet is settled; serving readiness is open"
+                        );
+                        return;
+                    }
+                    if waited_ms >= gate_ms {
+                        let holder = current
+                            .ok()
+                            .flatten()
+                            .and_then(|current| current.token)
+                            .map(|token| token.node)
+                            .unwrap_or_default();
+                        gate_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tracing::warn!(
+                            event = "ready_gate_expired",
+                            holder,
+                            waited_ms,
+                            "the ready-gate deadline expired with the fleet unsettled; falling open"
+                        );
+                        return;
+                    }
+                }
+            });
+        }
+        _ => app
+            .fleet_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst),
+    }
+
     if let Some((client, wake)) = wake_scan {
         let authority_wait_seconds = if clean_reload_candidate { 60 } else { 10 };
         let deadline = Instant::now() + std::time::Duration::from_secs(authority_wait_seconds);
@@ -2891,6 +3272,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let (connection_drain_tx, connection_drain) = watch::channel(false);
     let drain_ms: u64 = celld::env_vars::positive("CELLD_SHUTDOWN_DRAIN_MS")?.unwrap_or(25_000);
+    let drain_token_wait_ms: u64 =
+        celld::env_vars::with_default("CELLD_DRAIN_TOKEN_WAIT_MS", 30_000)?;
     // A hung connection must not consume the whole preserve budget: the
     // semantic drain and the clean-reload certificate come out of the same
     // deadline.
@@ -3060,99 +3443,372 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         }
     };
-    // Graceful shutdown. Report unhealthy so a load balancer sheds this node,
-    // and refuse new work. Keep accepting bounded health and diagnostic
-    // requests while the semantic drain runs. A node removal hands every
-    // resident cell to a peer. A planned same-node replacement preserves
-    // ownership and its local replica cache, so the replacement does not
-    // create a fleet-wide cold handoff or lasting skew.
+    // Stop public admission immediately. Before a handoff changes any cell
+    // lifecycle, finish the public requests which crossed the old admission
+    // gate. A same-isolate DO call can reach its output gate only after it
+    // writes, so beginning the final durability cut first would let that call
+    // cross the cut without a core activity pin. Peer connections stay open:
+    // cells outside the current batch must remain reachable during handoff.
     app.draining
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = connection_drain_tx.send(true);
-    // Receivers cloned from `connection_drain` have already observed an old
-    // version, so `changed()` would close each newly accepted connection
-    // before it could send a diagnostic response. Give drain-time connections
-    // their own signal. They are deliberately absent from `shell_drained`: an
-    // incomplete health request must not prevent a clean reload certificate.
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let stall_window = std::time::Duration::from_millis(drain_ms);
+    // New drain-time connections need a fresh watch version. A receiver cloned
+    // from `connection_drain` after its signal would close immediately, before
+    // it could serve a health response or authenticated peer request.
     let (drain_connection_tx, drain_connection) = watch::channel(false);
     let mut drain_connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
-    if shutdown_mode == ShutdownMode::Handoff {
-        let _ = app.tx.send(Message::ReleaseAll);
-    } else {
-        let _ = app.tx.send(Message::BeginPreserve);
-    }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(drain_ms);
-    let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
-    let drained = loop {
-        let shell_drained = connections.is_empty()
-            && do_calls.is_empty()
-            && gate_calls.is_empty()
-            && service_calls.is_empty()
-            && asset_calls.is_empty()
-            && websockets.is_empty();
-        // The actor can be busy driving an immediate-effect failure loop, so
-        // a status request is not itself allowed to bypass the drain deadline.
-        let core_drained = if shell_drained {
-            tokio::time::timeout(std::time::Duration::from_millis(50), app.drain_status())
-                .await
-                .is_ok_and(|status| match shutdown_mode {
-                    ShutdownMode::Handoff => status.occupied == 0 && status.releasing == 0,
-                    ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
-                })
-        } else {
-            false
-        };
-        if shell_drained && core_drained {
-            break true;
+    let mut drain_token_hold: Option<celld::drain_token::Hold> = None;
+    let handoff_started = if shutdown_mode == ShutdownMode::Handoff {
+        // Serialize donors: claim the fleet drain token beside the
+        // admitted-request drain, so simultaneous stop signals hand off one
+        // node at a time. A waiting donor keeps serving peers and refuses
+        // new handoffs because it is already draining. The wait has its own
+        // bound inside the task; the pre-drain deadline never covers it.
+        let drain_token: Arc<std::sync::Mutex<Option<celld::drain_token::Outcome>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        match &fleet_bucket {
+            Some(bucket) if drain_token_wait_ms > 0 => {
+                let bucket = bucket.clone();
+                let slot = drain_token.clone();
+                let token_node = clean_reload_node.clone();
+                tokio::spawn(async move {
+                    let outcome = celld::drain_token::acquire(
+                        &bucket,
+                        &token_node,
+                        std::time::Duration::from_millis(drain_token_wait_ms),
+                    )
+                    .await;
+                    *slot.lock().expect("drain token slot") = Some(outcome);
+                });
+            }
+            _ => {
+                *drain_token.lock().expect("drain token slot") =
+                    Some(celld::drain_token::Outcome::Disabled);
+            }
         }
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break false,
-            _ = handoff.tick() => {}
-            connection = listener.accept() => {
-                let (stream, _) = connection?;
-                drain_connections.push(serve_http_connection(
-                    stream,
-                    HttpSurface::Public,
-                    app.clone(),
-                    shutdown_tx.clone(),
-                    drain_connection.clone(),
-                    connection_grace,
-                ));
+        let pre_drain_deadline = tokio::time::Instant::now() + stall_window;
+        let mut pre_drain_tick = tokio::time::interval(std::time::Duration::from_millis(5));
+        let mut admitted = None;
+        let admitted_drained = loop {
+            if admitted.is_none() && app.public_in_flight() == 0 {
+                admitted = Some(true);
             }
-            connection = internal_listener.accept() => {
-                let (stream, _) = connection?;
-                drain_connections.push(serve_http_connection(
-                    stream,
-                    HttpSurface::Internal,
-                    app.clone(),
-                    shutdown_tx.clone(),
-                    drain_connection.clone(),
-                    connection_grace,
-                ));
+            if let Some(admitted_drained) = admitted {
+                if drain_token.lock().expect("drain token slot").is_some() {
+                    break admitted_drained;
+                }
             }
-            Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
-            Some(_) = connections.next(), if !connections.is_empty() => {}
-            Some(_) = do_calls.next(), if !do_calls.is_empty() => {}
-            Some(_) = gate_calls.next(), if !gate_calls.is_empty() => {}
-            Some(_) = service_calls.next(), if !service_calls.is_empty() => {}
-            Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
-            Some(_) = websockets.next(), if !websockets.is_empty() => {}
+            tokio::select! {
+                _ = tokio::time::sleep_until(pre_drain_deadline), if admitted.is_none() => {
+                    admitted = Some(false);
+                }
+                _ = pre_drain_tick.tick() => {}
+                connection = listener.accept() => {
+                    let (stream, _) = connection?;
+                    drain_connections.push(serve_http_connection(
+                        stream,
+                        HttpSurface::Public,
+                        app.clone(),
+                        shutdown_tx.clone(),
+                        drain_connection.clone(),
+                        connection_grace,
+                    ));
+                }
+                connection = internal_listener.accept() => {
+                    let (stream, _) = connection?;
+                    drain_connections.push(serve_http_connection(
+                        stream,
+                        HttpSurface::Internal,
+                        app.clone(),
+                        shutdown_tx.clone(),
+                        drain_connection.clone(),
+                        connection_grace,
+                    ));
+                }
+                Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
+                Some(_) = connections.next(), if !connections.is_empty() => {}
+                call = do_call_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("Durable Object call channel closed during shutdown pre-drain");
+                    };
+                    do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
+                }
+                Some(_) = do_calls.next(), if !do_calls.is_empty() => {}
+                req = gate_rx.recv() => {
+                    let Some(req) = req else {
+                        anyhow::bail!("output-gate channel closed during shutdown pre-drain");
+                    };
+                    gate_calls.push(Box::pin(dispatch_gate(app.clone(), req)));
+                }
+                Some(_) = gate_calls.next(), if !gate_calls.is_empty() => {}
+                call = service_call_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("service call channel closed during shutdown pre-drain");
+                    };
+                    service_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
+                }
+                call = service_rpc_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("service RPC channel closed during shutdown pre-drain");
+                    };
+                    service_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
+                }
+                Some(_) = service_calls.next(), if !service_calls.is_empty() => {}
+                call = rpc_call_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("Durable Object RPC channel closed during shutdown pre-drain");
+                    };
+                    do_calls.push(Box::pin(dispatch_rpc_call(app.clone(), call)));
+                }
+                call = asset_call_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("asset call channel closed during shutdown pre-drain");
+                    };
+                    asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
+                }
+                Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
+                code = fence_rx.recv() => exit_flushed(code.unwrap_or(3)),
+                actor_exit = actor_exit_rx.recv() => {
+                    let error = match actor_exit {
+                        Some(Err(error)) => error,
+                        Some(Ok(())) => "the core actor stopped unexpectedly".to_string(),
+                        None => "the core actor thread panicked".to_string(),
+                    };
+                    tracing::error!(event = "core_actor_exit", %error, "SELF-FENCE during shutdown pre-drain");
+                    exit_flushed(3);
+                }
+            }
+        };
+        drain_token_hold = match drain_token.lock().expect("drain token slot").take() {
+            Some(celld::drain_token::Outcome::Acquired(hold)) => Some(hold),
+            _ => None,
+        };
+        if !admitted_drained {
+            tracing::warn!(
+                event = "shutdown_pre_drain_forced",
+                public_in_flight = app.public_in_flight(),
+                do_calls = do_calls.len(),
+                gate_calls = gate_calls.len(),
+                service_calls = service_calls.len(),
+                asset_calls = asset_calls.len(),
+                grace_ms = stall_window.as_millis(),
+                "shutdown reached its admitted-request deadline before cell handoff"
+            );
+        }
+        if admitted_drained {
+            let _ = app.tx.send(Message::ReleaseAll);
+        }
+        admitted_drained
+    } else {
+        let _ = connection_drain_tx.send(true);
+        let _ = app.tx.send(Message::BeginPreserve);
+        true
+    };
+    // For a handoff, this is a no-progress deadline rather than a wall-clock
+    // limit. A large resident set can take longer than one interval while
+    // successors continue to publish cells. Giving up during that progress
+    // abandons the last owner records and recreates the rollout outage that
+    // paced handoff exists to prevent. The orchestrator's stop grace remains
+    // the outer bound. Preserve mode still uses one absolute deadline because
+    // it has no successor acknowledgements that can prove forward progress.
+    let mut deadline = tokio::time::Instant::now() + stall_window;
+    let mut handed_off = 0;
+    let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
+    let drained = if shutdown_mode == ShutdownMode::Handoff && !handoff_started {
+        false
+    } else {
+        loop {
+            let shell_drained = connections.is_empty()
+                && do_calls.is_empty()
+                && gate_calls.is_empty()
+                && service_calls.is_empty()
+                && asset_calls.is_empty()
+                && websockets.is_empty();
+            // The actor can be busy driving an immediate-effect failure loop, so
+            // a status request is not itself allowed to bypass the drain deadline.
+            let status =
+                tokio::time::timeout(std::time::Duration::from_millis(50), app.drain_status())
+                    .await
+                    .ok();
+            if shutdown_mode == ShutdownMode::Handoff
+                && status.is_some_and(|status| status.handed_off > handed_off)
+            {
+                handed_off = status.expect("checked drain status").handed_off;
+                deadline = tokio::time::Instant::now() + stall_window;
+            }
+            // A drain that makes progress can outlive the token TTL, so the
+            // holder renews and only a dead holder lets the token lapse.
+            let renew_due = drain_token_hold.as_ref().is_some_and(|hold| {
+                celld::drain_token::renew_due(hold, celld::ownership_store::now_ms())
+            });
+            if renew_due {
+                let mut lost = false;
+                if let (Some(bucket), Some(hold)) = (&fleet_bucket, drain_token_hold.as_mut()) {
+                    lost = !celld::drain_token::renew(bucket, &clean_reload_node, hold).await;
+                }
+                if lost {
+                    drain_token_hold = None;
+                }
+            }
+            let core_drained = status.is_some_and(|status| match shutdown_mode {
+                ShutdownMode::Handoff => {
+                    status.occupied == 0
+                        && status.activating == 0
+                        && status.quiescing == 0
+                        && status.evicting == 0
+                        && status.releasing == 0
+                        && status.adopting == 0
+                }
+                ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
+            });
+            let completely_drained = match shutdown_mode {
+                ShutdownMode::Handoff => core_drained,
+                ShutdownMode::Preserve => shell_drained && core_drained,
+            };
+            if completely_drained {
+                break true;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break false,
+                _ = handoff.tick() => {}
+                connection = listener.accept() => {
+                    let (stream, _) = connection?;
+                    drain_connections.push(serve_http_connection(
+                        stream,
+                        HttpSurface::Public,
+                        app.clone(),
+                        shutdown_tx.clone(),
+                        drain_connection.clone(),
+                        connection_grace,
+                    ));
+                }
+                connection = internal_listener.accept() => {
+                    let (stream, _) = connection?;
+                    drain_connections.push(serve_http_connection(
+                        stream,
+                        HttpSurface::Internal,
+                        app.clone(),
+                        shutdown_tx.clone(),
+                        drain_connection.clone(),
+                        connection_grace,
+                    ));
+                }
+                Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
+                Some(_) = connections.next(), if !connections.is_empty() => {}
+                call = do_call_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("Durable Object call channel closed during shutdown");
+                    };
+                    do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
+                }
+                Some(_) = do_calls.next(), if !do_calls.is_empty() => {}
+                req = gate_rx.recv() => {
+                    let Some(req) = req else {
+                        anyhow::bail!("output-gate channel closed during shutdown");
+                    };
+                    gate_calls.push(Box::pin(dispatch_gate(app.clone(), req)));
+                }
+                Some(_) = gate_calls.next(), if !gate_calls.is_empty() => {}
+                call = service_call_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("service call channel closed during shutdown");
+                    };
+                    service_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
+                }
+                call = service_rpc_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("service RPC channel closed during shutdown");
+                    };
+                    service_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
+                }
+                Some(_) = service_calls.next(), if !service_calls.is_empty() => {}
+                call = rpc_call_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("Durable Object RPC channel closed during shutdown");
+                    };
+                    do_calls.push(Box::pin(dispatch_rpc_call(app.clone(), call)));
+                }
+                call = asset_call_rx.recv() => {
+                    let Some(call) = call else {
+                        anyhow::bail!("asset call channel closed during shutdown");
+                    };
+                    asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
+                }
+                Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
+                socket = websocket_rx.recv() => {
+                    let Some(socket) = socket else {
+                        anyhow::bail!("WebSocket channel closed during shutdown");
+                    };
+                    websockets.push(socket);
+                }
+                outbound = outbound_ws_rx.recv() => {
+                    let Some(outbound) = outbound else {
+                        anyhow::bail!("outbound WebSocket channel closed during shutdown");
+                    };
+                    let app = app.clone();
+                    websockets.push(Box::pin(async move {
+                        if let Err(error) = outbound_websocket_task(app, outbound).await {
+                            eprintln!("celld outbound WebSocket failed: {error:#}");
+                        }
+                    }));
+                }
+                Some(_) = websockets.next(), if !websockets.is_empty() => {}
+                code = fence_rx.recv() => exit_flushed(code.unwrap_or(3)),
+                actor_exit = actor_exit_rx.recv() => {
+                    let error = match actor_exit {
+                        Some(Err(error)) => error,
+                        Some(Ok(())) => "the core actor stopped unexpectedly".to_string(),
+                        None => "the core actor thread panicked".to_string(),
+                    };
+                    tracing::error!(event = "core_actor_exit", %error, "SELF-FENCE during shutdown");
+                    exit_flushed(3);
+                }
+            }
         }
     };
+    let _ = connection_drain_tx.send(true);
     let _ = drain_connection_tx.send(true);
-    if !drained && shutdown_mode == ShutdownMode::Handoff {
+    // Release the token whether or not the drain completed: the process is
+    // about to exit either way, and the next donor must not wait out the TTL.
+    if let (Some(bucket), Some(hold)) = (&fleet_bucket, drain_token_hold.take()) {
+        celld::drain_token::release(bucket, &clean_reload_node, hold).await;
+    }
+    if !handoff_started {
+        tracing::error!(
+            event = "shutdown_handoff_not_started",
+            drain_ms,
+            admitted_public = app.public_in_flight(),
+            "the shutdown pre-drain did not finish"
+        );
+    } else if !drained && shutdown_mode == ShutdownMode::Handoff {
+        let drain_state =
+            tokio::time::timeout(std::time::Duration::from_millis(50), app.snapshot())
+                .await
+                .unwrap_or_else(|_| "{\"error\":\"snapshot_timeout\"}".to_string());
         match tokio::time::timeout(
             std::time::Duration::from_millis(50),
             app.drain_status(),
         )
         .await
         {
-            Ok(status) => eprintln!(
-                "celld shutdown drain reached its {drain_ms}ms deadline: occupied={} activating={} evicting={} releasing={}",
-                status.occupied, status.activating, status.evicting, status.releasing
+            Ok(status) => tracing::error!(
+                event = "shutdown_handoff_stalled",
+                drain_ms,
+                occupied = status.occupied,
+                activating = status.activating,
+                quiescing = status.quiescing,
+                evicting = status.evicting,
+                releasing = status.releasing,
+                adopting = status.adopting,
+                handed_off = status.handed_off,
+                drain_state,
+                "the shutdown handoff made no progress"
             ),
-            Err(_) => eprintln!(
-                "celld shutdown drain reached its {drain_ms}ms deadline: core status unavailable"
+            Err(_) => tracing::error!(
+                event = "shutdown_handoff_stalled",
+                drain_ms,
+                drain_state,
+                "the shutdown handoff made no observable progress because the core status was unavailable"
             ),
         }
     } else if !drained {
@@ -3243,17 +3899,131 @@ impl Drop for HangUp {
 }
 
 /// Abandons a forwarded fetch on the owner when the peer connection carrying
-/// it goes away. Disarmed by clearing the id once the fetch has answered.
+/// it goes away. After the handler answers, a drop cancels only its response
+/// body pin because the isolate has no unanswered request left to abort.
 struct AbortPeerFetchOnHangUp {
     runtime: RuntimeManager,
     scope: String,
     request_id: Option<celld::js::RequestId>,
+    drain_pins: DrainPinRegistry,
+    handler_active: bool,
+}
+
+impl AbortPeerFetchOnHangUp {
+    fn disarm(&mut self) {
+        self.request_id = None;
+    }
+
+    fn handler_answered(&mut self) {
+        self.handler_active = false;
+    }
 }
 
 impl Drop for AbortPeerFetchOnHangUp {
     fn drop(&mut self) {
         if let Some(request_id) = self.request_id {
-            self.runtime.abort_fetch(&self.scope, request_id);
+            let _ = self
+                .drain_pins
+                .cancel_request(request_id, "peer_connection_closed");
+            if self.handler_active {
+                self.runtime.abort_fetch(&self.scope, request_id);
+            }
         }
     }
+}
+
+fn forwarder_response_stream(
+    stream: celld::js::HttpChunkStream,
+    mut abort: RemoteFetchAbortGuard,
+) -> celld::js::HttpChunkStream {
+    abort.body_active();
+    Box::pin(futures_util::stream::unfold(
+        (stream, Some(abort)),
+        |(mut stream, mut abort)| async move {
+            match stream.next().await {
+                Some(chunk) => {
+                    // An upstream body error already ended the owner
+                    // transport. A second connection carrying an abort adds
+                    // no signal; only a downstream drop while the upstream is
+                    // still live needs the explicit peer request.
+                    if chunk.is_err() {
+                        if let Some(mut abort) = abort.take() {
+                            abort.disarm();
+                        }
+                    }
+                    Some((chunk, (stream, abort)))
+                }
+                None => {
+                    if let Some(mut abort) = abort.take() {
+                        abort.disarm();
+                    }
+                    None
+                }
+            }
+        },
+    ))
+}
+
+fn owner_response_stream(
+    stream: celld::js::HttpChunkStream,
+    activity: ActivityGuard,
+    abort: AbortPeerFetchOnHangUp,
+) -> celld::js::HttpChunkStream {
+    let cancellation = activity.cancellation();
+    Box::pin(futures_util::stream::unfold(
+        (stream, Some(activity), Some(abort), cancellation),
+        |(mut stream, activity, mut abort, mut cancellation)| async move {
+            let chunk = if *cancellation.borrow() {
+                None
+            } else {
+                tokio::select! {
+                    chunk = stream.next() => chunk,
+                    changed = cancellation.changed() => {
+                        let _ = changed;
+                        None
+                    }
+                }
+            };
+            match chunk {
+                Some(chunk) => Some((chunk, (stream, activity, abort, cancellation))),
+                None => {
+                    if let Some(mut abort) = abort.take() {
+                        abort.disarm();
+                    }
+                    drop(activity);
+                    None
+                }
+            }
+        },
+    ))
+}
+
+fn local_response_stream(
+    stream: celld::js::HttpChunkStream,
+    activity: ActivityGuard,
+) -> celld::js::HttpChunkStream {
+    let cancellation = activity.cancellation();
+    Box::pin(futures_util::stream::unfold(
+        (stream, Some(activity), cancellation),
+        |(mut stream, activity, mut cancellation)| async move {
+            let chunk = if *cancellation.borrow() {
+                None
+            } else {
+                tokio::select! {
+                    chunk = stream.next() => chunk,
+                    changed = cancellation.changed() => {
+                        let _ = changed;
+                        None
+                    }
+                }
+            };
+            match chunk {
+                Some(chunk) => Some((chunk, (stream, activity, cancellation))),
+                None => {
+                    drop(activity);
+                    None
+                }
+            }
+        },
+    ))
 }

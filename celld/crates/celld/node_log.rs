@@ -734,6 +734,7 @@ impl FollowerStore {
             };
         }
         let mut synced = false;
+        let persist_started_mono_ms = crate::asyncrt::mono_ms();
         for entry in &req.entries {
             #[cfg(all(test, celld_internal_tests))]
             let accept = if crate::asyncrt::sabotage_active(
@@ -793,6 +794,16 @@ impl FollowerStore {
                 };
             }
         }
+        // One fsync per entry runs inside the loop above, so this interval
+        // is dominated by the disk's sync latency times the batch size —
+        // the number that decides whether the fleet proof beats the bucket.
+        info!(
+            event = "log_append_serve",
+            leader = req.leader,
+            entries = req.entries.len(),
+            persist_ms = crate::asyncrt::mono_ms().saturating_sub(persist_started_mono_ms),
+            "follower persisted an append batch"
+        );
         let new_state = FollowerState {
             fragment_epoch: log.fragment_epoch,
             base: log.base,
@@ -1220,6 +1231,13 @@ impl FleetShipper {
                 &member.node,
                 done,
                 done.saturating_sub(started),
+            );
+            info!(
+                event = "log_append_rtt",
+                member = member.node,
+                entries = req.entries.len(),
+                rtt_ms = done.saturating_sub(started),
+                "append round trip completed"
             );
             match resp {
                 AppendSend::Answered(AppendResp { ok: true, end }) => {

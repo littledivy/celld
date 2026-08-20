@@ -521,7 +521,8 @@ impl SimCellHost {
             self.inner
                 .replication
                 .evict(cell, epoch, preserve_local)
-                .await;
+                .await
+                .expect("the scripted eviction durability barrier failed");
         } else if preserve_local {
             self.inner.replication.release(cell, epoch);
         } else {

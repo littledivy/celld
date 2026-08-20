@@ -1,10 +1,14 @@
 # Litestream-aligned LTX compaction
 
-**Status: additive L1 implemented but disabled, 2026-08-11.** celld still
-writes ordinary changes at L0. The Rust port now contains the v0.5.2 codec and
-streaming compactor, Litestream's level model, replica-level additive
-compaction, and a bounded node-wide L1 scheduler. It does not contain L2/L3
-scheduling, periodic level-9 snapshots, restore replanning, or retention.
+**Status: additive L1 compaction is implemented as background maintenance,
+2026-08-13.** celld still writes ordinary changes at L0. The Rust port now
+contains the v0.5.2 codec and streaming compactor, Litestream's level model,
+replica-level additive compaction, and a bounded node-wide L1 scheduler. The
+remote handoff publishes one level-9 snapshot from the closed database. This
+snapshot is an authority artifact, not maintenance compaction: it reads the
+current image once and does not merge or delete remote history. The
+implementation does not contain L2/L3 scheduling, periodic level-9 snapshots,
+restore replanning, or retention.
 
 This page defines the implementation order. The project will port Litestream's
 proven compaction mechanics before it adds celld-specific scheduling. It will
@@ -80,8 +84,16 @@ replica, which preserves Litestream's `LocalFileOpener` behavior.
 
 The runtime gate is on by default. `CELLD_LTX_COMPACTION=0` disables it,
 `CELLD_LTX_COMPACTION_MIN_TXIDS` controls the queue threshold, and
-`CELLD_LTX_COMPACTIONS` controls node-wide concurrency. This gate protects a
-reader-first rollout because older celld binaries cannot read v0.5.2 blocks.
+`CELLD_LTX_COMPACTIONS` controls node-wide background concurrency. This gate
+protects a reader-first rollout because older celld binaries cannot read
+v0.5.2 blocks.
+
+A graceful remote handoff does not run maintenance compaction. Its final
+durability pass uploads the L0 tail and then publishes one full L9 snapshot
+from the closed SQLite image. The ownership release follows the completed
+snapshot upload. A successor can therefore restore one authoritative object,
+while the additive L0 chain remains a safe fallback. Shutdown work is
+proportional to current database size instead of transaction history.
 
 Two removed Rust modules do not alter that conclusion:
 
@@ -246,7 +258,9 @@ Celld therefore adds one scheduler per node with these properties:
 - a trigger based on uncompacted object count and bytes, with time intervals as
   a backstop;
 - no work on the output-gate path;
-- no compaction while a cell is activating or evicting;
+- no background compaction while a cell is activating or evicting;
+- no maintenance compaction on the remote-handoff critical path;
+- one full closed-database snapshot before a remote ownership release;
 - reduced or suspended work while the node is restoring, pressured, or
   shedding;
 - bounded temporary disk, memory, upload, and download use;
@@ -417,7 +431,7 @@ produces enough data to set honest defaults.
 - Do not invent a celld-specific LTX level or object format.
 - Do not use Parquet as replication authority or as a compaction manifest.
 - Do not require the Managed Control Plane.
-- Do not optimize rollout speed through this mechanism.
+- Do not require successful compaction for a correct ownership handoff.
 - Do not enable deletion in the same change that first produces compacted
   objects.
 

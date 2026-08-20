@@ -4,10 +4,15 @@ export class Counter {
   }
 
   async fetch(request) {
+    const url = request ? new URL(request.url) : null;
+    const notify = url?.searchParams.get("notify");
+    if (notify) await fetch(notify, { method: "POST" });
+    const waitMs = Number(url?.searchParams.get("wait") ?? 0);
+    if (waitMs > 0) await scheduler.wait(waitMs);
     // A response the caller must receive incrementally: the first chunk is
     // immediate, the rest arrives much later. A forwarding node that buffers
     // instead of streaming cannot tell the difference until it is measured.
-    if (request && new URL(request.url).searchParams.has("stream")) {
+    if (url?.searchParams.has("stream")) {
       const encoder = new TextEncoder();
       return new Response(
         new ReadableStream({
@@ -24,7 +29,7 @@ export class Counter {
     // A handler whose only mutation is deleteAll: the DROP TABLE sweep
     // changes no rows, so only the schema-cookie term of write_position can
     // put this response behind the output gate.
-    if (request && new URL(request.url).searchParams.has("wipe")) {
+    if (url?.searchParams.has("wipe")) {
       await this.state.storage.deleteAll();
       return new Response("wiped", {
         headers: { "content-type": "text/plain" },

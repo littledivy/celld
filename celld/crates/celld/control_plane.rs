@@ -985,6 +985,8 @@ async fn presence_session(
                     "expired_owner_leases": snapshot.activity.expired_owner_leases,
                     "restored": snapshot.activity.restored,
                     "advanced_epochs": snapshot.activity.advanced_epochs,
+                    "handed_off": snapshot.activity.handed_off,
+                    "handoff_failed": snapshot.activity.handoff_failed,
                 },
             });
             if let Some(observation) = lease_shadow {

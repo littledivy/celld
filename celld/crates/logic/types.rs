@@ -38,6 +38,11 @@ pub struct ActivitySnapshot {
     pub expired_owner_leases: u64,
     pub restored: u64,
     pub advanced_epochs: u64,
+    /// Shutdown handoffs acknowledged after a successor acquired authority.
+    pub handed_off: u64,
+    /// Handoff operations that the executor explicitly rejected. A process
+    /// deadline can terminate before this counter changes.
+    pub handoff_failed: u64,
 }
 
 /// Management-facing lifecycle state derived atomically from [`State`].
@@ -73,13 +78,12 @@ pub struct Config {
     /// concurrency is what makes the walk down finish in a time anyone can
     /// reason about.
     pub max_evictions: usize,
-    /// Evictions in flight at once during a shutdown handoff.
+    /// Complete cell handoffs in flight at once during shutdown.
     ///
     /// `max_evictions` is tuned for a background walk down beside live
-    /// traffic. A drain has no live traffic to protect and a stop grace to
-    /// beat, so it runs wider -- but still bounded, because a node handing
-    /// off thousands of cells at once is the same thundering herd against
-    /// the bucket that eviction bounding exists to prevent.
+    /// traffic. This permit remains held through durability, release, and
+    /// successor ownership acceptance. The successor's activation ceiling
+    /// bounds the asynchronous restore wave after acceptance.
     pub max_releases: usize,
     /// Concurrent outbound WebSockets one cell may hold.
     ///
@@ -179,6 +183,21 @@ pub struct CapacityPeer {
     /// pressure on. `None` from a peer that predates the field.
     pub in_use_bytes: Option<u64>,
     pub pressured: bool,
+    /// This process accepts a signed adoption request and acknowledges it
+    /// after it acquires the cell's next ownership epoch.
+    pub paced_handoff: bool,
+}
+
+/// A successor that has acquired a released cell.
+///
+/// The executor obtains this only from a signed peer acknowledgement. The
+/// successor can still be restoring the durable replica when it responds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptedCell {
+    pub node: NodeId,
+    pub addr: String,
+    pub epoch: Epoch,
+    pub peer_protocol: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,6 +456,26 @@ pub enum Event {
         cell: CellId,
         now_mono_ms: u64,
     },
+    /// A terminating peer asks this node to acquire an unowned cell. The
+    /// ownership record must move now, but the runtime stays dormant until
+    /// real traffic needs it. This avoids an eager fleet-wide restore wave.
+    HandoffRequestAt {
+        request: RequestId,
+        cell: CellId,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
+    /// An event from a WebSocket that this cell already owns. A regular or
+    /// outbound WebSocket pins its resident runtime, so its final events must
+    /// still run locally after a shutdown batch marks the cell as quiescing.
+    /// The exact WebSocket identity prevents new traffic from using this path.
+    WebSocketRequestAt {
+        request: RequestId,
+        cell: CellId,
+        websocket: WebSocketId,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
     /// Reserve an idle resident isolate for a top-level Worker request. The
     /// shell falls back to the stateless pool when no resident is available;
     /// choosing and pinning a resident is lifecycle policy and therefore
@@ -575,6 +614,12 @@ pub enum Event {
         op: OpId,
         result: Result<CasOutcome, Failure>,
     },
+    /// A released cell became authoritative on a successor. Its runtime can
+    /// still be warming when this event arrives.
+    SuccessorAdopted {
+        op: OpId,
+        result: Result<AdoptedCell, Failure>,
+    },
     RestoreCompleted {
         op: OpId,
         result: Result<RestoreOutcome, Failure>,
@@ -623,13 +668,11 @@ pub enum Event {
         epoch: Epoch,
     },
     NodeFenced,
-    /// The node is shutting down: hand every resident cell to a peer by
-    /// releasing its owner record, so a takeover is immediate rather than
-    /// waiting out the node lease. Unlike an on-demand evict this always
-    /// releases, whatever `ownership_on_evict` is set to. Releases run at
-    /// most `max_releases` at a time, and the pump takes the next resident
-    /// as each one completes -- a cell that is active when the drain begins
-    /// is picked up once its activity finishes.
+    /// The node is shutting down: release every resident cell and wait for a
+    /// successor to publish it. Unlike an on-demand evict this always
+    /// releases, whatever `ownership_on_evict` is set to. Complete handoffs
+    /// run at most `max_releases` at a time, and a cell that is active when
+    /// the drain begins is picked up once its activity finishes.
     ReleaseAll,
 }
 
@@ -744,6 +787,23 @@ pub enum Effect {
         op: OpId,
         cell: CellId,
         epoch: Epoch,
+    },
+    /// Ask a compatible peer to acquire a cell whose owner record was just
+    /// released. The result acknowledges authority acquisition. Replica
+    /// restore and runtime publication continue outside the donor's shutdown
+    /// critical path.
+    AdoptReleased {
+        op: OpId,
+        cell: CellId,
+        released_epoch: Epoch,
+    },
+    /// Interrupt the activity which existed when a cell entered its shutdown
+    /// handoff batch. The shell maps core request IDs to handler/body aborts
+    /// and closes sockets with a restart status.
+    CancelCellActivity {
+        cell: CellId,
+        requests: Vec<RequestId>,
+        websockets: Vec<WebSocketId>,
     },
     Restore {
         op: OpId,

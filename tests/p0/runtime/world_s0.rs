@@ -1,8 +1,8 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 use crate::actor::{
-    Actor, ActorIdentity, ActorInput, AdmissionLimits, AppHandle, CompletedEffect, Message,
-    StepOutput, TimerArm, TimerSlot, TimerSlots, WebSocketFuture,
+    Actor, ActorIdentity, ActorInput, AdmissionLimits, AppHandle, CompletedEffect,
+    DrainPinRegistry, Message, StepOutput, TimerArm, TimerSlot, TimerSlots, WebSocketFuture,
 };
 use crate::asyncrt::{
     Domain, IncarnationId, SpawnSite, TaskHandle, TaskId, TaskPoll, TimerId,
@@ -307,6 +307,9 @@ impl World {
             output_gate: true,
             max_outbound_websockets: DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            public_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            drain_pins: DrainPinRegistry::default(),
             follower: None,
             trust_forwarded_headers: false,
         };
@@ -806,6 +809,7 @@ fn message_kind(message: &Message) -> &'static str {
         Message::Snapshot { .. } => "snapshot",
         Message::Health { .. } => "health",
         Message::Presence { .. } => "presence",
+        Message::ResidentEpoch { .. } => "resident_epoch",
     }
 }
 

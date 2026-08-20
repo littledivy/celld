@@ -37,9 +37,55 @@ during the compaction A/B nights.
   connection reset orphaned a collector mid-run (it survived by luck).
   Anything longer than a minute belongs under nohup/systemd-run on the
   remote with a poll, which the harness should provide as a helper.
+- **The collector must retain drain pins before the outer grace expires.** The
+  2026-08-13 required-affinity repeats reached Kubernetes' outer termination
+  grace while donors still made intermittent progress. Celld therefore emitted
+  no no-progress stall event, and the collector reduced `/state` without its
+  `drainPins` field. Retain the bounded pin projection on every quiescing sample
+  or take a final snapshot when a Pod enters termination.
 
 ## Engine
 
+- **Drain telemetry names every quiescing pin locally, but the loaded candidate
+  still fails.** The first 2026-08-13 GKE
+  run ended its last two donors with all eight permits in `quiescing`, while
+  140 and 518 residents remained. A later zero-load replacement proved that
+  some permits retained forwarded requests after their clients disconnected.
+  The narrow remote-abort correction passed locally, but its loaded repeat
+  still ended one donor at `quiescing=8` with 299 residents. The state surface
+  now joins the core pin to the request ID, local or forwarded origin, pin age,
+  handler or response phase, header and body state, active-request count,
+  output-gate count, durable TXID, acknowledgement point, and cancellation
+  state. A three-node test fills all eight permits with forwarded response
+  bodies, abandons every caller after SIGTERM, and proves that all residents
+  reach the successor. Two required-affinity candidate repeats still ended a
+  donor at `quiescing=8`. Weighted terminal loss was 35.40%, compared with
+  32.65% for the baseline. The response-body fix improved the L1 restore mix,
+  but it did not fix loaded availability.
+- **Drain completion needs a celld-native successor-capacity gate.** Soft Pod
+  anti-affinity made the one-Pod surge real and cut Kubernetes Deployment
+  completion from 198.535 to 13.890 seconds. New empty Pods became Ready before
+  they adopted the old Pods' cells, so fleet recovery still took 114.992
+  seconds and terminal loss remained 34.15%. Pace each donor's next release
+  batch against successor publication or a bounded fleet restore backlog. Do
+  not make every deployer implement an ownership-aware rollout controller.
+- **Connection failures have structured, rate-limited telemetry.** One
+  donor
+  emitted 44,571 `eprintln!` records in a short rollout: 43,909 caller closes
+  before message completion and 662 response-header timeouts. The log reached
+  12.6 MB. The request path now increments cause-specific counters and emits at
+  most one structured sample per second with the peer and listener surface.
+  Synchronous stderr is no longer on this path. The loaded candidate did not
+  improve availability, but per-request lifecycle diagnostics doubled the
+  retained log volume and confound the isolated performance effect.
+- **Acknowledged operations have a local audit trail through the output gate.**
+  A
+  no-rollout control acknowledged 91,116 logical operations, but its exact
+  operation-ID audit found 91,108 rows. A fresh repeat was exact, so the defect
+  is intermittent. The request-lifecycle event now records the request ID,
+  acknowledgement point, output-gate decision, durable TXID, and cancellation
+  outcome at `timing=debug`. Both loaded candidate audits were exact. No new
+  mismatch occurred, so the events did not explain the earlier anomaly.
 - **Persist or lazily seed the compaction watermark.** Every
   activation restarts `compacted_txid` at zero, so an above-threshold
   cell pays a LIST pair per restart to rediscover coverage. Measured

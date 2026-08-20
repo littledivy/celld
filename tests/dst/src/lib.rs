@@ -24,6 +24,8 @@ mod dead_node_reconciliation;
 #[cfg(test)]
 mod dead_node_reconciliation_units;
 #[cfg(test)]
+mod drain_units;
+#[cfg(test)]
 mod input_gate;
 #[cfg(test)]
 mod isolate_pool;
@@ -69,8 +71,8 @@ mod websocket_close;
 mod worker_routing;
 
 use celld_logic::{
-    on_event, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord, ProofSource,
-    RequestError, RestoreOutcome, Route, State,
+    on_event, AdoptedCell, CasGuard, CasOutcome, Config, Effect, Event, Failure, OpId, OwnerRecord,
+    ProofSource, RequestError, RestoreOutcome, Route, State,
 };
 #[cfg(test)]
 use celld_logic::{
@@ -241,7 +243,9 @@ fn fired(effect: &Effect) -> (OpId, String, u64) {
 
 fn op(effect: &Effect) -> OpId {
     match effect {
-        Effect::CloseWebSocket { .. } => panic!("a refused socket carries no op"),
+        Effect::CloseWebSocket { .. } | Effect::CancelCellActivity { .. } => {
+            panic!("a socket or activity cancellation carries no op")
+        }
         Effect::ReconcileWakeEntry { .. } => panic!("a wake-entry mirror carries no op"),
         Effect::ReadSelfNodeLease { op }
         | Effect::CasNodeLease { op, .. }
@@ -251,6 +255,7 @@ fn op(effect: &Effect) -> OpId {
         | Effect::ReadCapacityPeers { op, .. }
         | Effect::CasOwner { op, .. }
         | Effect::ReleaseOwner { op, .. }
+        | Effect::AdoptReleased { op, .. }
         | Effect::VerifyOwnership { op, .. }
         | Effect::Restore { op, .. }
         | Effect::StartRuntime { op, .. }
@@ -2537,6 +2542,107 @@ fn restore_outlives_the_aggregate_operation_deadline() {
     assert!(matches!(state.phase("a"), Some(Phase::Starting { .. })));
 }
 
+#[test]
+fn a_runtime_start_that_finishes_after_its_deadline_self_heals() {
+    let mut state = State::new("n1", deadline_config(1, 100));
+    let resolve = only_effect(on_event(
+        &mut state,
+        Event::Request {
+            request: 7,
+            cell: "a".into(),
+        },
+    ));
+    let acquire = only_effect(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&resolve),
+            now_ms: 0,
+            result: Ok(None),
+        },
+    ));
+    let restore = only_effect(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&acquire),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    let start = only_effect(on_event(
+        &mut state,
+        Event::RestoreCompleted {
+            op: op(&restore),
+            result: Ok(RestoreOutcome {
+                restored: false,
+                alarm: None,
+            }),
+        },
+    ));
+    let start_op = op(&start);
+
+    let expired = on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: Timer::OperationDeadline { op: start_op },
+            now_ms: 100,
+            now_mono_ms: 100,
+        },
+    );
+    assert!(expired.contains(&Effect::Complete {
+        request: 7,
+        result: Err(RequestError::RuntimeFailed),
+    }));
+    assert!(matches!(state.phase("a"), Some(Phase::Starting { op, .. }) if *op == start_op));
+
+    let retry = on_event(
+        &mut state,
+        Event::Request {
+            request: 8,
+            cell: "a".into(),
+        },
+    );
+    assert_eq!(
+        retry,
+        vec![Effect::Complete {
+            request: 8,
+            result: Err(RequestError::RuntimeFailed),
+        }],
+        "a caller must not duplicate the still-running startup"
+    );
+
+    let publish = only_effect(on_event(
+        &mut state,
+        Event::RuntimeStarted {
+            op: start_op,
+            isolate: None,
+            result: Ok(()),
+        },
+    ));
+    assert!(matches!(publish, Effect::Publish { ref cell, epoch: 1, .. } if cell == "a"));
+    assert!(on_event(
+        &mut state,
+        Event::Published {
+            op: op(&publish),
+            result: Ok(()),
+        },
+    )
+    .is_empty());
+    assert_eq!(state.phase("a"), Some(&Phase::Resident { epoch: 1 }));
+
+    assert_eq!(
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 9,
+                cell: "a".into(),
+            },
+        ),
+        vec![Effect::Complete {
+            request: 9,
+            result: Ok(Route::Local),
+        }]
+    );
+}
+
 /// Drive a fresh cell to `Resident` with `request` completed locally, so the
 /// request pins the cell in the active set. The fresh activation is epoch 1.
 #[cfg(test)]
@@ -3309,6 +3415,25 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             // The mirror has no completion the core waits on: the entry lands
             // or the next settle re-states it. Nothing to schedule.
             Effect::ReconcileWakeEntry { .. } => return Ok(()),
+            Effect::CancelCellActivity {
+                cell,
+                requests,
+                websockets,
+            } => {
+                for request in requests {
+                    scheduled.push_back((now + delay, Event::ActivityFinished { request }));
+                }
+                for websocket in websockets {
+                    scheduled.push_back((
+                        now + delay,
+                        Event::WebSocketClosed {
+                            cell: cell.clone(),
+                            websocket,
+                        },
+                    ));
+                }
+                return Ok(());
+            }
             Effect::ReadOwner { op, cell } => Event::OwnerRead {
                 op,
                 now_ms: 0,
@@ -3373,6 +3498,17 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
                     }),
                 }
             }
+            Effect::AdoptReleased {
+                op, released_epoch, ..
+            } => Event::SuccessorAdopted {
+                op,
+                result: Ok(AdoptedCell {
+                    node: "n2".into(),
+                    addr: "n2:8787".into(),
+                    epoch: released_epoch + 1,
+                    peer_protocol: 2,
+                }),
+            },
             Effect::CasOwner {
                 op,
                 cell,

@@ -13,6 +13,7 @@ pub mod cache;
 pub mod cell;
 pub mod cron;
 pub mod dead_node_reconciliation;
+pub mod drain;
 pub mod gate;
 pub mod isolate;
 pub mod log_evict;
@@ -163,6 +164,12 @@ pub enum Phase {
     Dormant {
         epoch: Epoch,
     },
+    /// The owner record is no longer this node's, and a signed peer request is
+    /// waiting for a successor to restore and publish the cell.
+    Adopting {
+        op: OpId,
+        released_epoch: Epoch,
+    },
     Resident {
         epoch: Epoch,
     },
@@ -197,6 +204,7 @@ fn phase_name(phase: &Phase) -> &'static str {
         Phase::EnsuringDurability { .. } => "ensuring_durability",
         Phase::Cleaning { .. } => "cleaning",
         Phase::Dormant { .. } => "dormant",
+        Phase::Adopting { .. } => "adopting",
         Phase::Resident { .. } => "resident",
         Phase::Remote { .. } => "remote",
         Phase::Fenced => "fenced",
@@ -251,9 +259,27 @@ struct Held {
     channel: Channel,
 }
 
+/// One reason that a quiescing cell cannot enter its handoff yet.
+///
+/// This is a read-only management projection. The core remains the authority
+/// for the request and WebSocket indexes that produce it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrainPin {
+    pub cell: CellId,
+    pub request: Option<RequestId>,
+    pub active_request_count: usize,
+    pub output_gate_count: usize,
+    pub regular_websocket_count: usize,
+    pub outbound_websocket_count: usize,
+}
+
 #[derive(Clone, Debug)]
 struct Cell {
     phase: Phase,
+    /// The shutdown drain has reserved this resident cell for its next
+    /// handoff batch. New requests wait for the successor route while work
+    /// which was already admitted finishes on this runtime.
+    quiescing: bool,
     requests: BTreeSet<RequestId>,
     websockets: BTreeMap<WebSocketId, WebSocketKind>,
     waiting_for: Option<Activation>,
@@ -372,6 +398,7 @@ impl Default for Cell {
     fn default() -> Self {
         Self {
             phase: Phase::Inactive,
+            quiescing: false,
             requests: BTreeSet::new(),
             websockets: BTreeMap::new(),
             waiting_for: None,
@@ -470,6 +497,10 @@ pub struct State {
     /// the request rather than in the HTTP adapter makes the admit/refuse race
     /// atomic with every other lifecycle transition.
     capacity_requests: BTreeSet<RequestId>,
+    /// Signed shutdown handoffs that need ownership but not a warm runtime.
+    /// A real request joining the same acquisition still causes the normal
+    /// restore, so demand always outranks the lazy handoff optimization.
+    handoff_requests: BTreeSet<RequestId>,
     /// Reservations made against each unchanged advisory sample. Concurrent
     /// lookups are applied one event at a time, so projected load cannot pick
     /// the same advertised final slot twice by accident.
@@ -485,6 +516,12 @@ pub struct State {
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
     retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
+    /// Runtime starts which exceeded their request deadline but still own a
+    /// live executor task. A start cannot be cancelled safely, so the core
+    /// keeps its phase and operation until the real completion arrives. New
+    /// callers fail fast instead of starting a duplicate runtime for the same
+    /// cell and epoch.
+    timed_out_runtime_starts: BTreeSet<OpId>,
     /// The cell each in-flight cell-scoped operation belongs to. Completion
     /// events name only the op; this index is what makes resolving one a
     /// lookup instead of a walk of every cell.
@@ -565,11 +602,13 @@ impl State {
             eviction_permits: BTreeSet::new(),
             capacity_waiters: VecDeque::new(),
             capacity_requests: BTreeSet::new(),
+            handoff_requests: BTreeSet::new(),
             capacity_reservations: BTreeMap::new(),
             capacity_samples: BTreeMap::new(),
             capacity_rejections: BTreeMap::new(),
             node_lease_cache: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
+            timed_out_runtime_starts: BTreeSet::new(),
             cell_ops: BTreeMap::new(),
             occupied: 0,
             node_authority: NodeAuthority::Unstarted,
@@ -681,6 +720,66 @@ impl State {
             .collect()
     }
 
+    /// Resident cells which have stopped admitting new local requests so the
+    /// shutdown drain can reach a final durability boundary.
+    pub fn quiescing(&self) -> usize {
+        self.cells.values().filter(|cell| cell.quiescing).count()
+    }
+
+    /// Return every pin on every resident reserved for a shutdown handoff.
+    /// A cell without an active request still gets one row, so a regular or
+    /// outbound WebSocket cannot leave an otherwise empty stall invisible.
+    pub fn drain_pins(&self) -> Vec<DrainPin> {
+        let mut pins = Vec::new();
+        for (cell, state) in self.cells.iter().filter(|(_, cell)| cell.quiescing) {
+            let active: Vec<RequestId> = self
+                .active_requests
+                .iter()
+                .filter_map(|(request, request_cell)| (request_cell == cell).then_some(*request))
+                .collect();
+            let regular_websocket_count = state
+                .websockets
+                .values()
+                .filter(|kind| matches!(kind, WebSocketKind::Regular))
+                .count();
+            let outbound_websocket_count = state
+                .websockets
+                .values()
+                .filter(|kind| matches!(kind, WebSocketKind::Outbound))
+                .count();
+            if active.is_empty() {
+                pins.push(DrainPin {
+                    cell: cell.clone(),
+                    request: None,
+                    active_request_count: 0,
+                    output_gate_count: 0,
+                    regular_websocket_count,
+                    outbound_websocket_count,
+                });
+                continue;
+            }
+            let active_request_count = active.len();
+            for request in active {
+                pins.push(DrainPin {
+                    cell: cell.clone(),
+                    request: Some(request),
+                    active_request_count,
+                    output_gate_count: self
+                        .barriers
+                        .values()
+                        .filter(|barrier| {
+                            matches!(&barrier.owner, GateOwner::Output(held) if held.request == request)
+                                || barrier.followers.iter().any(|held| held.request == request)
+                        })
+                        .count(),
+                    regular_websocket_count,
+                    outbound_websocket_count,
+                });
+            }
+        }
+        pins
+    }
+
     /// Return the exact management projection for the current event boundary.
     /// Activations are not visible until publication; a runtime being held for
     /// durability remains visible because it is still published and routable.
@@ -755,8 +854,9 @@ impl State {
 
     /// Cold routes that have not finished: cells that hold an activation
     /// permit plus cells queued behind the activation ceiling. A capacity
-    /// waiter already holds a permit, so this counts every cell once. A
-    /// rollout waits for zero before it removes more warm capacity.
+    /// waiter already holds a permit, so this counts every cell once. This is
+    /// capacity telemetry; a graceful handoff is paced by successor ownership
+    /// acknowledgements instead.
     pub fn activation_backlog(&self) -> usize {
         self.activation_permits.len() + self.activation_waiters.len()
     }
@@ -773,6 +873,43 @@ impl State {
             .values()
             .filter(|cell| cell.releasing.is_some())
             .count()
+    }
+
+    /// Released cells still waiting for a successor ownership acknowledgement.
+    ///
+    /// This count holds the shutdown handoff permit after the owner write has
+    /// completed. Without it the release pump can blank the complete resident
+    /// set before any successor reserves restoration capacity.
+    pub fn adopting(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| matches!(cell.phase, Phase::Adopting { .. }))
+            .count()
+    }
+
+    /// Completed successor ownership acknowledgements during this process lifetime.
+    /// Shutdown uses this monotonic value to distinguish a slow, advancing
+    /// handoff from one that has stopped making progress.
+    pub fn handed_off(&self) -> u64 {
+        self.activity.handed_off
+    }
+
+    /// Return an epoch this node has acquired for a dormant, warming, or
+    /// published cell. A shutdown handoff acknowledges this authority without
+    /// forcing the cell runtime into memory.
+    pub fn accepted_epoch(&self, id: &str) -> Option<Epoch> {
+        match self.cells.get(id).map(|cell| &cell.phase) {
+            Some(Phase::Restoring { spec, .. }) => Some(spec.epoch),
+            Some(
+                Phase::Starting { epoch, .. }
+                | Phase::Publishing { epoch, .. }
+                | Phase::EnsuringDurability { epoch, .. }
+                | Phase::Cleaning { epoch, .. }
+                | Phase::Dormant { epoch }
+                | Phase::Resident { epoch },
+            ) => Some(*epoch),
+            _ => None,
+        }
     }
 
     /// Cheap internal consistency gate run by both executors after every event.
@@ -823,6 +960,17 @@ impl State {
                 eviction_ceiling
             ));
         }
+        let handoffs = self
+            .quiescing()
+            .saturating_add(self.eviction_permits.len())
+            .saturating_add(self.releasing())
+            .saturating_add(self.adopting());
+        if self.draining && handoffs > self.config.max_releases {
+            return Err(format!(
+                "handoffs {handoffs} exceeds release ceiling {}",
+                self.config.max_releases
+            ));
+        }
         if self.activation_permits.len() > self.config.max_activations {
             return Err(format!(
                 "activating {} exceeds ceiling {}",
@@ -871,6 +1019,12 @@ impl State {
             }
         }
         for (id, cell) in &self.cells {
+            if cell.quiescing && !matches!(cell.phase, Phase::Resident { .. }) {
+                return Err(format!(
+                    "cell {id:?} is quiescing in non-resident phase {:?}",
+                    cell.phase
+                ));
+            }
             let is_activation_queued = activation_queued.contains(id);
             if (cell.phase == Phase::WaitingActivation) != is_activation_queued {
                 return Err(format!("cell {id:?} activation queue and phase disagree"));
@@ -923,6 +1077,18 @@ impl State {
                 .is_some_and(|cell| cell.requests.contains(request))
             {
                 return Err(format!("request index {request} has no matching waiter"));
+            }
+        }
+        for op in &self.timed_out_runtime_starts {
+            let Some(id) = self.cell_ops.get(op) else {
+                return Err(format!("timed-out runtime start op {op} is not indexed"));
+            };
+            if !self.cells.get(id).is_some_and(
+                |cell| matches!(cell.phase, Phase::Starting { op: current, .. } if current == *op),
+            ) {
+                return Err(format!(
+                    "timed-out runtime start op {op} has no matching phase"
+                ));
             }
         }
         // The reverse index must agree with the map it summarizes, exactly.
@@ -1125,6 +1291,7 @@ impl State {
         effects: &mut Vec<Effect>,
     ) {
         self.capacity_requests.remove(&request);
+        self.handoff_requests.remove(&request);
         match &result {
             Ok(Route::Local) => {
                 self.activate_request(request, id.to_string());
@@ -1162,7 +1329,10 @@ impl State {
                     Phase::EnsuringDurability { op, epoch } => (epoch, Some(op)),
                     _ => return None,
                 };
-                if self.is_active(id) || matches!(cell.alarm, Some(AlarmState::Firing { .. })) {
+                if cell.quiescing
+                    || self.is_active(id)
+                    || matches!(cell.alarm, Some(AlarmState::Firing { .. }))
+                {
                     return None;
                 }
                 Some((id.clone(), epoch, retired_durability))
@@ -1175,8 +1345,10 @@ impl State {
                         Phase::EnsuringDurability { op, epoch } => (epoch, Some(op)),
                         _ => return None,
                     };
-                    (!self.is_active(id) && !matches!(cell.alarm, Some(AlarmState::Firing { .. })))
-                        .then(|| (id.clone(), epoch, retired_durability))
+                    (!cell.quiescing
+                        && !self.is_active(id)
+                        && !matches!(cell.alarm, Some(AlarmState::Firing { .. })))
+                    .then(|| (id.clone(), epoch, retired_durability))
                 })
             })
             .map(|(cell, epoch, retired_durability)| WorkerRoute {
@@ -1959,9 +2131,7 @@ impl State {
             // is bounded in the shell, and the complete task must retain its
             // op so a late success cannot be discarded and duplicated.
             Some(Phase::Restoring { .. }) => {}
-            Some(Phase::Starting { .. }) => {
-                self.runtime_started(op, None, Err(Failure::Ambiguous), effects)
-            }
+            Some(Phase::Starting { .. }) => self.runtime_start_timed_out(op, effects),
             Some(Phase::Publishing { .. }) => self.published(op, Err(Failure::Ambiguous), effects),
             // An unprovable snapshot leaves the cell resident. Evicting on a
             // proof that never arrived is the one outcome that loses data.
@@ -2411,6 +2581,7 @@ impl State {
         request: RequestId,
         id: CellId,
         capacity_handoff: bool,
+        ownership_handoff: bool,
         effects: &mut Vec<Effect>,
     ) {
         if self.request_cells.contains_key(&request) {
@@ -2426,6 +2597,9 @@ impl State {
         if capacity_handoff {
             self.capacity_requests.insert(request);
         }
+        if ownership_handoff {
+            self.handoff_requests.insert(request);
+        }
         if self.node_authoritative() {
             self.request_authorized(request, id, effects);
             return;
@@ -2436,13 +2610,38 @@ impl State {
         });
     }
 
+    /// Route one event from an already-registered WebSocket. A regular or
+    /// outbound socket keeps its resident runtime alive, so a shutdown drain
+    /// must let that socket finish its message and close handlers locally.
+    /// Ordinary requests still wait for the successor once the cell quiesces.
+    fn websocket_request(
+        &mut self,
+        request: RequestId,
+        id: CellId,
+        websocket: WebSocketId,
+        effects: &mut Vec<Effect>,
+    ) {
+        let held_resident = self.node_authoritative()
+            && self.cells.get(&id).is_some_and(|cell| {
+                matches!(cell.phase, Phase::Resident { .. })
+                    && cell.websockets.contains_key(&websocket)
+            });
+        if held_resident {
+            self.complete_request(&id, request, Ok(Route::Local), effects);
+        } else {
+            // A hibernatable socket can outlive residency. It follows the
+            // ordinary route so it can reactivate here or reach a successor.
+            self.request(request, id, false, false, effects);
+        }
+    }
+
     fn request_authorized(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         match &cell.phase {
-            Phase::Resident { .. } => {
+            Phase::Resident { .. } if !cell.quiescing => {
                 self.complete_request(&id, request, Ok(Route::Local), effects)
             }
-            Phase::EnsuringDurability { op, epoch } => {
+            Phase::EnsuringDurability { op, epoch } if !self.draining => {
                 // The runtime is still published, so a new request wins the
                 // race with voluntary eviction. Retiring the operation makes
                 // its eventual durability completion harmless. The permit
@@ -2474,6 +2673,22 @@ impl State {
                 request,
                 result: Err(RequestError::NodeFenced),
             }),
+            Phase::Starting { op, .. } if self.timed_out_runtime_starts.contains(op) => effects
+                .push(Effect::Complete {
+                    request,
+                    result: Err(RequestError::RuntimeFailed),
+                }),
+            Phase::Inactive if self.draining => effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeUnavailable),
+            }),
+            Phase::Dormant { .. } if self.handoff_requests.contains(&request) => {
+                // The ownership-only handoff is complete already. Keep the
+                // synthetic request pending just long enough for the executor
+                // to observe `accepted_epoch`; its cancellation removes it.
+                cell.requests.insert(request);
+                self.request_cells.insert(request, id.clone());
+            }
             phase => {
                 cell.requests.insert(request);
                 self.request_cells.insert(request, id.clone());
@@ -2486,7 +2701,7 @@ impl State {
                             effects,
                         );
                     }
-                    Phase::Dormant { .. } => {
+                    Phase::Dormant { .. } if !self.draining => {
                         // A wake always claims a fresh epoch. The preserved
                         // snapshot remains reusable as the previous epoch's
                         // baseline after the claim succeeds.
@@ -2514,6 +2729,9 @@ impl State {
     }
 
     fn wake_hint_authorized(&mut self, id: CellId, effects: &mut Vec<Effect>) {
+        if self.draining {
+            return;
+        }
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         cell.alarm_wake = true;
         match cell.phase {
@@ -2528,8 +2746,20 @@ impl State {
         self.cells.insert(id, cell);
     }
 
-    fn cancel(&mut self, request: RequestId) {
+    fn cancel(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
+        // A cancelled route can already be Local-complete: the reply raced
+        // the caller's death and was never consumed, so no activity guard
+        // exists and no `ActivityFinished` will ever arrive. Release the
+        // activity here, or the leaked entry pins its cell forever and a
+        // later quiesce can never reach eviction. Every consumed route
+        // disarms its cancel guard before this event can be sent, and a
+        // guard that did report finished has already left `active_requests`,
+        // so this release cannot double-fire.
+        if self.active_requests.contains_key(&request) {
+            self.activity_finished(request, effects);
+        }
         self.capacity_requests.remove(&request);
+        self.handoff_requests.remove(&request);
         let Some(id) = self.request_cells.remove(&request) else {
             return;
         };
@@ -2620,6 +2850,8 @@ impl State {
                 .is_some_and(|cell| phase_holds_activation(&cell.phase))
         });
         self.capacity_requests
+            .retain(|request| self.request_cells.contains_key(request));
+        self.handoff_requests
             .retain(|request| self.request_cells.contains_key(request));
     }
 
@@ -2737,7 +2969,20 @@ impl State {
                         .and_then(|claim| claim.prior.clone()),
                 };
                 self.record_acquisition(&spec);
-                self.activate_or_wait(&id, &mut cell, Activation::Restore(spec), effects);
+                let ownership_only = !cell.requests.is_empty()
+                    && cell
+                        .requests
+                        .iter()
+                        .all(|request| self.handoff_requests.contains(request));
+                if ownership_only {
+                    set_phase(
+                        &mut self.occupied,
+                        &mut cell,
+                        Phase::Dormant { epoch: spec.epoch },
+                    );
+                } else {
+                    self.activate_or_wait(&id, &mut cell, Activation::Restore(spec), effects);
+                }
             }
             Ok(Some(record)) if record.node.as_deref() == Some(self.node.as_str()) => {
                 let epoch = record.epoch.saturating_add(1);
@@ -3138,7 +3383,6 @@ impl State {
         let claim = claim.clone();
         match result {
             Ok(CasOutcome::Applied) => {
-                let next = self.cell_op(&id);
                 let spec = RestoreSpec {
                     epoch: claim.epoch,
                     fresh: matches!(claim.guard, CasGuard::Absent),
@@ -3147,19 +3391,33 @@ impl State {
                     prior: claim.prior.clone(),
                 };
                 self.record_acquisition(&spec);
-                set_phase(
-                    &mut self.occupied,
-                    &mut cell,
-                    Phase::Restoring {
+                let ownership_only = !cell.requests.is_empty()
+                    && cell
+                        .requests
+                        .iter()
+                        .all(|request| self.handoff_requests.contains(request));
+                if ownership_only {
+                    set_phase(
+                        &mut self.occupied,
+                        &mut cell,
+                        Phase::Dormant { epoch: spec.epoch },
+                    );
+                } else {
+                    let next = self.cell_op(&id);
+                    set_phase(
+                        &mut self.occupied,
+                        &mut cell,
+                        Phase::Restoring {
+                            op: next,
+                            spec: spec.clone(),
+                        },
+                    );
+                    effects.push(Effect::Restore {
                         op: next,
-                        spec: spec.clone(),
-                    },
-                );
-                effects.push(Effect::Restore {
-                    op: next,
-                    cell: id.clone(),
-                    spec,
-                });
+                        cell: id.clone(),
+                        spec,
+                    });
+                }
             }
             Ok(CasOutcome::Rejected) => {
                 let next = self.cell_op(&id);
@@ -3291,6 +3549,7 @@ impl State {
             self.compensate_retired_runtime(op, result, effects);
             return;
         };
+        self.timed_out_runtime_starts.remove(&op);
         let mut cell = self.cells.remove(&id).expect("cell found above");
         let Phase::Starting { epoch, .. } = cell.phase else {
             unreachable!()
@@ -3322,6 +3581,30 @@ impl State {
             self.settle_local_resume(&id);
         }
         self.pump_capacity(effects);
+    }
+
+    /// Fail the callers waiting on a runtime start without retiring the start.
+    ///
+    /// The shell cannot cancel a V8 startup turn. Treating this deadline as a
+    /// definite failure lets the next request start a second runtime while the
+    /// first task can still insert its handle. The late first completion then
+    /// becomes an untracked runtime which every later request reports as an
+    /// existing duplicate. Keep the operation indexed instead. Its real
+    /// completion publishes the runtime or returns the cell to `Dormant`.
+    fn runtime_start_timed_out(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+        let Some(id) = self.cell_ops.get(&op).cloned() else {
+            return;
+        };
+        let Some(mut cell) = self.cells.remove(&id) else {
+            return;
+        };
+        if !matches!(cell.phase, Phase::Starting { op: current, .. } if current == op) {
+            self.cells.insert(id, cell);
+            return;
+        }
+        self.timed_out_runtime_starts.insert(op);
+        self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
+        self.cells.insert(id, cell);
     }
 
     fn published(&mut self, op: OpId, result: Result<(), Failure>, effects: &mut Vec<Effect>) {
@@ -3371,12 +3654,19 @@ impl State {
     /// is the bucket's answer, not this node's, so a rejected or failed write
     /// simply leaves the record naming this node -- correct, if less useful,
     /// and the next eviction gets another chance.
-    fn owner_released(&mut self, op: OpId, result: Result<CasOutcome, Failure>) {
+    fn owner_released(
+        &mut self,
+        op: OpId,
+        result: Result<CasOutcome, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
         let Some(id) = self.take_cell_op(op, |cell| cell.releasing == Some(op)) else {
             return;
         };
-        let cell = self.cells.get_mut(&id).expect("cell found above");
-        cell.releasing = None;
+        let released_epoch = match self.cells.get(&id).map(|cell| &cell.phase) {
+            Some(Phase::Dormant { epoch }) => Some(*epoch),
+            _ => None,
+        };
         // Only a cell still sitting where the eviction left it may be
         // forgotten. Anything else means it was wanted again while the write
         // was in flight, and that claim outranks a release decided earlier.
@@ -3387,9 +3677,82 @@ impl State {
         // the pump retry it while the drain window is open.
         let settled = matches!(result, Ok(CasOutcome::Applied))
             || (self.draining && matches!(result, Ok(CasOutcome::Rejected)));
-        if settled && matches!(cell.phase, Phase::Dormant { .. }) {
+        let adoption =
+            (settled && self.draining && released_epoch.is_some()).then(|| self.cell_op(&id));
+        let cell = self.cells.get_mut(&id).expect("cell found above");
+        cell.releasing = None;
+        if let (Some(released_epoch), Some(adopt)) = (released_epoch, adoption) {
+            set_phase(
+                &mut self.occupied,
+                cell,
+                Phase::Adopting {
+                    op: adopt,
+                    released_epoch,
+                },
+            );
+            effects.push(Effect::AdoptReleased {
+                op: adopt,
+                cell: id,
+                released_epoch,
+            });
+        } else if settled && matches!(cell.phase, Phase::Dormant { .. }) {
             set_phase(&mut self.occupied, cell, Phase::Inactive);
         }
+    }
+
+    /// Finish one shutdown handoff after a successor acquired the cell. The
+    /// successor keeps the cell dormant until real traffic needs a runtime,
+    /// so a fleet restart does not eagerly materialize every resident cell.
+    fn successor_adopted(
+        &mut self,
+        op: OpId,
+        result: Result<AdoptedCell, Failure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(id) = self.take_cell_op(
+            op,
+            |cell| matches!(cell.phase, Phase::Adopting { op: current, .. } if current == op),
+        ) else {
+            return;
+        };
+        let mut cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Adopting { released_epoch, .. } = cell.phase else {
+            unreachable!()
+        };
+        match result {
+            Ok(adopted)
+                if adopted.node != self.node
+                    && !adopted.addr.is_empty()
+                    && adopted.epoch > released_epoch
+                    && adopted.peer_protocol == self.config.peer_protocol =>
+            {
+                self.activity.handed_off = self.activity.handed_off.saturating_add(1);
+                let route = Route::Remote {
+                    node: adopted.node.clone(),
+                    addr: adopted.addr.clone(),
+                    epoch: adopted.epoch,
+                    peer_protocol: adopted.peer_protocol,
+                };
+                set_phase(
+                    &mut self.occupied,
+                    &mut cell,
+                    Phase::Remote {
+                        node: adopted.node,
+                        addr: adopted.addr,
+                        epoch: adopted.epoch,
+                        peer_protocol: adopted.peer_protocol,
+                        capacity_sampled_ms: None,
+                    },
+                );
+                self.finish_requests(&id, &mut cell, Ok(route), effects);
+            }
+            _ => {
+                self.activity.handoff_failed = self.activity.handoff_failed.saturating_add(1);
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
+                self.finish_requests(&id, &mut cell, Err(RequestError::NodeUnavailable), effects);
+            }
+        }
+        self.cells.insert(id, cell);
     }
 
     fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
@@ -3431,7 +3794,9 @@ impl State {
                     effects,
                 );
             }
-            StopCause::Evict { rebalance } if cell.requests.is_empty() => {
+            StopCause::Evict { rebalance }
+                if cell.requests.is_empty() || (self.draining && rebalance) =>
+            {
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.eviction_permits.remove(&id);
                 // The record still names this node, which is the whole cost of
@@ -3534,23 +3899,61 @@ impl State {
 
     /// The drain pump, run after every event once draining: keep
     /// `max_releases` handoffs in flight while any owned cell remains.
-    /// A cell that refuses eviction now -- active, or holding an uncovered
-    /// alarm -- is skipped and retried on a later pump, so an active cell
-    /// is handed off the moment its activity finishes. Releases in flight
-    /// count against the same ceiling as the proofs: the bound exists to
-    /// keep shutdown from flooding the store, and a release is one more
-    /// write in that flood.
+    /// The pump first marks a bounded batch as quiescing. A quiescing cell
+    /// queues new requests for its successor, so continuous traffic cannot
+    /// keep finding a fresh activity between eviction attempts. Work already
+    /// admitted on the cell finishes before its durability proof starts.
+    /// Releases in flight count against the same ceiling as the proofs: the
+    /// bound exists to keep shutdown from flooding the store, and a release
+    /// is one more write in that flood.
     fn pump_release(&mut self, effects: &mut Vec<Effect>) {
         if !self.draining {
             return;
         }
-        let mut in_flight = self.eviction_permits.len() + self.releasing();
-        for id in self.residents() {
+        let mut in_flight =
+            self.eviction_permits.len() + self.releasing() + self.adopting() + self.quiescing();
+
+        // A reserved cell can become idle on any event. Promote it into the
+        // ordinary eviction state without spending another handoff permit.
+        let quiescing: Vec<CellId> = self
+            .cells
+            .iter()
+            .filter(|(_, cell)| cell.quiescing)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in quiescing {
+            self.begin_eviction(&id, true, effects);
+        }
+
+        // Reserve the complete batch even when its cells are active. Future
+        // requests wait in `cell.requests`; the already-running requests keep
+        // the runtime pinned until their activity guards finish.
+        let residents: Vec<CellId> = self
+            .cells
+            .iter()
+            .filter(|(_, cell)| !cell.quiescing && matches!(cell.phase, Phase::Resident { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in residents {
             if in_flight >= self.config.max_releases {
                 return;
             }
-            if self.begin_eviction(&id, true, effects) {
-                in_flight += 1;
+            let requests = self
+                .active_requests
+                .iter()
+                .filter_map(|(request, cell)| (cell == &id).then_some(*request))
+                .collect();
+            let cell = self.cells.get_mut(&id).expect("resident cell listed above");
+            cell.quiescing = true;
+            let websockets = cell.websockets.keys().copied().collect();
+            effects.push(Effect::CancelCellActivity {
+                cell: id.clone(),
+                requests,
+                websockets,
+            });
+            in_flight += 1;
+            if !self.begin_eviction(&id, true, effects) {
+                continue;
             }
         }
         // A cell evicted before the drain kept its record on this node --
@@ -3563,11 +3966,7 @@ impl State {
             .cells
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
-                Phase::Dormant { epoch }
-                    if cell.releasing.is_none() && cell.requests.is_empty() =>
-                {
-                    Some((id.clone(), epoch))
-                }
+                Phase::Dormant { epoch } if cell.releasing.is_none() => Some((id.clone(), epoch)),
                 _ => None,
             })
             .collect();
@@ -4269,6 +4668,7 @@ impl State {
             let mut cell = self.cells.remove(&id).expect("id came from map");
             match &cell.phase {
                 Phase::Starting { op, epoch } | Phase::Publishing { op, epoch } => {
+                    self.timed_out_runtime_starts.remove(op);
                     self.retired_runtime_ops.insert(*op, (id.clone(), *epoch));
                 }
                 _ => {}
@@ -4351,6 +4751,8 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
         | Event::RequestAt { now_mono_ms, .. }
         | Event::CapacityRequestAt { now_mono_ms, .. }
+        | Event::HandoffRequestAt { now_mono_ms, .. }
+        | Event::WebSocketRequestAt { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
         | Event::AlarmObserved { now_mono_ms, .. }
@@ -4416,14 +4818,27 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             now_ms,
             now_mono_ms,
         } => state.timer_fired(timer, now_ms, now_mono_ms, &mut effects),
-        Event::Request { request, cell } => state.request(request, cell, false, &mut effects),
-        Event::RequestAt { request, cell, .. } => state.request(request, cell, false, &mut effects),
-        Event::CapacityRequestAt { request, cell, .. } => {
-            state.request(request, cell, true, &mut effects)
+        Event::Request { request, cell } => {
+            state.request(request, cell, false, false, &mut effects)
         }
+        Event::RequestAt { request, cell, .. } => {
+            state.request(request, cell, false, false, &mut effects)
+        }
+        Event::CapacityRequestAt { request, cell, .. } => {
+            state.request(request, cell, true, false, &mut effects)
+        }
+        Event::HandoffRequestAt { request, cell, .. } => {
+            state.request(request, cell, true, true, &mut effects)
+        }
+        Event::WebSocketRequestAt {
+            request,
+            cell,
+            websocket,
+            ..
+        } => state.websocket_request(request, cell, websocket, &mut effects),
         Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
         Event::BeginPreserve => state.begin_preserve(&mut effects),
-        Event::Cancel { request } => state.cancel(request),
+        Event::Cancel { request } => state.cancel(request, &mut effects),
         Event::ActivityFinished { request } => state.activity_finished(request, &mut effects),
         Event::Output {
             request,
@@ -4473,7 +4888,8 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::OwnerCasCompleted { op, result } => {
             state.owner_cas_completed(op, result, &mut effects)
         }
-        Event::OwnerReleased { op, result } => state.owner_released(op, result),
+        Event::OwnerReleased { op, result } => state.owner_released(op, result, &mut effects),
+        Event::SuccessorAdopted { op, result } => state.successor_adopted(op, result, &mut effects),
         Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
         Event::RuntimeStarted {
             op,
@@ -4552,6 +4968,9 @@ fn phase_holds_activation(phase: &Phase) -> bool {
 /// equal to the number of cells in a capacity-occupying phase, so nothing
 /// ever has to count them. `validate` asserts the equality by walking.
 fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
+    if !matches!(&phase, Phase::Resident { .. }) {
+        cell.quiescing = false;
+    }
     match (
         phase_occupies_capacity(&cell.phase),
         phase_occupies_capacity(&phase),
@@ -4575,7 +4994,8 @@ fn phase_op(phase: &Phase) -> Option<OpId> {
         | Phase::Starting { op, .. }
         | Phase::Publishing { op, .. }
         | Phase::EnsuringDurability { op, .. }
-        | Phase::Cleaning { op, .. } => Some(*op),
+        | Phase::Cleaning { op, .. }
+        | Phase::Adopting { op, .. } => Some(*op),
         _ => None,
     }
 }

@@ -1,5 +1,8 @@
 use super::{config, drive_to_publish, establish_node_lease, node_config, one, op};
-use celld_logic::{on_event, CapacityPeer, Effect, Event, RequestError, Route, State};
+use celld_logic::{
+    on_event, CapacityPeer, CasOutcome, Effect, Event, OwnerRecord, Phase, RequestError, Route,
+    State,
+};
 
 fn peer(node: &str, resident_cells: usize, sampled_ms: u64) -> CapacityPeer {
     CapacityPeer {
@@ -13,6 +16,7 @@ fn peer(node: &str, resident_cells: usize, sampled_ms: u64) -> CapacityPeer {
         rss_bytes: 1,
         in_use_bytes: Some(1),
         pressured: false,
+        paced_handoff: true,
     }
 }
 
@@ -154,6 +158,127 @@ fn stale_capacity_handoff_refuses_without_waiting_or_forwarding() {
         }
     );
     assert!(state.waiting().is_empty());
+}
+
+#[test]
+fn shutdown_handoff_acquires_dormant_and_restores_only_on_demand() {
+    let mut state = State::new("target", node_config(8));
+    let _timers = establish_node_lease(&mut state, 10_000);
+    let owner = one(on_event(
+        &mut state,
+        Event::HandoffRequestAt {
+            request: 1,
+            cell: "cold".into(),
+            now_ms: 1_000,
+            now_mono_ms: 10,
+        },
+    ));
+    let claim = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&owner),
+            now_ms: 1_000,
+            result: Ok(None),
+        },
+    ));
+    let effects = on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&claim),
+            result: Ok(CasOutcome::Applied),
+        },
+    );
+    assert!(
+        effects.is_empty(),
+        "ownership-only handoff must not start a restore: {effects:?}"
+    );
+    assert_eq!(state.accepted_epoch("cold"), Some(1));
+    assert!(matches!(
+        state.phase("cold"),
+        Some(Phase::Dormant { epoch: 1 })
+    ));
+    assert_eq!(
+        state.occupied(),
+        0,
+        "a dormant handoff uses no runtime slot"
+    );
+
+    on_event(&mut state, Event::Cancel { request: 1 });
+    let read = one(on_event(
+        &mut state,
+        Event::Request {
+            request: 2,
+            cell: "cold".into(),
+        },
+    ));
+    assert!(matches!(read, Effect::ReadOwner { .. }));
+    let claim = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&read),
+            now_ms: 1_000,
+            result: Ok(Some(OwnerRecord {
+                node: Some("target".into()),
+                epoch: 1,
+                etag: "owner-e1".into(),
+            })),
+        },
+    ));
+    assert!(matches!(
+        claim,
+        Effect::CasOwner {
+            epoch: 2,
+            takeover: false,
+            ..
+        }
+    ));
+    let restore = one(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&claim),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    assert!(matches!(restore, Effect::Restore { .. }));
+}
+
+#[test]
+fn real_demand_joining_a_handoff_starts_the_restore() {
+    let mut state = State::new("target", node_config(8));
+    let _timers = establish_node_lease(&mut state, 10_000);
+    let owner = one(on_event(
+        &mut state,
+        Event::HandoffRequestAt {
+            request: 1,
+            cell: "hot".into(),
+            now_ms: 1_000,
+            now_mono_ms: 10,
+        },
+    ));
+    let claim = one(on_event(
+        &mut state,
+        Event::OwnerRead {
+            op: op(&owner),
+            now_ms: 1_000,
+            result: Ok(None),
+        },
+    ));
+    assert!(on_event(
+        &mut state,
+        Event::Request {
+            request: 2,
+            cell: "hot".into(),
+        },
+    )
+    .is_empty());
+    let restore = one(on_event(
+        &mut state,
+        Event::OwnerCasCompleted {
+            op: op(&claim),
+            result: Ok(CasOutcome::Applied),
+        },
+    ));
+    assert!(matches!(restore, Effect::Restore { .. }));
 }
 
 #[test]

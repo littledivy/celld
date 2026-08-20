@@ -4462,8 +4462,13 @@ Deno.test("celld sheds an idle resident when capacity is exhausted", async () =>
     assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 1,
+      quiescing: 0,
       evicting: 0,
+      releasing: 0,
+      adopting: 0,
       restoring: 0,
+      handed_off: 0,
+      handoff_failed: 0,
       shedding: null,
       residents: ["b"],
       published: ["b"],
@@ -5213,7 +5218,7 @@ Deno.test("celld accepts fresh diagnostic connections while draining", async () 
       "/__abort/example/00000000000000000000000000000000",
       "POST",
     );
-    assertEquals(abort.status, 503);
+    assertEquals(abort.status, 401);
     assertEquals(abort.headers.get("connection"), "close");
 
     const closed = socketEvent(socket, "close");
@@ -6137,8 +6142,13 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
     assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 0,
+      quiescing: 0,
       evicting: 0,
+      releasing: 0,
+      adopting: 0,
       restoring: 0,
+      handed_off: 0,
+      handoff_failed: 0,
       shedding: null,
       residents: [],
       published: [],
@@ -6151,8 +6161,13 @@ Deno.test("celld materializes and evicts a SQLite-backed cell runtime", async ()
     assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 1,
+      quiescing: 0,
       evicting: 0,
+      releasing: 0,
+      adopting: 0,
       restoring: 0,
+      handed_off: 0,
+      handoff_failed: 0,
       shedding: null,
       residents: ["Counter:counter-a"],
       published: ["Counter:counter-a"],
@@ -6701,6 +6716,127 @@ Deno.test("celld authenticates a cross-node Durable Object dispatch", async () =
   }
 });
 
+Deno.test("celld cancels an owner request when its forwarding peer disconnects", async () => {
+  const s3 = new S3Fixture();
+  const scriptPath = decodeURIComponent(
+    new URL("../fixtures/celld/counter.js", import.meta.url).pathname,
+  );
+  const dataA = await Deno.makeTempDir({ prefix: "celld-peer-cancel-owner-" });
+  const dataB = await Deno.makeTempDir({ prefix: "celld-peer-cancel-ingress-" });
+  const common = {
+    CELLD_TEST_SCRIPT_PATH: scriptPath,
+    CELLD_TEST_DO_CLASSES: "Counter",
+    CELLD_TEST_DO_BINDINGS: "COUNTER=Counter",
+  };
+  const owner = await start({
+    ...s3Environment(s3, "peer-cancel-owner"),
+    ...common,
+    CELLD_TEST_DATA_DIR: dataA,
+  });
+  let ingress: Awaited<ReturnType<typeof start>> | undefined;
+  let client: Deno.TcpConn | undefined;
+  const slowStarted = Promise.withResolvers<void>();
+  const notify = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    () => {
+      slowStarted.resolve();
+      return new Response("ok");
+    },
+  );
+  try {
+    assertEquals(await (await fetch(`${owner.origin}/counter?name=slow`)).text(), "1");
+    const resident = (await internalJson(owner.origin, "/state")).body.residents[0];
+    assert(typeof resident === "string");
+    ingress = await start({
+      ...s3Environment(s3, "peer-cancel-ingress"),
+      ...common,
+      CELLD_TEST_DATA_DIR: dataB,
+    });
+
+    const notifyAddress = notify.addr as Deno.NetAddr;
+    const notifyUrl = `http://${notifyAddress.hostname}:${notifyAddress.port}/started`;
+    const requestUrl = new URL(
+      `/counter?name=slow&wait=5000&notify=${encodeURIComponent(notifyUrl)}`,
+      ingress.origin,
+    );
+    client = await Deno.connect({
+      hostname: requestUrl.hostname,
+      port: Number(requestUrl.port),
+    });
+    const request = new TextEncoder().encode(
+      `GET ${requestUrl.pathname}${requestUrl.search} HTTP/1.1\r\n` +
+        `Host: ${requestUrl.host}\r\nConnection: close\r\n\r\n`,
+    );
+    let written = 0;
+    while (written < request.length) {
+      written += await client.write(request.subarray(written));
+    }
+    await Promise.race([
+      slowStarted.promise,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("the slow owner request did not start")), 5_000)
+      ),
+    ]);
+    const ownerBeforeEviction = (await internalJson(owner.origin, "/state")).body;
+    const ingressBeforeEviction = (await internalJson(ingress.origin, "/state")).body;
+    assertEquals(
+      ownerBeforeEviction.occupied,
+      1,
+      `the slow request ran on the wrong node: owner=${JSON.stringify(ownerBeforeEviction)} ` +
+        `ingress=${JSON.stringify(ingressBeforeEviction)}`,
+    );
+    assertEquals(
+      ingressBeforeEviction.occupied,
+      0,
+      `the forwarding node unexpectedly owns the slow cell: ${
+        JSON.stringify(
+          ingressBeforeEviction,
+        )
+      }`,
+    );
+    client.close();
+    client = undefined;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const eviction = await fetch(`${internal(owner.origin)}/evict/${resident}`);
+    assert(eviction.ok);
+    const releaseDeadline = Date.now() + 2_000;
+    let state = (await internalJson(owner.origin, "/state")).body;
+    while (state.occupied !== 0 && Date.now() < releaseDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      state = (await internalJson(owner.origin, "/state")).body;
+    }
+    assertEquals(
+      state.occupied,
+      0,
+      `the owner kept a disconnected peer request active: ${JSON.stringify(state)}`,
+    );
+  } finally {
+    try {
+      client?.close();
+    } catch {
+      // The test already closed the client connection.
+    }
+    if (ingress) {
+      try {
+        ingress.child.kill("SIGKILL");
+      } catch {
+        // The forwarding node already exited.
+      }
+      await ingress.child.status;
+    }
+    try {
+      owner.child.kill("SIGKILL");
+    } catch {
+      // The owner already exited.
+    }
+    await owner.child.status;
+    await notify.shutdown();
+    await s3.server.shutdown();
+    await Deno.remove(dataA, { recursive: true });
+    await Deno.remove(dataB, { recursive: true });
+  }
+});
+
 Deno.test("celld forwards a cross-node Durable Object stream without a pump task", async () => {
   const s3 = new S3Fixture();
   const scriptPath = decodeURIComponent(
@@ -6926,8 +7062,13 @@ Deno.test("celld releases residency when cell storage cannot open", async () => 
     assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 0,
+      quiescing: 0,
       evicting: 0,
+      releasing: 0,
+      adopting: 0,
       restoring: 0,
+      handed_off: 0,
+      handoff_failed: 0,
       shedding: null,
       residents: [],
       published: [],
@@ -6950,8 +7091,13 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
     assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 1,
+      quiescing: 0,
       evicting: 0,
+      releasing: 0,
+      adopting: 0,
       restoring: 0,
+      handed_off: 0,
+      handoff_failed: 0,
       shedding: null,
       residents: ["a"],
       published: ["a"],
@@ -6967,8 +7113,13 @@ Deno.test("celld publishes before routing and cleanup releases residency", async
     assertEquals(await settledState(origin), {
       ownership: "memory",
       occupied: 0,
+      quiescing: 0,
       evicting: 0,
+      releasing: 0,
+      adopting: 0,
       restoring: 0,
+      handed_off: 0,
+      handoff_failed: 0,
       shedding: null,
       residents: [],
       published: [],
@@ -6993,8 +7144,13 @@ Deno.test("celld publish failure never leaks a resident route and retries cleanl
     assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 0,
+      quiescing: 0,
       evicting: 0,
+      releasing: 0,
+      adopting: 0,
       restoring: 0,
+      handed_off: 0,
+      handoff_failed: 0,
       shedding: null,
       residents: [],
       published: [],
@@ -7008,8 +7164,13 @@ Deno.test("celld publish failure never leaks a resident route and retries cleanl
     assertEquals(await strictState(origin), {
       ownership: "memory",
       occupied: 1,
+      quiescing: 0,
       evicting: 0,
+      releasing: 0,
+      adopting: 0,
       restoring: 0,
+      handed_off: 0,
+      handoff_failed: 0,
       shedding: null,
       residents: ["x"],
       published: ["x"],
@@ -7056,6 +7217,7 @@ Deno.test("celld reconciles a self-node lease create that committed before error
       expires_ms: lease.expires_ms,
       addr: lease.addr,
       peer_protocol: 2,
+      paced_handoff: true,
       ownership_index_generation: probePublicKey,
     });
     assert(

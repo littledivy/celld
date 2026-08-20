@@ -40,6 +40,11 @@ pub(crate) struct NodeLeaseWire {
     pub(crate) probe_public_key: String,
     #[serde(default)]
     pub(crate) peer_protocol: u16,
+    /// This node accepts a signed shutdown-adoption request and responds only
+    /// after it publishes the requested cell. The default keeps old node
+    /// records readable during a mixed-version rollout.
+    #[serde(default)]
+    pub(crate) paced_handoff: bool,
     #[serde(default, rename = "ownership_index_generation")]
     pub(crate) generation: String,
     /// The folded node log: absent until the
@@ -305,6 +310,7 @@ impl BucketOwnership {
                     rss_bytes: lease.load.rss_bytes,
                     in_use_bytes: lease.load.in_use_bytes,
                     pressured: lease.load.pressured,
+                    paced_handoff: lease.paced_handoff,
                 },
             ))
         }))
@@ -388,6 +394,7 @@ impl BucketOwnership {
             addr: record.addr.clone(),
             probe_public_key: self.probe_public_key.clone(),
             peer_protocol: record.peer_protocol,
+            paced_handoff: true,
             generation: record.generation.clone(),
             load: process_load(&self.live),
             // The CORE's lease writes carry the folded log through

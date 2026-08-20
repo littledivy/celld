@@ -52,9 +52,11 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ADMISSION_WAIT_MS",
         "CELLD_ALARM_RESIDENT_MS",
         "CELLD_ASSET_CACHE_BYTES",
+        "CELLD_DRAIN_TOKEN_WAIT_MS",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
         "CELLD_MAX_RESIDENT_CELLS",
         "CELLD_MAX_RSS_MB",
+        "CELLD_READY_FLEET_GATE_MS",
     ] {
         optional::<u64>(name)?;
     }

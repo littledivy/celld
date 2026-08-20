@@ -270,31 +270,68 @@ public internet. See the [security](security.md) page for the complete boundary.
 celld shuts a node down gracefully on SIGTERM or SIGINT, and these are the
 signals `systemctl stop`, `docker stop`, and a Kubernetes pod delete send.
 The `/__celld/health` path reports the node as unhealthy, so a load balancer
-stops routing to it. The node
-answers each new request with a 503 and closes the connection, so a client
-retries on a healthy node. The node then hands every resident cell to a
-peer by releasing its ownership, and it finishes the requests already in
-flight. A cell that serves a request is handed off when that request
-finishes. A peer takes over each released cell at once, so the node leaves
-without the takeover gap of an abrupt kill.
+stops public routing to it. New public requests receive a 503 response, and
+celld closes each connection so the client can retry on a healthy node.
+The node finishes the public HTTP requests that it accepted before shutdown.
+It continues to accept authenticated peer traffic for cells that it has not
+handed off.
+
+The node reserves a batch of cells and stops new local routes to those cells.
+An accepted request stays local until it finishes, and a new request waits for
+the successor route. The node proves the batch durable and publishes one full
+snapshot of each closed database. The snapshot is an L9 object, so the
+successor does not replay the complete transaction history. Celld retains the
+remote L0 chain as an additive fallback.
+
+The node then releases each ownership record and asks a compatible peer to
+acquire it. The peer acknowledges the handoff after the ownership update. It
+keeps the cell dormant, so the handoff does not restore an unused runtime. A
+later request restores and starts the cell under the peer activation limit.
+The donor starts the next batch after each ownership acknowledgement.
+
+`CELLD_RELEASES` sets the maximum number of complete handoffs in progress.
+The default is 8. This limit covers activity cancellation, the durability
+proof, the final snapshot, the ownership release, and the successor ownership
+update. `CELLD_ACTIVATIONS` limits the demand-driven restore and startup work.
+
+`CELLD_SHUTDOWN_DRAIN_MS` sets the maximum interval without a completed
+handoff, and the default is 25000. Each successor acknowledgement starts this
+interval again. Therefore, a large handoff can continue while it makes
+progress. A same-node preserve operation uses this value as its total drain
+limit because it has no successor acknowledgements.
+
+Simultaneous stop signals do not flood the surviving nodes. A draining node
+claims a fleet drain token in the bucket before it releases cells, so
+concurrent donors hand off one node at a time. A donor that cannot claim the
+token within `CELLD_DRAIN_TOKEN_WAIT_MS` milliseconds proceeds without it,
+because the orchestrator grace is finite. The default is 30000, and `0`
+disables the token. The token is advisory: a dead holder's claim expires,
+and a handoff without the token is still safe.
+
+A fresh process also holds its first healthy response until the fleet is
+settled. The process reports healthy immediately when no donor is
+mid-handoff. Otherwise, it waits up to `CELLD_READY_FLEET_GATE_MS`
+milliseconds and then reports healthy with a `ready_gate_expired` event. The
+default is 120000, and `0` disables the gate. An orchestrator that waits for
+readiness therefore cannot replace the next node before the fleet absorbs
+the previous handoff. After the first healthy response, fleet state does not
+remove readiness again.
+
+You must set a longer orchestrator stop grace, such as systemd
+`TimeoutStopSec` or Kubernetes `terminationGracePeriodSeconds`. The grace must
+cover the drain-token wait, the expected complete handoff, and one
+no-progress interval. Otherwise, the orchestrator can send SIGKILL before
+celld completes the handoff.
 
 The internal listener continues to accept `/state` requests during the drain.
-The response reports the `occupied`, `evicting`, and `restoring` values. The
-public health response identifies the active drain with a 503 status.
-
-The handoff runs at most `CELLD_RELEASES` releases at the same time, and
-the default is 128. This bound keeps a node with many cells from flooding
-the object store at shutdown. `CELLD_SHUTDOWN_DRAIN_MS` bounds the whole
-drain, and its default is 25000. The node exits when the handoff and the
-in-flight requests finish, or when this many milliseconds pass, whichever
-is first — an idle node exits immediately. You must set it below the stop
-grace of your orchestrator, such as systemd `TimeoutStopSec` or Kubernetes
-`terminationGracePeriod`, so the orchestrator does not send SIGKILL.
+The response reports the handoff and restore counters. The public health
+response identifies the active drain with a 503 status.
 
 To roll out a new version, use the rolling update of your orchestrator:
 stop each node with SIGTERM, wait for its replacement to report healthy,
-then move to the next node. celld has no rollout command, because the
-health signal lets the orchestrator pace the roll.
+then move to the next node. celld paces the cell handoffs inside each node
+shutdown, and the first-readiness gate paces the update against fleet
+recovery, so a deployer does not need a separate fleet-level handoff gate.
 
 The upgrade from v0.1.0 to v0.2.0 must not be a rolling update. Stop
 every v0.1.0 node, then start the v0.2.0 nodes. Two changes require
@@ -382,8 +419,8 @@ For the full list, run `celld -h`. This table shows the primary settings:
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, applied to the memory that the cells hold (default: 80% of the available memory; 0 disables the threshold and the absolute cap) |
 | `CELLD_OUTPUT_GATE` | The default is `1`, so celld proves each write durable before it acknowledges the write. Set `0` to remove the replication wait and accept possible loss of an acknowledged write |
 | `CELLD_LTX_COMPACTION` | The default is `1`: celld creates additive L1 objects, and a takeover reads tens of objects instead of thousands. Set `0` on every node of a mixed fleet until all nodes can read v0.5.2 block objects, because an old reader cannot take over a cell after its first L1 publication |
-| `CELLD_LTX_COMPACTION_MIN_TXIDS` | The durable TXID distance that queues an L1 attempt (default: 256) |
-| `CELLD_LTX_COMPACTIONS` | The node-wide limit for concurrent L1 attempts (default: 2) |
+| `CELLD_LTX_COMPACTION_MIN_TXIDS` | The durable TXID distance that queues a background L1 attempt (default: 256) |
+| `CELLD_LTX_COMPACTIONS` | The node-wide limit for concurrent background L1 attempts (default: 2). `CELLD_RELEASES` bounds final handoff snapshots |
 | `CELLD_VAR_*`, `CELLD_VARS_FILE` | Worker variable overrides |
 | `RUST_LOG` | The runtime log filter |
 

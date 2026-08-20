@@ -18,14 +18,16 @@ use crate::wake::WakeFlusher;
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
+const REMOTE_COMPLETION_TTL: Duration = Duration::from_secs(60);
+const MAX_REMOTE_PENDING_ABORTS: usize = 65_536;
+const MAX_REMOTE_COMPLETIONS: usize = 65_536;
 
 /// How often the isolate pool gives back what it no longer needs.
 const REAP_INTERVAL: Duration = Duration::from_secs(30);
@@ -75,6 +77,99 @@ pub fn write_clean_reload_marker(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum RemoteRequestState {
+    PendingAbort(Instant),
+    Active,
+    Completed(Instant),
+}
+
+#[derive(Default)]
+struct RemoteRequestRegistry {
+    states: HashMap<js::RequestId, RemoteRequestState>,
+    pending: VecDeque<(Instant, js::RequestId)>,
+    completed: VecDeque<(Instant, js::RequestId)>,
+}
+
+impl RemoteRequestRegistry {
+    fn prune(&mut self) {
+        while self.pending.len() > MAX_REMOTE_PENDING_ABORTS
+            || self
+                .pending
+                .front()
+                .is_some_and(|(created, _)| created.elapsed() >= REMOTE_ABORT_TTL)
+        {
+            let (created, request) = self.pending.pop_front().expect("checked pending abort");
+            if matches!(
+                self.states.get(&request),
+                Some(RemoteRequestState::PendingAbort(current)) if *current == created
+            ) {
+                self.states.remove(&request);
+            }
+        }
+        while self.completed.len() > MAX_REMOTE_COMPLETIONS
+            || self
+                .completed
+                .front()
+                .is_some_and(|(created, _)| created.elapsed() >= REMOTE_COMPLETION_TTL)
+        {
+            let (created, request) = self.completed.pop_front().expect("checked completion");
+            if matches!(
+                self.states.get(&request),
+                Some(RemoteRequestState::Completed(current)) if *current == created
+            ) {
+                self.states.remove(&request);
+            }
+        }
+    }
+
+    fn pending_abort(&mut self, request: js::RequestId) {
+        let created = Instant::now();
+        self.states
+            .insert(request, RemoteRequestState::PendingAbort(created));
+        self.pending.push_back((created, request));
+    }
+
+    fn completed(&mut self, request: js::RequestId) {
+        let created = Instant::now();
+        self.states
+            .insert(request, RemoteRequestState::Completed(created));
+        self.completed.push_back((created, request));
+        self.prune();
+    }
+
+    /// Record that `request` has been handed to a cell isolate.
+    fn active(&mut self, request: js::RequestId) {
+        self.states.insert(request, RemoteRequestState::Active);
+    }
+
+    /// Record that a hang-up wants `request` abandoned, and report whether the
+    /// caller still has to fire the abort.
+    ///
+    /// An `Active` fetch is tombstoned here instead of being left in place.
+    /// `fetch_cell` is what normally retires an id, but a caller that
+    /// disconnects mid-fetch has that future dropped underneath it, so the
+    /// retiring `completed()` never runs. `prune` reclaims only the ids it can
+    /// reach through `pending` or `completed`, so without this tombstone the
+    /// entry stays in `states` for the life of the process, and one routine
+    /// disconnect leaks one entry. A `fetch_cell` that does outlive the abort
+    /// enqueues a fresher tombstone, and `prune`'s generation guard discards
+    /// the stale enqueue without disturbing the live entry.
+    fn aborting(&mut self, request: js::RequestId) -> bool {
+        match self.states.get(&request).copied() {
+            Some(RemoteRequestState::Active) => {
+                self.completed(request);
+                true
+            }
+            Some(RemoteRequestState::Completed(_) | RemoteRequestState::PendingAbort(_)) => false,
+            None => {
+                self.pending_abort(request);
+                false
+            }
+        }
+    }
+}
+
 fn require_cell_scope_capacity(data_dir: &Path) -> anyhow::Result<()> {
     asyncrt::fs()
         .create_dir_all(data_dir)
@@ -98,10 +193,6 @@ pub(crate) fn require_cell_scope_name_max(name_max: usize) -> anyhow::Result<()>
         celld_logic::cell::MAX_CELL_SCOPE
     );
     Ok(())
-}
-
-fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
-    aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
 }
 
 /// The isolate pool's limits, built from the environment here because the
@@ -224,7 +315,7 @@ pub struct RuntimeManager {
     alarm_reporter: AlarmReporter,
     /// A peer abort can arrive before the forwarded fetch. The tombstone and
     /// cell enqueue share this lock so neither ordering can lose cancellation.
-    remote_aborts: Arc<Mutex<HashMap<js::RequestId, Instant>>>,
+    remote_requests: Arc<Mutex<RemoteRequestRegistry>>,
     data_dir: Arc<PathBuf>,
     default_do_class: Option<Arc<str>>,
     replication: Option<Replication>,
@@ -312,13 +403,22 @@ impl CellHost {
         epoch: u64,
         evict: bool,
         preserve_local: bool,
-    ) {
+    ) -> anyhow::Result<()> {
         match self {
             Self::V8(runtime) => runtime.stop_cell(cell, epoch, evict, preserve_local).await,
             #[cfg(all(test, celld_internal_tests))]
             Self::Scripted(runtime) => {
                 runtime.stop_cell(cell, epoch, evict, preserve_local).await;
+                Ok(())
             }
+        }
+    }
+
+    pub(crate) fn abort_fetch(&self, cell: &str, request_id: js::RequestId) {
+        match self {
+            Self::V8(runtime) => runtime.abort_fetch(cell, request_id),
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(_) => {}
         }
     }
 
@@ -508,7 +608,7 @@ impl Replication {
         self.ltx.await_durable(cell, epoch, position).await
     }
 
-    async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) {
+    async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) -> anyhow::Result<()> {
         self.ltx.evict(cell, epoch, preserve_local).await
     }
 
@@ -667,7 +767,7 @@ impl RuntimeManager {
             cell_configs: Arc::new(cell_configs),
             cells,
             alarm_reporter,
-            remote_aborts: Arc::new(Mutex::new(HashMap::new())),
+            remote_requests: Arc::new(Mutex::new(RemoteRequestRegistry::default())),
             data_dir: Arc::new(data_dir),
             default_do_class,
             replication,
@@ -917,7 +1017,7 @@ impl RuntimeManager {
                 let runtime = self.clone();
                 let replication = replication.clone();
                 async move {
-                    runtime.stop_cell(&cell.id, cell.epoch, false, true).await;
+                    runtime.stop_cell(&cell.id, cell.epoch, false, true).await?;
                     replication.close_for_reload(&cell.id, cell.epoch)
                 }
             })
@@ -1085,7 +1185,13 @@ impl RuntimeManager {
         Ok(())
     }
 
-    pub async fn stop_cell(&self, cell: &str, epoch: u64, evict: bool, preserve_local: bool) {
+    pub async fn stop_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        evict: bool,
+        preserve_local: bool,
+    ) -> anyhow::Result<()> {
         let mut stopped = Vec::new();
         {
             let mut cells = self.cells.lock().expect("cell registry poisoned");
@@ -1136,13 +1242,17 @@ impl RuntimeManager {
             // database without another durability attempt, while every other
             // stop releases the handle and keeps its files for reactivation.
             if evict {
-                replication.evict(cell, epoch, preserve_local).await;
+                // A failed final sync leaves the handle and files in place.
+                // This call is therefore intentionally retryable after the
+                // runtime itself has already stopped.
+                replication.evict(cell, epoch, preserve_local).await?;
             } else if preserve_local {
                 replication.release(cell, epoch);
             } else {
                 replication.ltx.discard(cell, epoch);
             }
         }
+        Ok(())
     }
 
     pub async fn fetch_cell(
@@ -1176,11 +1286,19 @@ impl RuntimeManager {
             order,
         };
         if let Some(request_id) = request_id {
-            let mut aborts = self.remote_aborts.lock().expect("abort registry poisoned");
-            prune_remote_aborts(&mut aborts);
-            if aborts.remove(&request_id).is_some() {
+            let mut requests = self
+                .remote_requests
+                .lock()
+                .expect("request registry poisoned");
+            requests.prune();
+            if matches!(
+                requests.states.remove(&request_id),
+                Some(RemoteRequestState::PendingAbort(_))
+            ) {
+                requests.completed(request_id);
                 return Err(anyhow!("the client disconnected before dispatch"));
             }
+            requests.active(request_id);
         }
         tokio::spawn(drive_cell(
             isolate,
@@ -1201,14 +1319,15 @@ impl RuntimeManager {
                 }
             },
             _ => receive.await,
-        }
-        .context("cell isolate dropped response")?;
+        };
         if let Some(request_id) = request_id {
-            self.remote_aborts
+            let mut requests = self
+                .remote_requests
                 .lock()
-                .expect("abort registry poisoned")
-                .remove(&request_id);
+                .expect("request registry poisoned");
+            requests.completed(request_id);
         }
+        let result = result.context("cell isolate dropped response")?;
         js::drain_arm_gates(&scope)
             .await
             .map_err(|error| anyhow!(error))?;
@@ -1222,11 +1341,16 @@ impl RuntimeManager {
     /// carrying the `select!` dies in the same instant as the signal. A caller
     /// that learns about the hang-up in a destructor has to say so directly.
     pub fn abort_fetch(&self, cell: &str, request_id: js::RequestId) {
-        let mut aborts = self.remote_aborts.lock().expect("abort registry poisoned");
-        prune_remote_aborts(&mut aborts);
-        aborts.insert(request_id, Instant::now());
-        drop(aborts);
-        js::abort_request(request_id);
+        let mut requests = self
+            .remote_requests
+            .lock()
+            .expect("request registry poisoned");
+        requests.prune();
+        let abort = requests.aborting(request_id);
+        drop(requests);
+        if abort {
+            js::abort_request(request_id);
+        }
         let _ = cell;
     }
 
@@ -2223,4 +2347,9 @@ pub(crate) async fn drive_cell(
 
 fn path_text(path: &Path) -> &str {
     path.to_str().expect("celld data path must be UTF-8")
+}
+
+#[cfg(all(test, celld_internal_tests))]
+mod remote_requests_private {
+    include!(env!("CELLD_CONFORMANCE_REMOTE_REQUESTS_TESTS"));
 }

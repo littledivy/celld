@@ -298,6 +298,11 @@ TUNING:
                                   (default: on)
   CELLD_TTL_MS                    Node lease lifetime (default: 10000)
   CELLD_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
+  CELLD_SHUTDOWN_DRAIN_MS         Shutdown handoff no-progress interval (default: 25000)
+  CELLD_DRAIN_TOKEN_WAIT_MS       Drain-token wait before an unserialized
+                                  handoff (default: 30000; 0 disables)
+  CELLD_READY_FLEET_GATE_MS       First-readiness wait for a settled fleet
+                                  (default: 120000; 0 disables)
   CELLD_IDLE_EVICT_S              Idle-cell eviction age (disabled unless set)
   CELLD_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
   CELLD_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission

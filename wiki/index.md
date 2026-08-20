@@ -119,17 +119,14 @@ can fence, and what the probe deliberately skips),
 [`cron-triggers.md`](designs/cron-triggers.md) (the `scheduled` handler on a
 reserved cell's alarm, and why single firing needed nothing new).
 
-Implemented but not yet validated live:
-[`azure-support.md`](designs/azure-support.md) (the `az://` backend — the
-conditional-write contract awaits a run against a real Azure account, and its
-live checklist is in the record).
-
 Open: [`coordination-hardening.md`](designs/coordination-hardening.md) (the
 tracker for the Cellarium and TLA+ review findings),
 [`ltx-compaction.md`](designs/ltx-compaction.md) (the Litestream-aligned
 compactor, retention, and epoch-GC plan),
 [`zero-downtime-upgrades.md`](designs/zero-downtime-upgrades.md) (portable
 binary replacement and live application-version transition),
+[`celld-native-rollout-pacing.md`](designs/celld-native-rollout-pacing.md)
+(the engine-owned drain serialization and first-readiness gate),
 [`wake-entry-consume.md`](designs/wake-entry-consume.md),
 [`d1.md`](designs/d1.md) (a SQL binding onto a reserved cell, and the five
 parts of it that are not thin),

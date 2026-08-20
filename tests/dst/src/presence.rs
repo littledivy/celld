@@ -213,6 +213,8 @@ fn lifecycle_activity_is_a_replayable_projection_of_core_decisions() {
             expired_owner_leases: 1,
             restored: 0,
             advanced_epochs: 1,
+            handed_off: 0,
+            handoff_failed: 0,
         }
     );
     one(on_event(

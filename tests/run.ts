@@ -19,6 +19,7 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_OWNERSHIP_TESTS: `${runtimeRoot}/p0/perf/capacity_lookup.rs`,
   CELLD_CONFORMANCE_WEBSOCKET_REGISTRY_TESTS: `${runtimeRoot}/p0/runtime/websocket_registration.rs`,
   CELLD_CONFORMANCE_CALL_ORDER_TESTS: `${runtimeRoot}/p0/runtime/call_order.rs`,
+  CELLD_CONFORMANCE_REMOTE_REQUESTS_TESTS: `${runtimeRoot}/p0/runtime/remote_requests.rs`,
   CELLD_CONFORMANCE_TUNNEL_CANCEL_TESTS: `${runtimeRoot}/p0/runtime/tunnel_cancel.rs`,
   CELLD_CONFORMANCE_SOCKET_CANCEL_TESTS: `${runtimeRoot}/p0/runtime/socket_cancel.rs`,
   CELLD_CONFORMANCE_PRESENCE_CANCEL_TESTS: `${runtimeRoot}/p0/runtime/presence_cancel.rs`,

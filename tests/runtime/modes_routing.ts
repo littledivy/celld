@@ -119,6 +119,9 @@ export async function liveOwnerRoutingDoesNotCauseTakeover(): Promise<void> {
     // which the fleet default (2026-08-14) legitimately skips.
     CELLD_DURABILITY: "bucket",
     CELLD_CLOUD_RESTART_ON_DEPLOY: "0",
+    // This long routing matrix restarts the same logical owner to exercise
+    // local epoch reuse. Paced fleet handoff has a focused process test.
+    CELLD_PACED_HANDOFF: "off",
     AWS_ACCESS_KEY_ID: "standalone-access",
     AWS_SECRET_ACCESS_KEY: "standalone-secret",
     AWS_REGION: "auto",

@@ -53,6 +53,7 @@ pub mod control_plane;
 pub mod d1_cli;
 pub mod dead_node_gc;
 pub mod deploy;
+pub mod drain_token;
 pub mod env_vars;
 /// Test-only SQLite VFS fault and persistence instrumentation.
 ///

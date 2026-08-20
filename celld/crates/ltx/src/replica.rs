@@ -37,6 +37,11 @@
 //!   [`calc_restore_plan`] honors a target TXID (used by tests), but the
 //!   timestamp path and `RestoreOptions` surface stay minimal for the one-shot.
 
+// Restore phase durations are diagnostics in this stand-alone public crate.
+// They do not enter a celld World decision, and celld injects its scheduling
+// facilities at the engine boundary.
+#![allow(clippy::disallowed_methods)]
+
 use crate::client::ReplicaClient;
 use crate::db::Db;
 use crate::error::{new_ltx_error, Error, Result};
@@ -45,10 +50,10 @@ use crate::{Pos, TXID};
 use futures_util::stream;
 use futures_util::StreamExt;
 use futures_util::TryStreamExt;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Semaphore;
 
 /// Keep enough reads in flight to hide an object store's round-trip latency,
@@ -62,6 +67,10 @@ const RESTORE_DOWNLOAD_CONCURRENCY: usize = 64;
 /// [`calc_restore_plan`] still probes it first so the algorithm stays a faithful
 /// port that works the moment compaction is added.
 pub use crate::compaction_level::SNAPSHOT_LEVEL;
+
+/// The number of compaction levels that one restore-plan calculation can list
+/// concurrently. A caller-supplied semaphore still bounds all remote requests.
+const RESTORE_PLAN_CONCURRENCY: usize = SNAPSHOT_LEVEL as usize + 1;
 
 /// Whether a sync error means the cached replica position can no longer be
 /// trusted and must be re-derived from the store on the next sync.
@@ -409,6 +418,15 @@ pub struct RestorePlanStats {
     pub by_level: BTreeMap<i32, usize>,
 }
 
+/// Wall-clock phases for one successful restore.
+#[derive(Debug, Clone)]
+pub struct RestoreTimingStats {
+    pub plan: RestorePlanStats,
+    pub plan_us: u64,
+    pub download_us: u64,
+    pub apply_us: u64,
+}
+
 /// Restores a database like [`restore`], but downloads independent LTX files
 /// concurrently. All restores that share `download_slots` share one hard I/O
 /// ceiling, so a cold cohort cannot multiply the limit per cell.
@@ -436,8 +454,64 @@ pub async fn restore_with_host_and_download_slots<C: ReplicaClient>(
     host: crate::LtxHost,
     download_slots: Arc<Semaphore>,
 ) -> Result<RestorePlanStats> {
-    let output_path = output_path.as_ref();
+    Ok(
+        restore_timed_with_host_and_download_slots(client, output_path, txid, host, download_slots)
+            .await?
+            .plan,
+    )
+}
 
+/// Restores a database and reports the plan, download, and local apply times.
+pub async fn restore_timed_with_download_slots<C: ReplicaClient>(
+    client: &C,
+    output_path: impl AsRef<Path>,
+    txid: TXID,
+    download_slots: Arc<Semaphore>,
+) -> Result<RestoreTimingStats> {
+    restore_timed_with_host_and_download_slots(
+        client,
+        output_path,
+        txid,
+        crate::LtxHost::default(),
+        download_slots,
+    )
+    .await
+}
+
+/// Restores a database through an injected local filesystem and reports the
+/// plan, download, and local apply times.
+pub async fn restore_timed_with_host_and_download_slots<C: ReplicaClient>(
+    client: &C,
+    output_path: impl AsRef<Path>,
+    txid: TXID,
+    host: crate::LtxHost,
+    download_slots: Arc<Semaphore>,
+) -> Result<RestoreTimingStats> {
+    let output_path = output_path.as_ref();
+    ensure_restore_output_absent(&host, output_path)?;
+    let plan_started = Instant::now();
+    let infos = calc_restore_plan_with_slots(client, txid, download_slots.clone()).await?;
+    let plan_us = plan_started.elapsed().as_micros() as u64;
+    restore_from_plan_inner(client, output_path, infos, host, download_slots, plan_us).await
+}
+
+/// Restores a database from a plan which [`calc_restore_plan`] produced.
+///
+/// This path lets a caller reuse the exact plan that fixed an epoch seal. It
+/// therefore avoids a second remote listing before it downloads the files.
+pub async fn restore_from_plan_with_download_slots<C: ReplicaClient>(
+    client: &C,
+    output_path: impl AsRef<Path>,
+    plan: Vec<FileInfo>,
+    download_slots: Arc<Semaphore>,
+) -> Result<RestoreTimingStats> {
+    let output_path = output_path.as_ref();
+    let host = crate::LtxHost::default();
+    ensure_restore_output_absent(&host, output_path)?;
+    restore_from_plan_inner(client, output_path, plan, host, download_slots, 0).await
+}
+
+fn ensure_restore_output_absent(host: &crate::LtxHost, output_path: &Path) -> Result<()> {
     // Ensure output path does not already exist (replica.go:591-595).
     match host.metadata(output_path) {
         Ok(_) => {
@@ -452,10 +526,17 @@ pub async fn restore_with_host_and_download_slots<C: ReplicaClient>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    Ok(())
+}
 
-    // Build the restore plan (replica.go:611).
-    let infos = calc_restore_plan(client, txid).await?;
-
+async fn restore_from_plan_inner<C: ReplicaClient>(
+    client: &C,
+    output_path: &Path,
+    infos: Vec<FileInfo>,
+    host: crate::LtxHost,
+    download_slots: Arc<Semaphore>,
+    plan_us: u64,
+) -> Result<RestoreTimingStats> {
     // Validate the whole plan before starting I/O. An invalid later entry must
     // not cause a partial download burst before the restore fails.
     for info in &infos {
@@ -486,6 +567,7 @@ pub async fn restore_with_host_and_download_slots<C: ReplicaClient>(
     // Files are independent reads. `buffered` overlaps them but yields them in
     // plan order, which preserves the compactor input contract. The shared
     // semaphore is the node-level ceiling across every concurrent restore.
+    let download_started = Instant::now();
     let files: Vec<Vec<u8>> = stream::iter(infos)
         .map(|info| {
             let download_slots = download_slots.clone();
@@ -503,12 +585,14 @@ pub async fn restore_with_host_and_download_slots<C: ReplicaClient>(
         .buffered(RESTORE_DOWNLOAD_CONCURRENCY)
         .try_collect()
         .await?;
+    let download_us = download_started.elapsed().as_micros() as u64;
 
     if files.is_empty() {
         return Err(Error::Other("no matching backup files available".into()));
     }
 
     // Merge the files (compactor) and reconstruct the SQLite database image.
+    let apply_started = Instant::now();
     let image = build_database_image(&files)?;
 
     // Create the parent directory if needed (replica.go:649-655).
@@ -521,8 +605,14 @@ pub async fn restore_with_host_and_download_slots<C: ReplicaClient>(
     // Output to a temp file & atomically rename (replica.go:657-694).
     let tmp_output_path = append_ext(output_path, "tmp");
     write_file_atomic(&host, &tmp_output_path, output_path, &image)?;
+    let apply_us = apply_started.elapsed().as_micros() as u64;
 
-    Ok(stats)
+    Ok(RestoreTimingStats {
+        plan: stats,
+        plan_us,
+        download_us,
+        apply_us,
+    })
 }
 
 /// Returns the ordered list of LTX files needed to restore the database at
@@ -535,23 +625,43 @@ pub async fn restore_with_host_and_download_slots<C: ReplicaClient>(
 /// snapshot anchor lives at L0 (MinTXID==1) and the only cursor with files is
 /// level 0, so the result is the contiguous chain `1..=N` (capped at `txid`).
 pub async fn calc_restore_plan<C: ReplicaClient>(client: &C, txid: TXID) -> Result<Vec<FileInfo>> {
+    calc_restore_plan_with_slots(
+        client,
+        txid,
+        Arc::new(Semaphore::new(RESTORE_PLAN_CONCURRENCY)),
+    )
+    .await
+}
+
+/// Calculates a restore plan while a shared semaphore bounds remote listings.
+pub async fn calc_restore_plan_with_slots<C: ReplicaClient>(
+    client: &C,
+    txid: TXID,
+    request_slots: Arc<Semaphore>,
+) -> Result<Vec<FileInfo>> {
     let mut infos: Vec<FileInfo> = Vec::new();
 
-    // One listing per level, issued CONCURRENTLY: the plan consumes every
-    // level's listing regardless, and a serial walk costs one storage
-    // round trip per level — measured as the whole eviction durability
-    // proof and most of a cold restore's planning time on a real object
-    // store. The consumption order below is unchanged.
-    let level_lists = futures_util::future::join_all(
-        (0..=SNAPSHOT_LEVEL).map(|level| client.ltx_files(level, TXID(0))),
-    )
-    .await;
-    let mut level_lists: Vec<Vec<FileInfo>> = level_lists
-        .into_iter()
-        .collect::<Result<Vec<Vec<FileInfo>>>>()?;
-    let snapshot_files = level_lists
-        .pop()
-        .expect("SNAPSHOT_LEVEL listing is always requested");
+    // Every level is independent. List them together instead of paying ten
+    // object-store round trips in series. The shared request slots keep a cold
+    // cohort from multiplying this fan-out by its activation count.
+    let levels: Vec<(i32, Vec<FileInfo>)> = stream::iter((0..=SNAPSHOT_LEVEL).rev())
+        .map(|level| {
+            let request_slots = request_slots.clone();
+            async move {
+                let _permit = request_slots
+                    .acquire_owned()
+                    .await
+                    .expect("restore request semaphore closed");
+                Ok::<_, Error>((level, client.ltx_files(level, TXID(0)).await?))
+            }
+        })
+        .buffered(RESTORE_PLAN_CONCURRENCY)
+        .try_collect()
+        .await?;
+    let mut levels = levels.into_iter().collect::<BTreeMap<_, _>>();
+
+    // Start with the latest snapshot before the target TXID (replica.go:1430-1452).
+    let snapshot_files = levels.remove(&SNAPSHOT_LEVEL).unwrap_or_default();
     let mut snapshot: Option<FileInfo> = None;
     for info in snapshot_files {
         if txid != TXID(0) && info.max_txid > txid {
@@ -575,8 +685,8 @@ pub async fn calc_restore_plan<C: ReplicaClient>(client: &C, txid: TXID) -> Resu
 
     // Build a cursor per level, highest level first (replica.go:1463-1473).
     let mut cursors: Vec<RestoreLevelCursor> = Vec::with_capacity((max_level + 1) as usize);
-    for _ in (0..=max_level).rev() {
-        let files = level_lists.pop().expect("one listing per level");
+    for level in (0..=max_level).rev() {
+        let files = levels.remove(&level).unwrap_or_default();
         cursors.push(RestoreLevelCursor::new(files));
     }
 
@@ -800,13 +910,29 @@ fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
         } else {
             page_size = Some(header.page_size);
         }
-        commit = Some(header.commit);
+        let previous_commit = commit.unwrap_or(0);
+        if header.commit > previous_commit {
+            let present: HashSet<u32> = pages.iter().map(|(pgno, _)| *pgno).collect();
+            let lock = ltx::lock_pgno(header.page_size);
+            for pgno in (previous_commit + 1)..=header.commit {
+                if pgno != lock && !present.contains(&pgno) && !merged.contains_key(&pgno) {
+                    return Err(Error::Other(
+                        format!(
+                            "missing newly committed page {pgno} in LTX transaction {} (database grew from {previous_commit} to {} pages)",
+                            header.max_txid, header.commit,
+                        )
+                        .into(),
+                    ));
+                }
+            }
+        }
 
         // Inputs arrive oldest to newest, so moving each page into the map makes
         // the latest input win without a second staging collection or clone.
         for (pgno, data) in pages {
             merged.insert(pgno, data);
         }
+        commit = Some(header.commit);
     }
 
     let (Some(page_size), Some(commit)) = (page_size, commit) else {
@@ -1150,6 +1276,71 @@ mod tests {
         assert_eq!(txids2, vec![1, 2], "plan capped at the target TXID");
     }
 
+    struct ConcurrentListClient {
+        active: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ReplicaClient for ConcurrentListClient {
+        async fn ltx_files(&self, level: i32, _seek: TXID) -> Result<Vec<FileInfo>> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(if level == 0 {
+                vec![FileInfo {
+                    level,
+                    min_txid: TXID(1),
+                    max_txid: TXID(1),
+                    size: ltx::HEADER_SIZE as i64,
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            })
+        }
+
+        async fn open_ltx_file(&self, _: i32, _: TXID, _: TXID) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+
+        async fn write_ltx_file(&self, _: i32, _: TXID, _: TXID, _: &[u8]) -> Result<FileInfo> {
+            unreachable!()
+        }
+
+        async fn delete_ltx_files(&self, _: &[FileInfo]) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn delete_all(&self) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn calc_restore_plan_lists_levels_concurrently_with_a_shared_bound() {
+        use std::sync::atomic::Ordering;
+        let client = ConcurrentListClient {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let plan = calc_restore_plan_with_slots(&client, TXID(0), Arc::new(Semaphore::new(3)))
+            .await
+            .expect("plan");
+
+        assert_eq!(plan.len(), 1);
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst),
+            RESTORE_PLAN_CONCURRENCY
+        );
+        assert_eq!(client.peak.load(Ordering::SeqCst), 3);
+    }
+
     // After a continuity break, the L0-only capture loop re-emits a FULL snapshot
     // at a later TXID (MinTXID==1, MaxTXID==N) alongside the earlier per-txn
     // files. calc_restore_plan must select that wider snapshot (it extends the
@@ -1288,6 +1479,34 @@ mod tests {
         async fn delete_all(&self) -> Result<()> {
             self.inner.delete_all().await
         }
+    }
+
+    #[tokio::test]
+    async fn prepared_restore_does_not_list_the_replica_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner =
+            FileReplicaClient::new(dir.path().join("replica").to_string_lossy().into_owned());
+        let snapshot = build_snapshot_ltx(TXID(1), 512, 2);
+        inner
+            .write_ltx_file(0, TXID(1), TXID(1), &snapshot)
+            .await
+            .expect("write snapshot");
+        let plan = calc_restore_plan(&inner, TXID(0)).await.expect("plan");
+        let client = FaultyClient::poisoning_list(inner);
+        let output = dir.path().join("restored.db");
+
+        let stats = restore_from_plan_with_download_slots(
+            &client,
+            &output,
+            plan,
+            Arc::new(Semaphore::new(4)),
+        )
+        .await
+        .expect("restore from prepared plan");
+
+        assert_eq!(stats.plan.objects, 1);
+        assert_eq!(stats.plan_us, 0);
+        assert_eq!(std::fs::read(output).expect("database").len(), 1024);
     }
 
     // The classifier that decides whether a sync error invalidates the cached

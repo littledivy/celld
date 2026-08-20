@@ -415,6 +415,8 @@ export async function sameWorkerServesAcrossRuntimeModes(
       expired_owner_leases: 0,
       restored: 0,
       advanced_epochs: 0,
+      handed_off: 0,
+      handoff_failed: 0,
     });
     const presenceDeadline = Date.now() + 5_000;
     while (

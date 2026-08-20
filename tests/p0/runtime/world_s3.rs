@@ -5,8 +5,8 @@
 // codecs and FollowerStore handlers, but it does not model HTTP or PeerAuth.
 
 use crate::actor::{
-    Actor, ActorIdentity, ActorInput, AdmissionLimits, AppHandle, CompletedEffect, Message,
-    StepOutput, TimerArm, TimerSlot, WebSocketFuture,
+    Actor, ActivityGuard, ActorIdentity, ActorInput, AdmissionLimits, AppHandle, CompletedEffect,
+    Message, DrainPinRegistry, StepOutput, TimerArm, TimerSlot, WebSocketFuture,
 };
 use crate::asyncrt::{self, Domain, IncarnationId, TaskHandle};
 use crate::bucket::{Bucket, StorageBackend};
@@ -353,6 +353,9 @@ impl FleetWorld {
                 output_gate: true,
                 max_outbound_websockets: DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
                 draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                public_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                drain_pins: DrainPinRegistry::default(),
                 follower: Some(follower.clone()),
                 trust_forwarded_headers: false,
             };
@@ -525,6 +528,9 @@ impl FleetWorld {
             output_gate: true,
             max_outbound_websockets: DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            public_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            drain_pins: DrainPinRegistry::default(),
             follower: Some(follower.clone()),
             trust_forwarded_headers: false,
         };
@@ -832,6 +838,17 @@ impl FleetWorld {
             idle_advances = 0;
         }
         Err(format!("task on node {index} exceeded {MAX_POLLS} polls"))
+    }
+
+    /// Open an activity guard on a node, inside that node's domain.
+    ///
+    /// The guard registers a drain pin, and the pin's age is measured from the
+    /// domain clock, so opening one from outside the domain has no clock to
+    /// read. Every caller goes through here rather than reaching for
+    /// `nodes[index].app` directly.
+    fn activity(&self, index: usize, request: u64, cell: String) -> ActivityGuard {
+        let domain = self.nodes[index].domain.clone();
+        domain.enter(|| self.nodes[index].app.activity(request, cell))
     }
 
     fn run_on<T, F>(&mut self, index: usize, label: &str, future: F) -> Result<T, String>
@@ -1817,9 +1834,7 @@ fn bucket_c1_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), Strin
     if routed.route != Route::Local {
         return Err(format!("local gate setup routed as {:?}", routed.route));
     }
-    let activity = world.nodes[0]
-        .app
-        .activity(routed.request, CELL_LOCAL.to_string());
+    let activity = world.activity(0, routed.request, CELL_LOCAL.to_string());
     let position = world.write_direct(0, CELL_LOCAL, 1)?;
     world.network.script([Delivery::Loss, Delivery::Loss]);
 
@@ -1876,9 +1891,7 @@ fn releasing_accounting_scenario(seed: u64, sabotage: bool) -> Result<(usize, St
     let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
     world.ensure_leases()?;
     let routed = world.route(0, "Counter:drain")?;
-    let activity = world.nodes[0]
-        .app
-        .activity(routed.request, "Counter:drain".to_string());
+    let activity = world.activity(0, routed.request, "Counter:drain".to_string());
     drop(activity);
     world.drain_actor_mailbox(0)?;
     world.nodes[0]
@@ -2011,9 +2024,7 @@ fn r2_crash_before_seal_scenario(seed: u64) -> Result<(Vec<String>, String), Str
     if routed.route != Route::Local {
         return Err("R2 origin did not route locally".to_string());
     }
-    let activity = world.nodes[0]
-        .app
-        .activity(routed.request, "Counter:r2".to_string());
+    let activity = world.activity(0, routed.request, "Counter:r2".to_string());
     let position = world.write_direct(0, "Counter:r2", 1)?;
     let expected = world.read_direct(0, "Counter:r2", 1)?;
     let prefix = "cells/Counter:r2/";
@@ -2158,9 +2169,7 @@ fn r4_takeover_rejects_ack_without_epoch_seal_scenario(
     let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     let routed = world.route(0, "Counter:r4")?;
-    let activity = world.nodes[0]
-        .app
-        .activity(routed.request, "Counter:r4".to_string());
+    let activity = world.activity(0, routed.request, "Counter:r4".to_string());
     let position = world.write_direct(0, "Counter:r4", 1)?;
     let expected = world.read_direct(0, "Counter:r4", 1)?;
     let app = world.nodes[0].app.clone();
@@ -2449,9 +2458,7 @@ fn split_brain_c1_scenario(seed: u64) -> Result<(bool, String), String> {
     if routed.route != Route::Local {
         return Err("split-brain origin did not route locally".to_string());
     }
-    let activity = world.nodes[0]
-        .app
-        .activity(routed.request, CELL.to_string());
+    let activity = world.activity(0, routed.request, CELL.to_string());
     let position = world.write_direct(0, CELL, 1)?;
     let expected = world.read_direct(0, CELL, 1)?;
     world.network.script([Delivery::Loss, Delivery::Loss]);
@@ -2478,12 +2485,8 @@ fn split_brain_c1_scenario(seed: u64) -> Result<(bool, String), String> {
     let new_route = world.route(1, CELL)?;
     let stale_route = world.route(0, CELL)?;
     let overlapped = new_route.route == Route::Local && stale_route.route == Route::Local;
-    let stale_activity = world.nodes[0]
-        .app
-        .activity(stale_route.request, CELL.to_string());
-    let new_activity = world.nodes[1]
-        .app
-        .activity(new_route.request, CELL.to_string());
+    let stale_activity = world.activity(0, stale_route.request, CELL.to_string());
+    let new_activity = world.activity(1, new_route.request, CELL.to_string());
 
     world.run_actor_effects(0)?;
     let old_released = world.drive_actor_call(0, gate)?.is_ok();
@@ -2560,9 +2563,7 @@ fn cross_node_cancellation_scenario(seed: u64) -> Result<(bool, String), String>
 
     let target = world.route(1, CELL)?;
     let target_local = target.route == Route::Local;
-    let activity = world.nodes[1]
-        .app
-        .activity(target.request, CELL.to_string());
+    let activity = world.activity(1, target.request, CELL.to_string());
     drop(activity);
     world.drain_actor_mailbox(1)?;
     world.trace.push(serde_json::json!({
@@ -2578,9 +2579,7 @@ fn drain_takeover_scenario(seed: u64) -> Result<(bool, String), String> {
     let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     let routed = world.route(0, CELL)?;
-    let activity = world.nodes[0]
-        .app
-        .activity(routed.request, CELL.to_string());
+    let activity = world.activity(0, routed.request, CELL.to_string());
     let position = world.write_direct(0, CELL, 1)?;
     world.await_durable(0, CELL, 1, position)?;
     let expected = world.read_direct(0, CELL, 1)?;
@@ -2624,9 +2623,7 @@ fn wake_orphan_scenario(seed: u64) -> Result<(bool, String), String> {
     let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     let routed = world.route(0, CELL)?;
-    let activity = world.nodes[0]
-        .app
-        .activity(routed.request, CELL.to_string());
+    let activity = world.activity(0, routed.request, CELL.to_string());
     let position = world.write_direct(0, CELL, 1)?;
     world.await_durable(0, CELL, 1, position)?;
     let expected = world.read_direct(0, CELL, 1)?;
@@ -2765,7 +2762,7 @@ fn fleet_seed_scenario(seed: u64) -> Result<(FleetSweepCover, String), String> {
         if routed.route != Route::Local {
             return Err(format!("seed {seed}: member {index} did not route locally"));
         }
-        let activity = world.nodes[index].app.activity(routed.request, cell);
+        let activity = world.activity(index, routed.request, cell);
         drop(activity);
         world.drain_actor_mailbox(index)?;
     }
@@ -2810,7 +2807,7 @@ fn fleet_seed_scenario(seed: u64) -> Result<(FleetSweepCover, String), String> {
     let routed = world
         .route(0, &cell)
         .map_err(|error| format!("seed {seed}: workload route: {error}"))?;
-    let activity = world.nodes[0].app.activity(routed.request, cell.clone());
+    let activity = world.activity(0, routed.request, cell.clone());
     let epoch = world.nodes[0]
         .host
         .published_epoch_for_test(&cell)

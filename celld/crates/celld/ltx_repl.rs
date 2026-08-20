@@ -195,11 +195,27 @@ struct CellCompaction {
     queued: AtomicBool,
     cancelled: AtomicBool,
     cancel: Notify,
+    /// Serializes threshold compaction with the final handoff snapshot. The
+    /// handoff path cancels background work, then waits here before it reads
+    /// the quiesced database image.
+    run: tokio::sync::Mutex<()>,
 }
 
 struct CompactionWork {
     cell: Weak<Cell>,
     queued_at_mono_ms: u64,
+}
+
+struct RemoteRestoreTiming {
+    started_mono_ms: u64,
+    from: u64,
+    source_lookup_us: u64,
+    plan_us: u64,
+    download_us: u64,
+    apply_us: u64,
+    objects: usize,
+    bytes: u64,
+    levels: String,
 }
 
 /// One resident cell's replication state: the `celld_ltx::Db` shadowing its WAL
@@ -637,7 +653,12 @@ impl LtxRepl {
     pub async fn epoch_replicated(&self, cell: &str, epoch: u64) -> bool {
         let client = self.client_for(cell, epoch);
         matches!(
-            replica::calc_restore_plan(&client, TXID(0)).await,
+            replica::calc_restore_plan_with_slots(
+                &client,
+                TXID(0),
+                self.restore_slots.clone(),
+            )
+            .await,
             Ok(plan) if !plan.is_empty()
         )
     }
@@ -702,6 +723,7 @@ impl LtxRepl {
             .flatten();
 
         let mut restored = resume_local;
+        let mut remote_restore = None;
         if resume_local {
             anyhow::ensure!(
                 is_file(&dst),
@@ -726,14 +748,20 @@ impl LtxRepl {
             // the drain folds, the healing pass repairs), so a permanent cap
             // turned ordering slips into permanent loss. Without it the
             // healed rows are simply picked up here.
-            if let Some(from) = self.highest_nonempty_epoch(cell).await? {
+            let remote_started_mono_ms = asyncrt::mono_ms();
+            let source_lookup_started_mono_ms = asyncrt::mono_ms();
+            let source_epoch = self.highest_nonempty_epoch(cell).await?;
+            let source_lookup_us = asyncrt::mono_ms()
+                .saturating_sub(source_lookup_started_mono_ms)
+                .saturating_mul(1_000);
+            if let Some(from) = source_epoch {
                 anyhow::ensure!(
                     from < epoch,
                     "refusing to restore {cell} from used epoch {from} into writer epoch {epoch}"
                 );
                 let client = self.client_for(cell, from);
                 let _ = self.ltx_host.remove_file(&dst);
-                let stats = replica::restore_with_host_and_download_slots(
+                let stats = replica::restore_timed_with_host_and_download_slots(
                     &client,
                     &dst,
                     TXID(0),
@@ -743,20 +771,23 @@ impl LtxRepl {
                 .await
                 .map_err(|error| anyhow!("restore {cell} e{from}: {error}"))?;
                 let levels = stats
+                    .plan
                     .by_level
                     .iter()
                     .map(|(level, count)| format!("L{level}:{count}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                info!(
-                    event = "restore_plan",
-                    cell,
-                    epoch = from,
-                    objects = stats.objects,
-                    bytes = stats.bytes,
-                    %levels,
-                    "computed restore plan"
-                );
+                remote_restore = Some(RemoteRestoreTiming {
+                    started_mono_ms: remote_started_mono_ms,
+                    from,
+                    source_lookup_us,
+                    plan_us: stats.plan_us,
+                    download_us: stats.download_us,
+                    apply_us: stats.apply_us,
+                    objects: stats.plan.objects,
+                    bytes: stats.plan.bytes,
+                    levels,
+                });
                 info!(cell, from, to = epoch, "restored remote replica");
                 restored = true;
             }
@@ -770,6 +801,7 @@ impl LtxRepl {
         // so the first sync skips the `calc_pos` listing that otherwise storms a
         // rate-limiting store. On the rare decode error we leave it unseeded and
         // fall back to that listing.
+        let db_open_started_mono_ms = asyncrt::mono_ms();
         let dst_ = dst.clone();
         let ltx_host = self.ltx_host.clone();
         let vfs_name = self.vfs_name.clone();
@@ -790,6 +822,29 @@ impl LtxRepl {
         })
         .await?
         .map_err(|error| anyhow!("open managed db {}: {error}", dst.display()))?;
+        let db_open_us = asyncrt::mono_ms()
+            .saturating_sub(db_open_started_mono_ms)
+            .saturating_mul(1_000);
+        if let Some(timing) = remote_restore {
+            info!(
+                event = "restore_plan",
+                cell,
+                epoch = timing.from,
+                to = epoch,
+                objects = timing.objects,
+                bytes = timing.bytes,
+                levels = %timing.levels,
+                total_us = asyncrt::mono_ms()
+                    .saturating_sub(timing.started_mono_ms)
+                    .saturating_mul(1_000),
+                source_lookup_us = timing.source_lookup_us,
+                plan_us = timing.plan_us,
+                download_us = timing.download_us,
+                apply_us = timing.apply_us,
+                db_open_us,
+                "computed restore plan"
+            );
+        }
         let mut replica = Replica::new(db, self.client_for(cell, epoch));
         if let Some(pos) = seed {
             replica.seed_pos(pos);
@@ -829,6 +884,7 @@ impl LtxRepl {
                 queued: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
                 cancel: Notify::new(),
+                run: tokio::sync::Mutex::new(()),
             }),
         });
         self.cells
@@ -953,27 +1009,48 @@ impl LtxRepl {
         }
     }
 
-    pub async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) {
-        // A final durability pass so no acknowledged write is stranded —
-        // and a FAILED pass refuses the eviction outright (fidelity
-        // audit, DRIFTED #3): removing the handle on failure hid a cell
-        // with shipped-but-unuploaded frames from all_shipped_tiered and
-        // the drain, and let a preserved snapshot later re-seed
-        // durable_txid past the truth. On refusal the handle stays
-        // registered (the barriers keep counting it, the sync loop keeps
-        // retrying) and the files stay put for a retried eviction or a
-        // local reactivation.
-        if matches!(
-            self.sync_wait(cell, epoch, Duration::from_secs(10)).await,
-            SyncWait::Failed
-        ) {
-            warn!(
-                cell,
-                epoch, "eviction refused: the final durability pass failed; the cell stays managed"
-            );
-            return;
+    pub async fn evict(&self, cell: &str, epoch: u64, preserve_local: bool) -> anyhow::Result<()> {
+        // The runtime is closed before this pass, so it is the definitive
+        // durability barrier. Do not discard its result: releasing ownership
+        // after a failed final capture can acknowledge a write and then hand a
+        // successor an older replica (fidelity audit, DRIFTED #3). Keep the Db
+        // and its replication handle intact so the caller can retry the same
+        // closed epoch.
+        let barrier_started_mono_ms = asyncrt::mono_ms();
+        match self.sync_wait(cell, epoch, Duration::from_secs(10)).await {
+            SyncWait::Durable => {}
+            SyncWait::Unsupported => {
+                return Err(anyhow!(
+                    "final durability is unsupported for {cell} epoch {epoch}"
+                ));
+            }
+            SyncWait::Failed => {
+                return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
+            }
         }
+        info!(
+            event = "eviction_durability_barrier",
+            cell,
+            epoch,
+            elapsed_ms = asyncrt::mono_ms().saturating_sub(barrier_started_mono_ms),
+            "final durability barrier passed"
+        );
+        let handle = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned()
+            .ok_or_else(|| anyhow!("ltx cell not resident: {cell} epoch {epoch}"))?;
+        self.publish_handoff_snapshot(cell, epoch, &handle).await?;
+
+        // The L9 snapshot is now the single authoritative restore object for
+        // this closed image. The additive L0 chain stays remote as a fallback,
+        // but no successor needs to replay transaction history. Keep the local
+        // Db and its handle intact until both uploads succeed, so an eviction
+        // retry can publish the same closed state after a transient failure.
         self.remove_local(cell, epoch, preserve_local);
+        Ok(())
     }
 
     /// Discard a reset runtime without another durability attempt.
@@ -1021,6 +1098,76 @@ impl LtxRepl {
         if !preserve_local {
             let _ = self.ltx_host.remove_file(&db);
         }
+    }
+
+    /// Publish one full snapshot of a closed cell before ownership release.
+    ///
+    /// A final L0 sync proves durability, but a takeover that must reconstruct
+    /// a long incremental chain has more failure surface than one immutable
+    /// image. Snapshot publication reads the current database and WAL once and
+    /// writes one L9 object. It does not merge or delete remote history.
+    async fn publish_handoff_snapshot(
+        &self,
+        cell: &str,
+        epoch: u64,
+        handle: &CellHandle,
+    ) -> anyhow::Result<()> {
+        cancel_compaction(handle);
+        let _compaction_run = match &handle.compaction {
+            Some(compaction) => Some(compaction.run.lock().await),
+            None => None,
+        };
+
+        let started_mono_ms = asyncrt::mono_ms();
+        let snapshot_handle = handle.clone();
+        let snapshot = asyncrt::blocking(move || -> anyhow::Result<Option<(TXID, Vec<u8>)>> {
+            let mut replica = snapshot_handle.replica.lock().unwrap();
+            let durable_txid = replica.pos().txid;
+            if durable_txid == TXID(0) {
+                return Ok(None);
+            }
+            let db = replica
+                .db_mut()
+                .ok_or_else(|| anyhow!("handoff snapshot database is unavailable"))?;
+            let mut data = Vec::new();
+            let position = db
+                .snapshot_to_writer(&mut data)
+                .map_err(|error| anyhow!("create handoff snapshot: {error}"))?;
+            anyhow::ensure!(
+                position.txid == durable_txid,
+                "handoff snapshot position {} does not match durable position {}",
+                position.txid.0,
+                durable_txid.0,
+            );
+            Ok(Some((position.txid, data)))
+        })
+        .await
+        .map_err(|error| anyhow!("join handoff snapshot task: {error}"))??;
+
+        let Some((max_txid, data)) = snapshot else {
+            return Ok(());
+        };
+        let info = self
+            .client_for(cell, epoch)
+            .write_ltx_file(replica::SNAPSHOT_LEVEL, TXID(1), max_txid, &data)
+            .await
+            .map_err(|error| anyhow!("publish handoff snapshot: {error}"))?;
+        anyhow::ensure!(
+            info.level == replica::SNAPSHOT_LEVEL
+                && info.min_txid == TXID(1)
+                && info.max_txid == max_txid,
+            "handoff snapshot metadata does not match the closed database",
+        );
+        info!(
+            event = "ltx_handoff_snapshot",
+            cell,
+            epoch,
+            max_txid = max_txid.0,
+            bytes = info.size,
+            elapsed_ms = asyncrt::mono_ms().saturating_sub(started_mono_ms),
+            "published authoritative handoff snapshot"
+        );
+        Ok(())
     }
 
     /// Copy the live epoch into a private read-only snapshot for inspection.
@@ -1328,7 +1475,7 @@ fn start_compaction_loop(config: CompactionConfig) -> mpsc::UnboundedSender<Comp
             };
             asyncrt::spawn(async move {
                 let _permit = permit;
-                compact_cell(cell, work.queued_at_mono_ms).await;
+                compact_cell(cell, work.queued_at_mono_ms, "threshold", true).await;
             })
             .detach();
         }
@@ -1337,14 +1484,33 @@ fn start_compaction_loop(config: CompactionConfig) -> mpsc::UnboundedSender<Comp
     queue
 }
 
-async fn compact_cell(handle: CellHandle, queued_at_mono_ms: u64) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactionOutcome {
+    Advanced,
+    Current,
+    Failed,
+    Cancelled,
+}
+
+async fn compact_cell(
+    handle: CellHandle,
+    queued_at_mono_ms: u64,
+    trigger: &'static str,
+    cancellable: bool,
+) -> CompactionOutcome {
     let Some(compaction) = &handle.compaction else {
-        return;
+        return CompactionOutcome::Current;
     };
     let cancelled = compaction.cancel.notified();
     tokio::pin!(cancelled);
-    if compaction.cancelled.load(Ordering::SeqCst) {
-        return;
+    if cancellable && compaction.cancelled.load(Ordering::SeqCst) {
+        compaction.queued.store(false, Ordering::SeqCst);
+        return CompactionOutcome::Cancelled;
+    }
+    let _run = compaction.run.lock().await;
+    if cancellable && compaction.cancelled.load(Ordering::SeqCst) {
+        compaction.queued.store(false, Ordering::SeqCst);
+        return CompactionOutcome::Cancelled;
     }
 
     let queue_ms = asyncrt::mono_ms().saturating_sub(queued_at_mono_ms);
@@ -1356,21 +1522,24 @@ async fn compact_cell(handle: CellHandle, queued_at_mono_ms: u64) {
         .with_limits(COMPACTION_MAX_FILES, COMPACTION_MAX_INPUT_BYTES);
     let worker = compactor.compact(1);
     tokio::pin!(worker);
-    let result = asyncrt::select! {
-        _ = &mut cancelled => None,
-        result = &mut worker => Some(result),
+    let result = if cancellable {
+        asyncrt::select! {
+            _ = &mut cancelled => None,
+            result = &mut worker => Some(result),
+        }
+    } else {
+        Some(worker.as_mut().await)
     };
 
-    let mut completed = false;
-    match result {
+    let outcome = match result {
         Some(Ok(Some(output))) => {
             let info = output.info;
             compaction
                 .compacted_txid
                 .store(info.max_txid.0, Ordering::SeqCst);
-            completed = true;
             info!(
                 event = "ltx_compaction",
+                trigger,
                 cell = %compaction.cell,
                 epoch = compaction.epoch,
                 source_level = 0,
@@ -1387,14 +1556,15 @@ async fn compact_cell(handle: CellHandle, queued_at_mono_ms: u64) {
                 result = "ok",
                 "compacted an additive LTX level"
             );
+            CompactionOutcome::Advanced
         }
         Some(Ok(None)) => {
             compaction
                 .compacted_txid
                 .store(handle.durable_txid.load(Ordering::SeqCst), Ordering::SeqCst);
-            completed = true;
             info!(
                 event = "ltx_compaction",
+                trigger,
                 cell = %compaction.cell,
                 epoch = compaction.epoch,
                 source_level = 0,
@@ -1404,10 +1574,12 @@ async fn compact_cell(handle: CellHandle, queued_at_mono_ms: u64) {
                 result = "no_work",
                 "the additive LTX level is current"
             );
+            CompactionOutcome::Current
         }
         Some(Err(error)) => {
             warn!(
                 event = "ltx_compaction",
+                trigger,
                 cell = %compaction.cell,
                 epoch = compaction.epoch,
                 source_level = 0,
@@ -1418,10 +1590,12 @@ async fn compact_cell(handle: CellHandle, queued_at_mono_ms: u64) {
                 %error,
                 "additive LTX compaction failed"
             );
+            CompactionOutcome::Failed
         }
         None => {
             info!(
                 event = "ltx_compaction",
+                trigger,
                 cell = %compaction.cell,
                 epoch = compaction.epoch,
                 source_level = 0,
@@ -1431,11 +1605,16 @@ async fn compact_cell(handle: CellHandle, queued_at_mono_ms: u64) {
                 result = "cancelled",
                 "cancelled an additive LTX compaction"
             );
+            CompactionOutcome::Cancelled
         }
-    }
+    };
     compaction.queued.store(false, Ordering::SeqCst);
 
-    if completed && !compaction.cancelled.load(Ordering::SeqCst) {
+    if matches!(
+        outcome,
+        CompactionOutcome::Advanced | CompactionOutcome::Current
+    ) && !compaction.cancelled.load(Ordering::SeqCst)
+    {
         // Pace consecutive rounds for one cell: a restart with a large tail
         // otherwise drains back-to-back for minutes. The pause matches the
         // round it follows (capped), so a cell compacts at half duty cycle
@@ -1451,6 +1630,7 @@ async fn compact_cell(handle: CellHandle, queued_at_mono_ms: u64) {
         })
         .detach();
     }
+    outcome
 }
 
 fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
@@ -1814,6 +1994,7 @@ async fn ship_loop(
                 event = "log_ship_round",
                 entries = entries.len(),
                 cells = credits.len(),
+                bytes = entries.iter().map(|entry| entry.bytes.len()).sum::<usize>(),
                 capture_ms = captured_ms,
                 ship_ms = asyncrt::mono_ms()
                     .saturating_sub(round)

@@ -25,8 +25,8 @@
 //! at the end rather than papered over.
 
 use celld_logic::{
-    CasOutcome, Config, Effect, Event, Failure, OpId, OwnershipOnEvict, Phase, RequestError,
-    RestoreOutcome, State,
+    AdoptedCell, CasOutcome, Config, Effect, Event, Failure, OpId, OwnershipOnEvict, Phase,
+    RequestError, RestoreOutcome, Route, State, WebSocketKind,
 };
 use std::collections::BTreeMap;
 
@@ -44,6 +44,8 @@ enum Stall {
     FireAlarm,
     /// The ownership release write never answers.
     ReleaseOwner,
+    /// The successor never acknowledges runtime publication.
+    AdoptReleased,
 }
 
 struct Sim {
@@ -64,8 +66,13 @@ struct Sim {
     released_cells: Vec<String>,
     /// The operation ids of those releases, for hand-delivered completions.
     released_ops: Vec<OpId>,
+    adopted_cells: Vec<String>,
+    adopted_ops: Vec<OpId>,
+    completed: BTreeMap<u64, Result<Route, RequestError>>,
     stalled_restore: Option<u64>,
     fenced_requests: Vec<u64>,
+    cancelled_requests: Vec<u64>,
+    closed_websockets: Vec<u64>,
 }
 
 impl Sim {
@@ -105,8 +112,13 @@ impl Sim {
             release_failures: 0,
             released_cells: Vec::new(),
             released_ops: Vec::new(),
+            adopted_cells: Vec::new(),
+            adopted_ops: Vec::new(),
+            completed: BTreeMap::new(),
             stalled_restore: None,
             fenced_requests: Vec::new(),
+            cancelled_requests: Vec::new(),
+            closed_websockets: Vec::new(),
         }
     }
 
@@ -213,10 +225,39 @@ impl Sim {
                         self.answer(Event::OwnerReleased { op, result });
                     }
                 }
-                Effect::Complete {
-                    request,
-                    result: Err(RequestError::NodeFenced),
-                } => self.fenced_requests.push(request),
+                Effect::AdoptReleased {
+                    op,
+                    cell,
+                    released_epoch,
+                } => {
+                    self.adopted_cells.push(cell);
+                    self.adopted_ops.push(op);
+                    if self.stall != Stall::AdoptReleased {
+                        self.answer(Event::SuccessorAdopted {
+                            op,
+                            result: Ok(AdoptedCell {
+                                node: "successor".into(),
+                                addr: "successor:8787".into(),
+                                epoch: released_epoch + 1,
+                                peer_protocol: 2,
+                            }),
+                        });
+                    }
+                }
+                Effect::CancelCellActivity {
+                    requests,
+                    websockets,
+                    ..
+                } => {
+                    self.cancelled_requests.extend(requests);
+                    self.closed_websockets.extend(websockets);
+                }
+                Effect::Complete { request, result } => {
+                    if result == Err(RequestError::NodeFenced) {
+                        self.fenced_requests.push(request);
+                    }
+                    self.completed.insert(request, result);
+                }
                 _ => {}
             }
         }
@@ -412,10 +453,11 @@ mod tests {
             "release_all must release the resident cell's owner record"
         );
         assert!(
-            !matches!(sim.phase("a"), Some(Phase::Resident { .. })),
-            "a released cell is no longer resident, got {:?}",
+            matches!(sim.phase("a"), Some(Phase::Remote { node, .. }) if node == "successor"),
+            "a handed-off cell routes to its authoritative successor, got {:?}",
             sim.phase("a")
         );
+        assert_eq!(sim.state.presence_snapshot().activity.handed_off, 1);
     }
 
     /// A preserve restart keeps the warm resident inventory even when a cold
@@ -479,9 +521,17 @@ mod tests {
         }
         sim.settle();
         sim.deliver(Event::ReleaseAll);
-        let mut peak = sim.state.evicting();
+        let mut peak = sim.state.quiescing()
+            + sim.state.evicting()
+            + sim.state.releasing()
+            + sim.state.adopting();
         while sim.now_mono_ms <= DEADLINE_MS * 4 && sim.step() {
-            peak = peak.max(sim.state.evicting());
+            peak = peak.max(
+                sim.state.quiescing()
+                    + sim.state.evicting()
+                    + sim.state.releasing()
+                    + sim.state.adopting(),
+            );
         }
         assert_eq!(
             peak, 4,
@@ -493,35 +543,206 @@ mod tests {
         assert_eq!(released, all, "every resident cell must be handed off");
     }
 
-    /// An active cell is skipped, not dropped. The drain releases it the
-    /// moment its activity finishes, so in-flight requests finish on the
-    /// node that is serving them and the cell still leaves before exit.
+    /// The release ceiling covers successor ownership admission, not only the
+    /// donor's storage write.
     #[test]
-    fn a_drain_holds_the_active_cell_until_its_activity_finishes() {
+    fn a_handoff_permit_is_held_until_successor_acceptance() {
+        let mut sim = Sim::with_config(
+            Stall::AdoptReleased,
+            Config {
+                max_releases: 1,
+                ..deadline_config(2, DEADLINE_MS)
+            },
+        );
+        for (request, cell) in [(1, "a"), (2, "b")] {
+            sim.make_resident(request, cell);
+            sim.deliver(Event::ActivityFinished { request });
+        }
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        sim.settle();
+        assert_eq!(sim.state.adopting(), 1);
+        assert_eq!(
+            sim.released_cells.len(),
+            1,
+            "the second release must wait for the first successor acceptance"
+        );
+
+        let first = sim.adopted_ops[0];
+        sim.deliver(Event::SuccessorAdopted {
+            op: first,
+            result: Ok(AdoptedCell {
+                node: "successor".into(),
+                addr: "successor:8787".into(),
+                epoch: 2,
+                peer_protocol: 2,
+            }),
+        });
+        sim.settle();
+        assert_eq!(
+            sim.released_cells.len(),
+            2,
+            "the acknowledgement releases exactly one permit for the next cell"
+        );
+        assert_eq!(sim.state.adopting(), 1, "the second handoff now holds it");
+    }
+
+    /// Requests which race a shutdown batch do not revive the stopped runtime.
+    /// They wait on the same ownership acknowledgement and then receive the
+    /// successor route.
+    #[test]
+    fn a_request_during_handoff_waits_for_the_successor_route() {
+        let mut sim = Sim::new(Stall::AdoptReleased);
+        sim.make_resident(1, "a");
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        sim.settle();
+        assert!(matches!(sim.phase("a"), Some(Phase::Adopting { .. })));
+
+        sim.deliver(Event::Request {
+            request: 2,
+            cell: "a".into(),
+        });
+        assert!(
+            !sim.completed.contains_key(&2),
+            "the racing request must wait for successor acceptance"
+        );
+        let op = sim.adopted_ops[0];
+        sim.deliver(Event::SuccessorAdopted {
+            op,
+            result: Ok(AdoptedCell {
+                node: "successor".into(),
+                addr: "successor:8787".into(),
+                epoch: 2,
+                peer_protocol: 2,
+            }),
+        });
+        assert_eq!(
+            sim.completed.get(&2),
+            Some(&Ok(Route::Remote {
+                node: "successor".into(),
+                addr: "successor:8787".into(),
+                epoch: 2,
+                peer_protocol: 2,
+            }))
+        );
+    }
+
+    /// An active cell is reserved, not skipped. New traffic waits for the
+    /// successor, so a continuously hot cell cannot consume the complete
+    /// orchestrator grace while the donor looks for an idle instant.
+    #[test]
+    fn a_drain_quiesces_an_active_cell_and_routes_new_work_to_its_successor() {
         let mut sim = Sim::sized(Stall::Never, 2);
         sim.make_resident(1, "a");
         sim.make_resident(2, "b");
         sim.deliver(Event::ActivityFinished { request: 2 });
         sim.settle();
         sim.deliver(Event::ReleaseAll);
+        assert_eq!(
+            sim.cancelled_requests,
+            vec![1],
+            "quiescing must ask the shell to interrupt the active request"
+        );
         sim.run_until(DEADLINE_MS);
         assert_eq!(
             sim.released_cells,
             vec!["b".to_string()],
-            "only the idle cell may be handed off while a is serving"
+            "only the idle cell can finish its handoff while a is serving"
         );
         assert!(
             matches!(sim.phase("a"), Some(Phase::Resident { .. })),
-            "the active cell must keep serving through the drain, got {:?}",
+            "the active cell must remain resident until its admitted work ends, got {:?}",
             sim.phase("a")
+        );
+        assert_eq!(
+            sim.state.quiescing(),
+            1,
+            "the active cell must reserve a bounded handoff permit"
+        );
+        sim.deliver(Event::Request {
+            request: 3,
+            cell: "a".into(),
+        });
+        assert!(
+            !sim.completed.contains_key(&3),
+            "new work must wait instead of extending the donor's activity"
         );
         sim.deliver(Event::ActivityFinished { request: 1 });
         sim.run_until(DEADLINE_MS * 2);
         assert_eq!(
             sim.released_cells,
             vec!["b".to_string(), "a".to_string()],
-            "the drain must pick the cell up the moment it goes idle"
+            "the reserved cell must leave the moment its admitted work ends"
         );
+        assert_eq!(
+            sim.completed.get(&3),
+            Some(&Ok(Route::Remote {
+                node: "successor".into(),
+                addr: "successor:8787".into(),
+                epoch: 2,
+                peer_protocol: 2,
+            })),
+            "queued work must receive the successor route"
+        );
+    }
+
+    /// A regular WebSocket predates the drain and pins its runtime. Its close
+    /// handler must run on that runtime before the socket can release the pin.
+    /// Treating the close as new traffic creates a cycle: it waits for a
+    /// successor which cannot restore until the same socket closes.
+    #[test]
+    fn an_existing_websocket_can_close_while_its_cell_is_quiescing() {
+        let mut sim = Sim::new(Stall::Never);
+        sim.make_resident(1, "a");
+        sim.deliver(Event::WebSocketOpened {
+            cell: "a".into(),
+            websocket: 9,
+            kind: WebSocketKind::Regular,
+        });
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.settle();
+
+        sim.deliver(Event::ReleaseAll);
+        assert_eq!(sim.state.quiescing(), 1);
+        assert_eq!(
+            sim.closed_websockets,
+            vec![9],
+            "quiescing must close a socket which cannot survive pod exit"
+        );
+        assert!(matches!(sim.phase("a"), Some(Phase::Resident { .. })));
+
+        sim.deliver(Event::WebSocketRequestAt {
+            request: 2,
+            cell: "a".into(),
+            websocket: 10,
+            now_ms: sim.now_ms,
+            now_mono_ms: sim.now_mono_ms,
+        });
+        assert!(
+            !sim.completed.contains_key(&2),
+            "an unregistered identity must not bypass the quiescing gate"
+        );
+        sim.deliver(Event::Cancel { request: 2 });
+
+        sim.deliver(Event::WebSocketRequestAt {
+            request: 3,
+            cell: "a".into(),
+            websocket: 9,
+            now_ms: sim.now_ms,
+            now_mono_ms: sim.now_mono_ms,
+        });
+        assert_eq!(sim.completed.get(&3), Some(&Ok(Route::Local)));
+        sim.deliver(Event::ActivityFinished { request: 3 });
+        sim.deliver(Event::WebSocketClosed {
+            cell: "a".into(),
+            websocket: 9,
+        });
+        sim.run_until(DEADLINE_MS * 2);
+
+        assert_eq!(sim.released_cells, vec!["a".to_string()]);
+        assert!(matches!(sim.phase("a"), Some(Phase::Remote { .. })));
     }
 
     /// The drain must not report done while a release write is in flight.
@@ -557,10 +778,14 @@ mod tests {
         });
         assert_eq!(sim.state.releasing(), 0, "a committed release is done");
         assert!(
-            matches!(sim.phase("a"), Some(Phase::Inactive)),
-            "the released cell is forgotten, got {:?}",
+            matches!(sim.phase("a"), Some(Phase::Adopting { .. })),
+            "the handoff permit remains held through successor acceptance, got {:?}",
             sim.phase("a")
         );
+        assert_eq!(sim.state.adopting(), 1);
+        sim.settle();
+        assert!(matches!(sim.phase("a"), Some(Phase::Remote { .. })));
+        assert_eq!(sim.state.adopting(), 0);
     }
 
     /// The drain also blanks the record an earlier eviction kept.
@@ -602,8 +827,8 @@ mod tests {
             "the drain must release the dormant record alongside the resident one"
         );
         assert!(
-            matches!(sim.phase("a"), Some(Phase::Inactive)),
-            "the dormant cell is forgotten once its record is blanked, got {:?}",
+            matches!(sim.phase("a"), Some(Phase::Remote { .. })),
+            "the dormant cell routes to its successor after publication, got {:?}",
             sim.phase("a")
         );
     }
@@ -627,8 +852,8 @@ mod tests {
         );
         assert_eq!(sim.state.releasing(), 0, "the retry committed");
         assert!(
-            matches!(sim.phase("a"), Some(Phase::Inactive)),
-            "the retried release settles the cell, got {:?}",
+            matches!(sim.phase("a"), Some(Phase::Remote { .. })),
+            "the retried release completes its successor handoff, got {:?}",
             sim.phase("a")
         );
     }
@@ -658,8 +883,8 @@ mod tests {
             "the record is someone else's; the pump must not re-read it"
         );
         assert!(
-            matches!(sim.phase("a"), Some(Phase::Inactive)),
-            "the rejected cell is forgotten, got {:?}",
+            matches!(sim.phase("a"), Some(Phase::Remote { .. })),
+            "the current owner acknowledges publication, got {:?}",
             sim.phase("a")
         );
     }
@@ -711,6 +936,61 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod cancelled_route_leak {
+    use super::*;
+
+    /// A Local-routed reply can race its caller's death: the route completes
+    /// and activates the request, the reply is never consumed, and the
+    /// executor's only signal is `Event::Cancel` from the dropped route
+    /// guard. The activity must be released there, because no activity guard
+    /// exists and no `ActivityFinished` will ever arrive. A leaked entry
+    /// pins its cell forever, so a later quiesce can never reach eviction —
+    /// the 2026-08-14 GKE drain-wedge signature: stall pins whose core
+    /// request has no shell record (`wiki/designs/celld-native-rollout-pacing.md`).
+    #[test]
+    fn a_cancelled_unconsumed_local_route_releases_its_activity() {
+        let mut sim = Sim::new(Stall::Never);
+        sim.make_resident(1, "a");
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.settle();
+        // The second request routes Local immediately; the caller dies
+        // before it consumes the reply.
+        sim.deliver(Event::Request {
+            request: 2,
+            cell: "a".into(),
+        });
+        assert_eq!(sim.completed.get(&2), Some(&Ok(Route::Local)));
+        sim.deliver(Event::Cancel { request: 2 });
+        // The drain must still hand the cell off.
+        sim.deliver(Event::ReleaseAll);
+        sim.run_until(DEADLINE_MS * 4);
+        assert_eq!(
+            sim.released_cells,
+            vec!["a".to_string()],
+            "a cancelled unconsumed route must not pin its cell"
+        );
+        assert_eq!(sim.state.presence_snapshot().activity.handed_off, 1);
+    }
+
+    /// The ordinary orderings stay no-ops: a cancel after the guard already
+    /// reported finished (the handoff-accept Local arm sends both), and a
+    /// cancel for a request the core never routed.
+    #[test]
+    fn cancel_after_activity_finished_changes_nothing() {
+        let mut sim = Sim::new(Stall::Never);
+        sim.make_resident(1, "a");
+        sim.deliver(Event::ActivityFinished { request: 1 });
+        sim.deliver(Event::Cancel { request: 1 });
+        sim.deliver(Event::Cancel { request: 99 });
+        sim.settle();
+        sim.deliver(Event::ReleaseAll);
+        sim.run_until(DEADLINE_MS * 4);
+        assert_eq!(sim.released_cells, vec!["a".to_string()]);
+        assert_eq!(sim.state.presence_snapshot().activity.handed_off, 1);
+    }
+}
+
 /// Every dormant wake re-reads ownership and claims epoch+1. This also closes
 /// the resume-vs-release race from AckFenceV0.cfg: the new CAS wins or loses
 /// against the old release at the bucket, so no resumed writer can remain in
@@ -724,6 +1004,51 @@ fn a_wake_during_an_inflight_release_claims_a_new_epoch() {
     sim.deliver(Event::ReleaseAll);
     sim.settle();
     assert_eq!(sim.state.releasing(), 1, "the release write is in flight");
+    let effects = celld_logic::on_event(
+        &mut sim.state,
+        Event::WakeHintAt {
+            cell: "a".into(),
+            now_mono_ms: sim.now_mono_ms,
+        },
+    );
+    sim.state.validate().expect("core invariant");
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Restore { .. })),
+        "the dormant fast path must not fire while releasing; got {effects:?}"
+    );
+
+    // Vehicle two: a pressure release without a drain admits the wake and
+    // must resolve ownership rather than resume the released epoch.
+    let mut sim = Sim::with_config(
+        Stall::ReleaseOwner,
+        Config {
+            pressure: celld_logic::pressure::PressureConfig {
+                high_bytes: Some(1),
+                rss_hard_bytes: None,
+            },
+            ownership_on_evict: OwnershipOnEvict::Release,
+            ..deadline_config(4, DEADLINE_MS)
+        },
+    );
+    sim.make_resident(1, "a");
+    sim.deliver(Event::ActivityFinished { request: 1 });
+    sim.settle();
+    sim.deliver(Event::LoadSampled {
+        load: celld_logic::pressure::Load {
+            resident_cells: 1,
+            rss_bytes: 2,
+            in_use_bytes: 2,
+        },
+        now_mono_ms: sim.now_mono_ms,
+    });
+    sim.settle();
+    assert_eq!(
+        sim.state.releasing(),
+        1,
+        "the pressure release is in flight"
+    );
     let effects = celld_logic::on_event(
         &mut sim.state,
         Event::WakeHintAt {

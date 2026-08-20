@@ -95,6 +95,11 @@ const rawRoutes: RawRoute[] = [
     reason: "the lower crate keeps a stand-alone production/test backend and celld injects LtxHost",
   },
   {
+    matches: (path) => path === "celld/crates/ltx/src/replica.rs",
+    status: "outside-with-reason",
+    reason: "stand-alone restore timings and tests do not enter a celld World decision",
+  },
+  {
     matches: (path) => path.startsWith("celld/crates/ltx/tests/"),
     status: "outside-with-reason",
     reason: "the upstream-format integration test owns its host runtime and identity",
@@ -265,7 +270,7 @@ const requiredFilesystemClippyMethods = [
 ];
 
 const boundaryUnorderedExpected = new Map<string, number>([
-  ["celld/crates/celld/actor.rs", 2],
+  ["celld/crates/celld/actor.rs", 7],
   ["celld/crates/celld/ltx_repl.rs", 0],
   ["celld/crates/celld/node_log.rs", 11],
   ["celld/crates/celld/dead_node_gc.rs", 0],
@@ -275,7 +280,7 @@ const boundaryUnorderedExpected = new Map<string, number>([
   ["celld/crates/celld/machine.rs", 0],
   ["celld/crates/ltx/src/db.rs", 4],
   ["celld/crates/ltx/src/ltx.rs", 2],
-  ["celld/crates/ltx/src/replica.rs", 3],
+  ["celld/crates/ltx/src/replica.rs", 5],
   ["celld/crates/ltx/src/wal.rs", 9],
 ]);
 
@@ -384,13 +389,13 @@ function auditUnorderedContainers(): void {
     }
     for (const match of matches) {
       const reason = path.endsWith("/actor.rs")
-        ? "the immutable asset resolver table is a keyed shell input and Actor never iterates it"
+        ? "asset and handoff maps use keyed lookup; snapshots do not schedule Actor work"
         : path.endsWith("/node_log.rs")
         ? "follower maps use keyed lookup and covered maps are memo caches; no iteration schedules work"
         : path.endsWith("/db.rs")
         ? "page maps use keyed membership and lookup only"
         : path.endsWith("/ltx.rs") || path.endsWith("/replica.rs")
-        ? "page maps are materialized in numeric page order"
+        ? "page and restore-plan maps use keyed membership and materialize in numeric order"
         : "WAL maps use keyed lookup or commutative max, and the salt set uses membership semantics";
       sites.push({
         category: "iterated containers",
@@ -524,6 +529,22 @@ function auditFilesystemBoundary(): void {
     const cleaned = stripComments(source);
     for (const pattern of bypasses) {
       for (const match of cleaned.matchAll(pattern)) {
+        if (
+          path === "celld/crates/celld/runtime.rs" &&
+          cleaned.slice(Math.max(0, (match.index ?? 0) - 300), match.index).includes(
+            "fn require_cell_scope_capacity",
+          )
+        ) {
+          sites.push({
+            category: "filesystem",
+            path,
+            line: lineOf(cleaned, match.index ?? 0),
+            status: "outside-with-reason",
+            reason: "the startup filesystem-capacity check does not read node storage",
+            source: match[0],
+          });
+          continue;
+        }
         if (
           path === "celld/crates/celld/runtime.rs" &&
           cleaned.slice(Math.max(0, (match.index ?? 0) - 180), match.index).includes(

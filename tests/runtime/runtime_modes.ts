@@ -42,6 +42,11 @@ import {
   unavailableNodeLookupIsNegativeCached,
 } from "./modes_routing.ts";
 import {
+  demandDrivenShutdownDefersSuccessorRestore,
+  firstReadinessWaitsForASettledFleet,
+  simultaneousDonorsSerializeTheirDrains,
+} from "./modes_handoff.ts";
+import {
   completedDeathSweepRetiresOnlyExpiredNodeLeases,
   incompleteDeadNodeReconciliationBacksOffWithoutLosingSignals,
   markerGcRetiresOverlappingGenerationsWithoutOwnershipReads,
@@ -78,6 +83,7 @@ if (
     "activation-startup",
     "lease-authority",
     "owner-routing",
+    "handoff",
     "routing",
     "reentrant",
     "sampling",
@@ -103,7 +109,7 @@ if (
   )
 ) {
   throw new Error(
-    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|alarm-durability|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|fleet|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
+    "usage: runtime_modes.ts /path/to/celld [all|workerd|byo|credentials|managed-startup|managed-failover|alarm-durability|origins|explorer|activation-cancel|activation-startup|lease-authority|owner-routing|handoff|routing|reentrant|sampling|capacity|capacity-admission|pressure-floor|pressure-sticky|replication|waker-gc|wake-entries|stall-fence|restore-lifetime|local-reuse|fleet|dispatch|peer-retry|replication-gate|truncated-body|outbound-ws|ws-stress]",
   );
 }
 async function publicHelpListsConfigurationSurface(): Promise<void> {
@@ -3127,6 +3133,10 @@ if (selectedSuite === "pressure-sticky") {
 } else if (selectedSuite === "owner-routing") {
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
+} else if (selectedSuite === "handoff") {
+  await demandDrivenShutdownDefersSuccessorRestore();
+  await firstReadinessWaitsForASettledFleet();
+  await simultaneousDonorsSerializeTheirDrains();
 } else if (selectedSuite === "waker-gc") {
   await completedDeathSweepRetiresOnlyExpiredNodeLeases();
   await markerGcRetiresOverlappingGenerationsWithoutOwnershipReads();
@@ -3200,6 +3210,7 @@ if (
   selectedSuite !== "activation-startup" &&
   selectedSuite !== "lease-authority" &&
   selectedSuite !== "owner-routing" &&
+  selectedSuite !== "handoff" &&
   selectedSuite !== "routing" &&
   selectedSuite !== "reentrant" &&
   selectedSuite !== "sampling" &&
@@ -3231,6 +3242,9 @@ if (selectedSuite === "all") {
   await nodeLeaseUsesDedicatedStorageTransport();
   await unavailableNodeLookupIsNegativeCached();
   await liveOwnerRoutingDoesNotCauseTakeover();
+  await demandDrivenShutdownDefersSuccessorRestore();
+  await firstReadinessWaitsForASettledFleet();
+  await simultaneousDonorsSerializeTheirDrains();
   await actorFetchCyclesRemainReentrant();
   await concurrentBlockConcurrencyWhileStaysAtomic();
   await cellEventOrderingSurvivesConcurrency();
