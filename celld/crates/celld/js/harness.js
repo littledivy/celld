@@ -1487,6 +1487,15 @@ const __STATUS_TEXT = {
   510: "Not Extended", 511: "Network Authentication Required",
 };
 const __wrapServiceResponse = (res, url) => {
+  // A 101 that crossed isolates carries a target rather than a socket: the
+  // pair's other end is in the isolate that answered, and the two cannot be
+  // linked the way the loopback below links them. Give the caller a client
+  // end the host can join to that target, on the same terms as a Durable
+  // Object subrequest -- nothing binds until `accept()`, so a response
+  // passed straight back out keeps the direct route to the real client.
+  const bound = !res.webSocket && res._wsTarget && res.status === 101
+    ? new WebSocket(undefined, [], res._wsTarget)
+    : undefined;
   const wrapped = new Response(
     // Buffered bodies re-stream (an empty buffer still yields a
     // stream, as over real HTTP); a streaming body passes through.
@@ -1496,7 +1505,7 @@ const __wrapServiceResponse = (res, url) => {
       statusText:
         res.statusText || __STATUS_TEXT[res.status] || "",
       headers: res.headers,
-      webSocket: res.webSocket,
+      webSocket: res.webSocket || bound,
       __wsTarget: res._wsTarget,
     },
   );
@@ -3135,8 +3144,18 @@ class DurableObjectNamespace {
           : r.body !== undefined
             ? r.body
             : Uint8Array.from(r.bodyBytes || []);
+        // An upgrade the cell answered with. The pair straddles two isolates,
+        // so the client end cannot be the peer object itself -- it is a new
+        // socket the host joins to the cell's on `accept()`. A caller that
+        // returns this response instead of accepting keeps the direct route
+        // `__wsTarget` already describes, and binds nothing.
         return new Response(body, {
-          status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+          status: r.status,
+          headers: r.headers,
+          __wsTarget: r.wsTarget,
+          webSocket: r.status === 101 && r.wsTarget
+            ? new WebSocket(undefined, [], r.wsTarget)
+            : undefined,
         });
     };
     const stub = new Proxy(target, { get: (_target, prop) => {
@@ -4733,10 +4752,17 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   static READY_STATE_OPEN = 1;
   static READY_STATE_CLOSING = 2;
   static READY_STATE_CLOSED = 3;
-  constructor(id, protocols = []) {
+  constructor(id, protocols = [], boundTarget = null) {
     super();
-    const outbound = typeof id === "string";
+    const dialed = typeof id === "string";
+    // A socket bound to a Durable Object's socket behaves like a dialed one
+    // in every way that matters here: the host carries its frames, so every
+    // operation goes out through `__ws_*` on this id rather than to a peer
+    // in this heap.
+    const outbound = dialed || boundTarget !== null;
     this._outbound = outbound;
+    this._boundTarget = boundTarget;
+    this._bound = false;
     this._pendingClose = null;
     this._id = outbound ? __ws_alloc() : Number(id);
     this._attachment = undefined;
@@ -4753,11 +4779,19 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       ? "blob"
       : "arraybuffer";
     // A server-side socket has no URL, and reports null rather than an empty
-    // string -- workerd's inspect output pins this.
-    this.url = outbound ? id : null;
+    // string -- workerd's inspect output pins this. A socket that came back
+    // from an upgrade has none either: nothing in this isolate dialed it.
+    this.url = dialed ? id : null;
     this.protocol = "";
     this.extensions = "";
-    if (outbound) {
+    if (boundTarget !== null) {
+      // The caller drives this socket itself, exactly as a Worker drives one
+      // it opened. The host pipe is not built until `accept()`, so a
+      // response passed straight back out is left alone.
+      this._polled = true;
+      this._target = boundTarget;
+    }
+    if (dialed) {
       // workerd validates the URL in the constructor and throws
       // synchronously; letting the connector reject later would surface a
       // scheme mistake as a network failure instead of a TypeError.
@@ -4895,6 +4929,16 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // A socket obtained from a `fetch()` upgrade is already connected and
     // delivers nothing until it is accepted; this is where it starts.
     if (this._outbound && this.readyState === WebSocket.READY_STATE_CONNECTING) {
+      // Bind before the pump: the op registers this socket's queue on this
+      // thread, so the first `__ws_next` cannot run ahead of it.
+      if (this._boundTarget !== null && !this._bound) {
+        this._bound = true;
+        __ws_bind_target(
+          this._id,
+          JSON.stringify(this._boundTarget),
+          __actorEventStack[__actorEventStack.length - 1] || "",
+        );
+      }
       this.readyState = WebSocket.READY_STATE_OPEN;
       if (this._polled) this._startPump();
     }

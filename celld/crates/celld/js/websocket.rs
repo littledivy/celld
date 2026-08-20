@@ -658,6 +658,7 @@ pub(super) fn op_ws_upgrade(
                 pull,
                 headers,
                 want_response: true,
+                target: None,
                 reply: tx,
             })
             .is_ok()
@@ -756,6 +757,7 @@ pub(super) fn op_ws_connect(
                 pull,
                 headers: Vec::new(),
                 want_response: false,
+                target: None,
                 reply: tx,
             })
             .is_ok()
@@ -771,6 +773,72 @@ pub(super) fn op_ws_connect(
         }
     });
     rv.set(promise_for(scope, async_id));
+}
+
+/// Join this isolate's client socket to a Durable Object socket that a
+/// subrequest already upgraded. The cell end lives in another isolate, so
+/// the host carries each direction: it is the same route an external client
+/// takes, with a pull queue in place of a TCP connection.
+///
+/// Called from `accept()`, never from the upgrade itself. A Worker that
+/// passes the response straight back out never accepts the socket, and the
+/// host binds that 101 to the real client instead — binding here as well
+/// would give one cell socket two readers.
+pub(super) fn op_ws_bind_target(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args
+        .get(0)
+        .to_integer(scope)
+        .map(|n| n.value() as u64)
+        .unwrap_or(0);
+    let Ok(target) = serde_json::from_str::<WsTarget>(&args.get(1).to_rust_string_lossy(scope))
+    else {
+        return loader_throw(scope, "WebSocket target is not valid");
+    };
+    // The caller's scope, which is empty for a Worker — the socket is
+    // accounted against the isolate holding it, exactly as `op_ws_connect`
+    // accounts an outbound one.
+    let cell = args.get(2).to_rust_string_lossy(scope);
+    let (pull_tx, pull_rx) = tokio::sync::mpsc::unbounded_channel();
+    ws_pull_register(id, pull_rx);
+    ws_region_track(id);
+    // Registered here, on the JS thread, so a frame sent between this op and
+    // the pipe task buffers as a pending frame instead of being dropped for
+    // a socket the registry has never heard of. `accept()` opens the socket
+    // synchronously, so that window is reachable by an ordinary `send()`.
+    ws_register_outbound(id, &cell);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = OUTBOUND_WS_TX.get().is_some_and(|sender| {
+        sender
+            .send(OutboundWsReq {
+                scope: target.scope.clone(),
+                id,
+                url: String::new(),
+                protocols: Vec::new(),
+                pull: Some(pull_tx),
+                headers: Vec::new(),
+                want_response: false,
+                target: Some(target),
+                reply: tx,
+            })
+            .is_ok()
+    });
+    // Nothing awaits the outcome: the socket is already open, so there is no
+    // handshake for JS to wait on. The reply is still consumed, so a pipe
+    // that fails to start closes the socket rather than going quiet.
+    asyncrt::enqueue(async move {
+        if !sent {
+            return Err::<String, String>("no outbound WebSocket channel".into());
+        }
+        match rx.await {
+            Ok(Ok(_)) => Ok(String::new()),
+            Ok(Err(error)) => Err(format!("WebSocket bind failed: {error}")),
+            Err(error) => Err(format!("WebSocket connector dropped: {error}")),
+        }
+    });
 }
 pub(super) fn op_ws_accept(
     scope: &mut v8::PinScope,

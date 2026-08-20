@@ -3260,6 +3260,267 @@ Deno.test("celld carries a WebSocket upgrade across a service binding", async ()
   }
 });
 
+// A Worker upgrades to one of its cells with `stub.fetch`, and keeps the
+// client end itself instead of returning it. The pair straddles two
+// isolates, so the ends cannot be linked directly the way a same-isolate
+// pair is: `response.webSocket` was dropped on the way back and the caller
+// got a 101 with no socket at all (denoland/celld#155). Both directions are
+// asserted, and a frame the cell sends before its handler returns must
+// arrive too -- that one is queued before anything is bound to carry it.
+Deno.test("celld carries a WebSocket upgrade back to a Worker that keeps it", async () => {
+  const s3 = new S3Fixture();
+  const root = await Deno.makeTempDir({ prefix: "celld-do-ws-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-do-ws-data-" });
+  await Deno.mkdir(`${root}/src`, { recursive: true });
+  await Deno.writeTextFile(
+    `${root}/src/index.js`,
+    `import { DurableObject } from "cloudflare:workers";
+    export class SocketCell extends DurableObject {
+      constructor(state, env) { super(state, env); this.state = state; }
+      fetch(request) {
+        if (request.headers.get("Upgrade") !== "websocket") {
+          return new Response("expected an upgrade", { status: 426 });
+        }
+        const hibernate =
+          new URL(request.url).searchParams.get("mode") === "hibernate";
+        const pair = new WebSocketPair();
+        const client = pair[0], server = pair[1];
+        if (hibernate) {
+          this.state.acceptWebSocket(server);
+        } else {
+          server.accept();
+          server.addEventListener("message", (event) => {
+            server.send("echo:" + event.data);
+          });
+        }
+        // Queued before the 101 leaves this handler, so nothing is bound to
+        // carry it yet.
+        server.send("greeting");
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      webSocketMessage(socket, message) { socket.send("echo:" + message); }
+    }
+    export default {
+      async fetch(request, env) {
+        const mode = new URL(request.url).searchParams.get("mode") ?? "regular";
+        const response = await env.SOCKET_CELL.getByName("kept")
+          .fetch(new Request("https://cell/ws?mode=" + mode, {
+            headers: { Upgrade: "websocket" },
+          }));
+        if (response.status !== 101) {
+          return new Response("status " + response.status, { status: 500 });
+        }
+        const socket = response.webSocket;
+        if (!socket) {
+          return new Response("no response.webSocket", { status: 500 });
+        }
+        socket.accept();
+        const frames = [];
+        const settled = new Promise((resolve) => {
+          const timer = setTimeout(() => resolve("timeout"), 5000);
+          socket.addEventListener("message", (event) => {
+            frames.push(String(event.data));
+            if (frames.length === 2) { clearTimeout(timer); resolve("done"); }
+          });
+        });
+        socket.send("ping");
+        const outcome = await settled;
+        return new Response(JSON.stringify({ outcome, frames }));
+      },
+    };`,
+  );
+  await Deno.writeTextFile(
+    `${root}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "kept-socket",
+      main: "./src/index.js",
+      compatibility_date: "2026-08-02",
+      durable_objects: {
+        bindings: [{ name: "SOCKET_CELL", class_name: "SocketCell" }],
+      },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["SocketCell"] }],
+    }),
+  );
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  const deployed = await new Deno.Command(binary, {
+    args: ["deploy", root, ...args],
+    env: { ...Deno.env.toObject(), ...credentials },
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+
+  const { child, origin } = await start({
+    ...credentials,
+    CELLD_NODE: "kept-socket-node",
+    CELLD_TEST_DATA_DIR: dataDir,
+  }, args);
+  try {
+    // A hibernatable server end takes the same route: the host pushes the
+    // frame into `webSocketMessage` exactly as it does for an external
+    // client, so the caller must not be able to tell the two apart.
+    for (const mode of ["regular", "hibernate"]) {
+      const response = await fetch(`${origin}/?mode=${mode}`);
+      const text = await response.text();
+      assertEquals(response.status, 200, `${mode}: ${text}`);
+      const body = JSON.parse(text) as {
+        outcome: string;
+        frames: string[];
+      };
+      assertEquals(body.outcome, "done", `${mode}: ${JSON.stringify(body)}`);
+      // The greeting was queued first, so it must still arrive first.
+      assertEquals(body.frames, ["greeting", "echo:ping"], mode);
+    }
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(root, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
+// The same upgrade, one hop further out: the caller reaches the cell through
+// a service binding to another script, and keeps the client end. The hop adds
+// a second isolate boundary, and the socket has to survive both -- the
+// service seam dropped it for the same reason the Durable Object seam did.
+Deno.test("celld carries a WebSocket upgrade back across a service binding", async () => {
+  const s3 = new S3Fixture();
+  const root = await Deno.makeTempDir({ prefix: "celld-svc-keep-" });
+  const dataDir = await Deno.makeTempDir({ prefix: "celld-svc-keep-data-" });
+  const target = `${root}/target`;
+  const main = `${root}/main`;
+  await Deno.mkdir(`${target}/src`, { recursive: true });
+  await Deno.mkdir(`${main}/src`, { recursive: true });
+  await Deno.writeTextFile(
+    `${target}/src/index.js`,
+    `import { DurableObject } from "cloudflare:workers";
+    export class SocketCell extends DurableObject {
+      constructor(state, env) { super(state, env); this.state = state; }
+      fetch(request) {
+        if (request.headers.get("Upgrade") !== "websocket") {
+          return new Response("expected an upgrade", { status: 426 });
+        }
+        const pair = new WebSocketPair();
+        this.state.acceptWebSocket(pair[1]);
+        pair[1].send("greeting");
+        return new Response(null, { status: 101, webSocket: pair[0] });
+      }
+      webSocketMessage(socket, message) { socket.send("echo:" + message); }
+    }
+    export default {
+      fetch(request, env) {
+        return env.SOCKET_CELL.getByName("kept-across").fetch(request);
+      }
+    };`,
+  );
+  await Deno.writeTextFile(
+    `${target}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "keep-target",
+      main: "./src/index.js",
+      compatibility_date: "2026-08-02",
+      durable_objects: {
+        bindings: [{ name: "SOCKET_CELL", class_name: "SocketCell" }],
+      },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["SocketCell"] }],
+    }),
+  );
+  await Deno.writeTextFile(
+    `${main}/src/index.js`,
+    `export default {
+      async fetch(request, env) {
+        const response = await env.TARGET.fetch(
+          new Request("https://target/ws", {
+            headers: { Upgrade: "websocket" },
+          }));
+        if (response.status !== 101) {
+          return new Response("status " + response.status, { status: 500 });
+        }
+        const socket = response.webSocket;
+        if (!socket) {
+          return new Response("no response.webSocket", { status: 500 });
+        }
+        socket.accept();
+        const frames = [];
+        const settled = new Promise((resolve) => {
+          const timer = setTimeout(() => resolve("timeout"), 5000);
+          socket.addEventListener("message", (event) => {
+            frames.push(String(event.data));
+            if (frames.length === 2) { clearTimeout(timer); resolve("done"); }
+          });
+        });
+        socket.send("ping");
+        const outcome = await settled;
+        return new Response(JSON.stringify({ outcome, frames }));
+      }
+    };`,
+  );
+  await Deno.writeTextFile(
+    `${main}/wrangler.jsonc`,
+    JSON.stringify({
+      name: "keep-main",
+      main: "./src/index.js",
+      compatibility_date: "2026-08-02",
+      services: [{ binding: "TARGET", service: "keep-target" }],
+    }),
+  );
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+  };
+  const args = [
+    "--bucket",
+    "s3://managed-test",
+    "--endpoint",
+    s3.origin(),
+    "--region",
+    "auto",
+  ];
+  for (const project of [target, main]) {
+    const deployed = await new Deno.Command(binary, {
+      args: ["deploy", project, ...args],
+      env: { ...Deno.env.toObject(), ...credentials },
+      stdout: "null",
+      stderr: "piped",
+    }).output();
+    assert(deployed.success, new TextDecoder().decode(deployed.stderr));
+  }
+
+  const { child, origin } = await start({
+    ...credentials,
+    CELLD_NODE: "keep-across-node",
+    CELLD_TEST_DATA_DIR: dataDir,
+  }, args);
+  try {
+    const response = await fetch(`${origin}/`);
+    const text = await response.text();
+    assertEquals(response.status, 200, text);
+    const body = JSON.parse(text) as { outcome: string; frames: string[] };
+    assertEquals(body.outcome, "done", text);
+    assertEquals(body.frames, ["greeting", "echo:ping"]);
+  } finally {
+    await stop(child, origin);
+    await s3.server.shutdown();
+    await Deno.remove(root, { recursive: true });
+    await Deno.remove(dataDir, { recursive: true });
+  }
+});
+
 // An ingress body at or above a megabyte, or one that never declares its
 // length, reaches the Worker as a stream instead of as bytes. That is a
 // different construction of `request`, so the body has to survive it

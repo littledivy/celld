@@ -165,6 +165,97 @@ impl OutboundWebSocketSink {
     }
 }
 
+/// Carry frames between a Durable Object's socket and a client end another
+/// isolate in this process kept, after a `stub.fetch` upgrade.
+///
+/// A same-isolate pair links its two ends directly and never involves the
+/// host. This pair cannot: the cell end lives in the cell's isolate and the
+/// client end in the caller's, and neither can reach the other's heap. So
+/// each direction takes the route an external client's frames take —
+/// `dispatch_ws_message` into the cell, a pull queue out to the caller —
+/// which is also why a hibernatable server end needs nothing special here.
+///
+/// The task ends when either side closes, and it unregisters both.
+async fn local_websocket_pipe(
+    app: AppHandle,
+    id: u64,
+    target: celld::js::WsTarget,
+    pull: Option<celld::js::WsPullSender>,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<celld::js::OutboundWsOpen>>,
+) -> anyhow::Result<()> {
+    let Some(pull) = pull else {
+        let _ = reply.send(Err(anyhow::anyhow!(
+            "a bound WebSocket target needs an isolate queue"
+        )));
+        return Ok(());
+    };
+    // Both registrations flush whatever each end queued before it had
+    // anywhere to send: the cell's greeting frame is queued while its own
+    // fetch handler still runs, and the caller can send the moment it
+    // accepts.
+    let (caller_tx, mut from_caller) = mpsc::unbounded_channel();
+    let (cell_tx, mut from_cell) = mpsc::unbounded_channel();
+    celld::js::ws_register(id, caller_tx);
+    celld::js::ws_register(target.id, cell_tx);
+    let _ = reply.send(Ok(celld::js::OutboundWsOpen {
+        protocol: None,
+        declined: None,
+    }));
+    // Set only by a close the caller sent. A close from the cell needs no
+    // entry here: the isolate that sent it has already told the cell's own
+    // handler, and telling it again would be a second `webSocketClose`.
+    let mut caller_close: Option<(u16, String)> = None;
+    loop {
+        tokio::select! {
+            frame = from_caller.recv() => match frame {
+                Some(celld::js::WsOut::Text(text)) => {
+                    if let Err(error) = dispatch_ws_message(
+                        &app, &target.scope, target.id, celld::js::WsIn::Text(text),
+                    ).await {
+                        tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
+                        break;
+                    }
+                }
+                Some(celld::js::WsOut::Binary(bytes)) => {
+                    if let Err(error) = dispatch_ws_message(
+                        &app, &target.scope, target.id, celld::js::WsIn::Binary(bytes),
+                    ).await {
+                        tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
+                        break;
+                    }
+                }
+                Some(celld::js::WsOut::Close(code, reason)) => {
+                    caller_close = Some((code, reason));
+                    break;
+                }
+                // The caller's region ended and took its socket with it.
+                None => break,
+            },
+            frame = from_cell.recv() => match frame {
+                Some(celld::js::WsOut::Text(text)) => {
+                    if pull.send(celld::js::WsPull::Text(text)).is_err() { break; }
+                }
+                Some(celld::js::WsOut::Binary(bytes)) => {
+                    if pull.send(celld::js::WsPull::Binary(bytes)).is_err() { break; }
+                }
+                Some(celld::js::WsOut::Close(code, reason)) => {
+                    let _ = pull.send(celld::js::WsPull::Close(code, reason, true));
+                    break;
+                }
+                None => break,
+            },
+        }
+    }
+    if let Some((code, reason)) = caller_close {
+        let _ = dispatch_ws_closed(&app, &target.scope, target.id, code, reason, true).await;
+    }
+    app.websocket_closed(target.scope.clone(), target.id);
+    celld::js::ws_unregister(target.id);
+    celld::js::ws_unregister(id);
+    celld::js::ws_pull_unregister(id);
+    Ok(())
+}
+
 pub(crate) async fn outbound_websocket_task(
     app: AppHandle,
     request: celld::js::OutboundWsReq,
@@ -179,8 +270,12 @@ pub(crate) async fn outbound_websocket_task(
         pull,
         headers,
         want_response,
+        target,
         reply,
     } = request;
+    if let Some(target) = target {
+        return local_websocket_pipe(app, id, target, pull, reply).await;
+    }
     let sink = match pull {
         Some(pull) => OutboundWebSocketSink::Isolate(pull),
         None => OutboundWebSocketSink::Cell {

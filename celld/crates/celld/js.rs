@@ -511,6 +511,12 @@ pub struct OutboundWsReq {
     /// A `fetch()` upgrade wants the whole handshake outcome, including the
     /// ordinary response a server that declines to upgrade sent instead.
     pub want_response: bool,
+    /// A socket already upgraded in this process, which this request joins
+    /// instead of dialing `url`. It is the cell end of a Durable Object
+    /// subrequest whose caller kept the client end, so there is no handshake
+    /// to run and no connection to open: the host only has to carry frames
+    /// between two isolates.
+    pub target: Option<WsTarget>,
     pub reply: tokio::sync::oneshot::Sender<Result<OutboundWsOpen>>,
 }
 
@@ -3319,6 +3325,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__ws_auto_response_get" => websocket::op_ws_auto_response_get,
         "__ws_auto_response_ts" => websocket::op_ws_auto_response_ts,
         "__ws_connect" => websocket::op_ws_connect,
+        "__ws_bind_target" => websocket::op_ws_bind_target,
         "__ws_next" => websocket::op_ws_next,
         "__ws_upgrade" => websocket::op_ws_upgrade,
         "__storage_get" => storage_ops::op_storage_get,
