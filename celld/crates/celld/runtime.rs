@@ -76,11 +76,10 @@ pub fn write_clean_reload_marker(
 }
 
 fn require_cell_scope_capacity(data_dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(data_dir)
+    asyncrt::fs()
+        .create_dir_all(data_dir)
         .with_context(|| format!("create data directory {}", data_dir.display()))?;
-    let directory = std::fs::File::open(data_dir)
-        .with_context(|| format!("open data directory {}", data_dir.display()))?;
-    let reported = nix::unistd::fpathconf(&directory, nix::unistd::PathconfVar::NAME_MAX)
+    let reported = asyncrt::filesystem_name_max(data_dir)
         .with_context(|| format!("read NAME_MAX for {}", data_dir.display()))?
         .with_context(|| {
             format!(

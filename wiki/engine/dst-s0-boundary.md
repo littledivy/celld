@@ -10,7 +10,7 @@ real Actor.
 The executable inventory is
 [`tests/dst/boundary_audit.ts`](../../tests/dst/boundary_audit.ts). `deno task
 check` runs it. The inventory scans both Rust crates and fails when a site has
-no classification. Its current verdict is 661 classified sites and zero
+no classification. Its current verdict is 695 classified sites and zero
 unclassified sites.
 
 ## Boundary
@@ -30,6 +30,8 @@ plane, telemetry, and the asset executor stay outside the boundary. The
 node-log member-transport boundary joins the World in S3, but its authenticated
 HTTP implementation stays outside. S5b adds the in-scope node filesystem. The
 SQLite VFS and dependency-owned file operations stay outside this inventory.
+The execution facade owns the production filesystem-capability probe. The
+simulation facade returns the fleet component limit without reading the host.
 
 ## Member-transport inventory
 
@@ -179,26 +181,34 @@ byte-level determinism.
 the compactor input read, and its blocking dispatch. Direct filesystem and VFS
 persistence ordering remain later storage-World work.
 
+The runtime creates the data directory through the injected filesystem before
+it checks the component-name limit. The production execution facade owns the
+ambient `fpathconf` call because the injected file handle does not expose an OS
+descriptor. The simulation facade returns the fleet-wide limit, so a replay
+does not depend on the host filesystem.
+
 ## Executable verdict
 
 The current classification totals are:
 
 | category | migrated | replaced | outside-with-reason |
 | --- | ---: | ---: | ---: |
-| spawn and blocking | 28 | 0 | 50 |
+| spawn and blocking | 28 | 0 | 47 |
 | time | 71 | 0 | 87 |
-| RNG | 4 | 0 | 19 |
+| RNG | 4 | 0 | 20 |
 | process identity | 4 | 0 | 5 |
-| select | 7 | 1 | 15 |
+| select | 7 | 1 | 16 |
 | iterated containers | 0 | 0 | 31 |
-| process globals | 23 | 4 | 51 |
+| process globals | 21 | 3 | 51 |
 | member transport | 5 | 1 | 0 |
-| filesystem | 82 | 0 | 100 |
+| filesystem | 83 | 0 | 101 |
 | filesystem compiler gate | 59 | 0 | 0 |
 | filesystem surface | 14 | 0 | 0 |
-| **total** | **297** | **6** | **358** |
+| private observers | 0 | 5 | 0 |
+| runtime facade | 0 | 31 | 0 |
+| **total** | **296** | **41** | **358** |
 
-The sum is 661, and the unclassified count is zero. These counts describe a
+The sum is 695, and the unclassified count is zero. These counts describe a
 boundary inventory, not test coverage. An intentional boundary expansion or
 contraction must update the executable classifier and this page in the same
 change. The SQLite callback sites left this inventory when the fault VFS moved

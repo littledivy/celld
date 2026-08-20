@@ -150,6 +150,11 @@ const rawRoutes: RawRoute[] = [
 
 const filesystemRoutes: RawRoute[] = [
   {
+    matches: (path) => path === "celld/crates/celld/asyncrt.rs",
+    status: "outside-with-reason",
+    reason: "the production execution facade owns the ambient filesystem capability probe",
+  },
+  {
     matches: (path) => path === "celld/crates/ltx/src/host.rs",
     status: "outside-with-reason",
     reason: "DirectFileSystem is the shipping backend behind the injected filesystem",

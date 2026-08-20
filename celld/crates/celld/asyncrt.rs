@@ -140,6 +140,12 @@ pub fn fs() -> Arc<dyn celld_ltx::FileSystem> {
     current_domain().filesystem.clone()
 }
 
+/// Return the maximum component length for the filesystem at `path`.
+pub fn filesystem_name_max(path: &std::path::Path) -> std::io::Result<Option<i64>> {
+    let directory = std::fs::File::open(path)?;
+    nix::unistd::fpathconf(&directory, nix::unistd::PathconfVar::NAME_MAX).map_err(Into::into)
+}
+
 pub fn wall_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

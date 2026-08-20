@@ -896,6 +896,12 @@ pub fn fs() -> Arc<dyn celld_ltx::FileSystem> {
     current_domain().filesystem()
 }
 
+/// Return the deterministic component limit for the simulated filesystem.
+pub fn filesystem_name_max(path: &std::path::Path) -> std::io::Result<Option<i64>> {
+    let _ = path;
+    Ok(Some(celld_logic::cell::MAX_CELL_SCOPE as i64))
+}
+
 pub fn wall_ms() -> i64 {
     current_domain().wall_ms()
 }
