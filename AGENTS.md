@@ -26,6 +26,32 @@ live with that public crate. This includes the codec, compactor, property, fuzz,
 Litestream differential-oracle tests. Celld runtime, Worker, ownership, fleet, and
 failure-integration coverage remains in `tests/`.
 
+## Patch discipline
+
+- Start a bug fix or a review fix with the smallest test that reaches the real failure seam. Run the
+  test without the fix, verify the exact reported symptom, then run it again with the fix. A test
+  that cannot fail when the mechanism is broken does not protect the behavior. When a test needs a
+  threshold, measure it through a gated test seam instead of guessing a magic number.
+- Prefer a structural invariant to a comment that asks every caller to remember a rule. Return or
+  install values together when using either value alone is invalid, even when this makes an
+  interface less convenient.
+- Explain why non-obvious code exists. Name the failure it prevents, the cost of the obvious wrong
+  answer, and any rejected alternative that a future maintainer could reasonably restore. Do not
+  narrate code that already explains itself.
+- Gate every engine-only test hook, field, initializer, and helper with
+  `#[cfg(all(test, celld_internal_tests))]`. The complete `celld/` tree ships, so an internal test
+  seam that reaches a production build is a public mechanism.
+- Put every application-visible contract change in `celld/docs/` or `celld/README.md`. Verify each
+  published limit against its source constant; the private corpus and the wiki do not ship to an
+  application author.
+- For a non-trivial commit, use the body to record the symptom, the causal mechanism, the chosen
+  change, and the evidence. Record what remains deliberately unchanged when the boundary matters.
+- Review a fix at every relevant entry point, and separate correctness findings from redundant code
+  and nits. Treat a doc comment as a reviewable claim, not as evidence that the implementation
+  enforces it.
+- Before branch work, inspect `git status` and `git worktree list`. Reuse an existing worktree for
+  its branch, and preserve dirty or untracked state before removing or repurposing a worktree.
+
 Commands: `deno task check`, `deno task test`, and `deno task test:private` after runtime changes
 (builds and tests `celld/` via `tests/run.ts`; set `CELLD_REPO` only to test an out-of-tree engine
 checkout). Engine-only: `cargo test --locked` inside `celld/`.
@@ -49,4 +75,5 @@ not read as staccato. Technical names pass through as-is. Edits must keep the re
 A pull request description is two sentences in that same register: what the problem is, and what the
 change does. No headers, no bullet lists, no test plan, no measurements, and no restatement of the
 diff. The commit message carries the reasoning and the evidence, so the description must not repeat
-it. Hard-wrap the body at 80 columns and end with `Refs #N` or `Fixes #N`.
+it. Hard-wrap the body at 80 columns and end with `Refs #N` or `Fixes #N`. Update the description
+after review when a new commit makes either sentence false.
