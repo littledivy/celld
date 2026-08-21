@@ -817,7 +817,7 @@ function auditExtractedGlobals(): void {
 
 function auditPrioritySelects(): void {
   const expected = new Map<string, number>([
-    ["celld/crates/celld/main.rs", 2],
+    ["celld/crates/celld/main.rs", 3],
     ["celld/crates/celld/ltx_repl.rs", 3],
     ["celld/crates/celld/dead_node_gc.rs", 1],
   ]);
