@@ -498,7 +498,7 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
             name: None,
             url: "https://cron.celld.internal/arm".to_string(),
             method: "POST".to_string(),
-            body: Vec::new(),
+            body: celld::js::RequestBody::Bytes(Vec::new()),
             headers: Vec::new(),
             reply,
             order: None,
@@ -522,7 +522,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
         name,
         url,
         method,
-        body,
+        mut body,
         headers,
         reply,
         order,
@@ -691,6 +691,15 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 } => (node, addr, epoch, peer_protocol),
             };
             let dispatch_started = Instant::now();
+            // The peer frame is signed over the whole body, so a streamed body
+            // is collected here before it crosses the node boundary. The local
+            // branch above never reaches this and keeps the body a stream.
+            if let celld::js::RequestBody::Stream(stream_id) = body {
+                let collected = celld::js::collect_body_stream(stream_id)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("collect remote body: {error}"))?;
+                body = celld::js::RequestBody::Bytes(collected);
+            }
             let remote_call = async {
                 anyhow::ensure!(
                     peer_protocol == peer_auth::PROTOCOL_VERSION,
@@ -700,7 +709,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     "name": &name,
                     "url": &url,
                     "method": &method,
-                    "bodyBase64": base64::engine::general_purpose::STANDARD.encode(&body),
+                    "bodyBase64": base64::engine::general_purpose::STANDARD.encode(body.bytes()),
                     "headers": &headers,
                     "requestId": request_id.map(celld::js::request_id_string),
                     "capacityHandoff": epoch == 0,
@@ -1155,7 +1164,7 @@ async fn dispatch_cell_fetch(
         name: None,
         url,
         method,
-        body,
+        body: celld::js::RequestBody::Bytes(body),
         headers,
         reply,
         // An ingress call has no caller in this process to be ordered against.
@@ -1301,7 +1310,7 @@ async fn internal_do(request: Request<Incoming>, app: AppHandle, scope: String) 
                     RuntimeFetch {
                         url,
                         method,
-                        body: request_body,
+                        body: celld::js::RequestBody::Bytes(request_body),
                         headers,
                         request_id,
                         // A peer's call has no caller in this process; its

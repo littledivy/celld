@@ -461,7 +461,7 @@ pub struct RuntimeOptions {
 pub struct RuntimeFetch {
     pub url: String,
     pub method: String,
-    pub body: Vec<u8>,
+    pub body: js::RequestBody,
     pub headers: Vec<(String, String)>,
     pub request_id: Option<js::RequestId>,
     /// Where this call sits in its caller's order for this cell.

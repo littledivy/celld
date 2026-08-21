@@ -3104,10 +3104,20 @@ class DurableObjectNamespace {
         const req = new Request(input, init);
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
-        // The DO seam carries exact bytes; a stream body is drained
-        // (and per spec disturbed) first.
-        const body_ = req._bodyBytes === null
-          ? await req._consume() : req._bodyBytes;
+        // A body already backed by a host stream forwards to the cell as its
+        // stream id, so a proxied upload to a cell on this node costs a chunk
+        // rather than the whole body (#156). The host keeps it a stream for a
+        // local cell and collects it only to sign a cross-node frame. A held
+        // body -- or a stream with no host id -- crosses as its bytes.
+        const bodyStreamId =
+          req._bodyBytes === null && req.body && req.body.__celldStreamId !== undefined
+            ? req.body.__celldStreamId
+            : undefined;
+        const body_ = bodyStreamId !== undefined
+          ? new Uint8Array()
+          : req._bodyBytes === null
+            ? await req._consume()
+            : req._bodyBytes;
         // Forward the request's headers to the cell as JSON. When they were
         // never materialized -- a Worker that only routes to a cell reads
         // none -- pass the raw header string straight through, so the whole
@@ -3129,12 +3139,12 @@ class DurableObjectNamespace {
         const r = JSON.parse(await invoke(() => {
           if (!signal) return __do_call(
             scope, dispatchName ?? null, req.url, req.method, body_,
-            headersJson,
+            headersJson, bodyStreamId,
           );
           return __awaitCancellableDoCall(
             __do_call_cancellable(
               scope, dispatchName ?? null, req.url, req.method, body_,
-              headersJson,
+              headersJson, bodyStreamId,
             ),
             signal,
           );
@@ -3250,8 +3260,11 @@ globalThis.__makeIncomingRequest = (
   headersJson, undefined, true);
 globalThis.__dispatchTo = async (
   scope, url, method, body, headersJson, requestId = null, inline = false,
-  callerSignal = null,
+  callerSignal = null, bodyStreamId = null,
 ) => {
+  // A routed body that must not be collected crosses as a host stream id; the
+  // handler here reads it in parts. A held body arrives as its bytes.
+  if (bodyStreamId !== null) body = new CelldHttpBodyStream(bodyStreamId);
   // Request already allocates a default controller for an absent signal.
   // Retain that same allocation so a streamed response can report reader
   // cancellation after the handler has returned.

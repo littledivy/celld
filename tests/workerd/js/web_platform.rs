@@ -509,7 +509,7 @@ impl SuiteWorker {
                     name: None,
                     url,
                     method: "GET".to_string(),
-                    body: Vec::new(),
+                    body: crate::js::RequestBody::Bytes(Vec::new()),
                     headers: Vec::new(),
                     reply,
                     order: None,

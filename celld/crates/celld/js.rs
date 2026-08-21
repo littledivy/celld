@@ -97,7 +97,7 @@ pub struct DoCallReq {
     pub name: Option<String>,
     pub url: String,
     pub method: String,
-    pub body: Vec<u8>,
+    pub body: RequestBody,
     pub headers: Vec<(String, String)>,
     pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
     /// Where this call sits in its caller's order for this cell.
@@ -719,7 +719,7 @@ pub enum CellJob {
         name: Option<String>,
         url: String,
         method: String,
-        body: Vec<u8>,
+        body: RequestBody,
         headers: Vec<(String, String)>,
         reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
         /// Where this call sits in its caller's order for this cell, if it
@@ -2599,11 +2599,22 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob) -> Begun {
             }
             start_cell_event(tc, &scope, Answer::Fetch(reply), request_id, false, |tc| {
                 let f = dispatcher(tc, "__dispatchTo")?;
+                // A held body crosses as its bytes; a streamed body crosses as
+                // its host stream id, so the handler reads it in parts instead
+                // of the routing seam collecting it first.
+                let (body_value, stream_id) = match body {
+                    RequestBody::Bytes(bytes) => {
+                        (bytes_value(tc, bytes), v8::null(tc).into())
+                    }
+                    RequestBody::Stream(id) => {
+                        (v8::undefined(tc).into(), v8::Number::new(tc, id as f64).into())
+                    }
+                };
                 let arguments = [
                     v8::String::new(tc, &scope).unwrap().into(),
                     v8::String::new(tc, &url).unwrap().into(),
                     v8::String::new(tc, &method).unwrap().into(),
-                    bytes_value(tc, body),
+                    body_value,
                     v8::String::new(tc, &serde_json::to_string(&headers)?)
                         .unwrap()
                         .into(),
@@ -2611,6 +2622,9 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob) -> Begun {
                         Some(id) => v8::String::new(tc, &request_id_string(id)).unwrap().into(),
                         None => v8::null(tc).into(),
                     },
+                    v8::Boolean::new(tc, false).into(),
+                    v8::null(tc).into(),
+                    stream_id,
                 ];
                 let recv = v8::undefined(tc).into();
                 f.call(tc, recv, &arguments)
@@ -4031,7 +4045,15 @@ fn op_do_call_impl(
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let url = args.get(2).to_rust_string_lossy(scope);
     let method = args.get(3).to_rust_string_lossy(scope);
-    let body = view_bytes(args.get(4)).unwrap_or_default();
+    // arg 4 is the held bytes; arg 6, when a number, is a host stream id for a
+    // body that must not be collected here (a large or unbounded upload). The
+    // owning cell reads that stream directly; only a cross-node hop collects it.
+    let stream_arg = args.get(6);
+    let body = if stream_arg.is_number() {
+        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
+    } else {
+        RequestBody::Bytes(view_bytes(args.get(4)).unwrap_or_default())
+    };
     let headers =
         serde_json::from_str(&args.get(5).to_rust_string_lossy(scope)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4287,6 +4309,34 @@ fn op_asset_fetch(
         }
     });
     rv.set(promise_for(scope, id));
+}
+
+/// Drain a registered body stream to its bytes, then drop it. The remote
+/// Durable Object path signs over the whole body, so a streamed body must be
+/// collected here before it crosses a node boundary; the local path never
+/// calls this and keeps the stream.
+pub async fn collect_body_stream(stream_id: u64) -> Result<Vec<u8>, String> {
+    let source = http_streams()
+        .lock()
+        .unwrap()
+        .get_mut(&stream_id)
+        .and_then(|stream| stream.source.take());
+    let Some(mut source) = source else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    loop {
+        match next_http_stream_chunk(&mut source).await {
+            Ok(Some(bytes)) => out.extend_from_slice(&bytes),
+            Ok(None) => break,
+            Err(error) => {
+                http_streams().lock().unwrap().remove(&stream_id);
+                return Err(error);
+            }
+        }
+    }
+    http_streams().lock().unwrap().remove(&stream_id);
+    Ok(out)
 }
 
 async fn next_http_stream_chunk(source: &mut HttpStreamSource) -> Result<Option<Vec<u8>>, String> {

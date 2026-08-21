@@ -2507,6 +2507,66 @@ Deno.test("celld streams a forwarded response instead of buffering it", async ()
   }
 });
 
+Deno.test("celld streams a forwarded request body to an owned cell instead of buffering it", async () => {
+  // The mirror of the response test above, for the request direction. A
+  // Worker that routes to a cell it owns dispatches in-isolate, so the request
+  // body must cross that seam as a stream: a slow upload reaches the cell
+  // incrementally rather than all at once after the Worker collected it (#156).
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const data = await Deno.makeTempDir({ prefix: "celld-reqstream-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const owner = await start(
+    { ...credentials, CELLD_NODE: "reqstream-owner", CELLD_TEST_DATA_DIR: data },
+    args,
+  );
+  try {
+    // Warm the cell so this node owns it; the upload below then takes the
+    // in-isolate owned path -- the one that must not collect the body.
+    assertEquals(await (await fetch(`${owner.origin}/counter?name=upstream`)).text(), "1");
+
+    // The cell reports when it saw the first and last body chunks. The client
+    // sends the first chunk at once and holds the second for 1.5s.
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("first\n"));
+        setTimeout(() => {
+          controller.enqueue(encoder.encode("second\n"));
+          controller.close();
+        }, 1500);
+      },
+    });
+    const response = await fetch(
+      `${owner.origin}/counter?name=upstream&body-timing`,
+      { method: "POST", body, duplex: "half" } as RequestInit,
+    );
+    const timing = await response.json() as
+      { firstMs: number; lastMs: number; streamed: boolean };
+    assert(timing.streamed, "the cell received a collected body, not a stream");
+    // A seam that collected the body would only start the cell after the whole
+    // upload arrived, so the cell would read both chunks at once (gap ~0). A
+    // streamed body reaches the cell as the client sends it, so the cell sees
+    // the two chunks about 1.5s apart.
+    assert(
+      timing.lastMs - timing.firstMs > 750,
+      `forwarded request body did not stream: cell saw chunks ${
+        timing.lastMs - timing.firstMs
+      }ms apart (first ${timing.firstMs}ms, last ${timing.lastMs}ms)`,
+    );
+  } finally {
+    await stop(owner.child, owner.origin);
+    await s3.server.shutdown();
+    await Deno.remove(data, { recursive: true });
+  }
+});
+
 Deno.test("celld deploys and serves the existing lab Worker through the fleet CLI", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(

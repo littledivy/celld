@@ -26,6 +26,29 @@ export class Counter {
         { headers: { "content-type": "text/plain" } },
       );
     }
+    // Reads the request body to the end and reports when the first and last
+    // chunks arrived, relative to the start of the read. When the Worker that
+    // routes here owns this cell, the dispatch forwards the body as a stream
+    // rather than collecting it first, so a slow upload arrives here spread
+    // over time and lastMs-firstMs is large; a collected body arrives at once
+    // and the gap is ~0 (#156).
+    if (url?.searchParams.has("body-timing")) {
+      const reader = request.body.getReader();
+      const start = Date.now();
+      let firstMs = null;
+      let lastMs = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          if (firstMs === null) firstMs = Date.now() - start;
+          lastMs = Date.now() - start;
+        }
+      }
+      return new Response(JSON.stringify({ firstMs, lastMs, streamed: request._bodyBytes === null }), {
+        headers: { "content-type": "application/json" },
+      });
+    }
     // A handler whose only mutation is deleteAll: the DROP TABLE sweep
     // changes no rows, so only the schema-cookie term of write_position can
     // put this response behind the output gate.
