@@ -2547,8 +2547,7 @@ Deno.test("celld streams a forwarded request body to an owned cell instead of bu
       `${owner.origin}/counter?name=upstream&body-timing`,
       { method: "POST", body, duplex: "half" } as RequestInit,
     );
-    const timing = await response.json() as
-      { firstMs: number; lastMs: number; streamed: boolean };
+    const timing = await response.json() as { firstMs: number; lastMs: number; streamed: boolean };
     assert(timing.streamed, "the cell received a collected body, not a stream");
     // A seam that collected the body would only start the cell after the whole
     // upload arrived, so the cell would read both chunks at once (gap ~0). A

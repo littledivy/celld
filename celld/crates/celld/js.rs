@@ -2603,12 +2603,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob) -> Begun {
                 // its host stream id, so the handler reads it in parts instead
                 // of the routing seam collecting it first.
                 let (body_value, stream_id) = match body {
-                    RequestBody::Bytes(bytes) => {
-                        (bytes_value(tc, bytes), v8::null(tc).into())
-                    }
-                    RequestBody::Stream(id) => {
-                        (v8::undefined(tc).into(), v8::Number::new(tc, id as f64).into())
-                    }
+                    RequestBody::Bytes(bytes) => (bytes_value(tc, bytes), v8::null(tc).into()),
+                    RequestBody::Stream(id) => (
+                        v8::undefined(tc).into(),
+                        v8::Number::new(tc, id as f64).into(),
+                    ),
                 };
                 let arguments = [
                     v8::String::new(tc, &scope).unwrap().into(),

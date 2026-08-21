@@ -45,9 +45,12 @@ export class Counter {
           lastMs = Date.now() - start;
         }
       }
-      return new Response(JSON.stringify({ firstMs, lastMs, streamed: request._bodyBytes === null }), {
-        headers: { "content-type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ firstMs, lastMs, streamed: request._bodyBytes === null }),
+        {
+          headers: { "content-type": "application/json" },
+        },
+      );
     }
     // A handler whose only mutation is deleteAll: the DROP TABLE sweep
     // changes no rows, so only the schema-cookie term of write_position can
