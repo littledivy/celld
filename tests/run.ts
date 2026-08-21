@@ -36,7 +36,6 @@ const privateTestEnv = {
   CELLD_CONFORMANCE_WORLD_S5B_TESTS: `${runtimeRoot}/p0/runtime/world_s5b.rs`,
   CELLD_INTERNAL_ACTOR_OBSERVERS: `${runtimeRoot}/p0/runtime/engine_observers/actor.rs`,
   CELLD_INTERNAL_JS_OBSERVERS: `${runtimeRoot}/p0/runtime/engine_observers/js.rs`,
-  CELLD_INTERNAL_WAKE_OBSERVERS: `${runtimeRoot}/p0/runtime/engine_observers/wake.rs`,
   CELLD_INTERNAL_NODE_LOG_OBSERVERS: `${runtimeRoot}/p0/runtime/engine_observers/node_log.rs`,
   CELLD_INTERNAL_STORAGE_OBSERVERS: `${runtimeRoot}/p0/runtime/engine_observers/storage.rs`,
 };

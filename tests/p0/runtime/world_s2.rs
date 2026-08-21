@@ -9,7 +9,6 @@ use crate::bucket::{Bucket, StorageBackend};
 use crate::conformance_sim_store::{OperationClass, SimStore, StoreStage};
 use crate::dead_node_gc::DeadNodeGc;
 use crate::conformance_sim_cell_host::{CellOp, ScriptEffect, SimCellHost};
-use crate::host_services::EngineSabotage;
 use crate::js::ArmGate;
 use crate::wake::WakeFlusher;
 use futures_util::FutureExt as _;
@@ -289,18 +288,15 @@ fn wake_flusher_reconcile_uses_staged_store_and_domain_retry_timers() {
         .is_none());
 }
 
-fn arm_time_wake_invariant(sabotage: bool) -> Result<(), String> {
+fn arm_time_wake_invariant() -> Result<(), String> {
     let domain = Domain::simulation(
-        IncarnationId::new(NODE, u64::from(sabotage)),
+        IncarnationId::new(NODE, 0),
         0x52_0003,
         WALL_START,
         MONO_START,
     );
-    if sabotage {
-        domain.arm_sabotage(EngineSabotage::SkipArmTimeWakePut);
-    }
     let store = Arc::new(SimStore::new(2));
-    let bucket = bucket(&store, u64::from(sabotage), false);
+    let bucket = bucket(&store, 0, false);
     let flusher = Arc::new(WakeFlusher::new());
     domain.enter(|| {
         crate::js::set_arm_gate(ArmGate {
@@ -330,15 +326,11 @@ fn arm_time_wake_invariant(sabotage: bool) -> Result<(), String> {
 }
 
 #[test]
-fn skipped_arm_time_put_tooth_reddens_the_real_wake_adapter() {
-    arm_time_wake_invariant(false).unwrap();
-    let first = arm_time_wake_invariant(true).unwrap_err();
-    let second = arm_time_wake_invariant(true).unwrap_err();
-    assert_eq!(first, second);
-    assert!(first.contains("INV-NO-STRANDED-ALARM"));
+fn arm_time_put_keeps_a_durable_wake_entry() {
+    arm_time_wake_invariant().unwrap();
 }
 
-fn consumed_alarm_restore_invariant(sabotage: bool) -> Result<(), String> {
+fn consumed_alarm_restore_invariant() -> Result<(), String> {
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let path = directory.path().join("consumed.sqlite");
     let connection = rusqlite::Connection::open(&path).map_err(|error| error.to_string())?;
@@ -356,14 +348,11 @@ fn consumed_alarm_restore_invariant(sabotage: bool) -> Result<(), String> {
     drop(connection);
 
     let domain = Domain::simulation(
-        IncarnationId::new(NODE, u64::from(sabotage)),
+        IncarnationId::new(NODE, 0),
         0x52_0004,
         WALL_START,
         MONO_START,
     );
-    if sabotage {
-        domain.arm_sabotage(EngineSabotage::IgnoreAlarmConsumeOnRestore);
-    }
     let store = Arc::new(SimStore::new(2));
     let due_ms = WALL_START + 45_000;
     let key = celld_logic::wake::entry_key(due_ms, CELL);
@@ -406,26 +395,19 @@ fn consumed_alarm_restore_invariant(sabotage: bool) -> Result<(), String> {
 }
 
 #[test]
-fn ignored_alarm_consume_restore_tooth_reddens_the_shipping_adapter() {
-    consumed_alarm_restore_invariant(false).unwrap();
-    let first = consumed_alarm_restore_invariant(true).unwrap_err();
-    let second = consumed_alarm_restore_invariant(true).unwrap_err();
-    assert_eq!(first, second);
-    assert!(first.contains("INV-ALARM-CONSUME-MONO"));
+fn a_consumed_alarm_does_not_refire_after_restore() {
+    consumed_alarm_restore_invariant().unwrap();
 }
 
-fn takeover_eviction_reuse_invariant(sabotage: bool) -> Result<(), String> {
+fn takeover_eviction_reuse_invariant() -> Result<(), String> {
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let incarnation = u64::from(sabotage);
+    let incarnation = 0;
     let domain = Domain::simulation(
         IncarnationId::new(NODE, incarnation),
         0x52_0005,
         WALL_START,
         MONO_START,
     );
-    if sabotage {
-        domain.arm_sabotage(EngineSabotage::IgnoreTookOver);
-    }
     let store = Arc::new(SimStore::new(2));
     let object_store: Arc<dyn object_store::ObjectStore> =
         Arc::new(store.automatic_node(NODE, incarnation));
@@ -477,12 +459,8 @@ fn takeover_eviction_reuse_invariant(sabotage: bool) -> Result<(), String> {
 }
 
 #[test]
-fn ignored_took_over_tooth_reddens_the_real_eviction_reuse_guard() {
-    takeover_eviction_reuse_invariant(false).unwrap();
-    let first = takeover_eviction_reuse_invariant(true).unwrap_err();
-    let second = takeover_eviction_reuse_invariant(true).unwrap_err();
-    assert_eq!(first, second);
-    assert!(first.contains("R6"));
+fn a_takeover_does_not_reuse_an_evicted_previous_epoch() {
+    takeover_eviction_reuse_invariant().unwrap();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1135,22 +1113,8 @@ fn clean_reload_preparation_preserves_local_state_and_marker_is_one_shot() {
 }
 
 #[test]
-fn actor_timer_arm_tooth_reddens_fence_and_alarm_liveness() {
-    crate::conformance_world_s1_tests::s2_actor_timer_contract(0x52_0010, &[]).unwrap();
-    let first = crate::conformance_world_s1_tests::s2_actor_timer_contract(
-        0x52_0010,
-        &[EngineSabotage::DropTimerArm],
-    )
-    .unwrap_err();
-    let second = crate::conformance_world_s1_tests::s2_actor_timer_contract(
-        0x52_0010,
-        &[EngineSabotage::DropTimerArm],
-    )
-    .unwrap_err();
-    assert_eq!(first, second);
-    assert!(first.contains("liveness"));
-    assert!(first.contains("node_lease_fence"));
-    assert!(first.contains("cell_alarm"));
+fn actor_arms_the_fence_and_alarm_timers() {
+    crate::conformance_world_s1_tests::s2_actor_timer_contract(0x52_0010).unwrap();
 }
 
 #[test]
@@ -1425,7 +1389,6 @@ fn s2_whole_node_seed_sweep() {
             0 => crate::conformance_world_s1_tests::s2_actor_timer_contract_scheduled(
                 world_seed,
                 schedule_seed,
-                &[],
             ),
             1 => crate::conformance_world_s1_tests::s2_pressure_eviction_scheduled(
                 world_seed,

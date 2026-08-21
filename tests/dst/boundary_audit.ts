@@ -456,17 +456,10 @@ function auditPrivateObserverBoundary(): void {
       env: "CELLD_INTERNAL_JS_OBSERVERS",
       source: "tests/p0/runtime/engine_observers/js.rs",
       symbols: [
-        "tracked_wake_due_ms",
         "wake_covered_for_test",
         "op_loader_count",
         "op_test_heap_share",
       ],
-    },
-    {
-      path: "celld/crates/celld/wake.rs",
-      env: "CELLD_INTERNAL_WAKE_OBSERVERS",
-      source: "tests/p0/runtime/engine_observers/wake.rs",
-      symbols: ["tracked_due_ms"],
     },
     {
       path: "celld/crates/celld/node_log.rs",

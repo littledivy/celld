@@ -13,7 +13,6 @@ use crate::bucket::{Bucket, StorageBackend};
 use crate::conformance_sim_cell_host::{CellOp, ScriptEffect, SimCellHost};
 use crate::conformance_sim_store::{OperationClass, SimStore, StoreOpId, StoreStage};
 use crate::dead_node_gc::DeadNodeGc;
-use crate::host_services::EngineSabotage;
 use crate::ltx_repl::{BundleSink as _, LtxRepl, ShipEntry, Shipper as _};
 use crate::machine::DEFAULT_MAX_OUTBOUND_WEBSOCKETS;
 use crate::node_log::{
@@ -212,31 +211,23 @@ impl FleetWorld {
     }
 
     fn new(seed: u64) -> Result<Self, String> {
-        Self::new_config(seed, None, false, true, 3)
+        Self::new_config(seed, false, true, 3)
     }
 
-    fn new_with_sabotage(
-        seed: u64,
-        sabotage: Option<(usize, EngineSabotage)>,
-    ) -> Result<Self, String> {
-        Self::new_config(seed, sabotage, false, true, 3)
-    }
-
-    fn new_bundle(seed: u64, sabotage: Option<(usize, EngineSabotage)>) -> Result<Self, String> {
-        Self::new_config(seed, sabotage, true, true, 3)
+    fn new_bundle(seed: u64) -> Result<Self, String> {
+        Self::new_config(seed, true, true, 3)
     }
 
     fn new_unstarted(seed: u64) -> Result<Self, String> {
-        Self::new_config(seed, None, false, false, 3)
+        Self::new_config(seed, false, false, 3)
     }
 
     fn new_sweep(seed: u64, node_count: usize) -> Result<Self, String> {
-        Self::new_config(seed, None, false, true, node_count)
+        Self::new_config(seed, false, true, node_count)
     }
 
     fn new_config(
         seed: u64,
-        sabotage: Option<(usize, EngineSabotage)>,
         bundle_mode: bool,
         start_actors: bool,
         node_count: usize,
@@ -255,9 +246,6 @@ impl FleetWorld {
                 WALL_START + ordinal as i64 * 7,
                 MONO_START,
             );
-            if sabotage.is_some_and(|(index, _)| index == ordinal as usize) {
-                domain.arm_sabotage(sabotage.unwrap().1);
-            }
             let directory = Arc::new(tempfile::tempdir().map_err(|error| error.to_string())?);
             let object_store: Arc<dyn object_store::ObjectStore> =
                 Arc::new(store.automatic_node(&name, ordinal));
@@ -1365,11 +1353,8 @@ impl FleetWorld {
     }
 }
 
-fn fleet_proof_scenario(
-    seed: u64,
-    sabotage: Option<EngineSabotage>,
-) -> Result<(String, serde_json::Value), String> {
-    let mut world = FleetWorld::new_with_sabotage(seed, sabotage.map(|fault| (0, fault)))?;
+fn fleet_proof_scenario(seed: u64) -> Result<(String, serde_json::Value), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     world.maintain(0)?;
     if !world.nodes[0].manager.healthy() {
@@ -1452,11 +1437,8 @@ fn valid_ltx(txid: u64, marker: u8) -> Vec<u8> {
     .unwrap()
 }
 
-fn capture_credit_flag_scenario(
-    seed: u64,
-    sabotage: Option<EngineSabotage>,
-) -> Result<(bool, String), String> {
-    let mut world = FleetWorld::new_with_sabotage(seed, sabotage.map(|fault| (0, fault)))?;
+fn capture_credit_flag_scenario(seed: u64) -> Result<(bool, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     world.maintain(0)?;
     let manager = world.nodes[0].manager.clone();
@@ -1482,9 +1464,8 @@ fn capture_credit_flag_scenario(
     Ok((in_flight, world.trace_hash()))
 }
 
-fn follower_seal_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), String> {
-    let fault = sabotage.then_some((1, EngineSabotage::AcceptAppendPastSeal));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn follower_seal_scenario(seed: u64) -> Result<(bool, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.put_record_json(0, DEAD_SESSION, record_value(4, &["node-b"], "Open", true))?;
     let follower = world.nodes[1].follower.clone();
     let first = world.run_on(1, "append-before-seal", async move {
@@ -1541,9 +1522,8 @@ fn follower_seal_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), S
     Ok((second.ok, world.trace_hash()))
 }
 
-fn fragment_gc_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), String> {
-    let fault = sabotage.then_some((1, EngineSabotage::CollectOpenFragment));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn fragment_gc_scenario(seed: u64) -> Result<(bool, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.put_record_json(0, DEAD_SESSION, record_value(8, &["node-b"], "Open", true))?;
     let follower = world.nodes[1].follower.clone();
     let appended = world.run_on(1, "append-open-fragment", async move {
@@ -1583,9 +1563,8 @@ fn fragment_gc_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), Str
     Ok((retained, world.trace_hash()))
 }
 
-fn bundle_credit_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::SkipBundleCreditRecordRead));
-    let mut world = FleetWorld::new_bundle(seed, fault)?;
+fn bundle_credit_scenario(seed: u64) -> Result<(bool, String), String> {
+    let mut world = FleetWorld::new_bundle(seed)?;
     world.ensure_leases()?;
     world.maintain(0)?;
     let session = world.session(0);
@@ -1608,9 +1587,8 @@ fn bundle_credit_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), S
     Ok((credited, world.trace_hash()))
 }
 
-fn bundle_gc_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::DeleteUncoveredBundle));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn bundle_gc_scenario(seed: u64) -> Result<(bool, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     let key = format!("log/{}/bundle/e1-00000000.ltxb", world.session(0));
     world.put_object(
         0,
@@ -1629,9 +1607,8 @@ fn bundle_gc_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), Strin
     Ok((retained, world.trace_hash()))
 }
 
-fn graceful_seal_scenario(seed: u64, sabotage: bool) -> Result<(String, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::GracefulSealUsesCreditedCoverage));
-    let mut world = FleetWorld::new_bundle(seed, fault)?;
+fn graceful_seal_scenario(seed: u64) -> Result<(String, String), String> {
+    let mut world = FleetWorld::new_bundle(seed)?;
     world.ensure_leases()?;
     world.maintain(0)?;
     let manager = world.nodes[0].manager.clone();
@@ -1664,9 +1641,8 @@ fn graceful_seal_scenario(seed: u64, sabotage: bool) -> Result<(String, String),
     Ok((state, world.trace_hash()))
 }
 
-fn recovery_bundle_scenario(seed: u64, sabotage: bool) -> Result<(u64, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::FilterRecoveryBundlesByRecordEpoch));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn recovery_bundle_scenario(seed: u64) -> Result<(u64, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.put_record_json(0, DEAD_SESSION, record_value(2, &[], "Open", false))?;
     world.put_object(
         0,
@@ -1718,9 +1694,8 @@ fn current_session_reopen_scenario(seed: u64) -> Result<(serde_json::Value, Stri
     Ok((record, world.trace_hash()))
 }
 
-fn amnesiac_loss_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::SealAmnesiacWithoutLossRecord));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn amnesiac_loss_scenario(seed: u64) -> Result<(bool, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     world.put_record_json(
         0,
@@ -1753,26 +1728,14 @@ pub(crate) fn s5b_policy_scenarios_repeat_exactly() -> Result<String, String> {
         (
             "fragment-retained",
             true,
-            fragment_gc_scenario(0x5b_5101, false)?,
-            fragment_gc_scenario(0x5b_5101, false)?,
-        ),
-        (
-            "fragment-collected-tooth",
-            false,
-            fragment_gc_scenario(0x5b_5102, true)?,
-            fragment_gc_scenario(0x5b_5102, true)?,
+            fragment_gc_scenario(0x5b_5101)?,
+            fragment_gc_scenario(0x5b_5101)?,
         ),
         (
             "amnesia-loss-recorded",
             true,
-            amnesiac_loss_scenario(0x5b_5103, false)?,
-            amnesiac_loss_scenario(0x5b_5103, false)?,
-        ),
-        (
-            "amnesia-loss-record-tooth",
-            false,
-            amnesiac_loss_scenario(0x5b_5104, true)?,
-            amnesiac_loss_scenario(0x5b_5104, true)?,
+            amnesiac_loss_scenario(0x5b_5103)?,
+            amnesiac_loss_scenario(0x5b_5103)?,
         ),
     ];
     let mut hasher = Sha256::new();
@@ -1795,9 +1758,8 @@ pub(crate) fn s5b_policy_scenarios_repeat_exactly() -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn takeover_interlock_scenario(seed: u64, sabotage: bool) -> Result<(u64, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::SkipTakeoverInterlock));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn takeover_interlock_scenario(seed: u64) -> Result<(u64, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.put_record_json(0, DEAD_SESSION, record_value(7, &[], "Open", false))?;
     world.put_object(
         0,
@@ -1825,9 +1787,8 @@ fn takeover_interlock_scenario(seed: u64, sabotage: bool) -> Result<(u64, String
     Ok((covered, world.trace_hash()))
 }
 
-fn bucket_c1_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::SkipBucketProofOwnershipRead));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn bucket_c1_scenario(seed: u64) -> Result<(bool, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     world.maintain(0)?;
     let routed = world.route(0, CELL_LOCAL)?;
@@ -1886,9 +1847,8 @@ fn bucket_c1_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), Strin
     Ok((released, world.trace_hash()))
 }
 
-fn releasing_accounting_scenario(seed: u64, sabotage: bool) -> Result<(usize, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::SuppressReleasingDecrement));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn releasing_accounting_scenario(seed: u64) -> Result<(usize, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     let routed = world.route(0, "Counter:drain")?;
     let activity = world.activity(0, routed.request, "Counter:drain".to_string());
@@ -1917,9 +1877,8 @@ fn releasing_accounting_scenario(seed: u64, sabotage: bool) -> Result<(usize, St
     Ok((status.releasing, world.trace_hash()))
 }
 
-fn observe_epoch_scenario(seed: u64, sabotage: bool) -> Result<(bool, String), String> {
-    let fault = sabotage.then_some((0, EngineSabotage::SkipObserveLogEpoch));
-    let mut world = FleetWorld::new_with_sabotage(seed, fault)?;
+fn observe_epoch_scenario(seed: u64) -> Result<(bool, String), String> {
+    let mut world = FleetWorld::new(seed)?;
     world.ensure_leases()?;
     world.maintain(0)?;
     world.set_owner(0, CELL_LOCAL, 1)?;
@@ -2874,8 +2833,8 @@ fn fleet_seed_scenario(seed: u64) -> Result<(FleetSweepCover, String), String> {
 
 #[test]
 fn s3_three_node_world_recruits_and_releases_only_after_write_all_ack_all() {
-    let first = fleet_proof_scenario(0x53_0001, None).unwrap();
-    let second = fleet_proof_scenario(0x53_0001, None).unwrap();
+    let first = fleet_proof_scenario(0x53_0001).unwrap();
+    let second = fleet_proof_scenario(0x53_0001).unwrap();
     assert_eq!(first.0, second.0, "same tape must have the same trace hash");
     assert_eq!(first.1["active"], true);
 }
@@ -2941,89 +2900,70 @@ fn s3_harness_forwards_remote_routes_and_invalidates_failed_cache_entries() {
 
 #[test]
 fn s3_activation_fence_cas_is_load_bearing() {
-    let ordinary = fleet_proof_scenario(0x53_0101, None).unwrap();
-    assert_eq!(ordinary.1["active"], true);
-    let first =
-        fleet_proof_scenario(0x53_0101, Some(EngineSabotage::SkipActivationFenceCas)).unwrap();
-    let second =
-        fleet_proof_scenario(0x53_0101, Some(EngineSabotage::SkipActivationFenceCas)).unwrap();
-    assert_eq!(first.1["active"], false);
-    assert_ne!(ordinary.0, first.0);
-    assert_eq!(first, second);
+    let ordinary = fleet_proof_scenario(0x53_0101).unwrap();
+    assert_eq!(
+        ordinary.1["active"], true,
+        "the activation fence admitted a conflicting active record"
+    );
 }
 
 #[test]
 fn s3_capture_to_credit_flag_is_load_bearing() {
-    let ordinary = capture_credit_flag_scenario(0x53_0102, None).unwrap();
+    let ordinary = capture_credit_flag_scenario(0x53_0102).unwrap();
     assert!(
         ordinary.0,
         "a successful uncredited batch must remain in flight"
     );
-    let first =
-        capture_credit_flag_scenario(0x53_0102, Some(EngineSabotage::ClearShipInFlightEarly))
-            .unwrap();
-    let second =
-        capture_credit_flag_scenario(0x53_0102, Some(EngineSabotage::ClearShipInFlightEarly))
-            .unwrap();
-    assert!(!first.0, "the sabotage must expose the capture-credit hole");
-    assert_eq!(first, second);
 }
 
 #[test]
 fn s3_follower_seal_rejection_is_load_bearing() {
-    assert!(!follower_seal_scenario(0x53_0103, false).unwrap().0);
-    let first = follower_seal_scenario(0x53_0103, true).unwrap();
-    let second = follower_seal_scenario(0x53_0103, true).unwrap();
-    assert!(first.0, "the sabotage accepted an append past the seal");
-    assert_eq!(first.1, second.1);
+    assert!(
+        !follower_seal_scenario(0x53_0103).unwrap().0,
+        "a sealed follower accepted an append"
+    );
 }
 
 #[test]
 fn s3_fragment_gc_never_collects_the_open_current_epoch() {
-    assert!(fragment_gc_scenario(0x53_0104, false).unwrap().0);
-    let first = fragment_gc_scenario(0x53_0104, true).unwrap();
-    let second = fragment_gc_scenario(0x53_0104, true).unwrap();
-    assert!(!first.0, "the sabotage collected an open fragment");
-    assert_eq!(first.1, second.1);
+    assert!(
+        fragment_gc_scenario(0x53_0104).unwrap().0,
+        "the GC collected an open current-epoch fragment"
+    );
 }
 
 #[test]
 fn s3_bundle_credit_reread_is_load_bearing() {
-    assert!(!bundle_credit_scenario(0x53_0105, false).unwrap().0);
-    let first = bundle_credit_scenario(0x53_0105, true).unwrap();
-    let second = bundle_credit_scenario(0x53_0105, true).unwrap();
     assert!(
-        first.0,
-        "the sabotage credited a bundle past a sealed record"
+        !bundle_credit_scenario(0x53_0105).unwrap().0,
+        "a sealed record credited a bundle"
     );
-    assert_eq!(first.1, second.1);
 }
 
 #[test]
 fn s3_bundle_gc_keeps_every_uncovered_row() {
-    assert!(bundle_gc_scenario(0x53_0106, false).unwrap().0);
-    let first = bundle_gc_scenario(0x53_0106, true).unwrap();
-    let second = bundle_gc_scenario(0x53_0106, true).unwrap();
-    assert!(!first.0, "the sabotage deleted an uncovered bundle");
-    assert_eq!(first.1, second.1);
+    assert!(
+        bundle_gc_scenario(0x53_0106).unwrap().0,
+        "the GC deleted an uncovered bundle"
+    );
 }
 
 #[test]
 fn s3_graceful_seal_requires_per_cell_coverage() {
-    assert_eq!(graceful_seal_scenario(0x53_0107, false).unwrap().0, "open");
-    let first = graceful_seal_scenario(0x53_0107, true).unwrap();
-    let second = graceful_seal_scenario(0x53_0107, true).unwrap();
-    assert_eq!(first.0, "sealed");
-    assert_eq!(first.1, second.1);
+    assert_eq!(
+        graceful_seal_scenario(0x53_0107).unwrap().0,
+        "open",
+        "graceful seal ignored uncovered per-cell rows"
+    );
 }
 
 #[test]
 fn s3_recovery_gathers_retained_bundles_across_record_epochs() {
-    assert_eq!(recovery_bundle_scenario(0x53_0108, false).unwrap().0, 1);
-    let first = recovery_bundle_scenario(0x53_0108, true).unwrap();
-    let second = recovery_bundle_scenario(0x53_0108, true).unwrap();
-    assert_eq!(first.0, 0, "the sabotage orphaned the old-epoch bundle");
-    assert_eq!(first.1, second.1);
+    assert_eq!(
+        recovery_bundle_scenario(0x53_0108).unwrap().0,
+        1,
+        "recovery ignored a retained bundle from an older record epoch"
+    );
 }
 
 #[test]
@@ -3037,56 +2977,44 @@ fn s3_maintenance_reopens_only_the_current_session_record() {
 
 #[test]
 fn s3_amnesiac_active_ensemble_writes_a_loss_record_before_sealing() {
-    assert!(amnesiac_loss_scenario(0x53_0110, false).unwrap().0);
-    let first = amnesiac_loss_scenario(0x53_0110, true).unwrap();
-    let second = amnesiac_loss_scenario(0x53_0110, true).unwrap();
-    assert!(!first.0, "the sabotage sealed without a loss record");
-    assert_eq!(first.1, second.1);
+    assert!(
+        amnesiac_loss_scenario(0x53_0110).unwrap().0,
+        "the amnesiac seal omitted its loss record"
+    );
 }
 
 #[test]
 fn s3_takeover_interlock_recovers_the_prior_log_before_restore() {
-    assert_eq!(takeover_interlock_scenario(0x53_0111, false).unwrap().0, 1);
-    let first = takeover_interlock_scenario(0x53_0111, true).unwrap();
-    let second = takeover_interlock_scenario(0x53_0111, true).unwrap();
     assert_eq!(
-        first.0, 0,
-        "the sabotage restored before prior-log recovery"
+        takeover_interlock_scenario(0x53_0111).unwrap().0,
+        1,
+        "restore ran before prior-log recovery"
     );
-    assert_eq!(first.1, second.1);
 }
 
 #[test]
 fn s3_bucket_proof_requires_c1_after_a_takeover() {
-    assert!(!bucket_c1_scenario(0x53_0112, false).unwrap().0);
-    let first = bucket_c1_scenario(0x53_0112, true).unwrap();
-    let second = bucket_c1_scenario(0x53_0112, true).unwrap();
-    assert!(first.0, "the sabotage released an orphaned bucket proof");
-    assert_eq!(first.1, second.1);
+    assert!(
+        !bucket_c1_scenario(0x53_0112).unwrap().0,
+        "an orphaned bucket proof crossed the C1 ownership fence"
+    );
 }
 
 #[test]
 fn s3_release_all_waits_for_releasing_accounting_to_reach_zero() {
     assert_eq!(
-        releasing_accounting_scenario(0x53_0113, false).unwrap().0,
-        0
+        releasing_accounting_scenario(0x53_0113).unwrap().0,
+        0,
+        "release-all left releasing accounting nonzero"
     );
-    let first = releasing_accounting_scenario(0x53_0113, true).unwrap();
-    let second = releasing_accounting_scenario(0x53_0113, true).unwrap();
-    assert_eq!(first.0, 1, "the sabotage wedged releasing accounting");
-    assert_eq!(first.1, second.1);
 }
 
 #[test]
 fn s3_log_epoch_observation_resets_the_follower_truncation_ledger() {
-    assert!(observe_epoch_scenario(0x53_0114, false).unwrap().0);
-    let first = observe_epoch_scenario(0x53_0114, true).unwrap();
-    let second = observe_epoch_scenario(0x53_0114, true).unwrap();
     assert!(
-        !first.0,
-        "the sabotage truncated the only fleet-proven row in the new epoch"
+        observe_epoch_scenario(0x53_0114).unwrap().0,
+        "the new epoch kept the prior truncation ledger"
     );
-    assert_eq!(first.1, second.1);
 }
 
 #[test]

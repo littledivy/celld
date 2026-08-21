@@ -1,13 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-pub(crate) fn tracked_wake_due_ms(cell: &str) -> Option<i64> {
-    asyncrt::services()
-        .wake_entry()
-        .gate
-        .get()
-        .and_then(|gate| gate.flusher.tracked_due_ms(cell))
-}
-
 pub(crate) fn wake_covered_for_test(cell: &str, due_ms: i64) -> bool {
     asyncrt::services()
         .wake_entry()

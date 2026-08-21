@@ -209,8 +209,6 @@ struct Inner {
     read_file: Arc<ReadFile>,
     run_blocking: Arc<RunBlocking>,
     filesystem: Arc<dyn FileSystem>,
-    #[cfg(celld_internal_tests)]
-    drop_compaction_input: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// The clock and executor facilities used by the LTX engine.
@@ -240,8 +238,6 @@ impl LtxHost {
                 read_file: Arc::new(move |path| Box::pin(read(path))),
                 run_blocking: Arc::new(move |job| Box::pin(blocking(job))),
                 filesystem: Arc::new(DirectFileSystem),
-                #[cfg(celld_internal_tests)]
-                drop_compaction_input: Arc::new(|| false),
             }),
         }
     }
@@ -300,24 +296,6 @@ impl LtxHost {
 
     pub fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         self.inner.filesystem.create_dir_all(path)
-    }
-
-    /// Install the S1 compaction tooth. The callback is absent from ordinary
-    /// builds and is queried only while a test compaction selects its inputs.
-    #[cfg(celld_internal_tests)]
-    pub fn with_compaction_input_drop(
-        mut self,
-        armed: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> Self {
-        Arc::get_mut(&mut self.inner)
-            .expect("a fresh LtxHost has one owner")
-            .drop_compaction_input = Arc::new(armed);
-        self
-    }
-
-    #[cfg(celld_internal_tests)]
-    pub(crate) fn drop_compaction_input(&self) -> bool {
-        (self.inner.drop_compaction_input)()
     }
 
     /// Returns the current wall time as Unix milliseconds.

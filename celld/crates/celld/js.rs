@@ -383,10 +383,6 @@ pub async fn reconcile_wake_entry(cell: &str, next_alarm_ms: i64, consume_durabl
 /// and register it against the cell's output gate. No-op when the bound
 /// already covers it or no gate is configured (unit tests).
 fn spawn_arm_gate(cell: &str, at_ms: i64) {
-    #[cfg(all(test, celld_internal_tests))]
-    if asyncrt::sabotage_active(crate::host_services::EngineSabotage::SkipArmTimeWakePut) {
-        return;
-    }
     let services = asyncrt::services();
     let Some(gate) = services.wake_entry().gate.get() else {
         return;

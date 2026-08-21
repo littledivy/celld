@@ -316,7 +316,6 @@ jobs:
           CELLD_CONFORMANCE_WORLD_S5B_TESTS: ${{ github.workspace }}/tests/p0/runtime/world_s5b.rs
           CELLD_INTERNAL_ACTOR_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/actor.rs
           CELLD_INTERNAL_JS_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/js.rs
-          CELLD_INTERNAL_WAKE_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/wake.rs
           CELLD_INTERNAL_NODE_LOG_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/node_log.rs
           CELLD_INTERNAL_STORAGE_OBSERVERS: ${{ github.workspace }}/tests/p0/runtime/engine_observers/storage.rs
         run: cargo check --locked -p celld --all-targets
@@ -389,3 +388,32 @@ jobs:
           restore-keys: dst-teeth-${{ runner.os }}-
       - name: Require every registered sabotage to redden
         run: deno run -A tests/ci/dst.ts tooth-sweep
+
+  engine-mutations:
+    name: Private engine mutation sweep
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: engine-mutations-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock') }}
+          restore-keys: engine-mutations-${{ runner.os }}-
+      - name: Require every private engine mutation to redden
+        run: deno run -A tests/ci/engine_mutations.ts sweep

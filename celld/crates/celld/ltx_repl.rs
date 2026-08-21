@@ -624,24 +624,13 @@ impl LtxRepl {
         let base = ObjPath::from(format!("{}cells/{cell}/ltx", self.prefix));
         let listing = self.store.list_with_delimiter(Some(&base)).await?;
         let mut best: Option<u64> = None;
-        #[cfg(all(test, celld_internal_tests))]
-        let restore_superseded =
-            asyncrt::sabotage_active(crate::host_services::EngineSabotage::RestoreSupersededEpoch);
-        #[cfg(not(all(test, celld_internal_tests)))]
-        let restore_superseded = false;
         for prefix in listing.common_prefixes {
             if let Some(epoch) = prefix
                 .filename()
                 .and_then(|name| name.strip_prefix('e'))
                 .and_then(|value| value.parse::<u64>().ok())
             {
-                best = Some(best.map_or(epoch, |current| {
-                    if restore_superseded {
-                        current.min(epoch)
-                    } else {
-                        current.max(epoch)
-                    }
-                }));
+                best = Some(best.map_or(epoch, |current| current.max(epoch)));
             }
         }
         Ok(best)
@@ -699,12 +688,7 @@ impl LtxRepl {
         // snapshots already on disk instead of restoring every cell from the
         // bucket. Writes always use the new name, so the old one dies out.
         let legacy = |path: &PathBuf| path.with_extension("hibernated");
-        #[cfg(all(test, celld_internal_tests))]
-        let took_over_for_reuse = took_over
-            && !asyncrt::sabotage_active(crate::host_services::EngineSabotage::IgnoreTookOver);
-        #[cfg(not(all(test, celld_internal_tests)))]
-        let took_over_for_reuse = took_over;
-        let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over_for_reuse)
+        let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over)
             .then(|| self.db_path(cell, epoch - 1).with_extension("evicted"));
         let is_file = |path: &PathBuf| {
             self.ltx_host
@@ -925,10 +909,6 @@ impl LtxRepl {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        #[cfg(all(test, celld_internal_tests))]
-        if asyncrt::sabotage_active(crate::host_services::EngineSabotage::CoverTicketEarly) {
-            return Ok((position, celld_logic::ProofSource::Bucket));
-        }
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         let started = asyncrt::mono_ms();
@@ -1703,11 +1683,6 @@ async fn sync_loop(
             let map = cells.lock().unwrap();
             map.values()
                 .filter(|c| {
-                    #[cfg(all(test, celld_internal_tests))]
-                    if asyncrt::sabotage_active(crate::host_services::EngineSabotage::HideDirtyCell)
-                    {
-                        return false;
-                    }
                     c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
                         && !bundling
                         && (!paced
@@ -1899,14 +1874,7 @@ async fn ship_loop(
         let Some(active) = installed.filter(|shipper| shipper.active()) else {
             continue;
         };
-        #[cfg(all(test, celld_internal_tests))]
-        let skip_observe_epoch =
-            asyncrt::sabotage_active(crate::host_services::EngineSabotage::SkipObserveLogEpoch);
-        #[cfg(not(all(test, celld_internal_tests)))]
-        let skip_observe_epoch = false;
-        if !skip_observe_epoch {
-            ledger.observe_epoch(active.epoch());
-        }
+        ledger.observe_epoch(active.epoch());
         let work: Vec<((String, u64), CellHandle)> = {
             let map = cells.lock().unwrap();
             map.iter()
@@ -2065,9 +2033,7 @@ fn production_ltx_host() -> LtxHost {
 
 #[cfg(all(test, celld_internal_tests))]
 fn deterministic_ltx_host() -> LtxHost {
-    execution_domain_ltx_host().with_compaction_input_drop(|| {
-        asyncrt::sabotage_active(crate::host_services::EngineSabotage::DropCompactionInput)
-    })
+    execution_domain_ltx_host()
 }
 
 fn execution_domain_ltx_host() -> LtxHost {

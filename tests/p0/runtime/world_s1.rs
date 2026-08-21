@@ -18,7 +18,6 @@ use crate::conformance_sim_cell_host::{
 use crate::conformance_sim_store::{
     OperationClass, SimStore, StoreOpId, StoreSnapshot, StoreStage, StoreVersion,
 };
-use crate::host_services::EngineSabotage;
 use crate::js::{ArmGate, WsOut};
 use crate::ltx_repl::{CompactionConfig, LtxRepl};
 use crate::machine::DEFAULT_MAX_OUTBOUND_WEBSOCKETS;
@@ -477,30 +476,20 @@ struct World {
 
 impl World {
     fn new(seed: u64) -> Result<Self, String> {
-        Self::new_with_sabotages(seed, &[])
+        Self::new_with_faults(seed, &[])
     }
 
-    fn new_with_sabotages(seed: u64, sabotages: &[EngineSabotage]) -> Result<Self, String> {
-        Self::new_with_faults(seed, sabotages, &[])
-    }
-
-    fn new_with_faults(
-        seed: u64,
-        sabotages: &[EngineSabotage],
-        model_sabotages: &[ModelSabotage],
-    ) -> Result<Self, String> {
-        Self::new_with_all_faults(seed, sabotages, model_sabotages, &[])
+    fn new_with_faults(seed: u64, model_sabotages: &[ModelSabotage]) -> Result<Self, String> {
+        Self::new_with_all_faults(seed, model_sabotages, &[])
     }
 
     fn new_with_all_faults(
         seed: u64,
-        sabotages: &[EngineSabotage],
         model_sabotages: &[ModelSabotage],
         harness_sabotages: &[HarnessSabotage],
     ) -> Result<Self, String> {
         Self::new_with_storage(
             seed,
-            sabotages,
             model_sabotages,
             harness_sabotages,
             None,
@@ -511,7 +500,6 @@ impl World {
 
     fn new_with_storage(
         seed: u64,
-        sabotages: &[EngineSabotage],
         model_sabotages: &[ModelSabotage],
         harness_sabotages: &[HarnessSabotage],
         directory: Option<tempfile::TempDir>,
@@ -532,9 +520,6 @@ impl World {
             ),
             None => Domain::simulation(IncarnationId::new(NODE, 0), seed, WALL_START, MONO_START),
         };
-        for sabotage in sabotages {
-            domain.arm_sabotage(*sabotage);
-        }
         let store = Arc::new(SimStore::new(2));
         let store_for_replication: Arc<dyn object_store::ObjectStore> =
             Arc::new(store.node(NODE, 0));
@@ -2264,22 +2249,14 @@ struct RunArtifact {
 }
 
 fn record_smoke(seed: u64) -> Result<RunArtifact, String> {
-    record_smoke_with_sabotages(seed, &[])
-}
-
-fn record_smoke_with_sabotages(
-    seed: u64,
-    sabotages: &[EngineSabotage],
-) -> Result<RunArtifact, String> {
-    record_smoke_with_faults(seed, sabotages, &[])
+    record_smoke_with_faults(seed, &[])
 }
 
 fn record_smoke_with_faults(
     seed: u64,
-    sabotages: &[EngineSabotage],
     model_sabotages: &[ModelSabotage],
 ) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_faults(seed, sabotages, model_sabotages)?;
+    let mut world = World::new_with_faults(seed, model_sabotages)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -2311,7 +2288,7 @@ fn record_common_mode_probe(
     seed: u64,
     harness_sabotages: &[HarnessSabotage],
 ) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_all_faults(seed, &[], &[], harness_sabotages)?;
+    let mut world = World::new_with_all_faults(seed, &[], harness_sabotages)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -2756,14 +2733,7 @@ fn stage_alarm_write_gate(world: &mut World, tape: &mut DecisionTape) -> Result<
 /// gets a gate from the egress path by accident, which is why the workload
 /// here writes and nothing else.
 fn record_alarm_write_gate(seed: u64) -> Result<RunArtifact, String> {
-    record_alarm_write_gate_with_sabotages(seed, &[])
-}
-
-fn record_alarm_write_gate_with_sabotages(
-    seed: u64,
-    sabotages: &[EngineSabotage],
-) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_sabotages(seed, sabotages)?;
+    let mut world = World::new(seed)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -2912,7 +2882,7 @@ fn record_six_channels_with_faults(
     seed: u64,
     model_sabotages: &[ModelSabotage],
 ) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_faults(seed, &[], model_sabotages)?;
+    let mut world = World::new_with_faults(seed, model_sabotages)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -3073,19 +3043,15 @@ fn record_six_channels_with_faults(
     })
 }
 
-pub(crate) fn s2_actor_timer_contract(
-    seed: u64,
-    sabotages: &[EngineSabotage],
-) -> Result<S2ScheduledRun, String> {
-    s2_actor_timer_contract_scheduled(seed, seed ^ 0xa2a2_a2a2_a2a2_a2a2, sabotages)
+pub(crate) fn s2_actor_timer_contract(seed: u64) -> Result<S2ScheduledRun, String> {
+    s2_actor_timer_contract_scheduled(seed, seed ^ 0xa2a2_a2a2_a2a2_a2a2)
 }
 
 pub(crate) fn s2_actor_timer_contract_scheduled(
     seed: u64,
     schedule_seed: u64,
-    sabotages: &[EngineSabotage],
 ) -> Result<S2ScheduledRun, String> {
-    let mut world = World::new_with_sabotages(seed, sabotages)?;
+    let mut world = World::new(seed)?;
     let mut scheduler = S2Scheduler::new(schedule_seed);
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
@@ -3292,7 +3258,6 @@ pub(crate) fn s5b_shipping_storage_exercise(
 ) -> Result<S5bShippingStorageEvidence, String> {
     let mut world = World::new_with_storage(
         0x5b30,
-        &[],
         &[],
         &[],
         Some(directory),
@@ -3873,16 +3838,7 @@ fn record_r1(
     client_order: R1ClientOrder,
     restore_cut: R1RestoreCut,
 ) -> Result<RunArtifact, String> {
-    record_r1_with_sabotages(seed, client_order, restore_cut, &[])
-}
-
-fn record_r1_with_sabotages(
-    seed: u64,
-    client_order: R1ClientOrder,
-    restore_cut: R1RestoreCut,
-    sabotages: &[EngineSabotage],
-) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_sabotages(seed, sabotages)?;
+    let mut world = World::new(seed)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -4347,14 +4303,7 @@ fn record_ambiguous_ltx_response(seed: u64, commits: bool) -> Result<RunArtifact
 }
 
 fn record_r5(seed: u64) -> Result<RunArtifact, String> {
-    record_r5_with_sabotages(seed, &[])
-}
-
-fn record_r5_with_sabotages(
-    seed: u64,
-    sabotages: &[EngineSabotage],
-) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_sabotages(seed, sabotages)?;
+    let mut world = World::new(seed)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -4673,11 +4622,8 @@ fn force_ownership_loss(
     )
 }
 
-fn record_epoch_monotonicity(
-    seed: u64,
-    sabotages: &[EngineSabotage],
-) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_sabotages(seed, sabotages)?;
+fn record_epoch_monotonicity(seed: u64) -> Result<RunArtifact, String> {
+    let mut world = World::new(seed)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -4747,19 +4693,15 @@ fn record_epoch_monotonicity(
     })
 }
 
-fn record_compaction_equivalence(
-    seed: u64,
-    sabotages: &[EngineSabotage],
-) -> Result<RunArtifact, String> {
-    record_compaction_equivalence_with_harness(seed, sabotages, &[])
+fn record_compaction_equivalence(seed: u64) -> Result<RunArtifact, String> {
+    record_compaction_equivalence_with_harness(seed, &[])
 }
 
 fn record_compaction_equivalence_with_harness(
     seed: u64,
-    sabotages: &[EngineSabotage],
     harness_sabotages: &[HarnessSabotage],
 ) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_all_faults(seed, sabotages, &[], harness_sabotages)?;
+    let mut world = World::new_with_all_faults(seed, &[], harness_sabotages)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -4944,7 +4886,7 @@ fn record_mid_gate_cancellation(seed: u64, websocket: bool) -> Result<RunArtifac
 }
 
 fn record_websocket_failure_closure(seed: u64) -> Result<RunArtifact, String> {
-    let mut world = World::new_with_sabotages(seed, &[EngineSabotage::MisreportGatePosition])?;
+    let mut world = World::new(seed)?;
     let mut tape = DecisionTape {
         header: tape_header(seed)?,
         steps: Vec::new(),
@@ -5094,19 +5036,6 @@ fn an_alarm_only_write_holds_a_concurrent_reader_until_its_frame_lands() {
     let second = record_alarm_write_gate(0x51_a159).expect("repeat the alarm write-gate schedule");
     assert_eq!(second.tape, first.tape);
     assert_eq!(second.trace_hash, first.trace_hash);
-}
-
-#[test]
-fn skipped_alarm_write_gate_tooth_reddens_the_shipping_actor() {
-    record_alarm_write_gate(0x51_a15a).expect("the clean alarm write-gate run is green");
-    let first =
-        record_alarm_write_gate_with_sabotages(0x51_a15a, &[EngineSabotage::SkipAlarmWriteGate])
-            .expect_err("an ungated alarm write must redden the run");
-    let second =
-        record_alarm_write_gate_with_sabotages(0x51_a15a, &[EngineSabotage::SkipAlarmWriteGate])
-            .expect_err("the tooth must fail the same way twice");
-    assert_eq!(first, second);
-    assert!(first.contains("#159"), "unexpected failure: {first}");
 }
 
 #[test]
@@ -5296,16 +5225,13 @@ fn assert_repeatable_red(
     assert!(!first.is_empty(), "{label} returned an empty failure");
 }
 
-fn run_bucket_probe(sabotages: &[EngineSabotage]) -> Result<(), String> {
+fn run_bucket_probe() -> Result<(), String> {
     let domain = Domain::simulation(
         IncarnationId::new("cas-tooth", 0),
         0x51_ca5,
         WALL_START,
         MONO_START,
     );
-    for sabotage in sabotages {
-        domain.arm_sabotage(*sabotage);
-    }
     let store = Arc::new(SimStore::new(2));
     let ordinary: Arc<dyn object_store::ObjectStore> =
         Arc::new(store.automatic_node("cas-tooth", 0));
@@ -5339,45 +5265,11 @@ fn run_bucket_probe(sabotages: &[EngineSabotage]) -> Result<(), String> {
 }
 
 #[test]
-fn engine_teeth_redden_the_single_node_world() {
-    assert_repeatable_red(
-        "early ticket coverage",
-        record_smoke_with_sabotages(0x51_7001, &[EngineSabotage::CoverTicketEarly]),
-        record_smoke_with_sabotages(0x51_7001, &[EngineSabotage::CoverTicketEarly]),
-    );
-    assert_repeatable_red(
-        "short gate position",
-        record_smoke_with_sabotages(0x51_7002, &[EngineSabotage::MisreportGatePosition]),
-        record_smoke_with_sabotages(0x51_7002, &[EngineSabotage::MisreportGatePosition]),
-    );
-    assert_repeatable_red(
-        "hidden dirty cell",
-        record_smoke_with_sabotages(0x51_7003, &[EngineSabotage::HideDirtyCell]),
-        record_smoke_with_sabotages(0x51_7003, &[EngineSabotage::HideDirtyCell]),
-    );
-    assert_repeatable_red(
-        "suppressed Reset stop",
-        record_r1_with_sabotages(
-            0x51_7004,
-            R1ClientOrder::RuntimeFirst,
-            R1RestoreCut::AfterLateCommit,
-            &[EngineSabotage::SuppressResetStop],
-        ),
-        record_r1_with_sabotages(
-            0x51_7004,
-            R1ClientOrder::RuntimeFirst,
-            R1RestoreCut::AfterLateCommit,
-            &[EngineSabotage::SuppressResetStop],
-        ),
-    );
-}
-
-#[test]
 fn scripted_host_model_teeth_redden_position_and_escape_contracts() {
     assert_repeatable_red(
         "acknowledgement without a gate position",
-        record_smoke_with_faults(0x51_7101, &[], &[ModelSabotage::AcknowledgeWithoutPosition]),
-        record_smoke_with_faults(0x51_7101, &[], &[ModelSabotage::AcknowledgeWithoutPosition]),
+        record_smoke_with_faults(0x51_7101, &[ModelSabotage::AcknowledgeWithoutPosition]),
+        record_smoke_with_faults(0x51_7101, &[ModelSabotage::AcknowledgeWithoutPosition]),
     );
     assert_repeatable_red(
         "escape before the durability gate",
@@ -5387,48 +5279,32 @@ fn scripted_host_model_teeth_redden_position_and_escape_contracts() {
 }
 
 #[test]
-fn fresh_create_overwrite_engine_tooth_reddens_the_shipping_cas_probe() {
-    run_bucket_probe(&[]).expect("the ordinary SimStore passes the shipping CAS probe");
-    let first = run_bucket_probe(&[EngineSabotage::FreshCreateOverwrites]).unwrap_err();
-    let second = run_bucket_probe(&[EngineSabotage::FreshCreateOverwrites]).unwrap_err();
-    assert_eq!(second, first);
-    assert!(first.contains("conditional"), "unexpected CAS red: {first}");
+fn shipping_cas_probe_preserves_fresh_create_semantics() {
+    run_bucket_probe().expect("the SimStore passes the shipping CAS probe");
 }
 
 #[test]
-fn newest_durable_epoch_is_monotone_and_the_superseded_epoch_tooth_reddens() {
-    let first = record_epoch_monotonicity(0x51_e001, &[]).expect("restore the newest epoch");
+fn newest_durable_epoch_is_monotone() {
+    let first = record_epoch_monotonicity(0x51_e001).expect("restore the newest epoch");
     let replayed = replay(&first.tape).expect("replay the newest-epoch schedule");
     assert_eq!(replayed.trace_hash, first.trace_hash);
     assert_eq!(replayed.trace, first.trace);
-    let second = record_epoch_monotonicity(0x51_e001, &[]).expect("repeat newest epoch");
+    let second = record_epoch_monotonicity(0x51_e001).expect("repeat newest epoch");
     assert_eq!(second.tape, first.tape);
     assert_eq!(second.trace_hash, first.trace_hash);
-
-    assert_repeatable_red(
-        "superseded restore source",
-        record_epoch_monotonicity(0x51_e002, &[EngineSabotage::RestoreSupersededEpoch]),
-        record_epoch_monotonicity(0x51_e002, &[EngineSabotage::RestoreSupersededEpoch]),
-    );
 }
 
 #[test]
-fn production_default_compaction_is_equivalent_and_its_input_drop_tooth_reddens() {
-    let first = record_compaction_equivalence(0x51_c001, &[])
+fn production_default_compaction_is_equivalent() {
+    let first = record_compaction_equivalence(0x51_c001)
         .expect("run production-default additive compaction");
     let replayed = replay(&first.tape).expect("replay production-default compaction");
     assert_eq!(replayed.trace_hash, first.trace_hash);
     assert_eq!(replayed.trace, first.trace);
-    let second = record_compaction_equivalence(0x51_c001, &[])
+    let second = record_compaction_equivalence(0x51_c001)
         .expect("repeat production-default compaction");
     assert_eq!(second.tape, first.tape);
     assert_eq!(second.trace_hash, first.trace_hash);
-
-    assert_repeatable_red(
-        "dropped compaction input",
-        record_compaction_equivalence(0x51_c002, &[EngineSabotage::DropCompactionInput]),
-        record_compaction_equivalence(0x51_c002, &[EngineSabotage::DropCompactionInput]),
-    );
 }
 
 #[test]
@@ -5532,6 +5408,7 @@ fn cancellation_boundaries_are_phase_specific_and_replayable() {
 }
 
 #[test]
+#[ignore = "runs only against the misreport_gate_position source mutation"]
 fn hibernatable_websocket_failure_closes_1011_in_the_real_actor() {
     let first = record_websocket_failure_closure(0x51_7304)
         .expect("run the Actor-owned WebSocket failure closure");

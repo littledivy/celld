@@ -128,10 +128,20 @@ async function command(
   return "";
 }
 
-const privateTestListings = new Map<boolean, Promise<Set<string>>>();
+export interface PrivateTestInventory {
+  runnable: Set<string>;
+  ignored: Set<string>;
+}
 
-async function listPrivateTests(ignoredOnly = false): Promise<Set<string>> {
-  let listing = privateTestListings.get(ignoredOnly);
+const privateTestListings = new Map<string, Promise<PrivateTestInventory>>();
+
+export async function listPrivateTests(
+  env: Record<string, string> = {},
+): Promise<PrivateTestInventory> {
+  const cacheKey = JSON.stringify(
+    Object.entries(env).sort(([left], [right]) => left.localeCompare(right)),
+  );
+  let listing = privateTestListings.get(cacheKey);
   if (listing === undefined) {
     const args = [
       "run",
@@ -141,16 +151,14 @@ async function listPrivateTests(ignoredOnly = false): Promise<Set<string>> {
       "conformance_",
       "--list",
     ];
-    if (ignoredOnly) {
-      args.push("--ignored");
-      listing = command("deno", args, { capture: true }).then(parseListedTests);
-    } else {
-      listing = Promise.all([
-        command("deno", args, { capture: true }).then(parseListedTests),
-        listPrivateTests(true),
-      ]).then(([all, ignored]) => excludeIgnoredTests(all, ignored));
-    }
-    privateTestListings.set(ignoredOnly, listing);
+    listing = Promise.all([
+      command("deno", args, { capture: true, env }).then(parseListedTests),
+      command("deno", [...args, "--ignored"], { capture: true, env }).then(parseListedTests),
+    ]).then(([all, ignored]) => ({
+      runnable: excludeIgnoredTests(all, ignored),
+      ignored,
+    }));
+    privateTestListings.set(cacheKey, listing);
   }
   return await listing;
 }
@@ -162,8 +170,11 @@ async function rustFilter(
   dryRun = false,
 ): Promise<void> {
   if (!dryRun && libtestArgs.includes("--exact")) {
-    const available = await listPrivateTests(libtestArgs.includes("--ignored"));
-    requireExactRustTest(filter, available);
+    const inventory = await listPrivateTests(env);
+    requireExactRustTest(
+      filter,
+      libtestArgs.includes("--ignored") ? inventory.ignored : inventory.runnable,
+    );
   }
   await command(
     "deno",
@@ -191,7 +202,7 @@ async function listTests(): Promise<{ private: Set<string>; logic: Set<string> }
     command("cargo", [...logicArgs, "--ignored"], { capture: true }),
   ]);
   return {
-    private: privateTests,
+    private: privateTests.runnable,
     logic: excludeIgnoredTests(
       parseListedTests(logicOutput),
       parseListedTests(ignoredLogicOutput),

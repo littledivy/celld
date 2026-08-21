@@ -1947,13 +1947,6 @@ impl Actor {
         match input {
             ActorInput::Message(message) => self.handle_message(message, out),
             ActorInput::Completed(completed) => {
-                #[cfg(all(test, celld_internal_tests))]
-                if crate::asyncrt::sabotage_active(
-                    crate::host_services::EngineSabotage::SuppressReleasingDecrement,
-                ) && matches!(&completed.event, Event::OwnerReleased { .. })
-                {
-                    return;
-                }
                 let route_cell = completed.timing.as_ref().map(|timing| timing.cell.clone());
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
@@ -2557,15 +2550,6 @@ impl Actor {
     fn execute(&mut self, effect: Effect, immediate: &mut VecDeque<Event>, out: &mut StepOutput) {
         match effect {
             Effect::ScheduleTimer { timer, at_mono_ms } => {
-                #[cfg(all(test, celld_internal_tests))]
-                if matches!(
-                    timer,
-                    Timer::NodeLeaseFence { .. } | Timer::CellAlarm { .. }
-                ) && crate::asyncrt::sabotage_active(
-                    crate::host_services::EngineSabotage::DropTimerArm,
-                ) {
-                    return;
-                }
                 let (arm, _) = self.timer_slots.arm(timer, at_mono_ms, ());
                 out.timers.push(arm);
             }
@@ -2753,15 +2737,6 @@ impl Actor {
             }
             Effect::RecoverNodeLog { op, cell, owner } => {
                 self.route_effect_started(&cell);
-                #[cfg(all(test, celld_internal_tests))]
-                let interlock = if crate::asyncrt::sabotage_active(
-                    crate::host_services::EngineSabotage::SkipTakeoverInterlock,
-                ) {
-                    None
-                } else {
-                    self.node_log.lock().unwrap().clone()
-                };
-                #[cfg(not(all(test, celld_internal_tests)))]
                 let interlock = self.node_log.lock().unwrap().clone();
                 let timing_cell = cell.clone();
                 out.effects.push(Box::pin(async move {
@@ -3174,17 +3149,7 @@ impl Actor {
                         // verification must run first (Effect::VerifyOwnership).
                         let (result, source) =
                             match runtime.await_durable(&cell, epoch, position).await {
-                                Ok((durable, source)) => {
-                                    #[cfg(all(test, celld_internal_tests))]
-                                    let durable = if crate::asyncrt::sabotage_active(
-                                        crate::host_services::EngineSabotage::MisreportGatePosition,
-                                    ) {
-                                        durable.saturating_sub(1)
-                                    } else {
-                                        durable
-                                    };
-                                    (Ok(durable), source)
-                                }
+                                Ok((durable, source)) => (Ok(durable), source),
                                 Err(error) => {
                                     eprintln!(
                                         "celld output-gate durability proof failed for {cell} \
@@ -3215,15 +3180,6 @@ impl Actor {
                 let ownership = self.ownership.clone();
                 let node = self.state.node().to_string();
                 out.effects.push(Box::pin(async move {
-                    #[cfg(all(test, celld_internal_tests))]
-                    if crate::asyncrt::sabotage_active(
-                        crate::host_services::EngineSabotage::SkipBucketProofOwnershipRead,
-                    ) {
-                        return CompletedEffect::plain(Event::OwnershipVerified {
-                            op,
-                            result: Ok(()),
-                        });
-                    }
                     let result = match ownership.read_owner(&cell).await {
                         Ok(Some(record))
                             if record.node.as_deref() == Some(node.as_str())
@@ -3288,14 +3244,6 @@ impl Actor {
                         op,
                         (cell.clone(), HandoffPhase::Stop, crate::asyncrt::mono_ms()),
                     );
-                }
-                #[cfg(all(test, celld_internal_tests))]
-                if matches!(cause, StopCause::Reset)
-                    && crate::asyncrt::sabotage_active(
-                        crate::host_services::EngineSabotage::SuppressResetStop,
-                    )
-                {
-                    return;
                 }
                 self.stops += 1;
                 let evicting = matches!(cause, StopCause::Evict { .. });
@@ -3373,22 +3321,6 @@ impl Actor {
                                 eprintln!("celld alarm dispatch failed: {error:#}");
                                 Failure::Definite
                             });
-                        // The tooth for the gate the core opens below. It
-                        // restores the shape this change replaced: prove the
-                        // commit here, privately, and tell the core nothing —
-                        // so the proof still runs, and every reader of the
-                        // cell is still released against it.
-                        #[cfg(all(test, celld_internal_tests))]
-                        let result = if crate::asyncrt::sabotage_active(
-                            crate::host_services::EngineSabotage::SkipAlarmWriteGate,
-                        ) {
-                            if let Ok((_, _, Some(position))) = result {
-                                let _ = runtime.await_durable(&cell, epoch, position).await;
-                            }
-                            result.map(|(at_ms, covered, _)| (at_ms, covered, None))
-                        } else {
-                            result
-                        };
                         CompletedEffect::plain(Event::AlarmFinished {
                             op,
                             cell,

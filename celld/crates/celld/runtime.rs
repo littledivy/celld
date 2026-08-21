@@ -1553,18 +1553,6 @@ fn restored_alarm_from_path(
         None => -1,
     };
     if at_ms < 0 {
-        #[cfg(all(test, celld_internal_tests))]
-        if crate::asyncrt::sabotage_active(
-            crate::host_services::EngineSabotage::IgnoreAlarmConsumeOnRestore,
-        ) {
-            if let Some(stale_at_ms) = crate::js::tracked_wake_due_ms(cell) {
-                crate::js::adopt_wake_entry(cell, stale_at_ms);
-                return Some(celld_logic::RestoredAlarm {
-                    at_ms: stale_at_ms,
-                    covered: covered(stale_at_ms),
-                });
-            }
-        }
         // The durable truth this activation just restored has NO alarm —
         // but a wake entry may still be tracked (the due scan adopts the
         // entry that woke the cell). That entry disagrees with durable

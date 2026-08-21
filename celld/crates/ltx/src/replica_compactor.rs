@@ -176,22 +176,11 @@ impl<'a, C: ReplicaClient> ReplicaCompactor<'a, C> {
         // runtime worker: a restart drain runs rounds back-to-back, and on a
         // 4-vCPU node two pegged workers starved co-owned cells' durable
         // writes (2026-08-12 fleet roll).
-        #[cfg(celld_internal_tests)]
-        let drop_input = self.host.drop_compaction_input() && readers.len() >= 3;
-        #[cfg(celld_internal_tests)]
-        if drop_input {
-            let interior = readers.len() / 2;
-            readers.remove(interior);
-        }
         let (header, output) = self
             .host
             .run_blocking(move || {
                 let mut compactor = Compactor::new(Vec::new(), readers);
                 compactor.header_flags = HEADER_FLAG_NO_CHECKSUM;
-                #[cfg(celld_internal_tests)]
-                if drop_input {
-                    compactor.allow_non_contiguous_txids = true;
-                }
                 compactor.compact()?;
                 Ok::<_, Error>((compactor.header(), compactor.into_writer()))
             })

@@ -736,18 +736,6 @@ impl FollowerStore {
         let mut synced = false;
         let persist_started_mono_ms = crate::asyncrt::mono_ms();
         for entry in &req.entries {
-            #[cfg(all(test, celld_internal_tests))]
-            let accept = if crate::asyncrt::sabotage_active(
-                crate::host_services::EngineSabotage::AcceptAppendPastSeal,
-            ) && req.epoch == log.fragment_epoch
-                && entry.seq == log.end + 1
-            {
-                log.end = entry.seq;
-                true
-            } else {
-                log.accept_append(req.epoch, entry.seq)
-            };
-            #[cfg(not(all(test, celld_internal_tests)))]
             let accept = log.accept_append(req.epoch, entry.seq);
             if !accept {
                 warn!(
@@ -885,11 +873,6 @@ impl FollowerStore {
             if state.fragment_epoch == 0 {
                 continue;
             }
-            #[cfg(all(test, celld_internal_tests))]
-            let closed = crate::asyncrt::sabotage_active(
-                crate::host_services::EngineSabotage::CollectOpenFragment,
-            ) || log_tier::fragment_closed(&record, state.fragment_epoch);
-            #[cfg(not(all(test, celld_internal_tests)))]
             let closed = log_tier::fragment_closed(&record, state.fragment_epoch);
             if !closed {
                 continue;
@@ -1280,31 +1263,13 @@ impl FleetShipper {
             // meeting only amnesiac members would seal an empty gather as
             // if nothing had ever been acked.
             if !self.activated.load(Ordering::SeqCst) {
-                #[cfg(all(test, celld_internal_tests))]
-                let active = if crate::asyncrt::sabotage_active(
-                    crate::host_services::EngineSabotage::SkipActivationFenceCas,
-                ) {
-                    self.activated.store(true, Ordering::SeqCst);
-                    true
-                } else {
-                    self.mark_active().await
-                };
-                #[cfg(not(all(test, celld_internal_tests)))]
                 let active = self.mark_active().await;
                 if !active {
                     self.degrade("activation CAS lost");
                     return None;
                 }
             }
-            #[cfg(all(test, celld_internal_tests))]
-            let clear_early = crate::asyncrt::sabotage_active(
-                crate::host_services::EngineSabotage::ClearShipInFlightEarly,
-            );
-            #[cfg(not(all(test, celld_internal_tests)))]
-            let clear_early = false;
-            if !clear_early {
-                std::mem::forget(in_flight);
-            }
+            std::mem::forget(in_flight);
             return Some(last);
         }
         self.degrade("member append failed");
@@ -1982,24 +1947,6 @@ impl NodeLogManager {
                 .list(&format!("log/{dead}/bundle/"))
                 .await
                 .unwrap_or_default();
-            #[cfg(all(test, celld_internal_tests))]
-            let filter_epoch = crate::asyncrt::sabotage_active(
-                crate::host_services::EngineSabotage::FilterRecoveryBundlesByRecordEpoch,
-            );
-            #[cfg(not(all(test, celld_internal_tests)))]
-            let filter_epoch = false;
-            let bundle_metas: Vec<_> = bundle_metas
-                .into_iter()
-                .filter(|meta| {
-                    !filter_epoch
-                        || meta
-                            .location
-                            .as_ref()
-                            .rsplit('/')
-                            .next()
-                            .is_some_and(|name| name.starts_with(&format!("e{}-", record.epoch)))
-                })
-                .collect();
             let bundles_read = bundle_metas.len();
             let fetches = bundle_metas.into_iter().map(|meta| {
                 let bucket = self.bucket.clone();
@@ -2061,20 +2008,12 @@ impl NodeLogManager {
                     "note": "no true witness survived; acked writes within the \
                              final flush window may be unrecovered",
                 });
-                #[cfg(all(test, celld_internal_tests))]
-                let skip_loss_record = crate::asyncrt::sabotage_active(
-                    crate::host_services::EngineSabotage::SealAmnesiacWithoutLossRecord,
-                );
-                #[cfg(not(all(test, celld_internal_tests)))]
-                let skip_loss_record = false;
-                if !skip_loss_record {
-                    self.bucket
-                        .put(
-                            &format!("log/{dead}.e{}.loss.json", record.epoch),
-                            serde_json::to_vec(&loss)?,
-                        )
-                        .await?;
-                }
+                self.bucket
+                    .put(
+                        &format!("log/{dead}.e{}.loss.json", record.epoch),
+                        serde_json::to_vec(&loss)?,
+                    )
+                    .await?;
                 warn!(
                     dead,
                     epoch = record.epoch,
@@ -2208,15 +2147,8 @@ impl NodeLogManager {
         // hour sealed 1,300 acked rows into orphanhood behind epoch 156.
         // An Open record is always safe: the next incarnation's recovery
         // drains the bundles.
-        #[cfg(all(test, celld_internal_tests))]
-        let credited_only = crate::asyncrt::sabotage_active(
-            crate::host_services::EngineSabotage::GracefulSealUsesCreditedCoverage,
-        );
-        #[cfg(not(all(test, celld_internal_tests)))]
-        let credited_only = false;
         let per_cell_complete = self.ltx.all_shipped_tiered()
-            && (credited_only
-                || !self.bundle_mode
+            && (!self.bundle_mode
                 || match self.uncovered_bundle_rows().await {
                     Ok(uncovered) => uncovered.is_empty(),
                     Err(_) => false,
@@ -2553,13 +2485,7 @@ impl NodeLogManager {
                 };
                 paired.push((row.txid, watermark));
             }
-            #[cfg(all(test, celld_internal_tests))]
-            let delete_uncovered = crate::asyncrt::sabotage_active(
-                crate::host_services::EngineSabotage::DeleteUncoveredBundle,
-            );
-            #[cfg(not(all(test, celld_internal_tests)))]
-            let delete_uncovered = false;
-            if !delete_uncovered && !log_tier::bundle_deletable(paired) {
+            if !log_tier::bundle_deletable(paired) {
                 continue;
             }
             deletable.push((key, rows.len()));
@@ -2842,25 +2768,18 @@ impl crate::ltx_repl::BundleSink for NodeLogManager {
                     // record is still Open at this shipper's epoch AFTER
                     // the PUT: any recovery that fences later must list
                     // after this PUT completed and therefore gathers it.
-                    #[cfg(all(test, celld_internal_tests))]
-                    let skip_record_read = crate::asyncrt::sabotage_active(
-                        crate::host_services::EngineSabotage::SkipBundleCreditRecordRead,
-                    );
-                    #[cfg(not(all(test, celld_internal_tests)))]
-                    let skip_record_read = false;
                     // A BUCKET read on purpose: the hazard is a peer's
                     // recovery CAS fencing this record, which the
                     // in-process copy cannot see.
-                    let credit = skip_record_read
-                        || log_tier::bundle_credit_allowed(
-                            read_record(&self.bucket, &self.session)
-                                .await
-                                .ok()
-                                .flatten()
-                                .as_ref()
-                                .map(|folded| &folded.record),
-                            epoch,
-                        );
+                    let credit = log_tier::bundle_credit_allowed(
+                        read_record(&self.bucket, &self.session)
+                            .await
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            .map(|folded| &folded.record),
+                        epoch,
+                    );
                     if !credit {
                         // Degrade the shipper that OWNED this flush's
                         // epoch, not whichever is installed now: a flush
