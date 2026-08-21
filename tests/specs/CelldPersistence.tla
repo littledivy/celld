@@ -272,10 +272,12 @@ StartResponse(n) ==
 \* process the outside world has seen a cell state that included `mem[n]`, and
 \* nothing can retract that.
 \*
-\* celld's gate holds the RESPONSE (Effect::ReleaseResponse) and frames from
-\* hibernatable WebSocket handlers. `op_fetch` consults no write position at
-\* all: it enqueues the request immediately. GateOutboundEffects = FALSE is
-\* that behaviour.
+\* celld holds all six channels through Event::Output and releases them through
+\* Effect::Release. An output that wrote carries its committed position. A
+\* read-only output trails the newest barrier already open on its cell.
+\* GatedChannels is the model seam. GatedChannels = Channels models the
+\* shipping configuration, removing one channel models a missing adapter, and
+\* {} models a disabled output gate.
 \*
 \* Holding a channel is not the same as holding it correctly. Both event-delta
 \* breaks below model a gate that is present and asks the wrong question: it

@@ -310,26 +310,22 @@ pub enum Timer {
 
 /// Every way a cell's state can leave this process.
 ///
-/// One variant per element of `Channels` in `CelldPersistence.tla`. The spec
-/// quantifies its external-effect guard over that set -- `\E channel \in
-/// Channels : channel \in GatedChannels => mem[n] \subseteq Revealable(n)` --
-/// precisely so that adding a channel later without gating it fails the check.
-/// This enum is the same tooth in Rust: it is deliberately not
-/// `#[non_exhaustive]`, so every exhaustive match in the shell stops compiling
-/// until somebody decides how a new channel is held and how it is released.
+/// This enum lists every external route. It is deliberately not
+/// `#[non_exhaustive]`, so every exhaustive shell match stops compiling until
+/// somebody decides how a new channel is held and how it is released.
 ///
 /// The core stores a channel and hands it back. It never reads it. A `match`
-/// on `Channel` inside `celld-logic` would be the refinement breaking, because
-/// the model applies one guard to every channel rather than one guard each.
+/// on `Channel` inside `celld-logic` would split one output invariant into a
+/// separate rule for each channel.
 ///
 /// An alarm is missing here on purpose, and stays missing. Its consuming
 /// commit does open a barrier -- as `GateOwner::Alarm`, keyed by the cell and
 /// epoch the firing was dispatched against -- but a barrier is not a channel.
 /// The alarm's settlement is not an egress: it is replayed back into the core
 /// rather than released to the shell, it has no request to route by, and the
-/// model does not enumerate it. A variant here would force the core to match
-/// on `Channel` to tell a release from a replay, which is the one thing this
-/// enum exists to prevent.
+/// output gate does not release it to the shell, and it has no request to route
+/// by. A variant here would force the core to match on `Channel` to tell a
+/// release from a replay, which is the one thing this enum exists to prevent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Channel {
     /// The answer to the cell event itself: an HTTP response, a cell RPC
@@ -351,8 +347,7 @@ pub enum Channel {
 }
 
 impl Channel {
-    /// The spec's own name for this channel. A reviewer diffs this list
-    /// against `Channels` in `CelldPersistence.tla`.
+    /// Return the diagnostic name for this channel.
     pub fn as_str(self) -> &'static str {
         match self {
             Channel::Response => "response",
@@ -368,7 +363,7 @@ impl Channel {
 /// Which mechanism proved a gated write durable. The fences differ: the
 /// fleet's follower ensemble arbitrates (a takeover seals a member first),
 /// the bucket only stores — so bucket proofs verify ownership before any
-/// reveal and fleet proofs need not; a TLA+ spec checks the pair.
+/// reveal and fleet proofs do not need that extra read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofSource {
     Fleet,
@@ -504,9 +499,9 @@ pub enum Event {
     /// waits for a proof that covers that position. `position` is `None` when
     /// the event only read: the output trails the newest barrier already open
     /// on the cell, because a reader can start after a write commits and
-    /// before its proof lands, so its own start and end positions decide
-    /// nothing (#138). A cell with nothing outstanding releases it at once, so
-    /// an ordinary read pays no durability latency.
+    /// before its proof lands. Its own start and end positions therefore
+    /// decide nothing. A cell with nothing outstanding releases it at once,
+    /// so an ordinary read pays no durability latency.
     ///
     /// The epoch is not carried: the core reads it from the pinned cell's
     /// resident phase, which cannot change while the request holds it.
@@ -521,11 +516,11 @@ pub enum Event {
     /// a replicator that proves less than it was asked to cannot force an early
     /// ack. `Err` failed the proof outright.
     ///
-    /// `source` says which mechanism proved it, because the two carry
-    /// different ack fences (`CelldAckFence.tla`): a fleet proof is already
-    /// arbitrated — a takeover seals a follower before restoring, so a stale
-    /// owner's next ack-all fails closed — while a bucket proof needs C1's
-    /// ownership verification before anything is revealed.
+    /// `source` says which mechanism proved it, because the two carry different
+    /// acknowledgement fences. A fleet proof is already arbitrated: a takeover
+    /// seals a follower before restoring, so a stale owner's next ack-all fails
+    /// closed. A bucket proof needs C1's ownership verification before anything
+    /// is revealed.
     DurableReached {
         op: OpId,
         result: Result<u64, Failure>,

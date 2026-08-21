@@ -15,6 +15,9 @@ impl Actor {
     /// request. An internal conformance harness uses this O1 boundary when the
     /// caller has vanished, because readiness cannot reveal `Release`.
     pub(crate) fn response_held_for_test(&self, request: u64) -> bool {
-        self.gated_responses.contains_key(&request) || self.ws_gated.contains_key(&request)
+        self.gated_responses
+            .keys()
+            .chain(self.ws_gated.keys())
+            .any(|held| held.request == request)
     }
 }

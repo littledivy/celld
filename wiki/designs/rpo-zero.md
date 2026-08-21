@@ -199,8 +199,10 @@ directly testable against the reference.
 Both tracks landed and are the default. Full progress is in [[log]]; the shape:
 
 - **Output gate (Track 1), default-on.** The core models a gated write as
-  `Event::Wrote → Effect::AwaitDurable → Event::DurableReached →
-  Effect::ReleaseResponse`, covered by DST. It gates HTTP DO writes, the
+  `Event::Output { position: Some(...) } → Effect::AwaitDurable →
+  Event::DurableReached → Effect::Release`, covered by DST. A bucket-backed
+  proof also passes through ownership verification before the release. It gates
+  HTTP DO writes, the
   **co-hosted (same-isolate) fast path** (a resident DO called from a co-located
   worker runs its `fetch` inline; that path bypassed the gate and was the source
   of a real steady-state loss until closed), and **WebSocket** broadcasts (a
@@ -214,9 +216,10 @@ Both tracks landed and are the default. Full progress is in [[log]]; the shape:
   cell's state leaves, every egress enters `State::output` carrying it, and the
   core never reads it, which is the model's own shape (`CelldPersistence.tla`
   quantifies one guard over `Channels`). The argument a reviewer checks lives in
-  `celld/crates/logic/output_gate.rs`. Two paths stay outside it and say so
-  there: an alarm proves its write inline and registers no barrier (#159), and a
-  streamed response body passes the gate once rather than per chunk.
+  `celld/crates/logic/output_gate.rs`. An alarm write now opens a
+  `GateOwner::Alarm` barrier in the same core map (#181), so a read on any
+  channel trails it. A streamed response passes the gate once; later body chunks
+  do not pass through the gate again.
 - **In-process `celld-ltx` (Track 2), the only replicator.** The external
   Litestream backend was removed from the engine the next day (`a408050`;
   `CELLD_REPLICATOR` and `LITESTREAM_BIN` are no longer read — see

@@ -9,43 +9,35 @@
 //! crash then discards has been told something false, and no later message can
 //! retract a side effect that has already left.
 //!
-//! # The refinement
+//! # The implementation contract
 //!
-//! This module is the Rust reading of `ExternalEffect(n)` in
-//! `CelldPersistence.tla`. The spec states the rule once and quantifies it over
-//! every channel:
+//! [`Channel`] enumerates every route that can reveal a cell's state. The shell
+//! holds each effect and sends an [`Event::Output`] with its route. This module
+//! applies one durability rule to every route and returns the same route in an
+//! [`Effect::Release`].
 //!
-//! ```text
-//! \E channel \in Channels :
-//!     channel \in GatedChannels => mem[n] \subseteq Revealable(n)
-//! ```
+//! Each part of that contract has one implementation counterpart:
 //!
-//! Each clause has one counterpart here, and the correspondence is meant to be
-//! checked rather than trusted:
-//!
-//! | spec | implementation |
+//! | contract | implementation |
 //! | --- | --- |
-//! | `Channels` | the [`Channel`] enum, one variant per element |
-//! | `\E channel \in Channels` | the `channel` argument to [`State::output`] |
-//! | `channel \in GatedChannels` | `CELLD_OUTPUT_GATE`; with the flag off the shell sends no [`Event::Output`] at all, which is `GatedChannels = {}` |
-//! | `mem[n] \subseteq Revealable(n)` | no barrier open on the cell |
-//! | `escaped' = escaped \cup mem[n]` | [`Effect::Release`] with `Ok` |
+//! | enumerate every output route | the [`Channel`] enum |
+//! | apply one rule to every route | the `channel` argument to [`State::output`] |
+//! | bypass the gate when disabled | with `CELLD_OUTPUT_GATE=0`, the shell sends no [`Event::Output`] |
+//! | release only revealable state | the output's barrier, or the barrier it trails, has settled |
+//! | let the held effect leave | [`Effect::Release`] with `Ok` |
 //!
 //! **The core does not read the channel.** It stores what the shell gave it and
 //! hands the same value back. A `match` on [`Channel`] inside this module would
-//! be the refinement breaking, because the spec applies one guard to all six
-//! channels rather than one guard each. Per-channel code belongs in the shell
-//! and is limited to how an effect is held and how it is released.
+//! split the invariant into six independent rules. Per-channel code belongs in
+//! the shell and is limited to how an effect is held and how it is released.
 //!
 //! # Why one choke point
 //!
-//! Three mechanisms used to enforce this rule, and each was found wrong on its
-//! own: the core for readers (#138), the shell's websocket queue for writes
-//! from any other channel (#145), and an in-handler positional predicate for
-//! read-only egress (#144). Each had its own notion of what was outstanding, so
-//! two of the three could not see writes the other two knew about. Fixing them
-//! one at a time left the shape in place and the next channel added would pick
-//! whichever mechanism was nearest.
+//! Earlier implementations split this rule between a core reader gate, a shell
+//! WebSocket queue, and an in-handler position check. Each mechanism had a
+//! different view of the outstanding writes, so one channel could miss a write
+//! that another mechanism knew about. One core barrier map gives every channel
+//! the same view.
 //!
 //! # The second way a barrier opens
 //!
@@ -59,48 +51,39 @@
 //! opened it, so it trails an alarm's unproven write exactly as it trails a
 //! request's.
 //!
-//! That closes the last of the four parallel mechanisms. The alarm path proved
-//! its own write durable inside `Effect::FireAlarm` and registered nothing with
-//! the core, so `mem[n] \subseteq Revealable(n)` read as "no barrier open on
-//! the cell" was false whenever the unproven write was an alarm's. The table
-//! above is honest only because that proof now opens a barrier too.
+//! An earlier alarm path proved its write inside [`Effect::FireAlarm`] without
+//! registering a core barrier. A read-only output could therefore miss that
+//! unproven write. The alarm now opens a barrier in the same map, so every
+//! reader observes it.
 //!
-//! # What is outside it
+//! # Boundary
 //!
 //! A response body that streams is gated once, when the response is released.
 //! Later chunks do not pass again. The model treats a response as atomic, so it
 //! does not see this either.
 //!
-//! The co-hosted inline dispatch still samples its own write position in
-//! JavaScript rather than asking the core, so its outbound effects are measured
-//! against the caller's cell. That is the last per-channel copy of this
-//! decision and it is tracked separately.
+//! The co-hosted inline dispatch samples its write position in JavaScript. It
+//! then sends the output through this gate, so the core still decides when the
+//! effect can leave.
 
 use crate::*;
 
 impl State {
     /// **The output gate. Every channel passes through here.**
     ///
-    /// This is `ExternalEffect(n)` from `CelldPersistence.tla`, and the
-    /// correspondence is meant to be checked line by line:
+    /// The implementation contract is meant to be checked line by line:
     ///
-    /// - the spec's `\E channel \in Channels` is the `channel` argument. Note
-    ///   what is missing below: nothing reads it. The spec applies one guard to
-    ///   all six channels, so this function has one path.
-    /// - the spec's `channel \in GatedChannels` is `CELLD_OUTPUT_GATE`. With
-    ///   the flag off the shell never sends [`Event::Output`] at all, which is
-    ///   `GatedChannels = {}`.
-    /// - the spec's `mem[n] \subseteq Revealable(n)` is finding no barrier open
-    ///   on the cell: nothing unproven is left for this output to reveal, so it
-    ///   leaves now.
-    /// - the spec's `escaped' = escaped \cup mem[n]` is [`Effect::Release`]
-    ///   with `Ok`.
+    /// - `channel` names the route. This function stores it but does not branch
+    ///   on it, so all six channels use one rule.
+    /// - with `CELLD_OUTPUT_GATE=0`, the shell never sends [`Event::Output`].
+    /// - no barrier means that no unproven write remains for this output to
+    ///   reveal, so the core emits [`Effect::Release`] with `Ok`.
     ///
     /// A write opens its own barrier and waits for a proof that covers its
     /// position. A read-only output joins the newest barrier open on its cell,
     /// because a reader can start after a write commits and before its proof
-    /// lands, so comparing its own start and end positions decides nothing
-    /// (#138).
+    /// lands. Comparing the reader's own start and end positions therefore
+    /// decides nothing.
     pub(crate) fn output(
         &mut self,
         request: RequestId,
@@ -206,8 +189,8 @@ impl State {
         // names this node at this epoch: "durable in `e<epoch>/`" is not
         // durable if the prefix was orphaned, and the bucket cannot refuse a
         // stale writer. A fleet proof needs no read — the ensemble
-        // arbitrated it (a takeover seals a member before restoring, so a
-        // stale owner's ack-all fails closed; CelldAckFence.tla).
+        // arbitrated it: a takeover seals a member before restoring, so a
+        // stale owner's ack-all fails closed.
         if proven && source == ProofSource::Bucket {
             let (cell, epoch) = (gate.cell.clone(), gate.epoch);
             effects.push(Effect::VerifyOwnership { op, cell, epoch });

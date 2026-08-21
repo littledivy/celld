@@ -25,7 +25,7 @@ use crate::ownership_store::BucketOwnership;
 use crate::peer_auth::PeerAuth;
 use crate::replication::ActivationOptions;
 use crate::wake::WakeFlusher;
-use celld_logic::{RequestError, Route, Timer};
+use celld_logic::{Channel, RequestError, Route, Timer};
 use futures_util::FutureExt as _;
 use object_store::ObjectStore as _;
 use serde::{Deserialize, Serialize};
@@ -5012,6 +5012,75 @@ fn six_channel_matrix_records_only_post_gate_escapes() {
     let second = record_six_channels(0x51_600d).expect("repeat the six-channel matrix");
     assert_eq!(second.tape, first.tape);
     assert_eq!(second.trace_hash, first.trace_hash);
+}
+
+#[test]
+fn one_request_keeps_each_channel_waiter_held() {
+    let seed = 0x51_6174;
+    let mut world = World::new(seed).expect("construct the S1 World");
+    let mut tape = DecisionTape {
+        header: tape_header(seed).expect("construct the tape header"),
+        steps: Vec::new(),
+    };
+    world.start(&mut tape).expect("start the Actor");
+    world.drive_idle(&mut tape).expect("finish Actor startup");
+    world.hold_next_ltx = true;
+    let _ = world
+        .inject(
+            "workload/output-pair/writer",
+            CELL,
+            vec![CellOp::Write { rows: 1 }],
+            &mut tape,
+        )
+        .expect("inject the writer");
+    world
+        .drive_until(&mut tape, |world| {
+            world.held_ltx.is_some() && world.gate_waiters.len() == 1
+        })
+        .expect("hold the response behind its durability proof");
+
+    let (&request, waiter) = world
+        .gate_waiters
+        .iter()
+        .next()
+        .expect("the response waiter is registered");
+    let waiter = waiter.clone();
+    let (reply, mut fetch_release) = tokio::sync::oneshot::channel();
+    let domain = world.domain.clone();
+    domain.enter(|| {
+        world.actor.step(
+            ActorInput::Message(Message::Output {
+                request,
+                channel: Channel::Fetch,
+                position: None,
+                reply,
+            }),
+            &mut world.actor_out,
+        );
+    });
+
+    assert!(
+        !world.domain.tasks().is_ready(&waiter),
+        "registering the fetch waiter replaced and released the response waiter"
+    );
+    assert!(
+        matches!(
+            fetch_release.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "the fetch waiter escaped before the durability proof"
+    );
+
+    world
+        .release_held_ltx(&mut tape, false)
+        .expect("release the durability proof");
+    world
+        .drive_idle(&mut tape)
+        .expect("release both channel waiters");
+    fetch_release
+        .try_recv()
+        .expect("the fetch waiter was not released")
+        .expect("the durability proof failed");
 }
 
 #[test]

@@ -3632,7 +3632,7 @@ fn simulate(seed: u64, bug: Bug) -> Result<(), String> {
             }
             // A firing that wrote nothing. Reporting no position keeps this
             // lease-disabled lane gate-free, which is what the
-            // ReleaseResponse arm above asserts.
+            // Release arm above asserts.
             Effect::FireAlarm {
                 op, cell, epoch, ..
             } => Event::AlarmFinished {

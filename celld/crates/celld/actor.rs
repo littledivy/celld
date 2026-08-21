@@ -1482,6 +1482,26 @@ struct WsBarrier {
     frames: Vec<(u64, WsOut)>,
 }
 
+/// The shell identity for one output held by the core.
+///
+/// One request can hold output on multiple channels. Keeping both values in
+/// the map key prevents a later channel from replacing the first channel's
+/// waiter before the core releases it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct HeldOutputKey {
+    request: u64,
+    channel: Channel,
+}
+
+impl HeldOutputKey {
+    const fn websocket(request: u64) -> Self {
+        Self {
+            request,
+            channel: Channel::WsHibernatable,
+        }
+    }
+}
+
 pub struct Actor {
     state: State,
     pub ownership: Ownership,
@@ -1509,17 +1529,17 @@ pub struct Actor {
     eviction_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
     durability_waiters: BTreeMap<u64, (String, Vec<oneshot::Sender<()>>)>,
     eviction_stops: BTreeMap<u64, Vec<oneshot::Sender<()>>>,
-    /// Outputs held open by the output gate, keyed by request, released when
-    /// the core emits `Release`. Every channel but `WsHibernatable` waits here.
-    gated_responses: BTreeMap<u64, oneshot::Sender<Result<(), RequestError>>>,
+    /// Outputs held by the gate, keyed by request and channel. Every output but
+    /// a captured `WsHibernatable` frame waits here for the core's `Release`.
+    gated_responses: BTreeMap<HeldOutputKey, oneshot::Sender<Result<(), RequestError>>>,
     /// Per-cell WebSocket output gate: a FIFO of write barriers, each holding
     /// the outbound frames produced up to it. The front drains in write order as
     /// durability proves, so no client ever sees a frame that trails an
     /// unproven write (the Cloudflare per-object output gate).
     ws_gates: BTreeMap<String, WsGate>,
-    /// Gated `webSocketMessage` batches, mapping each to its cell so a
-    /// `Release` routes to the WebSocket barrier queue rather than a oneshot.
-    ws_gated: BTreeMap<u64, String>,
+    /// Gated `webSocketMessage` batches map each request-channel pair to its
+    /// cell, so `Release` routes to the barrier queue rather than a oneshot.
+    ws_gated: BTreeMap<HeldOutputKey, String>,
     published: BTreeSet<String>,
     fail_publish_once: bool,
     publishes: u64,
@@ -2149,7 +2169,8 @@ impl Actor {
                 position,
                 reply,
             } => {
-                self.gated_responses.insert(request, reply);
+                self.gated_responses
+                    .insert(HeldOutputKey { request, channel }, reply);
                 self.drive(
                     Event::Output {
                         request,
@@ -2191,7 +2212,8 @@ impl Actor {
                         settled: None,
                         frames,
                     });
-                self.ws_gated.insert(request, scope);
+                self.ws_gated
+                    .insert(HeldOutputKey::websocket(request), scope);
                 // The core answers for every writer on the cell, including an
                 // alarm: its consuming commit opens a barrier of its own, so a
                 // read-only batch trails that too.
@@ -2369,8 +2391,8 @@ impl Actor {
     /// barrier durable and flush the durable prefix in write order; on failure
     /// break the whole cell gate — drop every held frame and reset its sockets,
     /// since an unproven write must never leave an acknowledged trace.
-    fn ws_release(&mut self, request: u64, ok: bool) {
-        let Some(scope) = self.ws_gated.remove(&request) else {
+    fn ws_release(&mut self, held: HeldOutputKey, ok: bool) {
+        let Some(scope) = self.ws_gated.remove(&held) else {
             return;
         };
         let mut flush = Vec::new();
@@ -2378,7 +2400,7 @@ impl Actor {
             let Some(gate) = self.ws_gates.get_mut(&scope) else {
                 return;
             };
-            if let Some(barrier) = gate.barriers.iter_mut().find(|b| b.request == request) {
+            if let Some(barrier) = gate.barriers.iter_mut().find(|b| b.request == held.request) {
                 barrier.settled = Some(ok);
             }
             if gate.barriers.iter().any(|b| b.settled == Some(false)) {
@@ -3218,21 +3240,24 @@ impl Actor {
                 request,
                 channel,
                 result,
-            } => match channel {
-                Channel::WsHibernatable if self.ws_gated.contains_key(&request) => {
-                    self.ws_release(request, result.is_ok())
-                }
-                Channel::Response
-                | Channel::Fetch
-                | Channel::WsHibernatable
-                | Channel::WsSelf
-                | Channel::Service
-                | Channel::CellRpc => {
-                    if let Some(reply) = self.gated_responses.remove(&request) {
-                        let _ = reply.send(result);
+            } => {
+                let held = HeldOutputKey { request, channel };
+                match channel {
+                    Channel::WsHibernatable if self.ws_gated.contains_key(&held) => {
+                        self.ws_release(held, result.is_ok())
+                    }
+                    Channel::Response
+                    | Channel::Fetch
+                    | Channel::WsHibernatable
+                    | Channel::WsSelf
+                    | Channel::Service
+                    | Channel::CellRpc => {
+                        if let Some(reply) = self.gated_responses.remove(&held) {
+                            let _ = reply.send(result);
+                        }
                     }
                 }
-            },
+            }
             Effect::StopRuntime {
                 op,
                 cell,
