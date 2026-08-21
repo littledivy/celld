@@ -3143,6 +3143,12 @@ class DurableObjectNamespace {
             null,
             true,
             signal,
+            // A streamed body crosses as its host stream id here too, so the
+            // in-isolate handler rebuilds the same stream instead of seeing the
+            // empty `body_`. `adopt_cell` currently deletes `__cell.owned`, so
+            // this branch is dead -- but threading the id keeps it correct for
+            // when the fast path is re-enabled.
+            bodyStreamId ?? null,
           ));
         }
         const r = JSON.parse(await invoke(() => {
