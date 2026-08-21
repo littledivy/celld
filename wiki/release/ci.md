@@ -40,10 +40,39 @@ The automated repository checks have three cost and trust boundaries:
   private and decision-core tooth. Each job has a 45-minute hard timeout.
 - **Full — `full-tests.yml`, nightly at 08:00 UTC and on demand.**
   The workflow runs the complete private gate, then T1 with 1,000 S1 seeds,
-  1,000 S2 seeds, 300 S3 seeds, and the complete tooth manifest. The
-  real-process alarm E2E remains non-blocking because process timing is not a
-  deterministic correctness gate. Dispatch this workflow on the exact release
-  commit before staging a release.
+  1,000 S2 seeds, 300 S3 seeds, and the complete tooth manifest. A parallel job
+  runs the private engine mutation sweep. The real-process alarm E2E remains
+  non-blocking because process timing is not a deterministic correctness gate.
+  Dispatch this workflow on the exact release commit before staging a release.
+
+### The engine mutation sweep moved here (2026-08-21)
+
+`tests/ci/engine_mutations.ts` applies each of 25 faults as a source
+transformation in a throwaway engine copy, and it requires the named private
+invariant to redden with its own failure marker. It replaced the
+`EngineSabotage` runtime switches, which exposed failure-only state and
+branches in the exported engine (#188).
+
+The mechanism costs more than the switches did. A runtime switch compiles once
+and flips 20 times, but a source mutation rebuilds the crate it edits, so the
+sweep pays 25 compiles. Measured on `ubuntu-24.04`: 471s of setup — copy,
+boundary audit, cold build, and 23 baseline invariants — then 25 rebuilds at
+about 61s each, or about 2,010s in total. The one mutation in `celld-ltx` costs
+double, because `celld` rebuilds behind it.
+
+At that size the sweep was the long pole of every branch push. `main` runs
+serialize under `cancel-in-progress: false`, so at the observed merge rate it
+took the `main` queue from about 4.5 hours a day to about 11.7. It therefore
+runs in the full tier.
+
+The tradeoff is real and it is not yet closed: a vacuous engine invariant now
+stays green for up to a day. Release-time coverage still holds, because the
+full tier must be dispatched on the release commit, but that dispatch is a
+human step and no code enforces it. Two follow-ups remain open. Cache the
+mutation build behind a stable path and shard the loop across runners, which
+the measurements above put near 400s and which would allow a return to the
+per-push tier. Then gate `scripts/release.sh stage` on a green full-tests run
+for the release commit.
 
 ### Nightly cadence and watching it (2026-07-31)
 

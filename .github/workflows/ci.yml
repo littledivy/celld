@@ -2,7 +2,9 @@ name: CI
 
 # The public tier runs on every push and pull request. Private World type-check,
 # T0, and tooth jobs run only on trusted repository pushes. The complete private
-# corpus and the long T1 horizon run in "Full private tests" before release.
+# corpus, the long T1 horizon, and the private engine mutation sweep run in
+# "Full private tests" before release. The sweep rebuilds the engine once per
+# mutation, so it costs ~2,010s — an order more than any job kept here.
 #
 # The public quick jobs target about five minutes. The bounded private DST jobs
 # have separate 45-minute timeouts because they compile the private corpus.
@@ -388,32 +390,3 @@ jobs:
           restore-keys: dst-teeth-${{ runner.os }}-
       - name: Require every registered sabotage to redden
         run: deno run -A tests/ci/dst.ts tooth-sweep
-
-  engine-mutations:
-    name: Private engine mutation sweep
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v6
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-      - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: denoland/setup-deno@v2
-        with:
-          deno-version: ${{ env.DENO_VERSION }}
-      - name: Cache Cargo downloads
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: engine-mutations-${{ runner.os }}-${{ hashFiles('celld/Cargo.lock') }}
-          restore-keys: engine-mutations-${{ runner.os }}-
-      - name: Require every private engine mutation to redden
-        run: deno run -A tests/ci/engine_mutations.ts sweep
