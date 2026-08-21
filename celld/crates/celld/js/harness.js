@@ -3118,6 +3118,15 @@ class DurableObjectNamespace {
           : req._bodyBytes === null
             ? await req._consume()
             : req._bodyBytes;
+        if (bodyStreamId !== undefined) {
+          // The cell reads this upload through the same host stream id, so the
+          // Worker's wrapper must not also read it: lock it (a late read throws
+          // instead of racing the cell over one host stream) and mark it used,
+          // which is what awaiting the old _consume() did and what workerd
+          // reports as request.bodyUsed after the forward.
+          req.bodyUsed = true;
+          req.body.getReader();
+        }
         // Forward the request's headers to the cell as JSON. When they were
         // never materialized -- a Worker that only routes to a cell reads
         // none -- pass the raw header string straight through, so the whole

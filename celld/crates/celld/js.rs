@@ -4310,6 +4310,14 @@ fn op_asset_fetch(
     rv.set(promise_for(scope, id));
 }
 
+/// Drop a registered body stream that no reader will consume — an early error
+/// on the dispatch path abandons the upload, and without this its entry (and
+/// the client connection it may pin) would sit in the global map until the
+/// idle sweep. A no-op if the id is unknown or already taken.
+pub fn remove_http_stream(stream_id: u64) {
+    http_streams().lock().unwrap().remove(&stream_id);
+}
+
 /// Drain a registered body stream to its bytes, then drop it. The remote
 /// Durable Object path signs over the whole body, so a streamed body must be
 /// collected here before it crosses a node boundary; the local path never
@@ -4320,8 +4328,11 @@ pub async fn collect_body_stream(stream_id: u64) -> Result<Vec<u8>, String> {
         .unwrap()
         .get_mut(&stream_id)
         .and_then(|stream| stream.source.take());
+    // A missing (unknown or already-taken) source can only arise from a
+    // lifecycle bug — a double dispatch or a premature cleanup. Fail loudly
+    // rather than sign and ship an empty body as if the client sent nothing.
     let Some(mut source) = source else {
-        return Ok(Vec::new());
+        return Err(format!("body stream {stream_id} has no readable source"));
     };
     let mut out = Vec::new();
     loop {

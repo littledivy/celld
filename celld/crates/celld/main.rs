@@ -513,6 +513,32 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Removes an unconsumed streamed request body when a dispatch abandons it
+/// before either the owning cell reads it or the remote path drains it. An
+/// early routing error (malformed scope, no route, a cancel before dispatch)
+/// would otherwise leave the upload's stream entry — and the client connection
+/// it can pin — in the global map until the idle sweep reclaims it. Disarmed
+/// once the body is handed to the cell or collected for the wire.
+struct DispatchBodyGuard(Option<u64>);
+impl DispatchBodyGuard {
+    fn of(body: &celld::js::RequestBody) -> Self {
+        Self(match body {
+            celld::js::RequestBody::Stream(id) => Some(*id),
+            celld::js::RequestBody::Bytes(_) => None,
+        })
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for DispatchBodyGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            celld::js::remove_http_stream(id);
+        }
+    }
+}
+
 async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
     let DoCallReq {
         request_id,
@@ -542,6 +568,10 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             attempts: 0,
         });
     let operation = async {
+        // Reclaims a streamed body abandoned by an early error below; disarmed
+        // the moment the body is handed to the local cell or drained for the
+        // wire, so it only fires when neither happened.
+        let mut body_guard = DispatchBodyGuard::of(&body);
         anyhow::ensure!(
             celld_logic::cell::valid_cell_scope(&scope),
             "cell scope is malformed or exceeds the fleet storage limit"
@@ -594,6 +624,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 Route::Local => {
                     let dispatch_started = Instant::now();
                     let activity = app.activity_for(request, scope.clone(), request_id, "local");
+                    // The owning cell now reads the body (streamed or held); its
+                    // own request lifecycle reclaims the stream.
+                    body_guard.disarm();
                     let result = async {
                         let runtime = app.runtime.as_ref().context("no cell runtime")?;
                         let response = runtime
@@ -693,11 +726,21 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
             let dispatch_started = Instant::now();
             // The peer frame is signed over the whole body, so a streamed body
             // is collected here before it crosses the node boundary. The local
-            // branch above never reaches this and keeps the body a stream.
+            // branch above never reaches this and keeps the body a stream. The
+            // drain races the caller's cancel, so an abort mid-upload is bounded
+            // rather than waiting for the whole body first; a retry reuses the
+            // collected bytes because `body` is already `Bytes` by then.
             if let celld::js::RequestBody::Stream(stream_id) = body {
-                let collected = celld::js::collect_body_stream(stream_id)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("collect remote body: {error}"))?;
+                let collected = match cancel.as_mut() {
+                    Some(cancel) => celld::asyncrt::select! {
+                        _ = cancel => break Err(anyhow::anyhow!("Durable Object call cancelled")),
+                        collected = celld::js::collect_body_stream(stream_id) => collected,
+                    },
+                    None => celld::js::collect_body_stream(stream_id).await,
+                }
+                .map_err(|error| anyhow::anyhow!("collect remote body: {error}"))?;
+                // collect_body_stream removed the entry; nothing left to reclaim.
+                body_guard.disarm();
                 body = celld::js::RequestBody::Bytes(collected);
             }
             let remote_call = async {
