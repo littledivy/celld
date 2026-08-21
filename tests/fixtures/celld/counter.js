@@ -52,6 +52,29 @@ export class Counter {
         },
       );
     }
+    // Reads the whole request body and reports its exact length and a content
+    // hash (FNV-1a/32). When the routing node does not own this cell, the
+    // forwarded body is collected to bytes, base64-signed into a peer frame,
+    // and rebuilt on this node -- the remote path that would ship an empty or
+    // truncated body if collection failed silently. Matching length and hash
+    // against what the client sent proves that path is byte-for-byte faithful.
+    if (url?.searchParams.has("body-echo")) {
+      const reader = request.body.getReader();
+      let length = 0;
+      let hash = 0x811c9dc5;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (let i = 0; i < value.length; i++) {
+          hash = Math.imul(hash ^ value[i], 0x01000193);
+        }
+        length += value.length;
+      }
+      return new Response(
+        JSON.stringify({ length, hash: hash >>> 0 }),
+        { headers: { "content-type": "application/json" } },
+      );
+    }
     // A handler whose only mutation is deleteAll: the DROP TABLE sweep
     // changes no rows, so only the schema-cookie term of write_position can
     // put this response behind the output gate.

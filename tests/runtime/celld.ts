@@ -2566,6 +2566,65 @@ Deno.test("celld streams a forwarded request body to an owned cell instead of bu
   }
 });
 
+Deno.test("celld collects a forwarded request body byte-for-byte across a remote hop", async () => {
+  // The local owned-cell test above proves the body streams; this one covers
+  // the other branch -- a cell owned by a *different* node. There the body
+  // cannot stay a stream: the routing node collects it to bytes and base64
+  // signs it into the peer frame (collect_body_stream + the remote dispatch in
+  // main.rs). That collect+sign path is the highest-risk new code, so assert
+  // the far cell receives the exact bytes the client sent, not an empty or
+  // truncated body.
+  const s3 = new S3Fixture();
+  await seedCounterDeployment(s3);
+  const firstData = await Deno.makeTempDir({ prefix: "celld-reqremote-first-" });
+  const secondData = await Deno.makeTempDir({ prefix: "celld-reqremote-second-" });
+  const credentials = {
+    AWS_ACCESS_KEY_ID: "fixture-access",
+    AWS_SECRET_ACCESS_KEY: "fixture-secret",
+    AWS_REGION: "auto",
+    AWS_EC2_METADATA_DISABLED: "true",
+  };
+  const args = ["--bucket", "s3://managed-test", "--endpoint", s3.origin(), "--region", "auto"];
+  const owner = await start(
+    { ...credentials, CELLD_NODE: "reqremote-owner", CELLD_TEST_DATA_DIR: firstData },
+    args,
+  );
+  const forwarder = await start(
+    { ...credentials, CELLD_NODE: "reqremote-forwarder", CELLD_TEST_DATA_DIR: secondData },
+    args,
+  );
+  try {
+    // The owner takes the cell first, so the upload below, sent to the second
+    // node, must cross to the owner as a signed peer frame.
+    assertEquals(await (await fetch(`${owner.origin}/counter?name=remote`)).text(), "1");
+
+    // A non-trivial payload with a distinctive per-byte pattern, so truncation
+    // or reordering changes the hash. Compute the expected length and FNV-1a/32
+    // in the test and match the cell's report.
+    const payload = new Uint8Array(256 * 1024);
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 7) & 0xff;
+    let expectedHash = 0x811c9dc5;
+    for (let i = 0; i < payload.length; i++) {
+      expectedHash = Math.imul(expectedHash ^ payload[i], 0x01000193);
+    }
+    expectedHash >>>= 0;
+
+    const response = await fetch(
+      `${forwarder.origin}/counter?name=remote&body-echo`,
+      { method: "POST", body: payload },
+    );
+    const echo = await response.json() as { length: number; hash: number };
+    assertEquals(echo.length, payload.length);
+    assertEquals(echo.hash, expectedHash);
+  } finally {
+    await stop(forwarder.child, forwarder.origin);
+    await stop(owner.child, owner.origin);
+    await s3.server.shutdown();
+    await Deno.remove(firstData, { recursive: true });
+    await Deno.remove(secondData, { recursive: true });
+  }
+});
+
 Deno.test("celld deploys and serves the existing lab Worker through the fleet CLI", async () => {
   const s3 = new S3Fixture();
   const project = decodeURIComponent(
